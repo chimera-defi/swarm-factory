@@ -108,7 +108,7 @@ run.R.setdefault("tick", {}); run.R.setdefault("lanes", {}).setdefault("free", {
 run.LANES["free"] = ("free", "free", False, 1)
 created = []
 real = {n: getattr(sandbox_a37, n) for n in ("available", "create", "delete", "release", "watch", "drs", "put", "get")}
-def local_run(did, cmd, timeout=300, env=None, bg=None):
+def local_run(did, cmd, timeout=300, env=None, bg=None, **kw):
     e = dict(os.environ, **(env or {}))
     r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=e, timeout=timeout + 60)
     m = re.findall(r"<<<(.*?)>>>", r.stdout, re.S)
@@ -187,4 +187,56 @@ try:
 finally:
     for k, v in real.items(): setattr(sandbox_a37, k, v)
 shutil.rmtree(T, ignore_errors=True)
+
+# a lease the runner never released is recorded under live/ and given back at the next runner start
+L2 = pathlib.Path(tempfile.mkdtemp(prefix="sshleft-"))
+BIN2 = L2 / "bin"; BIN2.mkdir()
+(BIN2 / "ssh").write_text('''#!/usr/bin/env python3
+import os, subprocess, sys
+a = sys.argv[1:]
+if os.environ.get("FAKE_SSH_FAIL"): sys.exit(255)
+with open(os.environ["FAKE_SSH_ARGV"], "a") as f: f.write("\\0".join(a) + "\\n")
+i = 0
+while i < len(a) and a[i] in ("-i", "-o", "-p"): i += 2
+rest = a[i + 1:]
+if rest[:2] == ["test", "-x"]: sys.exit(0)
+if rest[:2] == ["sudo", "-n"]:
+    with open(os.environ["FAKE_JOBCTL"], "a") as f: f.write(" ".join([a[i], *rest[3:]]) + "\\n")
+    if rest[3] == "acquire": print("job1")
+    sys.exit(0)
+sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
+''')
+(BIN2 / "ssh").chmod(0o755)
+os.environ["PATH"] = f"{BIN2}:{os.environ['PATH']}"
+ARGV2 = L2 / "argv.log"; ARGV2.write_text(""); os.environ["FAKE_SSH_ARGV"] = str(ARGV2)
+LIVE2 = L2 / "live"; LIVE2.mkdir()
+CFG2 = L2 / "routing.json"
+CFG2.write_text(json.dumps({"sandbox": {"ssh": {"host": "box.test", "slots": 2}}}))
+sandbox_ssh.routing.PATH = CFG2; sandbox_ssh._cfg.update(m=0, d={}); sandbox_ssh._probe.update(host=None, at=0, ok=False)
+sandbox_ssh.set_live(lambda: LIVE2)
+JOBCTL2 = L2 / "jobctl.log"; JOBCTL2.write_text(""); os.environ["FAKE_JOBCTL"] = str(JOBCTL2)
+did = sandbox_ssh.create("left1")
+u1, t1 = did.split(".")[:2]
+assert (LIVE2 / "ssh_dids").read_text().splitlines() == [did], "leased id recorded under live/"
+sandbox_ssh.cleanup(did)
+assert JOBCTL2.read_text().splitlines()[-1] == f"agents@box.test release {u1} {t1}"
+assert (LIVE2 / "ssh_dids").read_text() == "", "id deleted from live/ on release"
+did2 = sandbox_ssh.create("left2")
+u2, t2 = did2.split(".")[:2]
+assert (LIVE2 / "ssh_dids").read_text().splitlines() == [did2], "the runner died before cleanup: lease left behind, recorded"
+n, failed = sandbox_ssh.release_leftovers(LIVE2)
+assert n == 1 and not failed, (n, failed)
+assert JOBCTL2.read_text().splitlines()[-1] == f"agents@box.test release {u2} {t2}"
+assert (LIVE2 / "ssh_dids").read_text() == "", "released ids leave live/"
+real_jobctl = sandbox_ssh._jobctl
+def broken(*a, **k): raise RuntimeError("ssh box release failed: no box")
+sandbox_ssh._jobctl = broken
+try:
+    (LIVE2 / "ssh_dids").write_text(did + "\n" + did2 + "\n")
+    n, failed = sandbox_ssh.release_leftovers(LIVE2)
+    assert n == 0 and sorted(failed) == sorted([did, did2]), (n, failed)
+    assert (LIVE2 / "ssh_dids").read_text().splitlines() == [did, did2], "unreleased ids stay recorded for the next start"
+finally:
+    sandbox_ssh._jobctl = real_jobctl
+shutil.rmtree(L2, ignore_errors=True)
 print("ok sandbox ssh test")

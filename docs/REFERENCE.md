@@ -121,7 +121,7 @@ A lane is one way to run a model: a command line tool plus a model.
 
 | Key | Meaning |
 |---|---|
-| `kinds.build`, `kinds.review`, `kinds.scan` | Ordered lane names for each kind of job. |
+| `kinds.build`, `kinds.review`, `kinds.scan` | Lane names, best first, for `swarm ask` and reports. They do not decide which lane takes a job or a review. |
 | `repos.workspace` | The directory your repos live in. |
 | `repos.public`, `repos.safe`, `repos.private` | Repo names by privacy class. |
 | `repos.shared_dirs` | Directories that several jobs may use at once. |
@@ -129,6 +129,15 @@ A lane is one way to run a model: a command line tool plus a model.
 | `repos.unowned` | Repo names that are never built or landed. |
 | `schedule.total` | Jobs running at once, across all lanes. |
 | `schedule.hard_limit_s` | Upper time limit the runner applies. |
+
+### review
+
+Optional. Without it, each branch gets one review from any free lane.
+
+| Key | Meaning |
+|---|---|
+| `count` | `1` or `2`. With `2`, both reviews must say land. |
+| `other_model` | `true`: a lane does not review a branch its own model built, or one its model already reviewed. |
 
 ### landing
 
@@ -160,5 +169,6 @@ The example config has no `landing` block. Without one, swarm merges only into i
 | `tuning.default_priority` | Priority when a brief sets none. |
 | `tidy.out_days` | Days to keep job logs. |
 | `tidy.min_free_pct`, `tidy.work_max_gb` | Disk limits that guide clean-up. |
+| `agent37.big_tree_bytes` | A tracked tree above this size (default 1 GB) ships on a vm box. |
 
 The `site` block names your own people and paths for notifications. Keep the block from the example. An empty `site.bus` posts nothing.

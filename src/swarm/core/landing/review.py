@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from swarm.core import telemetry_parse as _log
+
 LAND = "land"
 FIX = "fix"
 DROP = "drop"
@@ -33,6 +35,7 @@ def _absent_ep(text: str) -> bool:
 
 def review_outcome(text):
     """(land|fix|drop|None, deciding line) of a review log; a negated 'do not land' is drop, and templates/absent-tip drops are no verdict."""
+    text = _log.oc2_plain(text)
     val, hit = None, ""
     lines = _ANSI.sub("", text or "").splitlines()
     for i, line in enumerate(lines):

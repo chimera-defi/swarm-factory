@@ -32,6 +32,21 @@ def base(tid):
     return CHAIN.sub("", tid or "")
 
 
+BOX_GROUP_BLOCK = ("session", "media", "after", "where", "run", "paths", "env", "worktree", "branch",
+                   "model", "variant", "speed", "tier", "consumes", "scratch", "keep")
+
+
+def box_project_key(cwd, private=False, git=None):
+    """Grouping key for box work: the repo top-level (or cwd outside git) plus its privacy class."""
+    top = git(cwd, "rev-parse", "--show-toplevel") if git else ""
+    return os.path.realpath(top or cwd), bool(private)
+
+
+def box_groupable_options(opts):
+    """Plain model briefs can share a sequenced box; custom sandboxes, sessions, media, order and path contracts cannot."""
+    return not any((opts or {}).get(k) for k in BOX_GROUP_BLOCK)
+
+
 def _hdr(text):
     """Parsed header dict from a brief's text."""
     return _brief.parse_headers(text)[0]

@@ -181,7 +181,7 @@ def submitter_for(tid, text=""):
     rec = None
     try:
         from swarm.core import telemetry
-        con = telemetry.connect(ro=True)
+        con = telemetry.connect(ro=True, timeout=2)
         try: r = con.execute("SELECT submitter FROM job_submitters WHERE brief_id=? AND submitter!='rv' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         finally: con.close()
         rec = r[0] if r else None
@@ -369,14 +369,14 @@ def artifact_warning(text):
 
 def queued_twin(cwd, body, tid):
     """Id of a queued or taken brief with the same cwd and task text (run.brief_key, the runner's own hash), else None."""
-    from run import brief_key   # imported here: only swarm add needs the runner's module
-    key = brief_key(cwd, body)
+    from swarm.core import reviews
+    key = reviews.brief_key(cwd, body)
     for d in ("queue", "taken"):
         for p in (ROOT / d).glob("*.md"):
             if p.stem == tid: continue
             try: h2, b2 = header(p.read_text(errors="replace"))
             except OSError: continue
-            if brief_key(h2.get("cwd", ""), b2) == key: return p.stem
+            if reviews.brief_key(h2.get("cwd", ""), b2) == key: return p.stem
     return None
 
 def drain_rate(hours=2, root=None, now=None):
@@ -389,7 +389,7 @@ def drain_rate(hours=2, root=None, now=None):
     if p.exists():
         try:
             import sqlite3
-            con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
             try:
                 n = con.execute("SELECT count(*) FROM jobs WHERE ended>=? AND ended<=?", (stamp(now - hours * 3600), stamp(now + 60))).fetchone()[0]
             finally: con.close()
@@ -400,13 +400,17 @@ def drain_rate(hours=2, root=None, now=None):
 
 def queue_eta(tid):
     """Queue position among queued briefs in the runner's order (tier, priority higher first, then age) and ETA from the recent drain rate."""
-    import run as run_mod
+    from swarm.core import claim as _claim
     qd = ROOT / "queue"
     if not qd.exists(): return ""
     files = [p for p in qd.glob("*.md")]
     try:
-        prios = {p: run_mod.priority_of(p) for p in files}
-        tiers = {p: run_mod.tier_of(p) for p in files}
+        prios, tiers = {}, {}
+        dflt = int(routing.tuning(load(), "default_priority"))
+        for p in files:
+            text, headers, _body = _brief._read_brief_entry(p)
+            prios[p] = _claim.priority_of(p, headers=headers, default=dflt)
+            tiers[p] = _claim.tier_of(p, text=text)
         files.sort(key=lambda p: (tiers[p], -prios[p], p.stat().st_mtime))
     except Exception:
         return ""
@@ -429,7 +433,7 @@ def median_wait(kind, hours=168):
     if not p.exists(): return None
     try:
         import sqlite3
-        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
         try:
             rows = con.execute("SELECT wait_s FROM jobs WHERE kind=? AND wait_s IS NOT NULL AND ended>=strftime('%Y-%m-%dT%H:%MZ','now','-" + str(hours) + " hours') ORDER BY wait_s", (kind,)).fetchall()
         finally:
@@ -455,16 +459,24 @@ def dup_of(cwd, body, root=None):
     root = pathlib.Path(root or ROOT)
     head = dup_head(body)
     if not head: return None
-    cutoff = time.time() - 86400
+    cutoff, rcache = time.time() - 86400, {}
+    def real(p):
+        if p not in rcache: rcache[p] = os.path.realpath(p)
+        return rcache[p]
+    target = real((cwd or "").strip())
     for d in ("queue", "taken", "done"):
-        for p in sorted((root / d).glob("*.md")):
-            if d == "done":
+        files = list((root / d).glob("*.md"))
+        if d == "done":
+            keep = []
+            for p in files:
                 try:
-                    if p.stat().st_mtime < cutoff: continue
+                    if p.stat().st_mtime >= cutoff: keep.append(p)
                 except OSError: continue
+            files = keep
+        for p in sorted(files):
             try: h2, b2 = header(p.read_text(errors="replace"))
             except OSError: continue
-            if os.path.realpath((h2.get("cwd") or "").strip()) == os.path.realpath((cwd or "").strip()) and dup_head(b2) == head:
+            if real((h2.get("cwd") or "").strip()) == target and dup_head(b2) == head:
                 return p.stem
     return None
 
@@ -581,7 +593,7 @@ def brief_place(tid):
 
 def known_job(tid):
     if brief_place(tid) or (ROOT / "done" / f"{tid}.md").exists(): return True
-    return tid in latest_rows_all()
+    return bool(sr.latest_for_ids(sr.status_file(ROOT), [tid]))
 
 def session_of(tid):
     """The crss session name a brief runs under (`session: NAME`), else None."""

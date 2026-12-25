@@ -1,55 +1,74 @@
-# Swarm Factory
+<p align="center">
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.png"><img alt="Swarm Factory. Your agents hand it work. It runs, reviews and merges it." src="docs/images/banner-light.png" width="100%"></picture>
+</p>
 
-Swarm Factory queues coding jobs, runs them on whichever model plans you have, reviews the result and merges it. Each job gets its own git branch, run by the AI coding tools on your machine, and only branches that pass review and tests merge into the repos you allow.
+<p align="center">
+<a href="LICENSE"><img alt="licence: MIT" src="https://img.shields.io/badge/licence-MIT-2ea44f?style=flat-square"></a>
+<img alt="python: 3.12+" src="https://img.shields.io/badge/python-3.12%2B-3776ab?style=flat-square&logo=python&logoColor=white">
+<img alt="runtime dependencies: none" src="https://img.shields.io/badge/runtime%20dependencies-none-2ea44f?style=flat-square">
+<img alt="platform: Linux + systemd" src="https://img.shields.io/badge/platform-Linux%20%2B%20systemd-555555?style=flat-square&logo=linux&logoColor=white">
+<img alt="made for: AI agents" src="https://img.shields.io/badge/made%20for-AI%20agents-8250df?style=flat-square">
+</p>
 
-The command is `swarm`.
+<p align="center">
+<a href="#-quick-start-give-your-agent-this">Quick start</a> ·
+<a href="#-what-it-does">Features</a> ·
+<a href="#-where-jobs-run">Where jobs run</a> ·
+<a href="#-what-we-got-out-of-it">Results</a> ·
+<a href="#%EF%B8%8F-choices-you-can-change">Options</a> ·
+<a href="#-docs">Docs</a>
+</p>
+
+Swarm Factory is a work queue for AI coding agents. Your agent writes a short brief for each piece of work and goes on with its day. The swarm runs each brief on whichever model plan has room, on your machine or in a sandbox, has a model review the result, runs your tests and merges what passes.
+
+You talk to your agent. Your agent talks to the swarm. The command is `swarm`.
+
+## 🚀 Quick start: give your agent this
+
+Paste this into Claude Code, Codex, OpenCode or any agent that can run shell commands on your Linux machine:
+
+```text
+Set up Swarm Factory on this machine.
+Clone https://github.com/chimera-defi/swarm-factory, read docs/AGENT_SETUP.md
+and follow it step by step. Ask me which repos it may merge into.
+When it works, use it for work you can split up or run in the background.
+```
+
+The agent checks the machine, writes the config, runs one small test job and shows you the merged result. After that, ask for things the way you always do:
+
+> *"Use the swarm to add tests for the parser, fix the three open bugs and update the docs. Tell me when it is merged."*
+
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/agent-flow-dark.png"><img alt="You talk to your agent; it writes briefs, calls swarm add and keeps working while swarm runs many jobs in parallel; swarm train merges the reviewed and tested branches, and your agent reads swarm status and reports back to you." src="docs/images/agent-flow-light.png" width="360"></picture></p>
+
+Prefer to do it by hand? The same steps are in [the setup page](docs/AGENT_SETUP.md).
+
+## 🎬 See it run
 
 ![Terminal recording: install, queue one job, review it, merge it](docs/demo.gif)
 
-The recording runs from a clean install to a merged branch. A small script plays the model in it, so it shows the pipeline, not a model's coding skill. Waits are cut to two seconds; the full run took about a minute.
+This goes from a clean install to a merged branch. A small script plays the model in it, so it shows the pipeline, not a model's coding skill. Waits are cut to two seconds; the full run took about a minute.
 
-## Why use it
+## ✨ What it does
 
-- **Queue work and walk away.** Write a short text file for each job. The runner starts jobs as slots free up.
-- **Use several tools and plans.** Each "lane" is one command line tool plus one model, with its own limit on parallel jobs.
-- **Keep your main branch clean.** Each job works in its own git worktree, on its own branch.
-- **Check before merging.** A second model run reviews the diff, tests run, and only then can a branch merge.
-- **Lose less work.** Jobs that hit a time limit or a restart save their progress and are queued again.
+| | |
+|---|---|
+| 📥 **Queue** | Plain text briefs with priorities, dependencies, checks and time limits. Bad briefs are caught before they cost anything. |
+| 🔀 **Many tools, many plans** | A lane is one coding tool plus one model. Each has its own job limit, quota windows and privacy class. When a plan runs out, work moves to the next. |
+| 🖥️ **Runs where there is room** | This machine, your own server over SSH, on-demand cloud boxes or Devin's cloud. |
+| 🌿 **Clean branches** | Every job gets its own git worktree and branch. Your checkout is never edited. |
+| 🔍 **Review** | A model reviews each branch before it can merge. Add a second reviewer or a different model if you want. |
+| 🚂 **Merge train** | Rebases, runs your tests, resolves conflicts, checks for secrets and merges into the repos you allow. |
+| 🩹 **Recovery** | Jobs cut off by a time limit or a restart save their work and carry on. Repeat failures are listed with their cause. |
+| 📊 **Telemetry** | Every job's model, time, tokens, cost and result goes into a local database your agent can query. |
+| 🧹 **Clean-up** | Finished worktrees, old logs and duplicate briefs are removed for you. |
 
-## Five-minute start
+[The full feature list](docs/FEATURES.md) has every feature and how to turn it on.
 
-The five minutes assume your model tool is already installed and signed in.
+## 🧭 How it works
 
-Needs Linux with a systemd user session, git, [uv](https://docs.astral.sh/uv/), Python 3.12+ and at least one model command line tool (the example uses `opencode`).
-1. `git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm`
-2. `mkdir -p ~/.config/crss && cp examples/routing.example.json ~/.config/crss/routing.json`, then edit: the lane's `model`, `repos.workspace`, and `site` (your own names and paths; keep the block, an empty `bus` posts nothing).
-3. `./swarm deploy HEAD` builds a release and the state folders.
-4. `current/swarm add brief.md`, run `python3 current/run.py` (keep it running), and read `current/swarm status`. The result is branch `lane/<id>-swarm` in the brief's repo.
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png"><img alt="Overview, top to bottom: you or your agent write brief files; swarm add puts them in a queue; lanes (a coding tool plus a model plan) work on their own git branches, on this machine, your own server over SSH or an on-demand cloud box; a model reviews each branch and tests run; branches that pass are merged into local main in repos you allow, and the rest are kept for you." src="docs/images/overview-light.png" width="380"></picture></p>
 
-A brief looks like this. Save it as `brief.md`:
-
-```text
-cwd: /absolute/path/to/repo
-lane: any
-One change in this repo, under about 20 minutes: what to do, the one narrow test to run, what to report.
-```
-
-`current/swarm lint-brief brief.md` checks it without queuing it.
-
-## Worked example
-
-This example is illustrative. It uses a repo at `~/workspace/project`, so change the paths to yours. In a brief, `cwd` must be the full path.
-
-**1. Allow swarm to merge into the repo.** Add this to `~/.config/crss/routing.json`. Without it, branches are tested but left for you to merge.
-
-```json
-"landing": {
-  "auto": ["~/workspace/project"],
-  "tests": {"project": "python3 -m pytest -q"}
-}
-```
-
-**2. Brief in.** Save `slugify.md`:
+A brief is a text file:
 
 ```text
 cwd: /absolute/path/to/project
@@ -59,66 +78,81 @@ Add slugify(text) to text_utils.py: lower case, words joined by "-", no leading 
 Add tests/test_slugify.py with three cases. Report the commit.
 ```
 
-**3. Queue and run.**
+Your agent, or you, then runs:
 
 ```sh
-current/swarm add slugify.md       # queued slugify
-python3 current/run.py             # in its own terminal
-current/swarm wait slugify
-current/swarm status slugify       # the job's row and its review verdict
+current/swarm add slugify.md       # queue it
+current/swarm status slugify       # the result and the review verdict
+current/swarm train                # test and merge what was approved
 ```
 
-The job's commits are on `lane/slugify-swarm`. Swarm then queues `rv-slugify`, a review that ends with `VERDICT: land` or `VERDICT: drop`.
+The work is on `lane/slugify-swarm` until it merges into your local main with a merge commit. Nothing is pushed. [This example from start to merge](examples/slugify/README.md), [sample briefs](examples/briefs/README.md) and [the design, step by step](docs/HOW_IT_WORKS.md).
 
-**4. Reviewed branch out.** Once the review is done:
+## 📦 Where jobs run
 
-```sh
-current/swarm train
-```
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/where-jobs-run-dark.png"><img alt="Where a job runs: it stays on this machine if the brief says where: host or needs files only this machine has, or if there is no reason to move it; otherwise it goes to your own server over SSH when a slot is free, else to an on-demand cloud box, and back to this machine if no box is free." src="docs/images/where-jobs-run-light.png" width="400"></picture></p>
 
-The pass rebases the branch, runs your tests and, on a `land` verdict, merges it into local main with a merge commit. It does not push. Read `LANDING.md` for what happened.
+| Place | Good for | You pay |
+|---|---|---|
+| **This machine** | The default, and jobs that need local files | Nothing extra |
+| **Your own server over SSH**, from Hetzner or anyone else | A steady load. Each job gets its own locked-down user, wiped afterwards | The flat server price |
+| **Agent37 boxes** | Bursts. Rented when needed, reused, deleted when idle | By use |
+| **Devin's cloud** | Long jobs and browser work | Your Devin plan |
 
-More: [sample briefs](examples/briefs/README.md), [this example run from a clean install](examples/slugify/README.md) and [a sample config](examples/routing.example.json).
+Name the repos that must never go to your server. For the cloud boxes, the lane's privacy class decides what may go there. [How to set up each one](docs/SANDBOXES.md), with a [setup script for a fresh server](examples/ssh-server/README.md).
 
-## How it works
+## 📈 What we got out of it
 
-```mermaid
-flowchart LR
-    brief["brief file"] --> queue["queue"]
-    queue --> runner["runner picks a lane"]
-    runner --> job["coding tool works in a git worktree"]
-    job --> review["model review"]
-    review --> train["rebase and test"]
-    train -->|"approved, repo allowed"| main["merged into local main"]
-    train -->|"anything else"| branch["branch kept for you"]
-```
+We built this to spend less of our main agent's time and quota on work that cheaper plans can do. It has been running our own work every day. From its telemetry for 17 to 25 December 2026:
 
-The [design page](docs/HOW_IT_WORKS.md) follows a brief through each step.
+| | |
+|---|---|
+| **9,570** | model runs, about 6,000 of them work and 3,560 reviews |
+| **1,200+** | branches merged with git proof since 22 December |
+| **16** | model providers used, through 22 lanes |
+| **8 min** | median time for a job that succeeded |
+| **1 in 5** | reviewed branches held back by the reviewer |
+| **482** | jobs that were cut off, resumed and finished |
+| **87%** | of runs in boxes succeeded, against 71% on the main machine (not the same mix of jobs) |
 
-## What it costs to run
+Your numbers will depend on your plans, your repos and how well the briefs are written. `current/swarm pulse` shows them.
 
-- **Model usage.** Every job is a model run. So is every review, and every merge conflict it tries to resolve. They draw on your own API accounts or plans.
-- **Hardware.** One Linux machine. Each job runs a coding tool plus whatever builds and tests it starts. Set a memory limit per job (`limits.job_mem_max`) and a total number of jobs (`schedule.total`) to fit it.
-- **Disk.** Each job gets its own worktree. `current/swarm tidy --dry-run` shows what clean-up would remove.
+## 🎛️ Choices you can change
 
-Swarm itself has no runtime Python dependencies.
+These are our defaults. Each one is a setting.
 
-## Limits
+| Out of the box | You can also |
+|---|---|
+| One review per branch | Ask for two. Both must say land before anything merges (`"review": {"count": 2}`) |
+| Any free lane reviews | Have a different model review than the one that built it (`"review": {"other_model": true}`) |
+| Jobs run on this machine | Send them to your own server or cloud boxes, for everything or only when it is busy |
+| Merges into local main, only in repos you list | Keep branches for a pull request instead (`landing.pr_only`) |
+| You or your agent run `swarm train` | Run it from a timer. The setup page has the command |
+| One build job per repo at a time | Let several run side by side (`repos.parallel`) |
+| Every branch is reviewed | Skip it for small text changes (`review: none`) |
 
-- **Agents run unattended with wide permissions.** Swarm starts the tools in their auto-approve modes, on your machine, as your user. A git worktree is not a sandbox. Use a machine or account where that is acceptable, and only queue briefs and repos you trust.
-- **Review is a model too.** It can miss bugs. With one lane, the same model writes and reviews. Swarm does not guarantee that a different model reviews.
-- **No automatic revert.** A failed test leaves main alone, but undoing a merge is up to you.
-- **A model may write conflict fixes.** They go through the same gates and tests.
-- **Linux with systemd only.**
-- **The runner does not merge.** Run `swarm train` yourself or from your own timer. No timer files are included.
-- **One build job per repo at a time**, unless you list the repo in `repos.parallel`.
-- **Small jobs work best.** Aim for about 20 minutes each.
+[Exact settings for each](docs/FEATURES.md#choices-you-can-change).
 
-## Docs
+## ⚠️ Know before you run it
 
-- [How it works](docs/HOW_IT_WORKS.md): life of a brief, modules, landing pass.
-- [Reference](docs/REFERENCE.md): commands, brief format, config keys.
+- **Agents run unattended with wide permissions.** On this machine they run as your user, and a git worktree is not a sandbox. Use a sandbox, or a machine or account where that is fine, and only queue repos you trust.
+- **A model review can miss bugs.** Your tests are the other half. Give each repo a test command.
+- **Undoing a merge is up to you.** Every merge is a normal merge commit, so `git revert -m 1` works.
+- **Every job, review and conflict fix uses your plans.** `limits.job_mem_max` and `schedule.total` keep it inside your hardware.
+- **Linux with systemd only**, for now.
+
+## 📚 Docs
+
+| Page | For |
+|---|---|
+| [Agent setup](docs/AGENT_SETUP.md) | Your agent, on day one |
+| [Agent skill](skills/swarm/SKILL.md) | Your agent, every day: how to brief well and not waste quota |
+| [Features](docs/FEATURES.md) | Everything it does |
+| [Sandboxes and servers](docs/SANDBOXES.md) | Running jobs somewhere else |
+| [How it works](docs/HOW_IT_WORKS.md) | The life of a brief |
+| [Reference](docs/REFERENCE.md) | Commands, brief headers, config keys |
+| [Architecture](docs/ARCHITECTURE.md) | Working on the code |
 
 ## Licence
 
-[MIT](LICENSE).
+[MIT](LICENSE)

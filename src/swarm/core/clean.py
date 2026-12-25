@@ -1,6 +1,8 @@
 """Worktree, scratch, stale-log and leftover cleanup for the ops loop."""
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import fcntl
 import hashlib
 import json
@@ -9,6 +11,8 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import subprocess
+import tarfile
 import time
 
 from swarm.core import config as _config
@@ -26,7 +30,7 @@ ARCHIVE_DIRS = ("queue-parked", "queue-paused-1215", "queue-paused-hamster-1219"
 
 
 def tidy_conf(conf=None, env=None):
-    base = {"out_days": 14, "min_free_pct": 15, "work_max_gb": 150, "roots": [], "load_max": SWEEP_LOAD}
+    base = {"out_days": 14, "archive_days": 190, "min_free_pct": 15, "work_max_gb": 150, "roots": [], "load_max": SWEEP_LOAD}
     if conf is None:
         try:
             r = env.load_routing(); conf = r.get("tidy", {}) if isinstance(r, dict) else {}
@@ -35,6 +39,51 @@ def tidy_conf(conf=None, env=None):
         for k in base:
             if conf.get(k) is not None: base[k] = conf[k]
     return base
+
+
+@contextlib.contextmanager
+def _zstd(*args, **pipes):
+    """The zstd command as a pipe; a non-zero exit raises, so a cut-off archive never counts as good."""
+    with subprocess.Popen(["zstd", "-q", *map(str, args)], **pipes) as pr:
+        yield pr.stdin or pr.stdout
+        if pr.stdin: pr.stdin.close()
+        else: pr.stdout.read()   # drain the tar padding, or zstd dies on a closed pipe
+    if pr.returncode: raise OSError(f"zstd exit {pr.returncode}")
+
+
+def _archive_names(path):
+    with _zstd("-dc", path, stdout=subprocess.PIPE) as zr, tarfile.open(fileobj=zr, mode="r|") as tf:
+        return {m.name for m in tf}
+
+
+def _pack_out_archive(out, day, paths):
+    """Pack out files into archive/YYYY-MM-DD.tar.zst, verify every source file is listed, then keep the archive."""
+    adir = out / "archive"
+    dest = adir / f"{day}.tar.zst"
+    tmp = adir / f".{day}.{os.getpid()}.tmp"
+    try:
+        adir.mkdir(parents=True, exist_ok=True)
+        want = set()
+        with _zstd("-f", "-o", tmp, stdin=subprocess.PIPE) as zw, tarfile.open(fileobj=zw, mode="w|") as tf:
+            if dest.is_file() and not dest.is_symlink():
+                with _zstd("-dc", dest, stdout=subprocess.PIPE) as zr, tarfile.open(fileobj=zr, mode="r|") as old:
+                    for m in old:
+                        want.add(m.name)
+                        tf.addfile(m, old.extractfile(m) if m.isfile() else None)
+            for p in paths:
+                tf.add(p, arcname=p.relative_to(out).as_posix(), recursive=True)
+        for p in paths:
+            if p.is_dir() and not p.is_symlink():
+                want |= {f.relative_to(out).as_posix() for f in p.rglob("*") if f.is_file() and not f.is_symlink()}
+            else:
+                want.add(p.relative_to(out).as_posix())
+        if not want <= _archive_names(tmp): raise OSError("archive listing is missing files")
+        os.replace(tmp, dest)
+        return True
+    except Exception:
+        try: tmp.unlink()
+        except OSError: pass
+        return False
 
 
 def _inside(p, root):
@@ -519,8 +568,9 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
             if p.is_file() and not p.is_symlink() and p.name.split(".", 1)[0] in fail_ids: fail_logs.append(p)
         fail_logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         keep_fail = set(fail_logs[:200])
+        by_day = {}
         for p in sorted(out.iterdir()):
-            if p.name.endswith(".log") and p.is_file() and not p.is_symlink():
+            if p.name.endswith((".log", ".session.json")) and p.is_file() and not p.is_symlink():
                 mt, jid, size = p.stat().st_mtime, p.name.split(".", 1)[0], p.stat().st_size
             elif p.name.endswith(".files") and p.is_dir() and not p.is_symlink():
                 mt, jid, size = p.stat().st_mtime, p.name[:-6].split(".", 1)[0], 0
@@ -529,13 +579,32 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
             if p in keep_fail: keep("failure log (last 200)", p, size); continue
             if mt >= out_cut: keep("out recent", p, size); continue
             if jid not in landed_ids and jid not in c["landed"] and mt >= old_cut: keep("unlanded <30d", p, size); continue
-            if dry: gone(p, "out artifact", size); continue
-            try:
-                if p.is_dir():
-                    if env.rmtree(p): raise OSError("rmtree failed")
-                else: p.unlink()
-                gone(p, "out artifact", size)
-            except OSError: keep("out remove failed", p, size)
+            if dry: gone(p, "out archive", size); continue
+            day = dt.datetime.fromtimestamp(mt, dt.timezone.utc).strftime("%Y-%m-%d")
+            by_day.setdefault(day, []).append((p, size))
+        for day, items in sorted(by_day.items()):
+            if _pack_out_archive(out, day, [p for p, _ in items]):
+                for p, size in items:
+                    try:
+                        if p.is_dir():
+                            if env.rmtree(p): raise OSError("rmtree failed")
+                        else: p.unlink()
+                        gone(p, "out archived", size)
+                    except OSError: keep("out remove failed", p, size)
+            else:
+                for p, size in items: keep("out archive failed", p, size)
+        adir = out / "archive"
+        if adir.is_dir() and not adir.is_symlink():
+            arc_cut = now - float(conf["archive_days"]) * 86400
+            for p in sorted(adir.iterdir()):
+                if not p.name.endswith(".tar.zst") or p.is_symlink() or not p.is_file(): continue
+                size = p.stat().st_size
+                cut_day = dt.datetime.fromtimestamp(arc_cut, dt.timezone.utc).strftime("%Y-%m-%d")
+                m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.tar\.zst", p.name)
+                if p.stat().st_mtime >= arc_cut and not (m and m[1] < cut_day): keep("archive recent", p, size); continue
+                if dry: gone(p, "archive expired", size); continue
+                try: p.unlink(); gone(p, "archive expired", size)
+                except OSError: keep("archive remove failed", p, size)
 
     for name in (*ARCHIVE_DIRS, "queue-merged"):
         d = env.root / name

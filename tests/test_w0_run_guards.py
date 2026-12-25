@@ -180,7 +180,12 @@ def test_dead_worker_threads_get_replaced(swarm_stack, monkeypatch):
             raise ValueError("crash")
         time.sleep(1)
 
+    class Eager(threading.Thread):   # the crash is over before serve() looks, the case where it used to return
+        def start(self):
+            super().start(); self.join(0.5)
+
     monkeypatch.setattr(run, "worker", w)
+    monkeypatch.setattr(run, "threading", types.SimpleNamespace(**{**vars(threading), "Thread": Eager}))
     (t / "STATUS.tsv").unlink()
     srv = threading.Thread(target=run.serve, daemon=True)
     srv.start()
@@ -260,8 +265,8 @@ def test_a_landed_brief_is_skipped_but_its_continuation_still_runs(swarm_stack, 
     git(repo, "checkout", "-q", "-b", "lane/done2-swarm"); git(repo, "commit", "-q", "--allow-empty", "-m", "done2")
     git(repo, "checkout", "-q", "main"); git(repo, "merge", "-q", "--no-ff", "-m", "merge", "lane/done2-swarm")
     (root / "landed.txt").write_text("lane/done2-swarm\n")
-    for name in ("done2", "done2-cont"):
-        f = root / "queue" / f"{name}.md"; f.write_text(f"cwd: {repo}\nlane: any\ndo it\n"); os.utime(f, (1, 1))
+    for at, name in ((1, "done2"), (2, "done2-cont")):   # the original is older; on a tie the folder's order decides which is read first
+        f = root / "queue" / f"{name}.md"; f.write_text(f"cwd: {repo}\nlane: any\ndo it\n"); os.utime(f, (at, at))
     assert run.take("any")["id"] == "done2-cont", "the landed original never starts, and never kills its own continuation"
     assert any(c[2] == "done2" and c[3] == "skipped" for c in _rows(root)), _rows(root)
 

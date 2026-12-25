@@ -8,6 +8,7 @@ import atexit
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -73,9 +74,25 @@ def write_routing(path, lanes, schedule=None, kinds=None, fill=None, repos=None,
 def isolate(lanes, **kw):
     """Write a temporary routing.json, point SWARM_ROUTING at it, and return its directory."""
     fix = pathlib.Path(tempfile.mkdtemp())
+    atexit.register(shutil.rmtree, fix, True)
     p = write_routing(fix / "routing.json", lanes, **kw)
     os.environ["SWARM_ROUTING"] = str(p)
     return fix
+
+
+_BOX_FILES = set()
+
+
+def note_box_files(text):
+    """A test whose "box" is this host leaves the box's own /tmp files here, and no box reset removes them: do it at exit."""
+    if not _BOX_FILES: atexit.register(_drop_box_files)
+    _BOX_FILES.update(re.findall(r"/tmp/(bg\d{15,}|(?:job-)?[\w-]+-[0-9a-f]{16})\b", text))
+
+
+def _drop_box_files():
+    for n in _BOX_FILES:
+        shutil.rmtree(f"/tmp/{n}", ignore_errors=True)
+        for p in pathlib.Path("/tmp").glob(n + ".*"): p.unlink(missing_ok=True)
 
 
 def git(cwd, *args, env=None, check=True, input=None):
@@ -186,7 +203,7 @@ def _drop_runner_state():
     re-imported run.py reloads the test routing into them and re-points each module's configure() at the fresh runner."""
     for mod in ("core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
                 "core.telemetry", "core.telemetry_boxes", "core.telemetry_export", "core.telemetry_ingest",
-                "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload"):
+                "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload", "boxes.group", "boxes.pins"):
         pkg, name = mod.split(".")
         sys.modules.pop(f"swarm.{mod}", None)
         parent = sys.modules.get(f"swarm.{pkg}")

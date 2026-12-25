@@ -2,7 +2,7 @@
 runs there over ssh with a private /tmp, and the user is wiped on release.
 Config: the sandbox.ssh block of the routing config (host, admin, port, key, slots, lease_s); off while host is unset.
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
-import base64, json, pathlib, re, secrets, shlex, subprocess, threading, time
+import base64, json, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 import routing
 from swarm.boxes import agent37 as sandbox_a37
 
@@ -84,7 +84,7 @@ def available():
 
 
 # Repos that never go to the persistent shared box (money, trading, personal or holdout data); sandbox.ssh.deny replaces the list.
-DENY = ["ibkr", "broker", "wallet", "trading", "crypto", "secrets"]   # generic; an installation lists its repos in sandbox.ssh.deny
+DENY = ["broker", "wallet", "trading", "crypto", "secrets"]   # generic; an installation lists its repos in sandbox.ssh.deny
 
 
 def allowed(tree_path):
@@ -128,6 +128,58 @@ def release_slot():
     SSH_SLOTS.release()
 
 
+_LIVE = None          # () -> the runner's live dir: a leased box id is recorded under live/ssh_dids until its release
+_LOCK = threading.Lock()
+DIDS_FILE = "ssh_dids"
+
+
+def set_live(get):
+    """The runner hands over its live dir (read at call time, so a test's reassignment counts)."""
+    global _LIVE
+    _LIVE = get
+
+
+def _dids_path():
+    if _LIVE is None:
+        m = sys.modules.get("run")   # the wired runner, when nothing called set_live
+        if m is None or not hasattr(m, "ROOT"): return None
+        d = pathlib.Path(m.ROOT) / "live"
+    else:
+        try: d = _LIVE()
+        except Exception: return None
+    return pathlib.Path(d) / DIDS_FILE if d else None
+
+
+def _read_ids(p):
+    try: return [l for l in p.read_text().splitlines() if l.strip()]
+    except OSError: return []
+
+
+def _write_ids(p, ids):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text("".join(i + "\n" for i in ids))
+    os.replace(tmp, p)
+
+
+def _record(did):
+    p = _dids_path()
+    if p is None or not p.parent.is_dir(): return
+    with _LOCK:
+        ids = _read_ids(p)
+        if did in ids: return
+        ids.append(did); _write_ids(p, ids)
+
+
+def _unrecord(did):
+    p = _dids_path()
+    if p is None or not p.parent.is_dir(): return
+    with _LOCK:
+        ids = _read_ids(p)
+        if did not in ids: return
+        ids.remove(did); _write_ids(p, ids)
+
+
 def _ssh(user, argv, what, data=None, timeout=120):
     """One ssh call as user; an unreachable box marks the probe so the next job goes elsewhere."""
     try:
@@ -149,12 +201,13 @@ def _jobctl(*args, timeout=180):
     return r.stdout.decode(errors="replace").strip()
 
 
-def create(job_id="job", env=None, **kw):
+def create(job_id="job", env=None, mirror=False, **kw):
     """Lease a wiped, unprivileged job user for this job; the id carries the user and the lease token."""
     if not host(): raise RuntimeError("ssh box unavailable: sandbox.ssh.host is unset")
     token = secrets.token_hex(8)
-    user = _jobctl("acquire", "swarm", str(cfg("lease_s")), token)
+    user = _jobctl("acquire", "swarm", str(cfg("lease_s")), token, *(["mirror"] if mirror else []))
     did = f"{user}.{token}.{job_id}"
+    _record(did)   # a restart that kills us mid-job must still find this lease and give it back
     _user(did)
     return did
 
@@ -210,13 +263,34 @@ def cleanup(did):
     user, token = m.groups()
     for _ in range(2):
         try:
-            _jobctl("release", user, token); return
+            _jobctl("release", user, token); _unrecord(did); return
         except RuntimeError:
-            time.sleep(5)
+            time.sleep(5)   # a release that failed leaves the id recorded, so the next runner start gives it back
 
 
 def delete(did):
     cleanup(did); return True
+
+
+def release_leftovers(live_dir=None):
+    """Runner start: give back every ssh box lease a dead runner left recorded (jobctl release user token).
+    A release that fails keeps the id recorded for the next start; an id whose token no longer holds the user drops out."""
+    if not host() or not reachable(): return 0, []
+    p = pathlib.Path(live_dir) / DIDS_FILE if live_dir else _dids_path()
+    if p is None or not p.exists(): return 0, []
+    ids = _read_ids(p)
+    kept, released, failed = [], [], []
+    for did in ids:
+        m = re.match(r"(job[0-9]+)\.([0-9a-f]+)\.", str(did))
+        if not m:
+            kept.append(did); continue
+        try:
+            _jobctl("release", m.group(1), m.group(2)); released.append(did)
+        except Exception:
+            failed.append(did); kept.append(did)
+    with _LOCK:
+        _write_ids(p, kept)
+    return len(released), failed
 
 
 MAX_IN = None

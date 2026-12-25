@@ -359,7 +359,10 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
                 if any(v is None for v in row[1:]):
-                    sv, _, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                    sv, d, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                    oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
+                    if oc:
+                        bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
                     if vals := _merge_vals(sv, bv, rv): enrich(con, row[0], vals, "late ingest")
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
@@ -374,10 +377,12 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             cti, cto, cv = _tp.claude_sums(cl)
             sq = _tp.subq_log(job, lane, root=root); usage = sq and sq[1:3]
             bt = _tp.box_tokens(job, lane, st, t, _T["_cfg_lanes"]().get(lane) if L0 is None else L0, root=root) or usage
+            oc = _tp.oc2_log(job, lane, root=root); ov = _tp.oc2_vals(oc) if oc else {}
             hi, ho = (sum(s[2] for s in mm), sum(s[3] for s in mm)) if mm else (cti, cto)
+            if not mm and not bt and oc: hi, ho = oc["inp"], oc["out"] + oc["reason"]
             bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
             ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
-            reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else None)
+            reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else (oc["cost"] or None if oc else None))
             if bt and mm and reported: reported += _tp.job_cost(L0, bt[0], bt[1])[0] or 0
             ccost = sum(r["cost_usd"] for r in cl)
             if ccost: reported = (reported or 0) + ccost   # Claude's list cost is kept even on a plan lane (list_usd)
@@ -396,11 +401,11 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst)
             con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
             if rec:   # the effective model/settings run.py recorded at start (jobs.model is the lane's configured one)
-                js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason")
-                con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge") else rec.get(c) for c in js_cols)))
+                js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason", "codemode", "spotlight")
+                con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason, codemode, spotlight) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge", "codemode", "spotlight") else rec.get(c) for c in js_cols)))
             fill(con, lanes, [sid], rec, live=True)
-            enrich(con, sid, _merge_vals(sv, bv, cv)); con.commit()   # every source is read: a partial one never hides the rest
+            enrich(con, sid, _merge_vals(sv, bv, cv, ov)); con.commit()   # every source is read: a partial one never hides the rest
         for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
             try: record(own, st, t, lane, job, e, det, dur, sn, nxt)
             except Exception as ex:   # one bad job row is reported and skipped, never stops the pass
@@ -613,6 +618,8 @@ def _backfill(con, lanes, now, ocdb):
         matches.update(s[0] for s in mm)
         mm = [s for s in mm if s[0] not in claimed] if not sids else []   # a row that already has session ids still misses other columns: never skip it
         sv, d, _tps, bv, _rec, rv = _collect_sources(job, lane, st, en, mm, ocdb, 0, claimed, require_line=True)
+        oc = _tp.oc2_log(job, lane, root=_T["ROOT"]) if not mm and not d else None
+        if oc: bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
         if mm: sv.update(tokens_in=sum(s[2] for s in mm) or None, tokens_out=sum(s[3] for s in mm) or None)
         if d: bv.update(tokens_in=d["in"] or None, tokens_out=d["out"] or None)   # cache never joins here: that rule stays with ingest
         cv = _tp.claude_job_vals(cl_rows[rid], lanes.get(lane) or {}) if cl_rows.get(rid) else {}
@@ -764,7 +771,7 @@ def _log_text(root, job, lane, filename=None):
     root = pathlib.Path(root or _T["ROOT"])
     ps = ([root / "out" / filename] if filename and not str(filename).startswith("-") else []) + [root / "out" / f"{job}.{lane}.log"]
     for p in ps:
-        try: return p.read_text(errors="replace")
+        try: return _tp.oc2_plain(p.read_text(errors="replace"))
         except OSError: pass
     return ""
 

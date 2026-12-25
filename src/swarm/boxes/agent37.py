@@ -33,7 +33,7 @@ end = time.time() + 3600
 while sum(e - o for o, e in got) < want and time.time() < end:
     srv.handle_request()
 '''
-DEFAULTS = {"retry_s": 1800, "retry_max_s": 6 * 3600, "reap_idle_s": 120, "hot_idle_s": 600, "idle_timeout_s": 300, "auto_delete_s": 3600, "sweep_s": 1800, "template": "agent37-ubuntu", "default_template": "agent37-base", "box_types": {"review": "default", "scan": "default", "docs": "default", "build": "vm"}, "pool_max": 4, "max_age_s": 10800, "max_uses": 5, "spend_month_usd": 50, "low_use_jobs": 5}
+DEFAULTS = {"retry_s": 1800, "retry_max_s": 6 * 3600, "reap_idle_s": 120, "hot_idle_s": 600, "idle_timeout_s": 300, "auto_delete_s": 3600, "sweep_s": 1800, "template": "agent37-ubuntu", "default_template": "agent37-base", "box_types": {"review": "default", "scan": "default", "docs": "default", "build": "vm"}, "pool_max": 4, "max_age_s": 10800, "max_uses": 5, "spend_month_usd": 50, "low_use_jobs": 5, "big_tree_bytes": 1000000000}
 _cfg = {"m": 0, "d": {}}
 _routing_path = lambda: _config.PATH
 
@@ -192,11 +192,24 @@ def job_kind(job_id, brief=""):
     return "build"
 
 
-def box_type(job_id="job", brief="", run=""):
+def _tracked_bytes(tree):
+    """Sum of the blob sizes git tracks at HEAD of `tree`, in bytes; 0 when it cannot be read."""
+    try:
+        out = subprocess.run(["git", "-C", str(tree), "ls-tree", "-r", "-l", "HEAD"], capture_output=True, text=True, timeout=120).stdout
+    except Exception:
+        return 0
+    return sum(int(c[3]) for c in (l.split() for l in out.splitlines()) if len(c) > 3 and c[3].isdigit())
+
+
+def box_type(job_id="job", brief="", run="", tree=None):
     """Instance type for this job from the config agent37.box_types (light kinds default, builds vm); heavy."""
     kinds = cfg("box_types") or {}
     kind = job_kind(job_id, brief)
     text = "\n".join(x for x in (brief, run) if x)
+    lim = cfg("big_tree_bytes")
+    try: lim = int(lim)
+    except (TypeError, ValueError): lim = DEFAULTS["big_tree_bytes"]
+    if tree and _tracked_bytes(tree) > lim: return "vm"
     if kind in ("review", "scan", "docs") and re.search(
             r"\b(?:full|whole|entire|long|heavy|slow)\s+(?:test\s+suite|tests?|build|profile)\b|\btest\s+suite\b|"
             r"\b(?:cargo|npm|uv|go|make|cmake|bun)\s+(?:run\s+)?(?:build|test|bench)\b|\bpytest\b", text or "", re.I):
@@ -209,22 +222,22 @@ def touch(did):
     if did in ACTIVE: ACTIVE[did] = time.time()
 
 
-def create(job_id="job", fresh=False, env=None, btype=None, repo=None, private=False, public_only=False):
+def create(job_id="job", fresh=False, env=None, btype=None, repo=None, private=False, public_only=False, tree=None):
     """Create one fresh instance (Idempotency-Key = job id) and poll until running (120 s cap), returning i."""
     try:
-        did = _create(job_id, fresh, env, btype, repo, public_only)
+        did = _create(job_id, fresh, env, btype, repo, public_only, tree)
         _remember(did, repo, private); return did
     except Exception as e:
         if key(): alert(f"agent37 box create failed for {job_id}: {type(e).__name__}: {e}")
         raise
 
 
-def _create(job_id="job", fresh=False, env=None, btype=None, repo=None, public_only=False):
+def _create(job_id="job", fresh=False, env=None, btype=None, repo=None, public_only=False, tree=None):
     k = key()
     if not k: raise RuntimeError("agent37 unavailable: no key file ~/secrets/agent37")
     reset_steps()
     if env: fresh = True
-    want = btype if btype in ("default", "vm", "performance") else box_type(job_id)
+    want = btype if btype in ("default", "vm", "performance") else box_type(job_id, tree=tree)
     if not fresh and (did := _pool_take(want, repo, public_only)):
         step("create"); return did
     if repo: _job.repo_match = "miss"
@@ -311,13 +324,18 @@ REAP = (f'p=$(cat {PIDF} 2>/dev/null); if [ -n "$p" ] && {{ [ ! -e /proc/$p ] ||
         f'then pkill -9 -s $p; fi; rm -f {PIDF}; ')
 
 
-def _marked(out):
+def _marked(out, code=0):
     m = re.findall(r"<<<(.*?)>>>", out, re.S)
-    return 0, (m[-1] if m else out)
+    return code, (m[-1] if m else out)
 
 
 def _done(out):
     return _marked(out[11:]) if out.startswith("swarm-done\n") else None
+
+
+def _rc(v):
+    try: return int(v)
+    except (TypeError, ValueError): return 0
 
 
 def bg_wait(did, n, end):
@@ -327,12 +345,12 @@ def bg_wait(did, n, end):
         w = max(1, int(min(WAIT_S, left)))
         try:
             r = _exec(did, f"for i in $(seq {w}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; break; }}; sleep 1; done", w + 30)
-            if (got := _done(r)) is not None: return got
+            if (got := _done(r)) is not None: return _bg_code(did, n), got[1]
             fails = 0
         except RuntimeError:
             if (fails := fails + 1) >= 3 or HALT[0]: raise
             time.sleep(5)
-    return _marked(_exec(did, f"test -f {n}.done || {{ {REAP}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'", 60))
+    return _marked(_exec(did, f"test -f {n}.done || {{ {REAP}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'", 60), _bg_code(did, n))
 
 
 def bg_state(did, n):
@@ -341,13 +359,41 @@ def bg_state(did, n):
 
 
 def drs(did, cmd, timeout=300, env=None, bg=None):
-    """One command, same return shape as sandbox.drs: (exit_code, text between the last <<< >>> or full std.  bg: the detached job's file stem, for a caller that must find it again."""
-    if timeout <= 500 and not bg: return _marked(_exec(did, cmd, timeout, env=env))
+    """One command, same return shape as sandbox.drs: (exit_code, text between the last <<< >>> or full stdout); a non-zero or marker-less end appends df -h and free -m to the job's output file, and a marker-less direct end carries them in the text. bg: the detached job's file stem, for a caller that must find it again."""
+    if timeout <= 500 and not bg:
+        r = _exec_response(did, cmd, timeout, env=env)
+        out = r.get("stdout") or ""
+        m = re.findall(r"<<<(.*?)>>>", out, re.S)
+        code = _rc(r.get("exit_code"))
+        text = m[-1] if m else out
+        return code, (_diag(did, text) if (code or not m) else text)
     n = bg or f"/tmp/bg{time.time_ns()}"
-    launch = (f"echo {base64.b64encode(cmd.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {PIDF}; for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
+    launch = (f"echo {base64.b64encode(cmd.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; c=$?; echo $c > {n}.code; {{ [ $c -ne 0 ] || ! grep -q \">>>\" {n}.out; }} && {{ df -h; free -m; }} >> {n}.out 2>&1; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {PIDF}; for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
     end = time.time() + timeout
     got = _done(_exec(did, launch, 60, env=env))
-    return got if got is not None else bg_wait(did, n, end)
+    code, text = (bg_wait(did, n, end) if got is None else (_bg_code(did, n), got[1]))
+    return code, text
+
+
+def _bg_code(did, n):
+    """The exit code the detached wrapper recorded for job n (124 while it never finished); 0 when unknown."""
+    try:
+        out = _exec(did, f'c=""; [ -f {n}.code ] && c=$(cat {n}.code 2>/dev/null); [ -f {n}.done ] || c=124; echo "<<<${{c:-0}}>>>"', 30)
+    except Exception:
+        return 0
+    m = re.findall(r"<<<(.*?)>>>", out, re.S)
+    try: return int((m[-1] if m else "").strip() or 0)
+    except ValueError: return 0
+
+
+def _diag(did, text):
+    """df -h and free -m from the box, appended to a command that died or lost its marker; the text alone when the box cannot answer."""
+    try:
+        r = _exec_response(did, "df -h; free -m", 60)
+        more = (r.get("stdout") or "").rstrip()
+    except Exception:
+        return text
+    return text + "\n" + more if more.strip() else text
 
 
 def _upload(did, path, f, size):
@@ -556,7 +602,7 @@ def release(did):
     _pool_purge()
     if time.time() - BORN[did] > cfg("max_age_s") or USES[did] >= cfg("max_uses") or HALT[0] or len(POOL) >= cfg("pool_max"):
         return delete(did)
-    try: drs(did, REAP + "rm -rf /tmp/job-* /tmp/*.tgz /tmp/*.patch /tmp/*.log /tmp/*.res /tmp/*.base /tmp/*.wip /tmp/*.idx /tmp/*.bundle /tmp/*.b64 /tmp/bg* /tmp/swarm-reports /tmp/oc-key; echo '<<<>>>'", 300)
+    try: drs(did, REAP + "rm -rf /tmp/job-* /tmp/*.tgz /tmp/*.patch /tmp/*.log /tmp/*.res /tmp/*.base /tmp/*.wip /tmp/*.idx /tmp/*.bundle /tmp/*.b64 /tmp/*.routing /tmp/bg* /tmp/swarm-reports /tmp/oc-key; echo '<<<>>>'", 300)
     except Exception: return delete(did)
     with _plock: POOL.append((did, time.time()))
 

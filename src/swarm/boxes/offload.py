@@ -1,8 +1,9 @@
 """Host load, box choice and the box job path: when a brief goes to a box, which box slot it takes, and how its job, reports and result move. The runner module arrives through configure(); the box providers and job machinery are called directly."""
 import contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, threading, time, urllib.request
 from swarm.core import config as _config, history, pools
-from swarm.core.brief import allowed_text, options, parse_headers
-from . import agent37, devin, job
+from swarm.core.brief import options, parse_headers
+from . import agent37, devin, job, mirror
+from .pins import box_brief, box_report, done_reports_named, host_file_brief, host_need, read_only_job, same_path_brief
 _run = None
 HOST, BOX_LEFT, BOXED, BOX_FAILS = set(), {}, {}, {}
 SSH_DIDS = set()
@@ -12,7 +13,7 @@ def configure(run_module=None):
     global _run, A37_SLOTS
     if run_module is None: return
     _run = run_module
-    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); SSH_DIDS.clear(); _shippable.clear(); _needs.clear(); live_file_named.cache_clear()
+    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); SSH_DIDS.clear()
     A37_SLOTS = _A37Slots()
 def ssh_did(did):
     return did in SSH_DIDS
@@ -55,113 +56,17 @@ def brief_heavy(task):
 def heavy(lane, task, tree):
     if tree and tree[1]:
         out = _run.git(tree[1], "ls-tree", "-r", "-l", "HEAD") or ""
-        if sum(int(c[3]) for c in (l.split() for l in out.splitlines()) if len(c) > 3 and c[3].isdigit()) > pools.R["tick"].get("offload_big_bytes", _run.HEAVY_BYTES): return "big repo"
+        if sum(int(c[3]) for c in (l.split() for l in out.splitlines()) if len(c) > 3 and c[3].isdigit()) > pools.R.get("tick", {}).get("offload_big_bytes", _run.HEAVY_BYTES): return "big repo"
     if task and (why := brief_heavy(task)): return why
     m = pools.R.get("agent37", {}).get("measured", "")
     p90 = re.search(rf"\b{lane} \d+/(\d+) s", m) or re.search(r"\bdeepseek \d+/(\d+) s", m)
-    h = pools.R["tick"].get("offload_heavy_s")
+    h = pools.R.get("tick", {}).get("offload_heavy_s")
     try: limit = float(h) if h is not None else (int(p90[1]) if p90 else None)
     except (TypeError, ValueError): limit = int(p90[1]) if p90 else None
     if limit and limit > 0 and task and (tid := _run.base(str(task.get("id", "")))):
         if any(len(c) > 5 and _run.base(c[2]) == tid and c[5].endswith("s") and c[5][:-1].isdigit() and int(c[5][:-1]) >= limit for c in _run.status_rows()):
             return "long brief"
     return ""
-PATH_END = ".,:;?!”’"
-HOME_PATH = re.compile(r"(?:~|/)[^\s'\"`<>|;,()\[\]]+")
-HOST_TOOLS = re.compile(r"(?i)(?<![\w/.-])(systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|origin|gh (?:pr|api|run)|merge into|you own landing|crss [a-z]+|swarm (?:add|status|pulse|drop|deploy|restart|train))\b|(\$HOME)\b")
-READ_ONLY = ("rv", "sec-", "hunt-")
-SECRET_PATH = re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|priv_reports|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
-SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
-SHIP_MAX = 500_000
-_shippable = {}
-def box_ships_file(p, orig=None):
-    try:
-        if (orig or p).is_symlink() or not p.is_file(): return False
-        st = p.stat(); key = (str(p), st.st_mtime_ns, st.st_size)
-        if key in _shippable: return _shippable[key]
-        try: text = p.read_text(encoding="utf-8") if st.st_size <= SHIP_MAX and not SECRET_PATH.search(str(p)) else None
-        except UnicodeDecodeError: text = None
-        ok = text is not None and _run.scrub(text) == text and not _run.routing.privacy_unsafe(text) and not SECRET_TEXT.search(text)
-        if len(_shippable) > 5000: _shippable.clear()
-        _shippable[key] = ok; return ok
-    except OSError: return False
-def read_only_job(tid):
-    return _run.base(str(tid or "")).startswith(READ_ONLY)
-_needs = {}
-def host_need(tid, cwd, body, opts):
-    key, now = (tid, hash(body), cwd), time.time()
-    if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
-    if len(_needs) > 2000: _needs.clear()
-    why = opts.get("host_why") or ""
-    if not why:
-        if not read_only_job(tid): why = "changes files"
-        elif opts.get("session"): why = "crss session"
-        elif m := HOST_TOOLS.search(body): why = f"uses {m[1] or m[2]}"
-        elif not _run.git(cwd, "rev-parse", "--show-toplevel"): why = "no git tree"
-        elif live := live_file_named(cwd, body, True): why = live
-        elif host_file_brief({"id": tid, "cwd": cwd, "brief": body}): why = "names a host path"
-        else:
-            home = pathlib.Path.home().resolve()
-            for orig, p in named_paths(body):
-                if (p.is_relative_to(home) and p.parent.is_dir() and not p.exists()) or (not p.is_relative_to(home) and p.exists() and p != pathlib.Path("/tmp") and p.parts[1:2] not in (("usr",), ("bin",), ("dev",))):
-                    why = "writes a host path" if p.is_relative_to(home) else "names a host path"; break
-    _needs[key] = (why, now); return why
-def named_paths(text):
-    for raw in HOME_PATH.findall(text or ""):
-        orig = pathlib.Path(os.path.expanduser(raw.rstrip(PATH_END)))
-        try:
-            if orig.is_absolute() and orig != pathlib.Path("/"): yield orig, orig.resolve()
-        except (OSError, RuntimeError): continue
-def box_ships_report(p, orig=None):
-    try:
-        if (orig or p).is_symlink() or p.suffix != ".md" or not p.is_file(): return False
-        top = _run.git(p.parent, "rev-parse", "--show-toplevel")
-        return bool(top) and pathlib.Path(top).resolve() / "done" == p.parent
-    except OSError: return False
-def done_reports_named(text, read_only=False):
-    out, seen, home = [], set(), pathlib.Path.home().resolve()
-    for orig, p in named_paths(text):
-        if p in seen or not (box_ships_report(p, orig) or (read_only and p.is_relative_to(home) and box_ships_file(p, orig))): continue
-        seen.add(p); out.append(str(p))
-    return out
-BOX_REPORTS = "/tmp/swarm-reports"
-def box_report(hp):
-    return BOX_REPORTS + str(hp)
-def box_brief(text, files):
-    def sub(m):
-        raw = m[0].rstrip(PATH_END)
-        try: p = str(pathlib.Path(os.path.expanduser(raw)).resolve())
-        except (OSError, RuntimeError): return m[0]
-        return box_report(p) + m[0][len(raw):] if p in files else m[0]
-    return HOME_PATH.sub(sub, text or "") if files else text
-HOST_SAID = re.compile(r"(?im)(?:^|[.;:]\s+)where:\s*host\b")
-REF_READS = re.compile(r"(?i)(?<![\w/.-])(git (?:for-each-ref|show-ref|ls-remote)|git branch\b(?![ ]\w)|git tag\b(?![ ]\w)|rev-list --all|git log --all|git stash list)\b")
-_REF_GLOB_CARRY = re.compile(r"refs/heads/[\w./-]*\*")
-_CODE_USE = r"""(?i)\bsame(?::[^\n]*?)? NAME (?:lines|text)\b|\bsame (?:state )?keys in NAME|\b(?:nor|never reach) (?:[\w ./-]+, )*NAME|\bdirect [`"]*NAME|NAME[`"]* (?:readers?|writers?|parsers?|parsing|literals?)\b|\bhardcode[sd]? (?:[`"]*[\w.]+[`"]*,? (?:or |and )?)*?[`"]*NAME|"NAME"(?=`?(?:,? (?:and |or )?`?"[\w.]+"`?)*,? (?:filename )?(?:literals?|strings)\b)"""   # plainly about code; any other wording needs the file
-@functools.lru_cache(maxsize=2048)
-def live_file_named(cwd, body, dirs=False):
-    marks = PATH_END.replace(".", "") + "`'\"()*"
-    words = dict.fromkeys(x.lstrip(marks).rstrip(marks + ".").removeprefix("./") for x in allowed_text(body).split())
-    def there(w):
-        try: return getattr(pathlib.Path(cwd or "/nowhere") / w, "exists" if dirs else "is_file")()
-        except OSError: return False
-    here = [w for w in words if ("." in w or "/" in w) and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", allowed_text(body))))]
-    if not here or not _run.git(cwd, "rev-parse", "--show-toplevel"): return ""
-    return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
-def host_file_brief(task, tree=None, home=None):
-    body = task.get("brief") or ""
-    if REF_READS.search(body) and not _REF_GLOB_CARRY.search(body): return True
-    if HOST_SAID.search(body) or (not _run.base(str(task.get("id") or "")).startswith("rv") and live_file_named(task.get("cwd") or "", body)): return True
-    read_only = read_only_job(task.get("id"))
-    try: home = pathlib.Path(home or pathlib.Path.home()).expanduser().resolve()
-    except OSError: return False
-    top = (tree[0] if tree else "") or (_run.git(task.get("cwd") or "", "rev-parse", "--show-toplevel") if task.get("cwd") else "")
-    for orig, p in named_paths(task.get("brief")):
-        if not p.is_relative_to(home) or not p.exists(): continue
-        if p.is_file() and top and _run.git(top, "ls-files", "--error-unmatch", "--", str(p)): continue
-        if box_ships_report(p, orig) or (read_only and box_ships_file(p, orig)): continue
-        return True
-    return False
 def box_available():
     """An SSH box or Agent37 can take a job now (SSH host configured and reachable, or Agent37 ready)."""
     return _run.sandbox_ssh.available() or agent37.available()
@@ -170,12 +75,12 @@ def box_slot_free():
     return (ssh.available() and ssh.slot_free()) or (agent37.available() and A37_SLOTS.free())
 def offload_why(lane, task=None, tree=None):
     if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
-    if task and host_file_brief(task, tree): return ""
+    if task and (host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree))): return ""
     if pools.R["lanes"].get(lane, {}).get("boxes_only"): return "boxes-only lane"
-    limit = pools.R["tick"].get("offload_load")
-    if limit is None: limit = (os.cpu_count() or 1) * float(pools.R["tick"].get("offload_load_frac", 0.5))
+    limit = pools.R.get("tick", {}).get("offload_load")
+    if limit is None: limit = (os.cpu_count() or 1) * float(pools.R.get("tick", {}).get("offload_load_frac", 0.5))
     if os.getloadavg()[0] > limit: return "load"
-    if len(HOST) >= min(pools.R["tick"].get("offload_jobs", 5), _run.host_jobs_max()): return "host jobs"
+    if len(HOST) >= min(pools.R.get("tick", {}).get("offload_jobs", 5), _run.host_jobs_max()): return "host jobs"
     return (heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "")) if task else ""
 class SshBusy(Exception): """A job sent to the box only for its free slot found it taken or unreachable: it stays on the host."""
 def ssh_first(lane, task, tree):
@@ -241,7 +146,7 @@ def devin_ok(lane=None):
     m = _run.meter_line(lines[-1], now)
     if m is None or _run.meter_stale(m, now, _run.lane_windows("devin", pools.R["lanes"].get("devin"))): return True
     if DEVIN_LINE_QUOTA.search(m["line"]): return False
-    daily = m["used"].get("daily"); return daily is None or daily < pools.R["tick"]["devin_stop_pct"]
+    daily = m["used"].get("daily"); return daily is None or daily < pools.R.get("tick", {}).get("devin_stop_pct", 90)
 def box_urgent(task):
     """Reviews and briefs of priority 8 up take the next free box first; no slot is kept for them."""
     o = task.get("opts") or {}
@@ -298,7 +203,7 @@ def ship_done_reports(did, task, brief=None, backend=None):
         drs_ok(f"mkdir -p {qd} 2>&1 && echo '<<<ok>>>' || echo \"<<<no $(id -un)>>>\"", "mkdir", bn)
         if not backend.put(did, dst, data): raise RuntimeError(f"done report did not reach the box: upload: {bn}")
         if task.get("box_files") is None and hp in str((task.get("opts") or {}).get("run") or ""):
-            drs_ok(f"mkdir -p {shlex.quote(os.path.dirname(hp))} 2>&1 && cp {q} {shlex.quote(hp)} && echo '<<<ok>>>' || echo '<<<no>>>'", "run: names a path this box cannot hold", bn)
+            drs_ok(f"! mountpoint -q {shlex.quote(str(pathlib.Path.home()))} && mkdir -p {shlex.quote(os.path.dirname(hp))} 2>&1 && cp {q} {shlex.quote(hp)} && echo '<<<ok>>>' || echo '<<<no>>>'", "run: names a path this box cannot hold", bn)
 def _put_key(did):
     if not agent37.put(did, agent37.KEY_FILE, _run.api_key().encode()): raise RuntimeError("the model key did not reach the box")
 PROBE_WAIT_S = 20   # between the looks at a box whose job outlived its runner
@@ -328,6 +233,7 @@ def _drop_box(tid, did, delete=True):
 def _free_box(tid, did): _drop_box(tid, did, True)
 def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
+    _, left = _run.sandbox_ssh.release_leftovers(pathlib.Path(_run.ROOT) / "live"); left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
     for tid, rec in _box_records().items():
         f, lane = _run.TAKEN / f"{tid}.md", rec["lane"]
         if not f.exists(): _free_box(tid, rec["did"]); continue   # cancelled, finished or queued again meanwhile
@@ -374,7 +280,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     if att: order = ["agent37"]
     elif ssh_only: order = ["ssh"] if to_ssh else []
     else:
-        base_order = list(only or pools.R["sandbox"].get("provider", []))
+        base_order = list(only or pools.R.get("sandbox", {}).get("provider", []))
         cands = []
         if to_ssh and ("agent37" in base_order or "ssh" in base_order): cands.append("ssh")   # flat-cost box first, Agent37 billed after
         cands += base_order
@@ -388,14 +294,25 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                 order.append(p)
         if not order:
             raise RuntimeError(f"no sandbox provider: devin at its stop, agent37 unavailable ({agent37.HALT[0] or 'no key or low balance'}), ssh unreachable or unset")
-    task.pop("box_refs", None); task.pop("box_moves", None); got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
-    ran = False
-    started = [False]   # set once the job's command is about to run: after that no second provider runs it
+    task.pop("box_refs", None); task.pop("box_moves", None); rf = _config.active_path(); routing_cfg = rf.read_bytes() if rf.is_file() else None
+    got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
+    ran, started = False, [False]   # set once the job's command is about to run: after that no second provider runs it
     def starting(put_key):
         def before_run():
             if put_key: put_key()
             started[0] = True
         return before_run
+    def run_box(backend, did, run_timeout, **kw):
+        """run_job for one brief, or run_group for a same-project group; detached restart records stay single-brief."""
+        kw = dict(kw); kw.pop("backend", None); kw.pop("branches", None)
+        if task.get("group"):
+            kw.pop("on_start", None); kw.pop("attach", None)
+            rc, text, patch, files, results = job.run_group(did, task["id"], tree[1], task["group"], run_timeout, paths, backend=backend, branches=branches,
+                                                            extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
+            task["group_results"] = results
+            return rc, text, patch, files
+        return job.run_job(did, task["id"], tree[1], o["run"], o.get("collect", ""), run_timeout, paths, backend=backend, branches=branches,
+                           extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
     for i, p in enumerate(order):
         if got: got.clear()
         held = False; left = False; box_cleanup = None
@@ -407,27 +324,27 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             backend = agent37 if p == "agent37" else _run.sandbox_ssh if p == "ssh" else devin
             if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.S.get("load_stop", os.cpu_count()) if p in ("agent37", "ssh") else None, other_running=lambda: sum(pools.active.values()) > 1)
             if p == "ssh":
-                did = _run.sandbox_ssh.create(task["id"], env=o.get("env"))
+                did = _run.sandbox_ssh.create(task["id"], env=o.get("env"), mirror=mirror.lane_may(lane))
                 BOXED[task["id"]] = task["box_id"] = did; SSH_DIDS.add(did)
                 try:
                     ship_done_reports(did, task, backend=_run.sandbox_ssh)
-                    rc, text, patch, files = job.run_job(did, task["id"], tree[1], o["run"], o.get("collect", ""), timeout or pools.R["sandbox"]["run_timeout_s"], paths, backend=_run.sandbox_ssh, branches=branches, env=o.get("env"), extra_paths=carried, lane_refs=got, snapshot=prepared, before_run=starting((lambda: _run.sandbox_ssh.put(did, agent37.KEY_FILE, _run.api_key().encode())) if o.get("box_key") else None))
+                    rc, text, patch, files = run_box(_run.sandbox_ssh, did, timeout or pools.R.get("sandbox", {}).get("run_timeout_s", 1800), env=o.get("env"), routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), before_run=starting((lambda: _run.sandbox_ssh.put(did, agent37.KEY_FILE, _run.api_key().encode())) if o.get("box_key") else None))
                 finally:
                     _run.sandbox_ssh.cleanup(did)   # per-job dirs are always removed from the shared box
             else:
                 with SBX_LOCK if p == "devin" else A37_SLOTS.hold(box_urgent(task), bool(att and att.pop("slot", None))):
                     if att:
-                        did, t0, reused = att["did"], att["t0"], False; btype = agent37.BTYPE.get(did, "vm"); kw = dict(backend=agent37, branches=branches, attach=att)
+                        did, t0, reused = att["did"], att["t0"], False; btype = agent37.BTYPE.get(did, "vm"); kw = dict(attach=att, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"))
                     elif p == "devin":
-                        did = devin.pick(_run.ROOT / "sandboxes.txt", pools.R["sandbox"]["host_repo"], fresh); kw = {"before_run": starting(None)}
+                        did = devin.pick(_run.ROOT / "sandboxes.txt", pools.R["sandbox"]["host_repo"], fresh); kw = {"before_run": starting(None), "routing_cfg": routing_cfg, "transcript": log.with_suffix(".session.json")}
                     else:
-                        btype = agent37.box_type(task["id"], task.get("brief", ""), o.get("run")); t0 = time.time(); reused = (not fresh) and bool(agent37.POOL)
-                        did = agent37.create(task["id"], fresh=fresh or bool(o.get("env")), env=o.get("env"), btype=btype, repo=agent37.repo_key(tree[1]), private=not _run.public_brief(tree[1], task.get("brief", ""), o), public_only=bool(pools.LANES[lane][2])); reused = reused and agent37.USES.get(did, 1) > 1
-                        kw = dict(backend=agent37, branches=branches, env=o.get("env"), before_run=starting((lambda: _put_key(did)) if o.get("box_key") else None), on_start=lambda st: _save_box(lane, task, did, t0, st))
+                        btype = agent37.box_type(task["id"], task.get("brief", ""), o.get("run"), tree[1]); t0 = time.time(); reused = (not fresh) and bool(agent37.POOL)
+                        did = agent37.create(task["id"], fresh=fresh or bool(o.get("env")), env=o.get("env"), btype=btype, repo=agent37.repo_key(tree[1]), private=not _run.public_brief(tree[1], task.get("brief", ""), o), public_only=bool(pools.LANES[lane][2]), tree=tree[1]); reused = reused and agent37.USES.get(did, 1) > 1
+                        kw = dict(env=o.get("env"), routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), before_run=starting((lambda: _put_key(did)) if o.get("box_key") else None), on_start=lambda st: _save_box(lane, task, did, t0, st))
                     BOXED[task["id"]] = task["box_id"] = did; done = False
                     try:
                         if p == "agent37" and not att: ship_done_reports(did, task)
-                        rc, text, patch, files = job.run_job(did, task["id"], tree[1], o["run"], o.get("collect", ""), (timeout or pools.R["sandbox"]["run_timeout_s"]) if p == "agent37" else pools.R["sandbox"]["run_timeout_s"], paths, extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
+                        rc, text, patch, files = run_box(backend, did, (timeout or pools.R.get("sandbox", {}).get("run_timeout_s", 1800)) if p == "agent37" else pools.R.get("sandbox", {}).get("run_timeout_s", 1800), **kw)
                         if p == "agent37": _run.sandbox_a37.watch(task["id"], time.time() - t0, reused, getattr(agent37, "last_boot", 0), None, agent37.BTYPE.get(did, btype))
                         done = True
                     except BaseException:
@@ -452,9 +369,10 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     try:
         text = _run.scrub(text)
         secrets = [v for v in (o.get("env") or {}).values() if v] + _run.key_forms([lane]); pb = patch if isinstance(patch, bytes) else patch.encode()
-        if any(s.encode() in pb or s.encode() in (files or b"") for s in secrets): raise RuntimeError("key in box result")
+        blobs = [(pb, files or b""), *[((r.get("patch") or b""), (r.get("files") or b"")) for r in task.get("group_results", ())]]
+        if any(s.encode() in a or s.encode() in b for a, b in blobs for s in secrets): raise RuntimeError("key in box result")
         kept, lost, moves = job.park_refs(tree[1], task["id"], got or {}, secrets)
-        adopted = bool(got and (rc != 0 or job.own_worth(tree[1], got)) and job.adopt_own(tree[1], task["id"], got))
+        adopted = bool(got and (rc != 0 or got.get("own")) and job.adopt_own(tree[1], task["id"], got))
         if got: job.drop_own(tree[1], task["id"])
         if got and got.get("warn"): _run.note(lane, task["id"], got["warn"])
         if kept: _run.note(lane, task["id"], "box branches parked", ", ".join(kept))
@@ -569,6 +487,7 @@ def offload(lane, task, tree, brief, limit, fresh=False):
     no_fb = object(); no_fresh = object()
     def retry_fresh(why):
         if fresh or task.get("no_retry"): return no_fresh
+        release_group()
         BOX_FAILS[task["id"]] = BOX_FAILS.get(task["id"], 0) + 1
         _run.note(lane, task["id"], why)
         return offload(lane, task, tree, brief, limit, fresh=True)
@@ -588,16 +507,50 @@ def offload(lane, task, tree, brief, limit, fresh=False):
             task["_tier"] = nt; task["_tier_resume"] = True; _run.note(lane, task["id"], "tier 429, falling back", tier_plans[nt]["model"])
             return offload(lane, task, tree, brief, limit)
         return no_fb
+    group_specs = []
+    def release_group():
+        if group_specs: _run.group_release([x["task"] for x in group_specs[1:] if x.get("task") is not task])
     reports = done_reports_named(brief, read_only_job(task["id"])); shown = box_brief(brief, reports) + box_land_note(task["id"])
     try:
         stall = _run.sandbox_a37.REVIEW_STALL_S if task["id"].startswith(("rv", "sec-", "hunt-")) else _run.sandbox_a37.STALL_S
         job_env = pools.pool_env_attempt(L, ta)
         run = _run.sandbox_a37.opencode_cmd(model, shown, stall=stall, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
         if keyed: env = job_env
+        run = mirror.prelude(_run.sandbox_ssh, tree[1] and _run.git(task["cwd"], "rev-parse", "--show-toplevel"), pathlib.Path.home()) + run
         contract = {k: task["opts"][k] for k in ("output", "check", "review", "worktree", "branch", "privacy") if task.get("opts", {}).get(k)}
-        if why == "ssh slot free" or task.get("ssh_only"): contract["ssh_only"] = True
+        if why == "ssh slot free" or task.get("ssh_only") or same_path_brief(task, tree): contract["ssh_only"] = True
+        all_reports = list(reports)
+        if not att and hasattr(_run, "group_claim"):
+            claimed = _run.group_open(lane, _run.group_claim(lane, task))
+            same_base, dropped = [], []
+            for gt in claimed:
+                (same_base if gt.get("tree") and gt["tree"][3] == tree[3] else dropped).append(gt)
+            if dropped: _run.group_release(dropped)
+            for gt in same_base:
+                try:
+                    gopts = gt.get("opts") or {}
+                    glimit = int(gopts["timeout"]) if str(gopts.get("timeout", "")).isdigit() else L.get("time_limit_s", limit)
+                    framed, frame_name = _run.frames.wrap(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts)
+                    gt["frame_name"] = frame_name
+                    gbrief = _run.routing.redact(framed + _run.frame_context(gt["cwd"], gt["tree"]) + _run.search_hygiene() + _run.job_tail(glimit, pools.LANES[lane][2], gt["tree"], gt["brief"]), pools.R)
+                    gbrief = "\n".join(l for l in gbrief.splitlines() if "swarm search QUERY" not in l)
+                    greports = done_reports_named(gbrief, read_only_job(gt["id"]))
+                    gshown = box_brief(gbrief, greports) + box_land_note(gt["id"])
+                    gstall = _run.sandbox_a37.REVIEW_STALL_S if gt["id"].startswith(("rv", "sec-", "hunt-")) else _run.sandbox_a37.STALL_S
+                    grun = _run.sandbox_a37.opencode_cmd(model, gshown, stall=gstall, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
+                    group_specs.append({"id": gt["id"], "cmd": grun, "branch": gt["tree"][2], "collect": gopts.get("collect", ""), "timeout": glimit,
+                                        "task": gt, "model": model, "variant": variant})
+                    all_reports = list(dict.fromkeys([*all_reports, *greports]))
+                except Exception as e:
+                    _run.note(lane, gt["id"], "box group member not started", str(e)[:120]); _run.group_release([gt])
+            if group_specs:
+                primary_spec = {"id": task["id"], "cmd": run, "branch": tree[2], "collect": task.get("opts", {}).get("collect", ""), "timeout": limit,
+                                "task": task, "model": model, "variant": variant}
+                group_specs.insert(0, primary_spec)
+                _run.note(lane, task["id"], "box group", ", ".join(x["id"] for x in group_specs[1:]))
         t2 = dict(task, opts={"where": "sandbox", "run": run, **({"env": env} if env else {"box_key": True}), **contract}, keep=True)
-        t2["model_eff"], t2["variant_eff"] = model, variant; t2["box_files"] = reports
+        t2["model_eff"], t2["variant_eff"] = model, variant; t2["box_files"] = all_reports
+        if group_specs: t2["group"] = group_specs
         if keep_tier: t2["_tier_resume"] = True
         if att: t2["_attach"] = att
         head = _run.git(tree[1], "rev-parse", "HEAD"); t_box = att["t0"] if att else time.time()
@@ -606,7 +559,12 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         finally:
             box_text = _run.log_text(log)
             if not pools.STOPPING[0]: BOXED.pop(task["id"], None)
-        if _run.cancel_requested(task["id"]): return "cancelled", "-", log.name
+        if t2.get("group") and t2.get("group_results"):
+            provider = (re.match(r"sandbox (\S+)", box_text) or [None, "agent37"])[1]
+            closed = _run.group_finish(lane, t2["group"], t2["group_results"], provider, t2.get("box_id", "-"))
+            if closed: _run.note(lane, task["id"], "box group finished", ", ".join(closed))
+        if _run.cancel_requested(task["id"]):
+            release_group(); return "cancelled", "-", log.name
         if r[0] == "stopped": return r
         _run.note(lane, task["id"], "offloaded to ssh" if box_text.startswith("sandbox ssh ") else "offloaded to agent37", why)
         spent = r[0] == "fail rc=124" and (bool(att and att.get("dead")) or time.time() - t_box >= limit)   # the whole time limit is gone
@@ -639,17 +597,21 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         verdict = _run.land_ready.review_outcome(final)[0] if re.match(r"(?i)^\W*VERDICT\b", final) else None
         answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
         if answered: task["reported_nochange"] = True; task.update({"review_verdict": verdict} if verdict else {})
-        if not changed and not _run.base(task["id"]).startswith(("rv", "split-", "ulrv-")) and not _run.noop_expected(_run.base(task["id"])) and not _run.routing.report_only(_run.base_all(task["id"]), task.get("brief", "")) and not answered:
+        if not changed and _run.noop_task(task) and not _run.base(task["id"]).startswith("ulrv-") and not answered:
             return failed("offload gave no work, fresh box retry", "offload gave no work, needs host", r[0], n=2)
         return (r[0], _run.receipt(task, tree, lane, r[0]), r[2]) if r[1] == "kept" else r
     except SshBusy as e:
-        if _run.cancel_requested(task["id"]): return "cancelled", "-", log.name
+        if _run.cancel_requested(task["id"]):
+            release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
+        release_group()
         _run.note(lane, task["id"], "box slot gone, runs on host", str(e)[:120])
         task.pop("host_reason", None); return host("other: no box slot")
     except Exception as e:
-        if _run.cancel_requested(task["id"]): return "cancelled", "-", log.name
+        if _run.cancel_requested(task["id"]):
+            release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
+        release_group()
         try: msg = _run.scrub(str(e)).replace(_run.api_key(), "***")[:100]
         except Exception: msg = _run.scrub(str(e))[:100]
         if qline := box_quota_line():
@@ -747,7 +709,6 @@ def a37_sweeper():
             if now >= next_care: care_checks(_run.ROOT, now); next_care = now + 3600
         except Exception as e: _run.note("-", "-", "agent37 sweep failed", str(e)[:100])
         time.sleep(30)
-
 HOST_FAULT = re.compile(r"no space left|disk full|enospc|quota exceeded on disk", re.I)
 JOB_SLICE = "swarmjobs.slice"   # every host job's scope lives here, under one CPU ceiling
 
@@ -787,7 +748,7 @@ def host_hold(lane):
 def devin_floor(lane, own=0):
     if (pools.R["lanes"].get(lane) or {}).get("tool") != "devin": return False
     running = sum(n for k, n in pools.active.items() if (pools.R["lanes"].get(k) or {}).get("tool") == "devin")
-    return running - own < pools.R["tick"].get("devin_floor", 3) and mem_avail() >= 4_000_000
+    return running - own < pools.R.get("tick", {}).get("devin_floor", 3) and mem_avail() >= 4_000_000
 
 def load_limits():
     cores = os.cpu_count() or 1

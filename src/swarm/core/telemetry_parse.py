@@ -8,6 +8,73 @@ from swarm.core.paths import ROOT
 KEY_RE = re.compile(r"(?i)(?:key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._+/=-]{12,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
+# ---- OpenCode 2 `--format json` logs (JSONL events: step_start, tool_use, text, step_finish)
+def oc2_events(text):
+    """OpenCode 2 JSONL events from a log; [] when the log is not an OpenCode 2 stream."""
+    out = []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"): continue
+        try: d = json.loads(s)
+        except (ValueError, TypeError): continue
+        if isinstance(d, dict) and isinstance(d.get("type"), str) and isinstance(d.get("part"), dict) and "sessionID" in d:
+            out.append(d)
+    return out
+
+def oc2_final(text):
+    """Final assistant message from an OpenCode 2 JSONL log: the text parts of its last message."""
+    ev = oc2_events(text)
+    if not ev: return text or ""
+    msgs, cur = [], None
+    for d in ev:
+        p = d.get("part") or {}
+        if d.get("type") == "text" and isinstance(p.get("text"), str):
+            mid = p.get("messageID") or d.get("sessionID")
+            if mid != cur: msgs.append([p["text"]]); cur = mid
+            else: msgs[-1].append(p["text"])
+    return "\n".join(msgs[-1]) if msgs else ""
+
+def oc2_plain(text):
+    """Readable text of an OpenCode 2 JSONL log (assistant text and errors); a plain log comes back unchanged."""
+    ev = oc2_events(text)
+    if not ev: return text or ""
+    parts = []
+    for d in ev:
+        p = d.get("part") or {}
+        if d.get("type") == "text" and isinstance(p.get("text"), str): parts.append(p["text"])
+        elif d.get("type") in ("error", "step_error"):
+            e = d.get("error") if isinstance(d.get("error"), dict) else {}
+            data = e.get("data") if isinstance(e.get("data"), dict) else {}
+            msg = e.get("message") or data.get("message") or p.get("error") or p.get("text")
+            if isinstance(msg, str) and msg: parts.append(msg)
+    return "\n".join(parts)
+
+def oc2_usage(text):
+    """Token totals and reported cost from an OpenCode 2 JSONL log's step_finish events, else None."""
+    steps = [d for d in oc2_events(text) if d.get("type") == "step_finish"]
+    if not steps: return None
+    ti = to = tr = cr = cw = 0; cost = 0.0; sid = None
+    for d in steps:
+        sid = sid or d.get("sessionID")
+        p = d.get("part") or {}; tok = p.get("tokens") or {}; cache = tok.get("cache") or {}
+        ti += int(tok.get("input") or 0); to += int(tok.get("output") or 0); tr += int(tok.get("reasoning") or 0)
+        cr += int(cache.get("read") or 0); cw += int(cache.get("write") or 0)
+        try: cost += float(p.get("cost") or 0)
+        except (TypeError, ValueError): pass
+    return dict(inp=ti, out=to, reason=tr, cr=cr, cw=cw, cache=cr + cw, cost=cost, steps=len(steps), session=sid)
+
+def oc2_vals(u):
+    """Telemetry job columns from oc2_usage()."""
+    if not u: return {}
+    return dict(tokens_in=u["inp"], tokens_out=u["out"] + u["reason"], tok_in_fresh=u["inp"], tok_cache_read=u["cr"],
+                tok_cache_write=u["cw"], tok_output=u["out"], tok_reasoning=u["reason"], cost_usd=u["cost"] or None)
+
+def oc2_log(job, lane, root=None):
+    """oc2_usage() of out/<job>.<lane>.log when it is an OpenCode 2 JSONL log, else None."""
+    try: text = (pathlib.Path(root or ROOT) / "out" / f"{job}.{lane}.log").read_text(errors="replace")
+    except OSError: return None
+    return oc2_usage(text)
+
 _DEFAULT_HOME = pathlib.Path.home()
 _DEFAULT_CLAUDE = _DEFAULT_HOME / ".claude" / "projects"
 HOME = _DEFAULT_HOME
@@ -354,6 +421,7 @@ def _printable_line(s):
 
 def clean_lines(text):
     """ANSI-stripped non-empty printable log lines, in order."""
+    text = oc2_plain(text)
     return [l for line in (text or "").splitlines() if (l := ANSI_RE.sub("", line).strip()) and _printable_line(l)]
 
 def last_error(tail, fallback=""):
@@ -363,6 +431,7 @@ def last_error(tail, fallback=""):
 
 def noop_subcause(e, det, lg, text):
     """Fixed rules for the noop sub-cause: model_stopped > tests_failed_no_commit > report_only > no_change_requested."""
+    lg = oc2_plain(lg)
     if NOOP_MODEL_STOPPED.search(f"{e} {det} {lg}"): return "model_stopped"
     if NOOP_TESTS_FAILED.search(lg or ""): return "tests_failed_no_commit"
     if REPORT_ONLY_BRIEF.search(text or "") or NOOP_REPORT.search(lg or ""): return "report_only"

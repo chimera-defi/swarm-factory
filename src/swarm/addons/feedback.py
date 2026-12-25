@@ -323,6 +323,14 @@ def fb_watch_drop(root, key, *, env):
     _fb_watch(root, key, None, env)
 
 
+def fb_human_post(key, text, *, env):
+    """One swarm-coordinator mailbox message per feedback row key (bus idempotency key per key); never OPERATOR_TODO."""
+    if getattr(env, "DRY", False): return False
+    to = config.role("coordinator")
+    if not to: return False
+    return bool(env.land_ready.post_bus(text, f"fb-human-{key}", to=to, sender="swarm-feedback"))
+
+
 def fb_draft_text(listing, *, env):
     return (f"cwd: {env.DRAFTS}\nlane: deepseek\nRead {listing}: swarm feedback rows. Group near-duplicates; for each key that is bounded code work "
             f"(under 20 min) in a repo you can find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/fb-<key>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', "
@@ -393,7 +401,7 @@ def feedback(st, *, env):
     # (2)-(5) single pass over rows:
     # (2) queued/taken/done brief stems back to keys
     # (3) landed briefs: only this brief's own branch, proven in git/STATUS
-    # (5) human rows keep one OPERATOR_TODO line; stale open rows are flagged
+    # (5) human rows post one coordinator-mailbox message; stale open rows are flagged
     landed_toks = set(read(env.landed_file(root)).split())
     new_n = folded = stale = 0
     def mark(r, status, **kw):
@@ -429,11 +437,12 @@ def feedback(st, *, env):
                     mark(r, "human"); human_now += 1
                 else:
                     retry[key] = 1; mark(r, "new")
+        human_just = False
         if key in humans and r[4] in ("drafting", "new", "briefed"):
             mark(r, "human"); human_now += 1
-            env.todo(key, f"swarm feedback {key} human: {humans[key]}")
-        if r[4] == "human":
-            env.todo(key, f"swarm feedback {key} human: {r[8][:60]}")
+            fb_human_post(key, f"swarm feedback {key} human: {humans[key]}", env=env); human_just = True
+        if r[4] == "human" and not human_just:
+            fb_human_post(key, f"swarm feedback {key} human: {r[8][:60]}", env=env)
         elif r[4] == "new":
             new_n += 1
         if r[4] not in fb.TERMINAL:

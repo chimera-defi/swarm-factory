@@ -69,6 +69,13 @@ def test_verdict_counts_only_ok_attempts(tmp_path):
     assert ready.verdict("rv", "b", root=tmp_path) == "none"   # a failed attempt's log is not a verdict
 
 
+def test_a_verdict_far_above_the_end_of_a_long_log_still_counts(tmp_path):
+    ready = _ready()
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "rv-long.a.log").write_text("VERDICT: drop\n" + "tool output\n" * 20000)   # more than the 128 KB tail
+    assert ready.verdict("rv", "long", root=tmp_path) == "drop"
+
+
 def test_reap_calls_the_tidy_hook_and_survives_its_failure(tmp_path, monkeypatch):
     ready = _ready()
     calls = []

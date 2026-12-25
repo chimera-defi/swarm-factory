@@ -37,7 +37,7 @@ def health(st, *, env):
     if stuck > st.get("stuck", stuck): env.flag(st, f"STUCK grew {st['stuck']}->{stuck}: swarm/STUCK.md")
     st["stuck"] = stuck
     R = env.sw.load()
-    for lane in R["tick"]["never_park"]:
+    for lane in R.get("tick", {}).get("never_park", []):
         ok, done = env.sw.lane_rate(rows, lane)
         if R["lanes"][lane]["cap"] and done >= 6 and ok * 2 < done: env.flag(st, f"{lane} {ok}/{done} ok: swarm doctor {lane}")
     if a37 := R.get("agent37"):

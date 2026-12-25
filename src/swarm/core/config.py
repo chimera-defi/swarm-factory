@@ -76,14 +76,25 @@ def role(key):
     return site("retired").get(value, value)
 
 
-def site(key):
-    """One installation setting: the config's site block, else neutral."""
+def _block(name):
+    """One top-level object of the config file; {} when it is missing or unreadable."""
     try:
         cfg = json.loads(read_cached(_env_path() if PATH == _INIT_PATH else PATH, "{}"))
     except ValueError:
         cfg = {}
-    block = cfg.get("site") if isinstance(cfg, dict) else None
-    return block.get(key, SITE_NEUTRAL[key]) if isinstance(block, dict) else SITE_NEUTRAL[key]
+    block = cfg.get(name) if isinstance(cfg, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
+def site(key):
+    """One installation setting: the config's site block, else neutral."""
+    return _block("site").get(key, SITE_NEUTRAL[key])
+
+
+def review_rule():
+    """(two reviews must agree, a reviewer must not use the model of the build or of the other review): the config's `review` block; off by default."""
+    r = _block("review")
+    return r.get("count", 1) == 2, r.get("other_model", False) is True
 
 
 def site_path(key):
@@ -94,6 +105,11 @@ def site_path(key):
 
 def _is_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _bad_types(value):
+    """True unless value is a list of job types from build|review|scan|plan (absent = all types)."""
+    return not isinstance(value, list) or not all(t in ("build", "review", "scan", "plan") for t in value)
 
 
 def _valid_key_ref(value):
@@ -231,6 +247,24 @@ def _validate_lane(name, l, errors):
         if all(l.get(k) for k in ("pool", "model", "base_url", "key")): l["via_gateway"], l["gateway"] = True, f"gw-{name}"
         else: err(f"lane {name} gateway: true needs pool, model, base_url and key")
     elif "gateway" in l and not (isinstance(gw, str) and gw): err(f"lane {name} gateway must be a pause key string or true")
+    cm = l.get("codemode")
+    if cm is not None:
+        if not isinstance(cm, dict) or not set(cm) <= {"share", "bin", "types"}: err(f"lane {name} codemode keys")
+        else:
+            share = cm.get("share")
+            if not _is_number(share) or not 0 <= share <= 1: err(f"lane {name} codemode.share must be a number 0..1")
+            if "bin" in cm and not (isinstance(cm["bin"], str) and cm["bin"]): err(f"lane {name} codemode.bin must be a path string")
+            if _is_number(share) and share > 0 and not (isinstance(cm.get("bin"), str) and cm["bin"]): err(f"lane {name} codemode.bin is required when share > 0")
+            if "types" in cm and _bad_types(cm["types"]): err(f"lane {name} codemode.types must list build|review|scan|plan")
+    sp = l.get("spotlight")
+    if sp is not None:
+        if not isinstance(sp, dict) or not set(sp) <= {"share", "repos", "types"}: err(f"lane {name} spotlight keys")
+        else:
+            share = sp.get("share")
+            if not _is_number(share) or not 0 <= share <= 1: err(f"lane {name} spotlight.share must be a number 0..1")
+            repos = sp.get("repos")
+            if "repos" not in sp or not isinstance(repos, list) or not all(isinstance(r, str) and r for r in repos): err(f"lane {name} spotlight.repos must be name strings")
+            if "types" in sp and _bad_types(sp["types"]): err(f"lane {name} spotlight.types must list build|review|scan|plan")
 
 
 def _validate_routing(cfg):
@@ -250,12 +284,19 @@ def _validate_routing(cfg):
     if "parallel" in repos and not (isinstance(repos["parallel"], bool) or _str_list(repos["parallel"])):
         errors.append("repos.parallel must be true or a list of repo dirs")
     _validate_sections(cfg, errors)
-    for k, v in (cfg.get("frames") or {}).items() if isinstance(cfg.get("frames"), dict) else ():
-        if isinstance(v, dict) and not set(v) <= {"head", "tail", "name"}: errors.append(f"frames.{k} keys")
+    frame_keys = {"head", "tail", "name", "version", "measure", "next", "share", "append", "lanes", "kinds", "ids", "requires"}
+    for section in ("frames", "templates"):
+        bag = cfg.get(section) if isinstance(cfg.get(section), dict) else {}
+        for k, v in bag.items():
+            if isinstance(v, dict) and not set(v) <= frame_keys: errors.append(f"{section}.{k} keys")
+            if isinstance(v, dict) and isinstance(v.get("next"), dict) and not set(v["next"]) <= frame_keys: errors.append(f"{section}.{k}.next keys")
     if "tuning" in cfg:
         t = cfg.get("tuning")
         if not isinstance(t, dict): errors.append("tuning must be an object")
         else: errors.extend(f"tuning.{k} must be a non-negative number" for k, v in t.items() if not (_is_number(v) and v >= 0))
+    if "review" in cfg:
+        r = cfg["review"] if isinstance(cfg["review"], dict) else {"count": 0}
+        if type(r.get("count", 1)) is not int or r.get("count", 1) not in (1, 2) or not isinstance(r.get("other_model", False), bool): errors.append("review must be {count: 1 or 2, other_model: true or false}")
     landing = cfg.get("landing")
     _validate_holds(landing.get("hold") if isinstance(landing, dict) else None, "landing.hold", errors)
     _walk_key_refs(cfg, "", errors)
@@ -280,9 +321,14 @@ def _read(path):
     return r
 
 
+def active_path():
+    """The active routing file path (SWARM_ROUTING/CRSS_HOME when default, else PATH)."""
+    return _env_path() if PATH == _INIT_PATH else pathlib.Path(PATH)
+
+
 def load(path=None, strict=None):
     """The checked routing file: a bad live file falls back to its newest good backup (on stderr); strict or any other path raises."""
-    base_path = _env_path() if PATH == _INIT_PATH else PATH
+    base_path = active_path()
     target = base_path if path is None else path
     try:
         return _read(target)

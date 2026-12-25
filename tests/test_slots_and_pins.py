@@ -543,6 +543,24 @@ def test_a_box_that_gives_no_work_is_retried_once_then_left_to_the_host_not_call
     assert _offload(r, tree) is None and calls == [False, True]
 
 
+@pytest.mark.parametrize("jid, brief, report", [
+    ("a37-box-count-1225", "Survey the box pool and report the count in your final message.\n", "There are 4 boxes available.\n"),
+    ("hunt-parser-1225", "Hunt for bugs in the parser; if none, report none and change nothing.\n", "REPORT: none found in parser.\n"),
+])
+def test_a_finished_box_job_that_reports_or_finds_nothing_is_not_pushed_to_the_host(boxed, monkeypatch, jid, brief, report):
+    r, tree = boxed
+    calls = []
+
+    def once(name, task, tree, log, fresh, **kw):
+        calls.append(fresh); log.write_text("sandbox agent37 box rc=0\n" + report)
+        return "ok", "kept", log.name
+
+    monkeypatch.setattr(r, "sandbox_once", once)
+    task = {"id": jid, "cwd": tree[0], "brief": brief, "opts": {}}
+    got = r.offload("free", task, tree, brief, 60)
+    assert got and got[0] == "ok" and calls == [False] and not r.BOX_FAILS, (got, calls, r.BOX_FAILS)
+
+
 def test_a_full_box_pool_holds_the_brief_without_charging_it_a_failure(boxed, monkeypatch):
     r, tree = boxed
     def once(*a, **kw):

@@ -4,21 +4,7 @@ Swarm is a queue of text files, a runner that starts AI coding tools on them, an
 
 ## The life of a brief
 
-```mermaid
-flowchart TD
-    add["swarm add: check the brief"] --> queue["queue/"]
-    queue --> claim{"runner: lane free?"}
-    claim -->|"no"| queue
-    claim -->|"yes"| taken["taken/ plus a git worktree on lane/ID-swarm"]
-    taken --> agent["a coding tool works on the task"]
-    agent -->|"time limit or restart"| cont["save work, requeue as ID-cont"]
-    cont --> queue
-    cont -->|"too many attempts"| stuck["STUCK.md"]
-    agent -->|"failed"| failed["row in STATUS.tsv"]
-    agent -->|"ok with a code change"| review["queue review brief rv-ID"]
-    review --> verdict["VERDICT: land or drop"]
-    verdict --> train["landing pass"]
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/life-of-brief-dark.png"><img alt="Life of a brief: swarm add checks it and puts it in queue/; when a lane is free it moves to taken/ with its own git worktree and a coding tool works on it; a failure is logged in STATUS.tsv, and a time limit or restart saves the work and queues it again; a successful code change gets a review brief with a verdict of land or drop, then goes to the landing pass." src="images/life-of-brief-light.png" width="460"></picture>
 
 1. `swarm add` checks the headers and writes the brief to `queue/`.
 2. The runner gives it to a lane that has a free slot and may see that repo. By default only one build job runs per repo.
@@ -32,23 +18,7 @@ Branches that only change report or notes files are not reviewed. A brief with `
 
 The code is in `src/swarm`. An arrow means "imports from".
 
-```mermaid
-flowchart LR
-    entry["entry scripts and cli"]
-    core["core: queue, runner, worktrees, reviews, landing"]
-    boxes["boxes: remote sandboxes"]
-    addons["addons: reports, feedback, views"]
-    adapters["adapters: usage and quota readings"]
-    entry --> core
-    entry --> boxes
-    entry --> addons
-    entry --> adapters
-    core --> boxes
-    boxes --> core
-    addons --> core
-    addons --> boxes
-    adapters --> core
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/modules-dark.png"><img alt="Which modules import which: entry scripts and cli import adapters, addons, core and boxes; adapters import core; addons import core and boxes; core and boxes import each other." src="images/modules-light.png" width="468"></picture>
 
 - **core** holds the queue, the scheduler, job execution, reviews, config and state. The landing pass is in `core/landing`.
 - **boxes** runs a job, or a test command, in a remote sandbox. It is optional.
@@ -60,20 +30,7 @@ flowchart LR
 
 `swarm train` runs one pass. The runner does not merge. Run the pass by hand or on a timer of your own.
 
-```mermaid
-flowchart TD
-    ready["finished branches"] --> up["rebase onto main in a separate worktree"]
-    up -->|"conflict"| resolve["queue one resolver brief, else park"]
-    up --> gates{"gates: has the commits, changes something, does not undo main"}
-    gates -->|"refused"| keep["branch kept, main untouched"]
-    gates --> test{"tests pass?"}
-    test -->|"no"| keep
-    test -->|"yes"| approved{"approved?"}
-    approved -->|"no"| waitrv["tested, awaiting review"]
-    approved -->|"yes"| auto{"repo in landing.auto?"}
-    auto -->|"no"| pr["tested, ready for owner PR"]
-    auto -->|"yes"| merge["git merge --no-ff into local main"]
-```
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/landing-pass-dark.png"><img alt="The landing pass: each finished branch is rebased onto main, checked by gates, tested, checked for approval and for a repo listed in landing.auto, then merged into local main with git merge --no-ff; a conflict queues one resolver brief or parks the branch, and any failed step leaves main untouched." src="images/landing-pass-light.png" width="460"></picture>
 
 **Rebase.** The pass works on a copy, `lane/<id>-train`. A branch that would delete much of a file main still has is sent back to be rebased.
 

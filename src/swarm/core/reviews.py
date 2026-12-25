@@ -96,17 +96,32 @@ def batched_reviews():
     return _batch_members(tuple(sorted(str(p) for d in (_run.QUEUE, _run.TAKEN) for p in d.glob("rvb-*.md"))))
 
 
+def _has_review(prefix, tid):
+    """A brief of this one review (rv- or rv2-) is waiting, running or done."""
+    stem = f"{prefix}-{tid}"
+    if stem in batched_reviews(): return True
+    cont = re.compile(re.escape(stem) + r"(?:-cont|-retry|-rq)+")
+    return any(name.endswith(".md") and (name[:-3] == stem or cont.fullmatch(name[:-3]))
+               for d in (_run.QUEUE, _run.TAKEN, _run.DONE) for name in _run.land_ready.starting(dir_names(d), stem))   # done/ holds 12k briefs
+
+
 def review_exists(tid, cwd=None, branch=None):
-    """This branch/bundle already has its one review brief (or its verdict); a clean rebase onto a same-patch twin is not reviewed again."""
-    waiting = batched_reviews()
-    for prefix in ("rv", "rv2"):
-        stem = f"{prefix}-{tid}"
-        if stem in waiting: return True
-        cont = re.compile(re.escape(stem) + r"(?:-cont|-retry|-rq)+")
-        for d in (_run.QUEUE, _run.TAKEN, _run.DONE):
-            for name in _run.land_ready.starting(dir_names(d), stem):   # done/ holds 12k briefs
-                if name.endswith(".md") and (name[:-3] == stem or cont.fullmatch(name[:-3])): return True
-    return review_verdict_seen(tid, cwd, branch) or review_patch_seen(tid, cwd, branch)
+    """This branch/bundle already has its review brief (or its verdict); a clean rebase onto a same-patch twin is not reviewed again."""
+    return any(_has_review(p, tid) for p in ("rv", "rv2")) or review_verdict_seen(tid, cwd, branch) or review_patch_seen(tid, cwd, branch)
+
+
+_review_lane = {}   # review id -> the lane that took it
+
+
+def same_model(tid, lane, age=0):
+    """With review.other_model: this lane's model built the branch or gave the other review. After 6 hours any lane may take it, so one dead lane cannot hold a review for ever."""
+    if not tid.startswith(("rv-", "rv2-")) or age > 21600 or not _run.land_ready.config.review_rule()[1]: return False
+    lanes, target = _run.pools.R["lanes"], rv_target(tid)
+    model = lambda k: lanes.get(k, {}).get("model") or k
+    used = {model(r.lane) for r in _ok_rows() if _run.base(r.job_id) == target}
+    used |= {model(k) for i, k in _review_lane.items() if rv_target(i) == target and _run.base(i) != _run.base(tid)}
+    used |= {model(r.lane) for r in _ok_rows() if r.job_id.startswith("rv") and rv_target(r.job_id) == target and _run.base(r.job_id) != _run.base(tid)}
+    return model(lane) in used and any(_run.pools.cap.get(k, 0) and model(k) not in used for k in lanes)
 
 
 def _ok_rows():
@@ -150,18 +165,19 @@ def train_tested(branch, repo, st=None):
 
 
 def queue_review(tid, path, branch, base_tip, by="", repo=""):
-    """Queue the one outside-lane review brief for a tested branch, atomically and only once."""
+    """Queue the review brief of a finished branch (two with review.count 2), atomically and only once."""
     if review_exists(tid, path, branch): return False
-    p = _run.QUEUE / f"rv-{tid}.md"
-    tmp = p.with_name("." + p.name + ".tmp")
     tip = _run.git(path, "rev-parse", "HEAD") or _run.git(repo, "rev-parse", branch)
     owner = repo_root(repo or path)
     cwd = path if os.path.isdir(path) else owner or path   # never queue a review whose cwd is already gone
     at = f"repo: {owner}\ncommit: {tip}\n" if tip else ""   # take() reviews this commit if the worktree is gone by then
-    tmp.write_text(
-        f"cwd: {cwd}\nlane: any\npri: 7\n{by}{at}Independent review of commits {base_tip[:10]}..HEAD in this repo. "
-        + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
-    os.replace(tmp, p)
+    for prefix, first in (("rv", "Independent"), ("rv2", "Second independent"))[:2 if _run.land_ready.config.review_rule()[0] else 1]:
+        p = _run.QUEUE / f"{prefix}-{tid}.md"
+        tmp = p.with_name("." + p.name + ".tmp")
+        tmp.write_text(
+            f"cwd: {cwd}\nlane: any\npri: 7\n{by}{at}{first} review of commits {base_tip[:10]}..HEAD in this repo. "
+            + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
+        os.replace(tmp, p)
     return True
 
 
@@ -245,10 +261,15 @@ def queue_tested_reviews():
 @functools.lru_cache(maxsize=512)
 def repo_root(cwd):
     """Canonical owning repo directory, including when cwd sits in a linked worktree."""
-    cwd = str(cwd)
-    common = _run.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    def git(*a):
+        if _run is not None: return _run.git(str(cwd), *a)
+        try:
+            r = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), *a], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError): return None
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if common and pathlib.Path(common).name == ".git": return os.path.realpath(str(pathlib.Path(common).parent))
-    return os.path.realpath(_run.git(cwd, "rev-parse", "--show-toplevel") or cwd)
+    return os.path.realpath(git("rev-parse", "--show-toplevel") or str(cwd))
 
 
 def landed_names():
@@ -336,7 +357,9 @@ def skip_reason(tid, cwd, body):
         repo = _run.git(cwd, "rev-parse", "--show-toplevel") or cwd
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"
-        if target and review_verdict_seen(target, cwd, branch) and not re_review_due(tid, cwd, body):
+        own = _run.land_ready.config.review_rule()[0] and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's
+        done = _run.land_ready.verdict(tid.split("-")[0], target, _run.ROOT, dir_names(_run.OUT)) != "none" if own else target and review_verdict_seen(target, cwd, branch)
+        if target and done and not re_review_due(tid, cwd, body):
             return "review verdict already exists"
     seen = nochange_seen().get(brief_key(cwd, body))
     if seen and seen == _run.git(cwd, "rev-parse", "HEAD"):

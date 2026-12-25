@@ -35,12 +35,14 @@ class Row:
 
 def _is_clock(cell):
     """True for any of the ledger's timestamp shapes (used for the leading cell)."""
-    return bool(OLD_TS.match(cell) or ISO_TS.match(cell) or PREFIX_TS.match(cell) or EPOCH_TS.match(cell))
+    if not cell[:1].isdigit(): return False
+    rx = OLD_TS if len(cell) <= 8 and cell.endswith("Z") and ":" in cell else PREFIX_TS if len(cell) == 12 and cell[2:3] == "-" and cell[11:] == "Z" else ISO_TS if len(cell) > 15 and cell[4:5] == "-" else EPOCH_TS
+    return bool(rx.match(cell))
 
 
 def _is_stamp(cell):
     """True only for an exact trailing stamp: a full ISO stamp or an epoch."""
-    return bool(ISO_TS.match(cell) or EPOCH_TS.match(cell))
+    return bool((ISO_TS if len(cell) > 15 and cell[4:5] == "-" and cell[10:11] in ("T", " ") else EPOCH_TS).match(cell)) if cell[:1].isdigit() else False
 
 
 def epoch(text) -> float | None:
@@ -122,6 +124,38 @@ def raw_cells(path) -> list[list[str]]:
 def latest_by_id(path) -> dict[str, Row]:
     """{job_id: last row} for the whole ledger."""
     return {r.job_id: r for r in rows(path)}
+
+
+def latest_for_ids(path, ids) -> dict[str, Row]:
+    """{job_id: last row} for the given ids, scanning the ledger from the tail until each is found."""
+    want, out = set(ids), {}
+    if not want: return out
+    for line in _lines_rev(path):
+        if not any(w in line for w in want): continue
+        row = _line(line)
+        if row is not None and row.job_id in want and row.job_id not in out:
+            out[row.job_id] = row
+            if len(out) == len(want): break
+    return out
+
+
+def state_map(path):
+    """{(job_id, lane): status} for the whole ledger, streamed without Row objects: final status per (job, lane)."""
+    out = {}
+    try: fh = open(path, "r", encoding="utf-8", errors="replace")
+    except OSError: return out
+    with fh:
+        for line in fh:
+            if not line.strip(): continue
+            cells = line.rstrip("\n").split("\t")
+            if cells and _is_stamp(cells[-1]): cells.pop()
+            if cells and _is_clock(cells[0]): cells.pop(0)
+            if len(cells) < 3: continue
+            lane, job, status = cells[0], cells[1], cells[2]
+            if lane == "-" or job == "-": continue
+            k = (job, lane)
+            if status == "start" or out.get(k) not in ("ok", "reviewed"): out[k] = status
+    return out
 
 
 def _cell(value):
@@ -278,6 +312,22 @@ def status_file(root):
     return pathlib.Path(root) / "STATUS.tsv"
 
 
+def _lines_rev(path, chunk=1 << 18):
+    """Lines of a ledger from newest to oldest, read in tail chunks so a 2 h view never parses years of rows."""
+    try: fh = open(path, "rb")
+    except OSError: return
+    with fh:
+        fh.seek(0, os.SEEK_END); pos, carry = fh.tell(), b""
+        while pos > 0:
+            n = min(chunk, pos); pos -= n; fh.seek(pos)
+            parts = (fh.read(n) + carry).split(b"\n")
+            carry = parts[0] if pos > 0 else b""
+            for raw in reversed(parts[1:] if pos > 0 else parts):
+                if raw: yield raw.rstrip(b"\r").decode("utf-8", "replace")
+        if carry:
+            yield carry.rstrip(b"\r").decode("utf-8", "replace")
+
+
 def status_rows(root, hours=2, since_restart=False, at=None):
     """STATUS rows (lists) in the last hours; since_restart narrows to this service."""
     now = time.time() if at is None else at
@@ -287,8 +337,10 @@ def status_rows(root, hours=2, since_restart=False, at=None):
             ep = subprocess.run(["date", "-u", "-d", ts, "+%s"], capture_output=True, text=True).stdout.split()
             if ep: hours = min(hours, max(0.0, (now - int(ep[0])) / 3600))
         except (OSError, ValueError, IndexError, subprocess.SubprocessError): pass
-    cutoff, parsed, found, older = now - hours * 3600, rows(status_file(root)), [], 0
-    for row in reversed(parsed):   # newest first; 200 rows an hour past the window is more than 11,000 rows
+    cutoff, found, older = now - hours * 3600, [], 0
+    for line in _lines_rev(status_file(root)):   # newest first; 200 rows an hour past the window is more than 11,000 rows
+        row = _line(line)
+        if row is None: continue
         if (got := _STAMPS.get(row.raw)) is None:
             f = row.raw.split("\t")
             got = _STAMPS[row.raw] = (*row_stamp(f)[:2], f)
@@ -349,13 +401,14 @@ def _lane_of(path):
 
 def _running(root, lanes):
     """{lane: count} of taken/ briefs by their latest STATUS row (any age), else the brief's lane header (mirrors swarm.running_by_lane)."""
-    last, out, td = latest_by_id(status_file(root)), collections.Counter(), root / "taken"
-    if td.is_dir():
-        for p in td.glob("*.md"):
-            row = last.get(p.stem)
-            lane = row.lane if row and row.lane in lanes else ""
-            lane = lane or _lane_of(p)
-            if lane in lanes: out[lane] += 1
+    out, td = collections.Counter(), root / "taken"
+    files = list(td.glob("*.md")) if td.is_dir() else []
+    last = latest_for_ids(status_file(root), [p.stem for p in files])
+    for p in files:
+        row = last.get(p.stem)
+        lane = row.lane if row and row.lane in lanes else ""
+        lane = lane or _lane_of(p)
+        if lane in lanes: out[lane] += 1
     return out
 
 

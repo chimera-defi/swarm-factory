@@ -33,8 +33,8 @@ after: ID[,ID] (start only once those jobs ended ok); rv-* briefs: repo: DIR and
 No new docs, no review briefs (rv-* only for a branch about to merge), few tests, verify the real thing end to end."""
 
 def sh(*a):
-    try: return subprocess.run(a, capture_output=True, text=True).stdout.strip()
-    except OSError: return ""
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=30, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout.strip()
+    except (OSError, subprocess.SubprocessError): return ""
 
 def header(text):
     """Parse a brief into (headers, body)."""
@@ -124,7 +124,7 @@ def host_hold_line(conf, root, queued):
     """'held: host load L, boxes B busy, N wait for a box' during a host hold, else ''."""
     try:
         if not host_held(root): return ""
-        R = hooks.run; lanes = sorted(k for k, v in conf.get("lanes", {}).items() if v.get("tool") == "opencode"); n, tops = 0, {"": ""}
+        R = hooks.run; lanes = sorted(k for k, v in conf.get("lanes", {}).items() if v.get("tool") == "opencode"); n, tops = 0, {"": ""}; guards = {c: R.box_guards(c) for c in lanes}
         for p in (root / "queue").glob("*.md"):
             try:
                 h, body = header(p.read_text(errors="replace"))
@@ -134,7 +134,7 @@ def host_hold_line(conf, root, queued):
                 top = tops[cwd]
                 if not top or (not p.name.startswith("rv") and R.queued_block(p, root) not in ("", "hold")): continue   # a repo cap or an overlap holds it, not a box; take() caps no review
                 task, tree = {"id": p.stem, "cwd": cwd, "brief": body, "opts": {}}, (top, top, None, None)
-                if any(R.box_guards(c) and R.offload_why(c, task, tree) for c in ([want] if want in conf.get("lanes", {}) else lanes)): n += 1
+                if any(guards.get(c) and R.offload_why(c, task, tree) for c in ([want] if want in conf.get("lanes", {}) else lanes)): n += 1
             except Exception: continue
         try: busy = (root / "live" / "a37_busy").read_text().strip()
         except OSError: busy = ""
@@ -300,7 +300,8 @@ def cmd_add(a):
         text = f"cwd: {a.repo}\nlane: {a.lane}\n" + "".join(f"{k}: {v}\n" for k, v in (("where", a.where), ("run", a.run), ("model", a.model)) if v) + a.task.strip() + "\n"
         tid = a.id or (re.sub(r"[^a-z0-9]+", "-", a.task.lower())[:30].strip("-") or "task") + time.strftime("-%m%d%H%M")
     if (e := id_err(tid)): sys.exit(e)
-    try: text = hooks.run.normalize_text(text)
+    from swarm.core import claim as _claim
+    try: text = _claim.normalize_text(text)
     except ValueError as e:
         why = brief_reason.named(str(e)); print(bounce(tid, [why], text), file=sys.stderr); sys.exit("add rejected:\n  " + why)
     text = brief_reason.repair_cwd(text, tid)
@@ -341,7 +342,7 @@ def cmd_add(a):
         for tok in sorted({m.group(0) for m in re.finditer(r"[\w./-]*test_[A-Za-z0-9_]+\.py", text)}):
             if not (pathlib.Path(tok) if tok.startswith("/") else pathlib.Path(cwd0) / tok).exists() and not (not tok.startswith("/") and any(x == tok or x.endswith("/" + tok) for x in ls)):
                 print(f"warning: {tok} named in the brief does not exist in {cwd0}")
-    if tid.startswith("rv") and (rv_no_diff := hooks.run.rv_no_diff)(h.get("cwd", ""), body):
+    if tid.startswith("rv") and _claim.rv_no_diff(h.get("cwd", ""), body):
         print(f"rv {tid}: no diff against its base in {h['cwd']}; nothing to review, not queued"); return
     if twin := queued_twin(h.get("cwd", ""), body, tid): sys.exit(f"add rejected: same cwd and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
@@ -512,7 +513,7 @@ def cmd_tick(a):
     stuck = len((ROOT / "STUCK.md").read_text().strip().splitlines()) if (ROOT / "STUCK.md").exists() else 0
     if stuck > st["stuck"]:
         bus = _config.site_path("bus")
-        recipient.run_notice(["python3", str(bus or ""), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick", "--recipient", _config.site("launcher"), "--kind", "report", "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see swarm/STUCK.md"], strict=True, cwd=bus.parents[1] if bus else None, capture_output=True)
+        if bus: recipient.run_notice(["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick", "--recipient", _config.site("launcher"), "--kind", "report", "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see swarm/STUCK.md"], strict=True, cwd=bus.parents[1], capture_output=True)
         st["stuck"] = stuck
     tmp = ROOT / f".tick.json.{os.getpid()}.tmp"; tmp.write_text(json.dumps(st)); os.replace(tmp, ROOT / "tick.json")
     b = io.StringIO()
