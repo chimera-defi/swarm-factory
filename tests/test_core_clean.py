@@ -286,3 +286,41 @@ def test_a_branch_proven_once_is_not_proven_again_until_it_moves(env):
     assert sweep() == ({"main"}, [])   # moved and unmerged: no longer landed
     git(repo, "merge", "-q", "--no-ff", "-m", "again", "lane/job-swarm")
     assert sorted(sweep()[1]) == ["lane/job-swarm", "main"]
+
+
+def test_tidy_packs_old_out_files_per_day_then_removes_them(env):
+    root, repo, e = env
+    out = root / "out"
+    t = time.time() - 40 * 86400
+    log = out / "old.x.log"; log.write_text("line\n"); os.utime(log, (t, t))
+    d = out / "old.files"; d.mkdir(); (d / "a.txt").write_text("a\n"); os.utime(d, (t, t)); os.utime(d / "a.txt", (t, t))
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    arc = out / "archive" / (time.strftime("%Y-%m-%d", time.gmtime(t)) + ".tar.zst")
+    assert arc.is_file() and not log.exists() and not d.exists()
+    assert {"old.x.log", "old.files/a.txt"} <= clean._archive_names(arc)
+    js = out / "late.x.session.json"; js.write_text("{}"); os.utime(js, (t, t))   # a later pass adds to the same day
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert not js.exists() and {"old.x.log", "old.files/a.txt", "late.x.session.json"} <= clean._archive_names(arc)
+    arc.write_bytes(arc.read_bytes()[:-20])   # a damaged archive is not overwritten and the new file stays
+    late = out / "later.x.log"; late.write_text("x\n"); os.utime(late, (t, t)); size = arc.stat().st_size
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert late.exists() and arc.stat().st_size == size and not list(arc.parent.glob(".*.tmp"))
+
+
+def test_tidy_failed_pack_keeps_originals(env, monkeypatch):
+    root, repo, e = env
+    out = root / "out"; t = time.time() - 40 * 86400
+    log = out / "bad.x.log"; log.write_text("line\n"); os.utime(log, (t, t))
+    monkeypatch.setattr(clean, "_pack_out_archive", lambda *a: False)
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert log.exists() and not (out / "archive").exists()
+
+
+def test_tidy_expires_archives_after_190_days(env):
+    root, repo, e = env
+    adir = root / "out" / "archive"; adir.mkdir()
+    old, recent = adir / "2020-01-01.tar.zst", adir / "2026-12-01.tar.zst"
+    old.write_bytes(b"x"); recent.write_bytes(b"y")
+    os.utime(old, (time.time() - 191 * 86400,) * 2)
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert not old.exists() and recent.exists()

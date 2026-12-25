@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from conftest import git, healthy_host, lane, mkrepo, point_root
+from conftest import git, healthy_host, lane, mkrepo, note_box_files, point_root
 from fixtures_retry import put_brief, rows_for
 
 
@@ -33,7 +33,8 @@ class Rig:
         for k, v in dict(CACHE=str(tmp / "cache"), KEY_FILE=str(tmp / "oc-key"), HERE=self.root, _BOXES=self.root / ".a37_boxes.json", LAUNCH_WAIT=1, WAIT_S=1,
                          available=lambda: True, key=lambda: "k", balance=lambda: 1.0, manifest_boot=lambda w: "true", kinds=lambda c: [], watch=lambda *a, **k: None, _exec=self.exec,
                          create=self.create, delete=self.delete, release=self.release, put=self.put, get=lambda did, p: pathlib.Path(p).read_bytes(),
-                         opencode_cmd=lambda *a, **k: self.job()).items(): mp.setattr(a, k, v)
+                         opencode_cmd=lambda *a, **k: self.job(),
+                         _exec_response=lambda *a, **k: {"stdout": self.exec(*a, **k), "exit_code": 0}).items(): mp.setattr(a, k, v)
         for k, v in dict(offload_why=lambda *a, **k: "load", api_key=lambda *a, **k: "testkey", only_installed=lambda *a: None, job_slice=lambda: None, a37_sweeper=lambda: None,
                          serve=lambda: None, claude_meter=lambda: 0).items(): mp.setattr(self.run, k, v)
         mp.setattr(self.run.deploy, "mark_running", lambda *a, **k: None)
@@ -45,6 +46,7 @@ class Rig:
 
     def exec(self, did, cmd, timeout, env=None):
         if threading.current_thread() in self.dead: threading.Event().wait()
+        note_box_files(cmd)
         return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout).stdout
 
     def put(self, did, path, data):

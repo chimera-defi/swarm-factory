@@ -343,9 +343,13 @@ def status_line(root=None, ready=None, cfg=None):
     dropped = _dropped(root)
     brs = _rd.owned_rows(brs)
     local = tuple(os.path.realpath(os.path.expanduser(str(x))) + os.sep for x in ((cfg or {}).get("local_auto") or []))
+    remotes = {}
     def in_auto(repo):   # local_auto: job repos under these dirs with no remote can never get an owner PR
         p = os.path.realpath(repo)
-        return p in auto or (p.startswith(local) and not git(p, "remote"))
+        if p in auto: return True
+        if not p.startswith(local): return False
+        if p not in remotes: remotes[p] = git(p, "remote")
+        return not remotes[p]
     for branch, v in brs.items():
         if v.get("state") != "tested" or branch in dropped: continue
         vs = _tested_verdicts(root, branch, v)

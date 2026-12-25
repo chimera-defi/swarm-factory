@@ -16,12 +16,12 @@ def normalize_text(text):
     text = (text or "").lstrip("\ufeff\r\n")
     if text.split("\n", 1)[0].rstrip() != "---": return text
     if not (m := re.match(r"---[ \t]*\n(.*?)\n---[ \t]*\n(?:[ \t]*\n)*", text, re.S)):
-        raise ValueError(f"{_run.brief_reason.FRONTMATTER_NOT_CLOSED}: no closing ---")
+        raise ValueError(f"{_brief.FRONTMATTER_NOT_CLOSED}: no closing ---")
     h, body = dict(re.findall(r"^(\w+):[ \t]*(.*?)[ \t]*$", m[1], re.M)), text[m.end():]
     for k in ("cwd", "lane", "by", "where", "model", "tier", "priority", "pri", "session", "keep", "parallel", "campaign", "privacy"):
         if k in h: h[k] = re.sub(r"[ \t]+#.*$", "", h[k]).strip("\"'`")
     cwd = h.get("cwd") or ((r := re.match(r"Repo:?[ \t]+(\S+)", body)) and r[1].rstrip(".,;:").strip("\"'`"))
-    if not cwd: raise ValueError(f"{_run.brief_reason.NO_CWD}: no cwd: key and no 'Repo <path>' first line")
+    if not cwd: raise ValueError(f"{_brief.NO_CWD}: no cwd: key and no 'Repo <path>' first line")
     keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "after", "repo", "commit", "privacy", "media") if h.get(k))
     return f"cwd: {os.path.expanduser(cwd)}\nlane: {h.get('lane') or 'any'}\n{keys}{body}"
 
@@ -417,6 +417,7 @@ def take(lane, sbx_only=False, box=False):
                 sbxbrief = opts.get("where") in ("sandbox", "sandbox-or-local") and bool(opts.get("run"))
                 why, sk = _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief)
                 if why: refused(f, why, sk); continue
+                if rvf and _run.same_model(f.stem, lane, age): refused(f, "same model"); continue
                 rv = rvf
                 par, key = repo_slot(cwd, rv, opts, f.stem)
                 if why := repo_block_reason(cwd, rv, par, key, opts, body, f.name):
@@ -432,6 +433,7 @@ def take(lane, sbx_only=False, box=False):
                 try: f.rename(_run.TAKEN / f.name)
                 except OSError as e: _run.note("-", f.stem, "take failed", str(e)[:80]); continue
                 _run.running.append(key); pools.pool_count(lane)
+                if rvf: _run.reviews._review_lane[f.stem] = lane
                 _run.skip_yields[lane] = False; _run.refuse_why.pop(lane, None)
                 return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts}
     if scan_why:
@@ -493,6 +495,7 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if k not in pools.LANES: return "unknown lane"
     M = pools.R["lanes"].get(k, {}); Lk = pools.LANES[k]; now = time.time()
     if k in _run.tried.get(_run.base(tid), ()): return "already tried"
+    if rv and _run.same_model(tid, k, age): return "same model"
     if want in ("hamster", "haiku") and k != want: return f"pinned to {want}"
     pinned_only = bool(M.get("pinned_only"))
     if pinned_only and want != k: return "pinned_only lane"
@@ -573,10 +576,14 @@ def local_refs_named(text, repo):
 
 def rv_no_diff(cwd, body, ref="HEAD"):
     ms = re.findall(r"commits (\w+)\.\.HEAD", body)
-    return bool(ms) and os.path.isdir(cwd) and all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", f"{m}..{ref}"], capture_output=True).returncode == 0 for m in ms)
+    if not (ms and os.path.isdir(cwd)): return False
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    try:
+        return all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", f"{m}..{ref}"], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
+    except subprocess.TimeoutExpired: return False
 
-def tier_of(f, waiting0=False):
-    try: txt = _run._read_brief_cached(f)[0][:700]
+def tier_of(f, waiting0=False, text=None):
+    try: txt = (text if text is not None else _run._read_brief_cached(f)[0])[:700]
     except OSError: return 1
     if (m := re.search(r"^tier:[ \t]*([012])", txt, re.M)): return int(m[1])
     site, first = _run.routing.site, txt.split("\n", 1)[0]   # tier 0: the operator's first-served desks
@@ -584,9 +591,12 @@ def tier_of(f, waiting0=False):
     if GENERIC.match(f.stem) and not f.stem.startswith("rv"): return 2 if waiting0 else 1
     return 1
 
-def priority_of(f):
-    try: headers = _run._read_brief_cached(f)[1]; return int(headers.get("priority", headers.get("pri")))
-    except (OSError, TypeError, ValueError): return _run.DEFAULT_PRIORITY
+def priority_of(f, headers=None, default=None):
+    try:
+        headers = headers if headers is not None else _run._read_brief_cached(f)[1]
+        return int(headers.get("priority", headers.get("pri")))
+    except (OSError, TypeError, ValueError):
+        return (_run.DEFAULT_PRIORITY if default is None and _run is not None else 5 if default is None else default)
 
 def aged_priority(f):
     p = priority_of(f)

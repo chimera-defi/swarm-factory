@@ -96,3 +96,44 @@ def test_a37_busy_billed_rows_reports_hours_and_unknown_without_coverage(tmp_pat
     )
     rows2 = tb.a37_busy_billed_rows(tmp_path, now)
     assert rows2[0]["boxes"] == "1" and rows2[0]["billed_box_hours"] == "2.00"
+
+
+def _repo_with(tmp_path, size):
+    import subprocess
+    repo = tmp_path / "r"; repo.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+    (repo / "f").write_bytes(b"x" * size)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "b"], check=True, capture_output=True)
+    return repo
+
+
+def test_box_type_ships_a_tree_over_the_threshold_on_a_vm_whatever_the_kind(iso, monkeypatch, tmp_path):
+    monkeypatch.setattr(agent37, "cfg", lambda k: 1024 if k == "big_tree_bytes" else agent37.DEFAULTS[k])
+    big = _repo_with(tmp_path, 2048)
+    small = _repo_with(tmp_path / "s", 10)
+    for job_id, brief in (("rv-1", "review only"), ("hunt-1", "scan it"), ("doc-1", "docs"), ("job-1", "build")):
+        assert agent37.box_type(job_id, brief, "", big) == "vm", job_id
+    assert agent37.box_type("rv-1", "review only", "", small) == "default"
+    assert agent37.box_type("job-1", "build", "", small) == "vm"
+
+
+def test_drs_records_the_real_exit_code_and_diags_a_dead_or_markerless_end(monkeypatch):
+    calls = []
+    def fake(did, cmd, timeout=60, env=None):
+        calls.append(cmd)
+        if len(calls) == 1: return {"stdout": "", "exit_code": 137}
+        return {"stdout": "Filesystem 1G\nfree-m 1", "exit_code": 0}
+    monkeypatch.setattr(agent37, "_exec_response", fake)
+    code, text = agent37.drs("box", "setup", 300)
+    assert code == 137 and calls[-1] == "df -h; free -m" and "Filesystem" in text
+    calls.clear()
+    def ok(did, cmd, timeout=60, env=None):
+        calls.append(cmd)
+        return {"stdout": "<<<ok>>>", "exit_code": 0}
+    monkeypatch.setattr(agent37, "_exec_response", ok)
+    assert agent37.drs("box", "echo", 300) == (0, "ok") and len(calls) == 1
+    monkeypatch.setattr(agent37, "_exec", lambda did, cmd, timeout: "<<<137>>>")
+    assert agent37._bg_code("box", "/tmp/bg1") == 137
+    monkeypatch.setattr(agent37, "_exec", lambda did, cmd, timeout: "<<<124>>>")
+    assert agent37._bg_code("box", "/tmp/bg1") == 124

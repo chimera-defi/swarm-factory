@@ -15,8 +15,8 @@ def configure(run_module=None):
         _run = run_module
         ROOT, OUT, QUEUE, DONE, TAKEN, WORK = run_module.ROOT, run_module.OUT, run_module.QUEUE, run_module.DONE, run_module.TAKEN, run_module.WORK
 def log_text(log, out_dir=None, tail=None):
-    """Text of a job log (a name under out_dir/OUT, or a path); '' when missing or unreadable."""
-    try: text = (pathlib.Path(out_dir or OUT) / (log or "")).read_text(errors="replace")
+    """Text of a job log (a name under out_dir/OUT, or a path); OpenCode 2 JSONL logs are decoded to their assistant text, '' when missing or unreadable."""
+    try: text = _telemetry_parse.oc2_plain((pathlib.Path(out_dir or OUT) / (log or "")).read_text(errors="replace"))
     except (OSError, TypeError): return ""
     return text[-tail:] if tail else text
 def reset_tree(path, ref):
@@ -70,7 +70,12 @@ def activity(path):
         try: return str(int(os.stat(os.path.join(path, line[3:].strip().split(" -> ")[-1])).st_mtime))
         except OSError: return None
     return "\n".join([_run.git(path, "rev-parse", "HEAD") or "", st] + [x for l in st.splitlines() if (x := mt(l))])
-def opencode_argv(model, variant, cwd, brief):
+def opencode_argv(model, variant, cwd, brief, codemode=None):
+    if isinstance(codemode, dict) and codemode.get("bin"):
+        batch = codemode.get("batch") or pools.CODEMODE_BATCH
+        prompt = brief if batch in (brief or "") else brief.rstrip("\n") + "\n\n" + batch
+        m = model if str(model).endswith("#low") else f"{model}#low"
+        return [str(codemode["bin"]), "run", "--standalone", "--auto", "--format", "json", "-m", m, prompt]
     return ["opencode", *_run.sandbox_a37.opencode_args(model, variant), "--dir", cwd, brief]
 def search_hint(L):
     if not L.get("search") or L.get("tool") in _run.API_TOOLS: return ""
@@ -385,7 +390,7 @@ def orig_header_lines(orig, skip=()):
 
 def split_done(task, lane, state, log):
     orig = _run.base(task["id"]).removeprefix("split-")
-    try: parts = [p.strip() for p in _run.BLOCK.findall(_run.ANSI.sub("", (OUT / log).read_text(errors="replace")))][-2:]
+    try: parts = [p.strip() for p in _run.BLOCK.findall(_run.ANSI.sub("", _telemetry_parse.oc2_plain((OUT / log).read_text(errors="replace"))))][-2:]
     except OSError: parts = []
     if len(parts) < 2 or not all(parts):
         _run.stuck({**task, "id": orig}, lane, "fail split wrote no two briefs", log); return

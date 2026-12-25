@@ -21,7 +21,9 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
         rec = {"job": task["id"], "lane": lane, "started": task.get("t_start") or now, "model_eff": model,
                "boost": int(bool(b) and model == b.get("model")), "variant": variant,
                "speed": opts.get("speed") or None, "model_pin": pin if pin == model else None,
-               "frame": task.get("frame_name"), "surge": int(str(task.get("id", "")).startswith("surge-")),
+               "frame": task.get("frame_name"), "templates": task.get("template_arms") or {},
+               "surge": int(str(task.get("id", "")).startswith("surge-")),
+               "codemode": int(bool(task.get("codemode"))), "spotlight": int(bool(task.get("spotlight"))),
                "cap": pools.eff_cap(lane), "running": pools.active.get(lane, 0),
                "price_mult": _run.window_of(L, now)["price_mult"], "load": round(os.getloadavg()[0], 2), "where_run": where_run,
                "host_reason": (task.get("host_reason") or "other") if where_run == "local" else None,
@@ -85,9 +87,11 @@ def _receipt_facts(lane, task, start, end, out_dir, log):
                          rec.get("output", rec.get("tok_output", rec.get("output_tokens"))), rec.get("reasoning", rec.get("tok_reasoning")))
     d = _tp.box_line(job, lane, sd, ed, root=ROOT) if job else None
     sq = _tp.subq_log(job, lane, root=ROOT) if job else None
+    u = _tp.oc2_log(job, lane, root=out_dir or ROOT) if job and d is None else None
     ltext = _execute.log_text(log or f"{job}.{lane}.log", out_dir) if job and d is None else ""
     if d: tokens = _tokens(d["in"], d["cache"], d["out"], d.get("reason"))
     elif x := _last_box(_tp.BOX_TOKENS_RE, ltext, start, end, 10): tokens = _tokens(int(x[0]), int(x[2]), int(x[1]), int(x[5] or 0))
+    elif u: tokens = _tokens(u["inp"], u["cache"], u["out"] + u["reason"], u["reason"])
     if sq: tokens = _tokens(sq[1], 0, sq[2], 0)
     cost = task.get("cost_usd", task.get("cost")); csrc = task.get("cost_source") or rec.get("cost_source") or ""
     if cost is None: cost = rec.get("cost_usd")
@@ -99,7 +103,7 @@ def _receipt_facts(lane, task, start, end, out_dir, log):
         if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
     if cost is None:
         if tokens and any(v is not None for v in tokens.values()):
-            c, cs, _lst = _tp.job_cost(L, (tokens.get("fresh") or 0) + (tokens.get("cached") or 0), tokens.get("output") or 0)
+            c, cs, _lst = _tp.job_cost(L, (tokens.get("fresh") or 0) + (tokens.get("cached") or 0), tokens.get("output") or 0, u["cost"] if u else None)
             if cs != "unknown": cost, csrc = c, csrc or cs
     mem = task.get("mem_kb", task.get("mem_peak_kb", task.get("peak_mem_kb"))) or rec.get("mem_peak_kb") or rec.get("mem_kb"); cpu = task.get("cpu_s") or rec.get("cpu_s")
     br = _tp.box_res(job, lane, sd, ed, root=ROOT) if job else None
@@ -232,12 +236,44 @@ def _job_env(env, opencode=False):
 def _record_model(lane, task, model, variant, L):
     task["model_eff"] = model or L.get("model")
     write_settings(lane, task, task["model_eff"], variant or L.get("variant"), "local")
+def _job_type(tid, brief):
+    """The job's brief type as telemetry will record it, when the runner is wired; None keeps an untyped canary filter fail closed."""
+    try:
+        tm = getattr(_run, "telemetry", None) if _run is not None else None
+        return tm.brief_type(str(tid or ""), brief or "") if tm is not None else None
+    except Exception: return None
+
+
+def _spotlight_env(cwd):
+    """Env of an armed spotlight job: the OpenCode 1.x plugin by absolute path (only this job's process loads it), the clone as ROOT,
+    the log and STOP under the swarm directory; SPOTLIGHT_ALL/SPOTLIGHT_URL stay unset."""
+    clone = str(pathlib.Path(cwd).resolve())
+    swarm_dir = _run.ROOT if (_run is not None and getattr(_run, "ROOT", None)) else _paths.ROOT
+    env = {"SPOTLIGHT_ROOT": clone, "SPOTLIGHT_LOG": str(pathlib.Path(swarm_dir) / "spotlight.jsonl"),
+           "SPOTLIGHT_STOP": str(pathlib.Path(swarm_dir) / "spotlight.STOP")}
+    return env
+
+
 def _opencode_attempt(L, ta, env, task, cwd, brief):
     opts = task.get("opts", {})
     model, variant = (ta["model"], opts.get("variant") or L.get("variant")) if ta else pools.pool_model(L, opts)
+    box = bool(task.get("box_only") or task.get("box_id") or task.get("ssh_only") or opts.get("where") in ("box", "sandbox", "sandbox-or-local", "agent37"))
+    jtype = _job_type(task.get("id"), task.get("brief") or brief)
+    cm = pools.codemode_arm(L, task.get("id"), box=box, jtype=jtype)
+    task["codemode"] = 1 if cm else 0
+    sp = None if cm else pools.spotlight_arm(L, task.get("id"), pathlib.Path(cwd).name if cwd else "", jtype, box=box)
+    task["spotlight"] = 1 if sp else 0
     if "key" in L: env.pop("OPENCODE_API_KEY", None); env.setdefault("XDG_CONFIG_HOME", _paths.job_config_home())   # public-only jobs keep their clean one
-    env.update(pools.pool_env_attempt(L, ta), OPENCODE_DISABLE_CLAUDE_CODE="1")   # the orchestrators' own rules and skills are not a worker's: 11k tokens on every step
-    return model, variant, _execute.opencode_argv(model, variant, cwd, brief), env
+    env.update(pools.pool_env_attempt(L, ta, codemode=bool(cm)), OPENCODE_DISABLE_CLAUDE_CODE="1")   # the orchestrators' own rules and skills are not a worker's: 11k tokens on every step
+    if sp:
+        env.update(_spotlight_env(cwd))
+        try:
+            cfg = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+            if isinstance(cfg, dict):
+                cfg["plugin"] = [str(pools.SPOTLIGHT_PLUGIN)]
+                env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
+        except (ValueError, TypeError): pass
+    return model, variant, _execute.opencode_argv(model, variant, cwd, brief, codemode=cm), env
 def _command(lane, task, cwd, brief, limit):
     env = dict(os.environ, DEVIN_DELEGATE_TIMEOUT=str(limit)); model, _, public_only, _ = pools.LANES[lane]; L = _lane_conf(lane); tool = L["tool"]; tid = task["id"]; opts = task.get("opts") or {}
     try: pools.zdr_guard(L)
@@ -308,8 +344,9 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
             kill_job(p, unit); p.wait(); rs.stop(); note_resources(tid, lane, rs.mem_kb, rs.cpu_s, cwd)
             live[:] = [x for x in live if x[0] is not p]; rc = scope_rc(rc, unit)
             if unit: subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.scope"], capture_output=True)
-        text = log.read_text(errors="replace")
-        if (clean := pools.scrub(text)) != text: text = clean; log.write_text(text)
+        raw = log.read_text(errors="replace")
+        if (clean := pools.scrub(raw)) != raw: raw = clean; log.write_text(raw)
+        text = _tp.oc2_plain(raw)
         if cancel_requested(tid): return None, ("cancelled", "-", log.name)
         if tpath:
             label = "fail key-in-diff" if key_in_tree(tree, pools.key_forms([lane])) else "fail priv-report-in-diff" if priv_report_in_tree(tree) else ""
@@ -342,11 +379,18 @@ def run(lane, task):
     task["shared_head"] = git(shared, "rev-parse", "HEAD") if shared else None; task.pop("host_reason", None)
     if opts.get("media") and (done := media_step(lane, task, tree, cwd)): return done
     if (done := _run.sandbox_run(lane, task, tree, cwd)): return done
-    brief = task["brief"]
-    framed, frame_name = _run.frames.wrap(tid, brief, _run.telemetry.brief_type(tid, brief), lane, cfg, opts)
+    brief = task["brief"]; kind = _run.telemetry.brief_type(tid, brief); arms = {}
+    for slot in ("RV_ASK", "rebuild_move"):
+        brief, arm = _run.frames.template(tid, slot, brief, lane, kind)
+        if arm: arms[slot] = arm
+    framed, frame_name = _run.frames.wrap(tid, brief, kind, lane, cfg, opts)
     task["frame_name"] = frame_name
     limit = int(opts["timeout"]) if str(opts.get("timeout", "")).isdigit() else cfg["time_limit_s"]
-    brief = _run.routing.redact(framed + _run.frame_context(cwd, tree) + _run.search_hygiene() + job_tail(limit, pools.LANES[lane][2], tree, brief), pools.R)
+    tail = job_tail(limit, pools.LANES[lane][2], tree, brief)
+    tail, arm = _run.frames.template(tid, "job_tail", tail, lane, kind)
+    if arm: arms["job_tail"] = arm
+    task["template_arms"] = arms
+    brief = _run.routing.redact(framed + _run.frame_context(cwd, tree) + _run.search_hygiene() + tail, pools.R)
     name = opts.get("session")
     if not name and (done := _run.offload(lane, task, tree, brief, limit)): return done
     task.pop("box_refs", None); task.pop("box_moves", None)
@@ -387,13 +431,24 @@ def _emit_receipt(lane, task, result, detail, start, end, log, out_dir=None):
         head = (git(tree[0], "rev-parse", "-q", "--verify", tree[2]) if has_tree else "") or task.get("head_sha") or ""
         files = (git(tree[0], "diff", "--name-only", f"{tree[3]}..{head}") or "").splitlines() if has_tree and head else []
         f = _receipt_facts(lane, task, start, end, out_dir, log); ok = result in ("ok", "reviewed"); job = str(task.get("id", ""))
+        diff = ""
+        if has_tree and head and len(tree) > 3 and os.path.isdir(str(tree[0])):
+            try: diff = _run.git(tree[0], "diff", f"{tree[3]}..{head}") or ""
+            except Exception: diff = ""
+        final_text = _execute.log_text(log, out_dir, tail=8000)
+        kind = _run.telemetry.brief_type(job, task.get("brief") or "")
+        try:
+            from swarm.hooks import run as run_hooks
+            hook_result = run_hooks(job, kind, diff, final_text, task.get("brief") or "")
+        except Exception as e:
+            hook_result = {"_error": {"status": "error", "error": f"{type(e).__name__}: {e}"[:200]}}
         rec = _receipt_mod.Receipt(task=job, attempt=int(task.get("attempt", 1) or 1), lane=str(lane),
             provider=str(cfg.get("provider") or pools.LANES.get(lane, ("", ""))[1] if lane in pools.LANES else ""), model_asked=str(cfg.get("model") or ""),
             model_used=str(task.get("model_eff") or cfg.get("model") or ""), where="box" if task.get("box_only") or task.get("box_id") else "host",
             box_id=str(task.get("box_id") or ""), queued=f["queued"], start=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
             end=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end)), rc=0 if ok else 1, result=str(result),
             cause="" if ok else _causes.classify_error(f"{result} {detail}", rc=1), tokens=f["tokens"], cost_usd=f["cost_usd"], cost_source=f["cost_source"],
-            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame") or ""))
+            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result)
         _receipt_mod.write_receipt(_receipt_mod.receipt_path(out_dir or OUT, job), rec)
     except Exception: pass
 def _mark_tried(task, lane):
@@ -478,26 +533,31 @@ def _observe(lane, task):
 def _hold_backoff(task):
     n = holds[task["id"]] = holds.get(task["id"], 0) + 1
     cooling[task["id"]] = time.time() + min(1800, 300 * n)
-def _finish(lane, task, state, got, log, start):
+def _drop_reviews(tid):
+    for p in ("rv", "rv2"): (QUEUE / f"{p}-{tid}.md").unlink(missing_ok=True)
+def _finish(lane, task, state, got, log, start, slot_release=True):
     provider = pools.LANES[lane][1]; tid = task["id"]; file = task["file"]; queue, done_dir = QUEUE, DONE; cfg = _lane_conf(lane)
+    def release(*, look=True, move_to=None):
+        if slot_release: _release(lane, task, look=look, move_to=move_to)
+        elif move_to is not None: _run.move(file, move_to)
     if cancel_requested(tid):
-        _execute.close_job(lane, task, "cancelled", got, log, start=start); _release(lane, task); return
+        _execute.close_job(lane, task, "cancelled", got, log, start=start); release(); return
     if task.get("kept"):
         why = _run.accept(lane, task, state)
-        if why: (queue / f"rv-{tid}.md").unlink(missing_ok=True)
+        if why: _drop_reviews(tid)
         _execute.close_job(lane, task, state, got, log, start=start, duration=True, row_state=why or state, task_state=why or state, receipt_result=why or state)
-        _release(lane, task, move_to=done_dir); return
+        release(move_to=done_dir); return
     try: pools.boost_failure(lane, task.get("model_eff"), state, log)
     except Exception: pass
     if task.pop("parked_cont", None):
-        _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state=state); _release(lane, task, look=False); return
+        _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state=state); release(look=False); return
     if state == "subq_over":
-        _release(lane, task); why = f"diff {got} B over SUBQ_MAX {_run.SUBQ_MAX}; {lane} -> any"
+        release(); why = f"diff {got} B over SUBQ_MAX {_run.SUBQ_MAX}; {lane} -> any"
         _execute.close_job(lane, task, state, why, log, start=start, row_state="requeued", task_state=state, task_detail=why, before_move=lambda: _run.to_any(file), move_to=queue); return
     zdr = pools.zdr_lane(cfg) and pools.zdr_refused(log)
     ltext = _execute.log_text(log); model_refused = not zdr and bool(re.search(r"model not found", tool_errors(ltext, lane, task.get("model_eff")), re.I) or MODEL_NOT_FOUND.search(ltext))
     if zdr or model_refused:
-        _release(lane, task)
+        release()
         if model_refused: _mark_model_lane(lane, task)
         row = "cmd_zdr_no_providers" if zdr else "model not found"
         why = "Command Code returned no zero-retention provider for this model; requeued to {next}." if zdr else f"Lane {lane} answered Model not found; requeued to {{next}}."
@@ -508,13 +568,13 @@ def _finish(lane, task, state, got, log, start):
     review = _run.report_review(task, log) if state == "ok" and not pretry and (base(tid).startswith("rv") or task.get("review_verdict")) else None
     if pretry:
         _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state="requeued", task_detail=review or got)
-        _release(lane, task); provider_requeue(lane, task, log); return
+        release(); provider_requeue(lane, task, log); return
     if marker := _run.stray_marker(task, log): note(lane, tid, "warning shared-checkout-commit", marker)
     why, _res = _execute.close_job(lane, task, "reviewed" if review else state, review or got, log, start=start, duration=True,
                                    gate=lambda: _run.accept(lane, task, state) if state == "ok" else None, settle=state == "ok" and not tid.startswith("split-"), receipt_detail=review or got, task_detail=review or got, clean_empty=got)
-    _release(lane, task); cont_f = queue / f"{tid}-cont.md"; target = None
+    release(); cont_f = queue / f"{tid}-cont.md"; target = None
     if why is not None:
-        (queue / f"rv-{tid}.md").unlink(missing_ok=True)
+        _drop_reviews(tid)
         if _run.gate_requeue(task, why): note(lane, tid, "requeued", why, (task.get("check_tail") or "")[:160])
         target = done_dir
     elif (state == "ok" and base(tid).startswith("rv") and review is None
@@ -636,7 +696,7 @@ def stuck(task, lane, state, log):
 def final_process_error(text):
     """The last error block the CLI itself printed, ANSI stripped; '' when the log does not end on one.
     Agent prose after a quoted error is not a process error, so only the error block may follow it."""
-    lines = [ln for ln in ANSI.sub("", text or "").splitlines() if not ln.startswith("box-")]
+    lines = [ln for ln in ANSI.sub("", _tp.oc2_plain(text)).splitlines() if not ln.startswith("box-")]
     while lines and not lines[-1].strip(): lines.pop()
     i = next((j for j in range(len(lines) - 1, -1, -1) if FINAL_ERR.match(lines[j].strip())), None)
     if i is None: return ""
@@ -649,12 +709,14 @@ def final_process_error(text):
 def _model_match(m, pid, mid):
     return bool(m) and (not pid or m[1].strip('"\'').lower() == pid) and (not mid or m[2].strip('"\'').lower() == mid)
 def provider_error_lines(text, lane, model):
+    text = _tp.oc2_plain(text)
     pid, _, mid = str(model or "").partition("/"); pid, mid = pid.lower(), mid.lower()
     out = [ln for ln in (text or "").splitlines() if OC_STREAM_ERR.search(ln) and _model_match(OC_MODEL.search(ln), pid, mid)]
     if fin := final_process_error(text):
         if _lane_conf(lane).get("tool") != "opencode" or _model_match(OC_MODEL.search(fin), pid, mid): out.append(fin)
     return out
 def tool_errors(text, lane, model):
+    text = _tp.oc2_plain(text)
     if _lane_conf(lane).get("tool") != "opencode": return text[-2000:]
     fin = final_process_error(text)
     return "\n".join(provider_error_lines(text[-8192:], lane, model) + ([fin] if fin and not OC_MODEL.search(fin) else []))
@@ -687,9 +749,6 @@ def quota_check(task, lane, text, rc, model):
         pools.held_at[key] = time.time()
         pools.paused[key] = max(pools.paused.get(key, 0), time.time() + 5 * 3600)
         pools.hold_causes[key] = "balance-lane" if lane_only else "credit"; pools.save_pauses()
-        if _run.routing.lane_is_paid(L, lane):
-            day = time.strftime("%Y-%m-%d", time.gmtime())
-            _run.ops_todo(f"{p} credit {day}", f"swarm {p} credit {day}Z: quota/credits exhausted, paused 5 h; top up or switch lanes")
     return quota
 def _proc_stat(pid):
     with open(f"/proc/{pid}/stat") as fh: return fh.read().rsplit(")", 1)[1].split()

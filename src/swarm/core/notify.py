@@ -746,7 +746,6 @@ def watch_command(watches, action, prefix, to, sender):
 # ---- who gets the bus line for a swarm job: a registered mailbox or a live crss session, never a made-up job-id prefix ----
 REGISTRY = pathlib.Path.home() / ".config/agent-host/mailbox-owners.json"
 INTAKE_FALLBACK = _config.site("status")   # bounces, stuck jobs and failures with no match are still read here
-BY_RE = re.compile(r"(?im)^by[ \t]*:[ \t]*([\w.:-]+)")
 SESSION_ENVS = ("BUS_SENDER", "CRSS_SESSION", "CRSS_SESSION_NAME")   # crss sets CRSS_SESSION for the session a command runs in
 _cache = (None, None)
 _live_cache = (0.0, None, None)
@@ -808,7 +807,7 @@ def is_mailbox(name):
 
 
 def by_of(text):
-    m = BY_RE.search((text or "")[:400])
+    m = _history.BY_RE.search((text or "")[:400])
     return (m[1].rsplit(":", 1)[-1] or None) if m else None
 
 

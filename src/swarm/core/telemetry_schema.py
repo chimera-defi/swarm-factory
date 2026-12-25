@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS account_flag (ts TEXT, lane TEXT, flag TEXT, value TE
 CREATE TABLE IF NOT EXISTS plan (lane TEXT, plan_usd REAL, period TEXT, source TEXT, ts TEXT, PRIMARY KEY (lane, plan_usd, period));
 CREATE TABLE IF NOT EXISTS speed (ts TEXT, provider TEXT, model TEXT, n INTEGER, med_tps REAL, p90_tps REAL, tokens INTEGER, cost REAL, PRIMARY KEY (ts, provider, model));
 CREATE TABLE IF NOT EXISTS job_settings (id TEXT PRIMARY KEY, job TEXT, lane TEXT, started TEXT, model_eff TEXT, boost INTEGER, variant TEXT,
-  speed TEXT, cap INTEGER, running INTEGER, price_mult REAL, load REAL, where_run TEXT, model_pin TEXT, frame TEXT, surge INTEGER);
+  speed TEXT, cap INTEGER, running INTEGER, price_mult REAL, load REAL, where_run TEXT, model_pin TEXT, frame TEXT, surge INTEGER, codemode INTEGER, spotlight INTEGER);
 CREATE TABLE IF NOT EXISTS claude_usage (day TEXT, model TEXT, messages INTEGER, tokens_in INTEGER, tokens_out INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL, PRIMARY KEY (day, model));
 CREATE TABLE IF NOT EXISTS swarm_day (day TEXT, lane TEXT, model TEXT, sessions INTEGER, tokens_in INTEGER, tokens_out INTEGER, tokens_reasoning INTEGER,
   tokens_cache_read INTEGER, tokens_cache_write INTEGER, tokens_total INTEGER, cost_usd REAL, commits_landed INTEGER, code_added INTEGER, jobs_landed INTEGER,
@@ -98,7 +98,7 @@ CREATE VIEW IF NOT EXISTS failure_by_submitter AS
 # Grouped by jobs.model (stable across levers) so on vs off is one query; `models` lists each row's effective models.
 SETTINGS_VIEW = """
 CREATE VIEW IF NOT EXISTS settings_summary AS
-WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge'),
+WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge' UNION ALL SELECT 'codemode' UNION ALL SELECT 'spotlight'),
 x AS (
   SELECT j.lane, j.model, j.ended, j.ok, j.fail_cause, j.tps, j.cost_usd, coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0) tokens, s.model_eff, l.lever,
     CASE l.lever WHEN 'boost' THEN CASE WHEN s.boost=1 THEN 'on' ELSE 'off' END
@@ -106,6 +106,8 @@ x AS (
                  WHEN 'variant' THEN coalesce(nullif(s.variant,''),'off')
                  WHEN 'frame' THEN coalesce(nullif(s.frame,''),'off')
                  WHEN 'surge' THEN CASE WHEN s.surge=1 THEN 'on' ELSE 'off' END
+                 WHEN 'codemode' THEN CASE WHEN s.codemode=1 THEN 'on' ELSE 'off' END
+                 WHEN 'spotlight' THEN CASE WHEN s.spotlight=1 THEN 'on' ELSE 'off' END
                  ELSE coalesce(nullif(s.model_pin,''),'off') END value
   FROM job_settings s JOIN jobs j ON j.id=s.id CROSS JOIN lever l
   WHERE j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days'))
@@ -341,7 +343,17 @@ def _m10(con, T=None):
                 f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
     con.execute("UPDATE jobs SET wait_s=0 WHERE wait_s IS NULL AND strftime('%s',queued)-strftime('%s',started) BETWEEN 0 AND 120")
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10]
+def _m11(con, T=None):
+    """Add job_settings.codemode and its settings_summary lever."""
+    _add_cols(con, "job_settings", dict(codemode="INTEGER"))
+    con.execute("DROP VIEW IF EXISTS settings_summary"); con.execute(SETTINGS_VIEW)
+
+def _m12(con, T=None):
+    """Add job_settings.spotlight (the spotlight canary arm) and its settings_summary lever."""
+    _add_cols(con, "job_settings", dict(spotlight="INTEGER"))
+    con.execute("DROP VIEW IF EXISTS settings_summary"); con.execute(SETTINGS_VIEW)
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

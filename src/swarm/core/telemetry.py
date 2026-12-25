@@ -163,9 +163,9 @@ def results(window="24h", lane=None):
     try: return results_split(con, con.execute(f"SELECT strftime('%Y-%m-%dT%H:%MZ','now','{ago}')").fetchone()[0], lane=lane)
     finally: con.close()
 
-def connect(ro=False, path=None):
+def connect(ro=False, path=None, timeout=30):
     p = pathlib.Path(path or ROOT / "telemetry.db")
-    con = _task.connect(p, timeout=30, ro=ro, isolation_level="", schema=False)
+    con = _task.connect(p, timeout=timeout, ro=ro, isolation_level="", schema=False)
     con.create_aggregate("median", 1, _Median)
     if not ro and not migrate(con, p, globals()):
         con.close(); raise sqlite3.OperationalError("telemetry.db not migrated (locked): retry next tick")
@@ -313,7 +313,7 @@ REPORT_LINE = re.compile(r"(?im)\b(?:output|outputs|artifact|report):\s*[`'\"]?(
 
 def has_verdict(text):
     """True when the answer carries a VERDICT line (the review success definition)."""
-    return bool(VERDICT_LINE.search(text or ""))
+    return bool(VERDICT_LINE.search(_tp.oc2_plain(text)))
 
 def report_name(text):
     """The named report file a brief asks for (output:/report: line), or None."""

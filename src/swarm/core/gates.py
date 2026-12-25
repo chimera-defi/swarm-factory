@@ -8,6 +8,7 @@ import os, pathlib, re, shutil, subprocess, tempfile
 
 from swarm.core import history as _history
 from swarm.core import reviews as _reviews
+from swarm.core import telemetry_parse as _tp
 
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
@@ -98,7 +99,7 @@ def blocked_report(text, tree, head):
 def report_review(task, log):
     """Write reports/<id>.md (last VERDICT: line + log tail) for a finished rv job and return the verdict, else None.
     A review that could not read its diff has no verdict, never a 'fix first' against the branch."""
-    try: text = (_run.OUT / log).read_text(errors="replace")
+    try: text = _tp.oc2_plain((_run.OUT / log).read_text(errors="replace"))
     except OSError: return None
     line = _run.land_ready.review_outcome(text)[1]   # the parser the train uses: a bare "fix first" counts, code output does not
     vs = [line] if line else []
@@ -290,7 +291,7 @@ NOOP_REPORT = re.compile(rf"(?i)\b({NO_CHANGE}|{NOT_FOUND})\b")
 
 def report_noop(log_name, pat=NOOP_REPORT):
     """True when the job's REPORT (or last few output lines) says nothing changed / could not find."""
-    try: text = (_run.OUT / log_name).read_text(errors="replace")
+    try: text = _tp.oc2_plain((_run.OUT / log_name).read_text(errors="replace"))
     except OSError: return False
     lines = [l for l in text[-6000:].splitlines() if l.strip() and not l.startswith("box-")]   # not the box's own closing speed and token lines
     report = [l for l in lines if re.search(r"(?i)\breport\s*:", l)]
@@ -308,7 +309,7 @@ def noop_task(task):
 
 def rulings_done(task, log_name):
     """True when a residue-*/rnl-* brief returned a ruling for every branch it names (the rule lives in routing.rulings_done)."""
-    try: log_text = (_run.OUT / log_name).read_text(errors="replace")
+    try: log_text = _tp.oc2_plain((_run.OUT / log_name).read_text(errors="replace"))
     except OSError: log_text = ""
     return _run.routing.rulings_done(_run.base_all(task["id"]), task.get("brief", ""), log_text, RULINGS)
 

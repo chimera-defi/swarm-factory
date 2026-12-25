@@ -1,7 +1,9 @@
 """Prompt frames: short front/end text wrapped around each brief by kind, so cheap models do better work.
 
-Config: frames.json (defaults, read at start) merged with the config's `frames` key ({kind: {head, tail, name}}, master switch
-`frames.enabled`, `frames.ab`). A brief header `frame: none` opts out, `frame: NAME` picks a frame by name or kind. Injection happens
+Config: frames.json (defaults, read at start) merged with the config's `frames` key ({kind: {head, tail, name, version, measure, next}},
+master switch `frames.enabled`, `frames.ab`). A brief header `frame: none` opts out, `frame: NAME` picks a frame by name or kind.
+Optional `next` is an A/B candidate ({head, tail, version, share}); jobs split by a salted job-id hash and the arm name carries the
+version. Top-level `templates` holds the same shape for non-frame prompt slots (job_tail, RV_ASK, rebuild_move). Injection happens
 at prompt-build time only; the queued brief file is never rewritten."""
 import hashlib, json, os, pathlib, re
 
@@ -26,14 +28,73 @@ def conf():
     except (OSError, ValueError):
         base = {}
     try:
-        rt = _config.load().get("frames") or {}
+        whole = _config.load()
     except (Exception, SystemExit):
-        rt = {}
-    kinds = lambda d: d.get("frames") if isinstance(d.get("frames"), dict) else {k: v for k, v in d.items() if isinstance(v, dict)}
+        whole = {}
+    whole = whole if isinstance(whole, dict) else {}
+    rt = whole.get("frames") if isinstance(whole.get("frames"), dict) else {}
+    kinds = lambda d: d.get("frames") if isinstance(d.get("frames"), dict) else {k: v for k, v in d.items() if isinstance(v, dict) and k != "templates"}
     kb, kr = kinds(base), kinds(rt)
+    tb = base.get("templates") if isinstance(base.get("templates"), dict) else {}
+    tr = _merge(rt.get("templates") if isinstance(rt.get("templates"), dict) else {},
+                whole.get("templates") if isinstance(whole.get("templates"), dict) else {})
     return {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
             "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
-            "frames": _merge(kb, kr)}
+            "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
+
+
+SALT = ":frame-version"
+
+
+def _versioned(name, version):
+    """Frame/template arm name including its version when one is set (build-frame@2), else unchanged."""
+    if not version: return name
+    return name if str(name).endswith(f"@{version}") else f"{name}@{version}"
+
+
+def _eligible(entry, lane, kind, task_id, text=""):
+    """Lane/kind/id/required-text gate of a frame or template entry; absent keys do not restrict."""
+    if entry.get("lanes") and lane not in entry["lanes"]: return False
+    if entry.get("kinds") and kind not in entry["kinds"]: return False
+    base = CHAIN.sub("", str(task_id or ""))
+    if entry.get("ids") and not base.startswith(tuple(entry["ids"])): return False
+    if req := entry.get("requires"):
+        if " ".join(str(req).split()) not in " ".join(str(text or "").split()): return False
+    return True
+
+
+def _pick_next(task_id, frame, lane=None, kind=None, brief="", opts=None):
+    """The base frame or its configured next candidate for this job id (salted hash, stable across chains)."""
+    nxt = frame.get("next")
+    if not isinstance(nxt, dict) or not _eligible(nxt, lane, kind, task_id, brief):
+        return frame
+    share = nxt.get("share", frame.get("share", 0.5))
+    if not _hash_arm(task_id, share, SALT):
+        return frame
+    cand = {**frame, **{k: v for k, v in nxt.items() if k in ("head", "tail", "version")}}
+    return cand
+
+
+def template(task_id, slot, base_text, lane=None, kind=None):
+    """(text, arm name) for a non-frame prompt slot; arm carries the version, or None when the slot does not apply here."""
+    c = conf()
+    t = (c.get("templates") or {}).get(slot) or (c.get("frames") or {}).get(slot)
+    if not isinstance(t, dict):
+        return base_text, None
+    if not _eligible(t, lane, kind, task_id, base_text):
+        return base_text, None
+    name = t.get("name") or slot
+    nxt = t.get("next") if isinstance(t.get("next"), dict) else None
+    if nxt and _eligible(nxt, lane, kind, task_id, base_text) and _hash_arm(task_id, nxt.get("share", t.get("share", 0.5)), SALT):
+        cand = nxt.get("tail") or nxt.get("head") or ""
+        blob = " ".join(str(base_text or "").split())
+        if cand and " ".join(cand.split()) not in blob:
+            if nxt.get("append", t.get("append")):
+                base_text = str(base_text).rstrip("\n") + "\n" + cand.strip() + "\n"
+            else:
+                base_text = apply(base_text, {**t, **{k: v for k, v in nxt.items() if k in ("head", "tail")}})
+            return base_text, _versioned(name, nxt.get("version", t.get("version")))
+    return base_text, _versioned(name, t.get("version"))
 
 
 def _find_frame(want, c=None):
@@ -158,6 +219,8 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None):
     frame, name = fr
     if variant_set(L, opts):
         return brief, None
+    frame = _pick_next(task_id, frame, lane, kind, brief, opts)
+    name = _versioned(frame.get("name") or name, frame.get("version"))
     if already(brief, frame):
         return brief, None
     if not ab_on(task_id, c.get("ab")):

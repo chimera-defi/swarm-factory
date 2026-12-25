@@ -1,7 +1,7 @@
 """Run a box job: snapshot/bundle a worktree, run the job, and bring branches, patch and files back."""
 from __future__ import annotations
 
-import base64, fcntl, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
+import base64, copy, fcntl, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 from swarm.core import secrets
 from swarm.core.landing import restack as rebase
@@ -178,6 +178,13 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
                 if last: raise
     mine = f"refs/heads/{branch}"
     own = after.get(mine) if at == mine and after.get(mine) and after.get(mine) != before.get(mine) and after.get(mine) != head else None
+    fresh = lambda s: bool(s) and s != head and s not in before.values() and not has(s)
+    own_head = at != mine and fresh(sha) and ((at == "-") or (at not in before and at in after))
+    own_branch = None
+    if not own and at == mine and after.get(mine) in {before.get(mine), head}:
+        cand = [(n, s) for n, s in after.items() if n != mine and n not in before and fresh(s)]
+        if len(cand) == 1: own_branch = cand[0]
+    own_tip = own or (sha if own_head else None) or (own_branch[1] if own_branch else None)
     moved = {n: (before.get(n), s) for n, s in after.items() if n.startswith("refs/heads/lane/") and s != before.get(n) and not (n == mine and at == mine) and not (n not in before and (s in before.values() or has(s)))}   # a new name on an old commit is no work
     got["unnamed"] = [n[11:] for n in moved if not _REF.fullmatch(n)]
     got["seen"] = bool(moved)
@@ -187,22 +194,23 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     if not idle and at != mine and at not in before and at in after:
         carries = b.drs(did, f"cd {w} && git merge-base --is-ancestor $(git rev-parse -q --verify {shlex.quote(mine)} || cat /tmp/{tid}.base) HEAD; echo '<<<'$?'>>>'", 60)[1].strip() == "0"
         if carries: moved.pop(mine, None)
-    from_job = bool(history and at != mine and mine in after and not carries and (sha in before.values() or sha == after[mine] or sha in {v[1] for v in moved.values()} or has(sha)))
+    from_job = bool(history and not own_head and at != mine and mine in after and not carries and (sha in before.values() or sha == after[mine] or sha in {v[1] for v in moved.values()} or has(sha)))
     if from_job: moved.pop(mine, None)
     got["moved"], got["from_job"] = {n[11:]: v for n, v in moved.items()}, from_job
-    if own: got["own"] = {"tip": own}
-    if not moved and not own: return at, carries
+    if own_tip: got["own"] = {"tip": own_tip}
+    if not moved and not own_tip: return at, carries
     if before.get(mine, head) != head: got["boot"] = before[mine]
     got["excl"] = sorted({head, *(s for s in before.values() if has(s))})
     f = f"/tmp/{tid}.bundle"
-    refs = [*moved, *([mine] if own else [])]
+    extra = (["HEAD"] if at == "-" else [at]) if own_head else ([own_branch[0]] if own_branch else [])
+    refs = list(dict.fromkeys([*moved, *([mine] if own else []), *extra]))
     size = devin.size_reply(b.drs, did, f"cd {w} && git bundle create -q {f} {shlex.join([*refs, *('^' + s for s in got['excl'])])} >/dev/null 2>&1; echo '<<<'$(cat {f} 2>/dev/null | wc -c)'>>>'", 300, f"bundle creation {f}")
     cap = getattr(b, "MAX_IN", devin.MAX_IN)
     if cap is not None and size > cap:
         if moved: got["error"] = f"bundle {size} bytes over {cap}"
         else: got.pop("own", None)
     elif size: got["bundle"] = b.get(did, f)
-    elif own: got.pop("own", None)
+    elif own_tip: got.pop("own", None)
     return at, carries
 
 
@@ -338,8 +346,12 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
     return dict(snap=snap, tar=tar, bundles=bs, history=history, head=head, have=have, big=big, kind=kind, cap=cap)
 
 
-def _safe_diff(tid, only, ref="HEAD"):
-    """Patch from base to HEAD (or ref): merge-tree when HEAD does not descend from base instead of reverting newer main."""
+def _safe_diff(tid, only, ref="HEAD", tree=False, base_ref=None):
+    """Patch from base to HEAD (or ref): merge-tree when the work does not descend from base instead of reverting newer main."""
+    if tree:
+        pick = f"git merge-base --is-ancestor {base_ref} {ref} 2>/dev/null && base={base_ref}; " if base_ref else ""
+        return (f"base=$(cat /tmp/{tid}.base); {pick}if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --binary \"$base\" {ref} {only} > /tmp/{tid}.patch; "
+                f"else box=$(git commit-tree \"$(git rev-parse {ref}^{{tree}})\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > /tmp/{tid}.patch; fi")
     return (f"base=$(cat /tmp/{tid}.base); if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --cached --binary \"$base\" {only} > /tmp/{tid}.patch; "
             f"else box=$(git commit-tree \"$(git write-tree)\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > /tmp/{tid}.patch; fi")
 
@@ -407,33 +419,59 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     if got[0] != "ok": raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or f'rc={rc} ' + ' '.join(said.split())[-200:]}")
     if got[1:2] in ([], [""], ["none"]): raise RuntimeError("uv bootstrap failed in sandbox")
     installed = base64.b64decode(got[2]).decode(errors="replace")
-    try: before = _heads(got[3])[1] if lane_refs is not None else {}
-    except Exception: before = None
+    try:
+        boot_heads = _heads(got[3])
+        before = boot_heads[1] if lane_refs is not None else {}
+        boot = boot_heads[2]
+    except Exception: before, boot = None, ""
     b.last_boot = time.time() - _t0
     beat(did); step("boot")
-    return dict(tid=tid, w=w, branch=branch, head=head, history=bool(history), before=before, installed=installed)
+    return dict(tid=tid, w=w, branch=branch, head=head, history=bool(history), before=before, installed=installed, base=boot or head)
 
 
-def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None):
-    """Returns (exit code, log text, patch bytes, files tar bytes) for a job in a box; before_run runs once.
-    on_start gets the run state just before a detached launch; attach (that state) collects this job without starting it again."""
-    b = backend or devin
+def _collect_transcript(b, did, tid, w):
+    """The box's opencode session export for this job, or None when the box no longer has it."""
+    py = ("import os,sqlite3,sys; c=sqlite3.connect('file:'+os.path.expanduser('~/.local/share/opencode/opencode.db')+'?mode=ro',uri=True); "
+          "r=c.execute('SELECT id FROM session WHERE directory=? OR directory=? ORDER BY time_created DESC LIMIT 1',(sys.argv[1],sys.argv[2])).fetchone(); print(r[0] if r else '')")
+    path = f"/tmp/{tid}.session.json"
+    cmd = (f"export PATH=$HOME/.opencode/bin:$HOME/.local/bin:$PATH; SID=$(python3 -c {shlex.quote(py)} {shlex.quote(w)} {shlex.quote('work/' + tid)} 2>/dev/null); "
+           f"rm -f {path}; [ -n \"$SID\" ] && command -v opencode >/dev/null 2>&1 && opencode export \"$SID\" > {path} 2>/dev/null; "
+           f"[ -s {path} ] && echo '<<<ok>>>' || echo '<<<>>>'")
+    if b.drs(did, cmd, 120)[1].strip() != "ok": return None
+    return b.get(did, path)
+
+
+def _refs_copy(refs):
+    """Plain mutable copy of the ref-readback dict one run filled."""
+    if refs is None: return None
+    return copy.deepcopy(refs)
+
+
+def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=(), env=None, collect_patch=True, lane_refs=None,
+                 before_run=None, attach=None, on_start=None, include_setup=True, reset_base=None, cleanup=True, routing_cfg=None, transcript=None):
+    """Run one command in an already booted box repo and read back its log, patch, files and refs."""
     step = getattr(b, "step", lambda name: None)
     beat = getattr(b, "touch", None) or (lambda did: None)
-    job_id = tid
     drs, get = b.drs, b.get
-    beat(did)
-    st = attach["run"] if attach else _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
     tid, w, branch, head, history, before, installed = (st[k] for k in ("tid", "w", "branch", "head", "history", "before", "installed"))
     box_env = f"export PATH={w}/.venv/bin:$HOME/.local/bin:$PATH UV_CACHE_DIR=$HOME/.cache/uv-swarm UV_LINK_MODE=copy; "
+    if routing_cfg is not None:
+        cfg = base64.b64encode(routing_cfg).decode()
+        route = f"/tmp/{tid}.routing"
+        box_env += f"printf %s {shlex.quote(cfg)} | base64 -d > {route}; export SWARM_ROUTING={route}; "
     tail = f"$( {{ cat /tmp/{tid}.log; cat /tmp/{tid}.res; }} 2>/dev/null | tail -c 20000 | base64 -w0)"
+    reset = ""
+    if reset_base:
+        reset = (f"git checkout -qf -B {shlex.quote(branch)} {shlex.quote(reset_base)} && git clean -fdxq -e .venv -e node_modules && "
+                 f"echo {shlex.quote(reset_base)} > /tmp/{tid}.base")
+    reset = (reset + " || { echo \"<<<1||>>>\"; exit 0; }; ") if reset else ""
     own_cmd = ""
     if lane_refs is not None and history:
         own_cmd = (f"cur=$(git symbolic-ref -q --short HEAD || true); if [ \"$cur\" = {shlex.quote(branch)} ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; base=$(cat /tmp/{tid}.base); "
                    f"if [ \"$(git rev-parse HEAD)\" != {shlex.quote(head)} ] && [ \"$base\" != {shlex.quote(head)} ]; then git branch -f swarm-own-tmp HEAD >/dev/null 2>&1 && git rebase --rebase-merges --onto {shlex.quote(head)} \"$base\" swarm-own-tmp >/dev/null 2>&1 && git diff --name-only {shlex.quote(head)} \"$base\" > /tmp/{tid}.setup && ! git diff --name-only {shlex.quote(branch)} HEAD | grep -qvxFf /tmp/{tid}.setup && "
                    f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > /tmp/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; fi; ")
     sampler = base64.b64encode(BOX_SAMPLER.encode()).decode()
-    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; T0=$(date +%s); {box_env}( {cmd} ) > /tmp/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > /tmp/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
+    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > /tmp/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > /tmp/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
     if attach: out = b.bg_wait(did, attach["bg"], attach["end"])
     else:
         if before_run: before_run()
@@ -464,7 +502,10 @@ def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, 
             else: lane_refs["warn"] = "box branches unread: any branch the brief did not name is lost"
     from_job = bool(lane_refs and lane_refs.get("from_job"))
     if collect_patch:
-        since = _safe_diff(tid, EXCL)
+        own_tip = ((lane_refs or {}).get("own") or {}).get("tip")
+        own_only = bool(own_tip and own_tip != (heads[2] if heads else ""))
+        boot = (lane_refs or {}).get("boot")
+        since = _safe_diff(tid, EXCL, shlex.quote(own_tip), tree=True, base_ref=shlex.quote(boot) if boot else None) if own_only else _safe_diff(tid, EXCL)
         if from_job:
             ref = shlex.quote(f"refs/heads/{branch}")
             safe_ref_diff = _safe_diff(tid, EXCL, ref)
@@ -480,6 +521,72 @@ def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, 
             patch, files = map(base64.b64decode, inline) if inline else (get(did, f"/tmp/{tid}.patch"), get(did, f"/tmp/{tid}.files.tgz"))
     else:
         patch, files = b"", b""
-    if not hasattr(b, "release"): drs(did, f"rm -rf {w} /tmp/{tid}.*; echo '<<<>>>'", 60)
+    if transcript is not None:
+        try:
+            raw = _collect_transcript(b, did, tid, w)
+            if raw: pathlib.Path(transcript).write_text(secrets.scrub(raw.decode(errors="replace")))
+        except Exception: pass
+    if cleanup and not hasattr(b, "release"): drs(did, f"rm -rf {w} /tmp/{tid}.*; echo '<<<>>>'", 60)
     step("fetch")
-    return rc, (f"[setup] {installed.strip()}\n" if include_setup and installed.strip() else "") + log, patch, files
+    refs = _refs_copy(lane_refs)
+    return rc, (f"[setup] {installed.strip()}\n" if include_setup and installed.strip() else "") + log, patch, files, refs
+
+
+def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None, routing_cfg=None, transcript=None):
+    """Returns (exit code, log text, patch bytes, files tar bytes) for a job in a box; before_run runs once.
+    on_start gets the run state just before a detached launch; attach (that state) collects this job without starting it again."""
+    b = backend or devin
+    step = getattr(b, "step", lambda name: None)
+    beat = getattr(b, "touch", None) or (lambda did: None)
+    beat(did)
+    st = attach["run"] if attach else _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
+    rc, log, patch, files, _refs = _run_box_job(b, did, st, tid, tree_path, cmd, collect, timeout, branches=branches, env=env, collect_patch=collect_patch,
+                                                lane_refs=lane_refs, before_run=before_run, attach=attach, on_start=on_start, include_setup=include_setup,
+                                                routing_cfg=routing_cfg, transcript=transcript)
+    return rc, log, patch, files
+
+
+def _merge_group_refs(dst, src, skip):
+    """Merge branch readback from one grouped run; the group's own per-brief branches come back as patches instead."""
+    if dst is None or not src: return
+    moved = {n: v for n, v in src.get("moved", {}).items() if n not in skip}
+    if moved:
+        dst.setdefault("moved", {}).update(moved); dst["seen"] = True
+    unnamed = [n for n in src.get("unnamed", ()) if n not in skip]
+    if unnamed:
+        dst["unnamed"] = list(dict.fromkeys([*dst.get("unnamed", ()), *unnamed])); dst["seen"] = True
+    if src.get("excl"): dst["excl"] = sorted(set(dst.get("excl", ())) | set(src["excl"]))
+    if src.get("boot") and "boot" not in dst: dst["boot"] = src["boot"]
+    for key in ("error", "warn"):
+        if src.get(key) and key not in dst: dst[key] = src[key]
+
+
+def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None,
+              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None):
+    """Run same-project job dicts in sequence after one snapshot/boot; each dict carries id, cmd, branch and optional collect/timeout.
+    Returns the first job's run_job tuple plus a per-job result list. Member branches are patch readbacks, not promoted refs."""
+    if not jobs: raise ValueError("run_group needs at least one job")
+    b = backend or devin
+    step = getattr(b, "step", lambda name: None)
+    beat = getattr(b, "touch", None) or (lambda did: None)
+    drs = b.drs
+    beat(did)
+    boot_cmd = "\n".join(str(x.get("cmd") or "") for x in jobs)
+    st = _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, boot_cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
+    results, skip = [], {str(x.get("branch") or st["branch"]) for x in jobs}
+    try:
+        for i, spec in enumerate(jobs):
+            one_refs = {} if lane_refs is not None else None
+            branch = str(spec.get("branch") or st["branch"])
+            run_st = dict(st, tid=f"{st['tid']}-{i}", branch=branch)
+            rc, log, patch, files, refs = _run_box_job(b, did, run_st, str(spec.get("id") or tid), tree_path, spec["cmd"], spec.get("collect", ""),
+                                                        int(spec.get("timeout") or timeout), branches=branches, env=env, collect_patch=collect_patch,
+                                                        lane_refs=one_refs, before_run=before_run if i == 0 else None,
+                                                        include_setup=include_setup and i == 0, reset_base=st.get("base") or st["head"], cleanup=False,
+                                                        routing_cfg=routing_cfg, transcript=transcript if i == 0 else None)
+            _merge_group_refs(lane_refs, refs, skip)
+            results.append({"id": str(spec.get("id") or tid), "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs})
+    finally:
+        if not hasattr(b, "release"): drs(did, f"rm -rf {st['w']} /tmp/{st['tid']}.* /tmp/{st['tid']}-*; echo '<<<>>>'", 60)
+    first = results[0]
+    return first["rc"], first["log"], first["patch"], first["files"], results

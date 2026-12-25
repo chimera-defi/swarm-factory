@@ -2,7 +2,7 @@
 quota, pool siblings, holds, boosts and money state. Owns the runner's shared state (R, LANES, cap,
 active, paused, starts, METER*, lock, ...); run.py reads and writes it only as pools.NAME. The runner
 module itself (routing, feed, its callbacks and paths) arrives through configure(), never imported."""
-import base64, calendar, datetime as dt, json, math, os, pathlib, re, threading, time, urllib.request
+import base64, calendar, datetime as dt, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
 from swarm.core import config as _config, quota as _quota
 
@@ -216,26 +216,63 @@ def boost_failure(lane, model, state, log):
 
 # Every opencode job, host or box: tool output past 16 kB goes to a file the job can read (the default 50 kB is re-sent on every later step).
 JOB_CONFIG = {"permission": {"websearch": "allow"}, "tool_output": {"max_bytes": 16000}, "instructions": ["CLAUDE.md"]}
+CODEMODE_BATCH = "Every call is a full model turn; batch everything a decision needs into one script."
+CODEMODE_EXPERIMENTAL = {"full_codemode": True, "codemode_repl": True, "codemode_shell_timeout": True}
+SPOTLIGHT_PLUGIN = pathlib.Path(__file__).resolve().parent / "spotlight.js"   # the OpenCode 1.x plugin, shipped with the swarm package
 
-def pool_config(L):
-    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header."""
+def codemode_arm(L, tid, box=False, jtype=None):
+    """{"bin", "batch"} when a host job id lands in the lane's codemode share (lanes.<name>.codemode), else None; 0/absent is off, boxes never use it, the hash salt is independent of the frames split.
+    Optional types filters the job types (build|review|scan|plan) the canary may pick; absent = all types, a type outside the list never lands in the arm."""
+    cm = L.get("codemode") if isinstance(L, dict) and not box else None
+    if not isinstance(cm, dict): return None
+    binp, share = str(cm.get("bin") or "").strip(), cm.get("share")
+    if not binp or isinstance(share, bool) or not isinstance(share, (int, float)) or share <= 0: return None
+    types = cm.get("types")
+    if types is not None and jtype not in types: return None
+    if share < 1:
+        t = re.sub(r"(-cont|-retry|-rq)+$", "", str(tid or ""))
+        if int(hashlib.md5((t + ":codemode").encode()).hexdigest()[:8], 16) / 0xFFFFFFFF >= share: return None
+    return {"bin": binp, "batch": CODEMODE_BATCH}
+
+
+def spotlight_arm(L, tid, repo, jtype=None, box=False):
+    """True when a host job lands in the lane's spotlight share (lanes.<name>.spotlight), else None; boxes never, an unknown repo is never in (fail closed),
+    types optional filters build|review|scan|plan (absent = all types), md5(task id + ":spotlight") decides the share."""
+    sp = L.get("spotlight") if isinstance(L, dict) and not box else None
+    if not isinstance(sp, dict): return None
+    share, repos = sp.get("share"), sp.get("repos")
+    if isinstance(share, bool) or not isinstance(share, (int, float)) or not 0 <= share <= 1: return None
+    if not isinstance(repos, list) or repo not in repos: return None
+    types = sp.get("types")
+    if types is not None and jtype not in types: return None
+    if share <= 0: return None
+    if share < 1:
+        t = str(tid or "")
+        if int(hashlib.md5((t + ":spotlight").encode()).hexdigest()[:8], 16) / 0xFFFFFFFF >= share: return None
+    return True
+
+def pool_config(L, codemode=False):
+    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header. codemode adds only the OpenCode 2 Code Mode flags."""
     pid = L["model"].split("/", 1)[0]
     models = {m.split("/", 1)[1]: {"options": L["options"]} if L.get("options") else {} for m in pool_models(L)}
-    if "base_url" not in L: return {**JOB_CONFIG, "provider": {pid: {"models": models}}} if L.get("options") else dict(JOB_CONFIG)
-    base = _run.gateway_conf()[0] if L.get("via_gateway") and not L.get("native") else L["base_url"]
-    options = {"baseURL": base, "apiKey": "{env:OPENCODE_POOL_KEY}", **({"headers": _run.zdr_headers(L)} if _run.zdr_lane(L) else {})}
-    prov = {"npm": "@ai-sdk/openai-compatible", "name": pid, "options": options, "models": models}
-    if L.get("native"): prov["npm"] = "@ai-sdk/anthropic"   # native Messages path (anthropic_lane.py): caching and effort survive
-    return {**JOB_CONFIG, "enabled_providers": [pid], "small_model": L["model"], "provider": {pid: prov}}
+    if "base_url" not in L: cfg = {**JOB_CONFIG, "provider": {pid: {"models": models}}} if L.get("options") else dict(JOB_CONFIG)
+    else:
+        base = _run.gateway_conf()[0] if L.get("via_gateway") and not L.get("native") else L["base_url"]
+        options = {"baseURL": base, "apiKey": "{env:OPENCODE_POOL_KEY}", **({"headers": _run.zdr_headers(L)} if _run.zdr_lane(L) else {})}
+        prov = {"npm": "@ai-sdk/openai-compatible", "name": pid, "options": options, "models": models}
+        if L.get("native"): prov["npm"] = "@ai-sdk/anthropic"   # native Messages path (anthropic_lane.py): caching and effort survive
+        cfg = {**JOB_CONFIG, "enabled_providers": [pid], "small_model": L["model"], "provider": {pid: prov}}
+    if codemode: cfg["experimental"] = dict(CODEMODE_EXPERIMENTAL)
+    return cfg
 
-def pool_env(L):
+def pool_env(L, codemode=False):
     """Env additions of an opencode lane: its config, and for a keyed pool lane the key (plus the ZDR flag when the lane requires it)."""
-    config = {"OPENCODE_CONFIG_CONTENT": json.dumps(pool_config(L))}
+    config = {"OPENCODE_CONFIG_CONTENT": json.dumps(pool_config(L, codemode))}
     return {"OPENCODE_POOL_KEY": _run.pool_key(L), **config, **_run.zdr_env(L)} if "key" in L else config
 
-def pool_env_attempt(L, ta=None):
+def pool_env_attempt(L, ta=None, codemode=False):
     """pool_env plus the attempt's request body (e.g. a service tier) on that model's opencode config entry."""
-    env = pool_env(L)
+    env = pool_env(L, codemode)
     if ta and ta.get("body") and "key" in L:
         try:
             cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])

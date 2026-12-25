@@ -10,9 +10,9 @@ from swarm.core.config import NOOP_RETRY_LINE, load, noop_expected, reexec_uv, r
 from swarm.core.config import save_routing as _save_routing
 from swarm.core.privacy import secret_value
 from swarm.core.quota import lane_windows, meter_line, meter_stale, recheck_s, reset_window, window_of
-from swarm.boxes import offload as _offload
+from swarm.boxes import group as _box_group, offload as _offload, pins as _pins
 
-_OWNERS = (pools, reviews, gates, claim, _worktree, _offload, _execute, _worker)
+_OWNERS = (pools, reviews, gates, claim, _worktree, _pins, _offload, _box_group, _execute, _worker)
 
 
 def wire(**helpers):
@@ -122,7 +122,8 @@ def serve():
                 have[:] = [th for th in have if th.is_alive() or not getattr(th, "crashed", False)]   # dead crashed workers leave their slot so a replacement starts
                 while len(have) < (max(v[3], pools.R.get("bounds", {}).get(lane, [0, 0])[1]) if pooled(lane) or v[3] else 0):   # threads up to the bounds' top: slot_cap() may lend a lane that many
                     have.append(threading.Thread(target=worker_guard, args=(lane,))); have[-1].start()
-        if not any(th.is_alive() for have in threads.values() for th in have) and (any(threads.values()) or (ROOT / "STOP").exists()):   # all caps 0: keep watching the config file
+        ended = [th for have in threads.values() for th in have]
+        if not any(th.is_alive() for th in ended) and ((ROOT / "STOP").exists() or ended and not any(getattr(th, "crashed", False) for th in ended)):   # all caps 0: keep watching the config file; a crashed worker is replaced next round
             return
         dump_skip_counts()
         dump_idle_lanes()

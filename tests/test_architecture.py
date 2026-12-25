@@ -18,7 +18,7 @@ def target():
     out = {}
     for line in DOC.splitlines():
         c = [x.strip() for x in line.strip("|").split("|")]
-        if len(c) == 5 and re.fullmatch(r"(core|adapters|lanes|boxes|addons|swarm)/[\w/]+\.py|(cli|app)\.py", c[0]):
+        if len(c) == 5 and re.fullmatch(r"(core|adapters|lanes|boxes|addons|hooks|swarm)/[\w/]+\.py|(cli|app)\.py", c[0]):
             out[c[0][:-3]] = (None if c[3] == "any" else {x.strip() for x in c[3].split(",")} - {"-"}, int(c[4]))
     return out
 

@@ -1,0 +1,72 @@
+#!/bin/bash
+# Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
+# acquire <pool> <ttl_s> <token> [mirror] prints a free, wiped job user; release <user> <token> (a no-op unless the
+# token still holds the user); wipe <user> (admin override); reap (leases past their time).
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+JOB_USERS="" MIRROR=/srv/swarm-mirror STATE=/run/jobctl
+CONF=/etc/jobctl.conf   # root-owned, written by setup.sh
+[ -r "$CONF" ] || { echo "jobctl: $CONF missing" >&2; exit 2; }
+# shellcheck source=/dev/null
+. "$CONF"
+[ -n "$JOB_USERS" ] || { echo "jobctl: JOB_USERS is empty in $CONF" >&2; exit 2; }
+S=$STATE; mkdir -p "$S"; chmod 700 "$S"
+declare -A POOLS=([swarm]="$JOB_USERS")   # the swarm asks for the pool "swarm"; add pools here to share the server
+# mirror-grant: the optional repo mirror is closed; one lease may open it and every wipe closes it.
+# (The swarm looks for the string above in this file before it uses a mirror.)
+M=$MIRROR
+valid() { [[ "$1" =~ ^job[0-9]+$ ]] && [[ " ${POOLS[*]} " == *" $1 "* ]]; }
+wipe() {
+  local u=$1 i d k
+  for i in 1 2 3 4 5 6 7 8 9 10; do pkill -KILL -U "$u"; pkill -KILL -u "$u"; pgrep -U "$u" >/dev/null || break; sleep 0.3; done
+  loginctl terminate-user "$u" 2>/dev/null
+  pgrep -U "$u" >/dev/null && { echo "jobctl: processes of $u survive" >&2; return 1; }
+  for d in "/jobs/$u/home" "/jobs/$u/tmp-inst/$u" "/jobs/$u/vartmp-inst/$u"; do
+    [ -d "$d" ] && find "$d" -xdev -mindepth 1 -delete
+  done
+  [ ! -d "$M" ] || setfacl -x "u:$u" "$M" || return 1
+  find /tmp /var/tmp /dev/shm /run/lock /var/crash -xdev -user "$u" -delete 2>/dev/null
+  # this user's message queues, shared memory and semaphores only
+  for k in m s q; do for i in $(ipcs "-$k" | awk -v u="$u" '$3==u{print $2}'); do ipcrm "-$k" "$i"; done; done
+  crontab -r -u "$u" 2>/dev/null
+  mountpoint -q "/jobs/$u" || { echo "jobctl: /jobs/$u not mounted" >&2; return 1; }
+  for d in "/jobs/$u/home" "/jobs/$u/tmp-inst/$u" "/jobs/$u/vartmp-inst/$u"; do chown "$u:$u" "$d" && chmod 700 "$d" || return 1; done
+  clean "$u"
+}
+clean() {   # nothing running and nothing left
+  ! pgrep -U "$1" >/dev/null && [ -z "$(find "/jobs/$1/home" "/jobs/$1/tmp-inst/$1" "/jobs/$1/vartmp-inst/$1" -mindepth 1 -print -quit)" ]
+}
+lock() { exec 9>"$S/lock"; flock -w 60 9 || exit 1; }
+case "${1:-}" in
+  acquire)
+    pool=${2:-}; ttl=${3:-7200}; tok=${4:-}
+    [[ "$pool" =~ ^[a-z]+$ ]] && [ -n "${POOLS[$pool]:-}" ] && [[ "$ttl" =~ ^[0-9]+$ ]] && [[ "$tok" =~ ^[0-9a-f]+$ ]] || exit 2
+    nft list table inet jobegress >/dev/null 2>&1 || { echo "jobctl: egress rules not loaded" >&2; exit 4; }
+    lock
+    for u in ${POOLS[$pool]}; do
+      [ -e "$S/$u.lease" ] && continue
+      wipe "$u" || continue
+      [ "${5:-}" != mirror ] || [ ! -d "$M" ] || setfacl -m "u:$u:x" "$M" || exit 1
+      echo "$(( $(date +%s) + ttl )) $tok" > "$S/$u.lease" || exit 1
+      echo "$u"; exit 0
+    done
+    echo "jobctl: no free user in $pool" >&2; exit 3 ;;
+  release|wipe)
+    u=${2:-}; valid "$u" || exit 2; lock
+    if [ "$1" = release ]; then
+      read -r _ held 2>/dev/null < "$S/$u.lease" || exit 0
+      [ "$held" = "${3:-}" ] || exit 0
+    fi
+    wipe "$u" || exit 1; rm -f "$S/$u.lease" ;;
+  reap)
+    lock
+    for f in "$S"/*.lease; do
+      [ -e "$f" ] || continue
+      u=$(basename "$f" .lease)
+      read -r until _ < "$f"; [ "$(date +%s)" -ge "$until" ] && wipe "$u" && rm -f "$f"
+    done
+    # a reboot drops the leases but not the disk: an unleased user must hold nothing
+    # shellcheck disable=SC2048   # each pool is a space-separated list
+    for u in ${POOLS[*]}; do [ -e "$S/$u.lease" ] || clean "$u" || wipe "$u"; done ;;
+  *) echo "usage: jobctl acquire <pool> <ttl_s> <token> [mirror] | release <user> <token> | wipe <user> | reap" >&2; exit 2 ;;
+esac

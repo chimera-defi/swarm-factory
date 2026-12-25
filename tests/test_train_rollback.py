@@ -177,3 +177,25 @@ def test_trailer_rewrite_keeps_both_parents_of_a_merge(repo):
     git(repo, "merge", "-q", "--no-ff", "-m", "join", "side")
     assert execute.rewrite_trailers(str(repo), base, "M <m@x>", {})
     assert len(git(repo, "rev-list", "--parents", "-1", "HEAD").split()) == 3
+
+
+def test_box_test_failure_retries_on_host_once(tmp_path, repo, monkeypatch):
+    """A real box failure retries on the host: host pass wins, host fail keeps the box detail, a box gap leaves the host's word."""
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
+    host = []
+    try:
+        monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "box failed"))
+        monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+        assert testrun._run_tests("cmd", repo) == (True, "host pass") and host == ["cmd"]
+        host.clear()
+        monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (False, "host fail"))[1])
+        ok, tail = testrun._run_tests("cmd", repo)
+        assert ok is False and "box failed" in tail and "host fail (host)" in tail and host == ["cmd"]
+        host.clear()
+        monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "No module named x"))
+        ok, tail = testrun._run_tests("cmd", repo)
+        assert ok is False and tail == "host fail (host)" and host == ["cmd"]
+    finally:
+        pass

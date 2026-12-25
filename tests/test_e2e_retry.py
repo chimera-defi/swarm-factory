@@ -293,7 +293,7 @@ def test_sigterm_requeues_oom_requeues_once_and_scope_oom_maps_rc(swarm_stack, f
     assert run.scope_rc(124, "sw-quiet") == 124 and run.scope_rc(-15, None) == -15 and run.scope_rc(-9, "sw-quiet") == -9
 
 
-def test_provider_outage_and_credit_depletion_pause_and_todo_once(swarm_stack, fake_bin, monkeypatch):
+def test_provider_outage_and_credit_depletion_pause_only_no_operator_row(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({
         "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
         "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1),
@@ -320,7 +320,28 @@ def test_provider_outage_and_credit_depletion_pause_and_todo_once(swarm_stack, f
     state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state == "quota" and run.paused["deepseek"] > time.time() + 4 * 3600 and run.paused.get("zen", 0) <= time.time(), (state, run.paused)
     run.run("deepseek", {"id": "tcr2", "cwd": str(root), "brief": "x\n", "opts": {}})
-    assert (root / "OPERATOR_TODO.md").read_text().count("zen credit") == 1
+    todo = (root / "OPERATOR_TODO.md").read_text()
+    assert "zen credit" not in todo and "top up" not in todo, todo
+
+
+def test_credit_depleted_paid_lane_pauses_only_itself_and_lets_siblings_work(swarm_stack, fake_bin, monkeypatch):
+    stack = swarm_stack({
+        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
+        "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1),
+    })
+    root, run = boot(stack, fake_bin)
+    ops_loop = stack.load("ops_loop")
+    monkeypatch.setattr(ops_loop, "LEDGER", root)
+    (root / "OPERATOR_TODO.md").write_text("# Operator to-do\n## ONE SITTING\n")
+    fake_bin.add("opencode", 'echo "Error: CREDIT_DEPLETED"; exit 1')
+    state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
+    assert state == "quota", state
+    assert run.paused["deepseek"] > time.time() + 4 * 3600 and run.paused.get("zen", 0) <= time.time(), run.paused
+    fake_bin.add("opencode", "echo ok")
+    state2, _, _ = run.run("zen", {"id": "tok", "cwd": str(root), "brief": "x\n", "opts": {}})
+    assert state2 == "ok", state2
+    todo = (root / "OPERATOR_TODO.md").read_text()
+    assert "credit" not in todo.lower() and "top up" not in todo.lower(), todo
 
 
 def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_path):

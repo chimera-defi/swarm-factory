@@ -503,3 +503,45 @@ def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path):
     ids = [r[0] for r in rows]
     assert len(ids) == len(set(ids)) == 9, ids
     assert all("RECEIPT owed" in r[-1] and r[-2] == r[2 + 1] for r in rows[1:]), rows[1:]
+
+
+def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tmp_path, monkeypatch):
+    import time
+    from swarm.core import config as cfgmod
+    drafts = tmp_path / "drafts"; drafts.mkdir()
+    posted, todos = [], []
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+    fb = tmp_path / "FEEDBACK.tsv"
+    fb.write_text("\t".join(["ab12cd", ts, "alice", "bug", "human", "", "", "1", "needs a person", "", ""]) + "\n"
+                  + "\t".join(["ef3456", ts, "bob", "bug", "drafting", "", "", "1", "row two text", "", ""]) + "\n")
+    (tmp_path / "STATUS.tsv").write_text("00:00Z\tduty\tdraft-rows-fb-test\tok\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "draft-rows-fb-test.deepseek.log").write_text("human: ef3456 needs person\n")
+    (drafts / "rows-draft-rows-fb-test.md").write_text("ef3456: x\n")
+    monkeypatch.setattr(cfgmod, "role", lambda key: "co-orch" if key == "coordinator" else "")
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, DRAFTS=drafts, QUALITY="", GATED=feedback.re.compile(r"$^"),
+        fb=feedback,
+        read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
+        status_file=lambda r: r / "STATUS.tsv", landed_file=lambda r: r / "landed.txt",
+        fb_brief_keys=lambda r: {},
+        swarm=lambda *a: (0, ""), fb_pick_rows=lambda r, b: [], draft_slot=lambda: False,
+        fb_draft_text=lambda p: "", add_brief=lambda name, text: True,
+        fb_set=lambda r, k, **kw: None, fb_landed=lambda r, k: (False, ""), fb_note=lambda *a: None,
+        todo=lambda key, text=None: todos.append((key, text)) or "added",
+        land_ready=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posted.append((summary, key, kw)) or True),
+        said_done=lambda tid: False, flag=lambda st, text: None,
+    )
+    feedback.feedback({}, env=env)
+    assert len(posted) == 2, posted
+    by_key = {}
+    for summary, key, kw in posted:
+        assert kw.get("to") == "co-orch" and kw.get("sender") == "swarm-feedback", posted
+        by_key.setdefault(key, []).append(summary)
+    assert set(by_key) == {"fb-human-ab12cd", "fb-human-ef3456"}, posted
+    assert "needs a person" in by_key["fb-human-ab12cd"][0] and "ab12cd" in by_key["fb-human-ab12cd"][0]
+    assert "needs person" in by_key["fb-human-ef3456"][0] and "ef3456" in by_key["fb-human-ef3456"][0]
+    assert len(by_key["fb-human-ef3456"]) == 1, posted
+    assert not todos and not (tmp_path / "OPERATOR_TODO.md").exists()
+    feedback.feedback({}, env=env)
+    assert [p[1] for p in posted[2:]] == ["fb-human-ab12cd", "fb-human-ef3456"], posted

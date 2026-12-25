@@ -151,6 +151,93 @@ def ab_view(telemetry, lane, lever_name):
         except Exception as e: print(f"{lever} arms: {type(e).__name__}: {e}")
 
 
+def _iso_epoch(s):
+    try: return dt.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError): return None
+
+
+def _fix_or_revert(telemetry, entries):
+    """Share of landed entries fixed or reverted within 24 h, from lands.merge_sha when git history is available; else None."""
+    try:
+        con = telemetry.connect(ro=True)
+        try: lands = {r[0]: (r[1], r[2]) for r in con.execute("SELECT job_row_id, repo, merge_sha FROM lands WHERE coalesce(merge_sha,'')!=''")}
+        finally: con.close()
+    except Exception: return None
+    by_repo = collections.defaultdict(list)
+    for e in entries:
+        if hit := lands.get(e.get("rid")):
+            if hit[0] and hit[1]: by_repo[hit[0]].append(hit[1])
+    if not by_repo: return None
+    try:
+        from swarm.addons import reports as _reports
+        got = {"fixed": 0, "reverted": 0, "landed": 0}
+        for repo, shas in by_repo.items():
+            r = _reports.rework_counts(repo, shas, days=1)
+            for k in got: got[k] += r.get(k, 0)
+        return round((got["fixed"] + got["reverted"]) / got["landed"], 3) if got["landed"] else None
+    except Exception: return None
+
+
+def _section(name, measure, entries, telemetry, flagged=None):
+    """One stats row: jobs, flagged/landed shares, 24 h fix-or-revert and fresh tokens per landed job."""
+    jobs = len(entries); landed = [e for e in entries if e["landed"]]
+    flag = (lambda e: bool(flagged(e))) if flagged else (lambda e: False)
+    return {"name": name, "measure": measure, "jobs": jobs,
+            "flagged_share": round(sum(1 for e in entries if flag(e)) / jobs, 3) if jobs else None,
+            "landed_share": round(len(landed) / jobs, 3) if jobs else None,
+            "fix_or_revert_24h": _fix_or_revert(telemetry, landed) if landed else None,
+            "fresh_tokens_per_landed_job": round(sum(e["fresh"] for e in landed) / len(landed)) if landed else None}
+
+
+def hooks_stats(telemetry, window="24h", lane=None):
+    """Per-check and per-template-version sections read from job receipts (out/<job>.json) joined to telemetry jobs."""
+    from swarm.hooks import list_checks
+    root = pathlib.Path(telemetry.ROOT); out_dir = root / "out"
+    try:
+        con = telemetry.connect(ro=True)
+        try:
+            rows = con.execute("SELECT id, job, lane, ended, coalesce(landed,0), tok_in_fresh, tok_output FROM jobs ORDER BY ended").fetchall()
+        finally: con.close()
+    except Exception: rows = []
+    by_job = {}
+    for rid, job, ln, ended, landed, tf, to in rows:
+        by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=(tf or 0) + (to or 0))
+    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
+    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
+    lane_want = lane if lane not in (None, "any", "all", "*") else None
+    entries = []
+    for p in sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []:
+        try: rec = json.loads(p.read_text())
+        except (OSError, ValueError): continue
+        if not isinstance(rec, dict) or "task" not in rec: continue
+        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
+        if lane_want and ln != lane_want: continue
+        row = by_job.get((job, ln)) or {}
+        ended = _iso_epoch(row.get("ended") or rec.get("end"))
+        if cutoff is not None and (ended is None or ended < cutoff): continue
+        entries.append(dict(job=job, lane=ln, rid=row.get("rid"), landed=bool(row.get("landed", 0)),
+                            fresh=row.get("fresh", 0), hooks=rec.get("hooks") or {},
+                            frame=rec.get("frame") or "", templates=rec.get("templates") or {}))
+    checks = []
+    for meta in list_checks():
+        name = meta["name"]
+        ents = [e for e in entries if isinstance(e["hooks"], dict) and name in e["hooks"]]
+        sec = _section(name, meta["measure"], ents, telemetry,
+                       flagged=lambda e, n=name: e["hooks"][n].get("status") == "flagged")
+        sec["errors"] = sum(1 for e in ents if e["hooks"][name].get("status") == "error")
+        checks.append(sec)
+    arms = collections.defaultdict(list)
+    for e in entries:
+        names = ([e["frame"]] if e["frame"] else []) + [v for v in (e["templates"] or {}).values() if v]
+        for arm in dict.fromkeys(names): arms[arm].append(e)
+    templates = []
+    for arm in sorted(arms):
+        sec = _section(arm, "", arms[arm], telemetry,
+                       flagged=lambda e: any(isinstance(v, dict) and v.get("status") == "flagged" for v in (e["hooks"] or {}).values()))
+        templates.append(sec)
+    return checks, templates
+
+
 def stats_view(telemetry, sumcols, window, lane, lever):
     """The article numbers as one JSON object: settings_summary rows plus finished attempts split by result."""
     cond, args = [], []
@@ -162,6 +249,8 @@ def stats_view(telemetry, sumcols, window, lane, lever):
     if not lever:
         try: out["results"] = telemetry.results(window, lane=lane)
         except Exception as e: out["results"] = {"error": f"{type(e).__name__}: {e}"}
+        try: out["checks"], out["templates"] = hooks_stats(telemetry, window, lane)
+        except Exception as e: out["checks"], out["templates"], out["hooks_error"] = [], [], f"{type(e).__name__}: {e}"
     print(json.dumps(out))
 
 

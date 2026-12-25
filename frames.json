@@ -26,5 +26,48 @@
     "name": "plan-frame",
     "head": "Plan directly: propose the design, no exploratory side quests, no implementation. Reuse existing code and helpers instead of duplicating them (DRY).",
     "tail": "Verdict first, then the plan with file:line, under 20 lines."
+  },
+  "templates": {
+    "job_tail": {
+      "name": "job_tail",
+      "version": 1,
+      "kinds": ["build"],
+      "lanes": ["fireworks", "vercel"],
+      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
+      "next": {
+        "tail": "Keep every test the brief does not name, and keep it passing; a failing test is a finding: fix the code or report it.",
+        "version": 2,
+        "share": 0.5,
+        "append": true
+      }
+    },
+    "RV_ASK": {
+      "name": "RV_ASK",
+      "version": 1,
+      "kinds": ["review"],
+      "lanes": ["fireworks", "vercel"],
+      "requires": "Read the diff and run the tests it touches. Fix real defects only",
+      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
+      "next": {
+        "tail": "A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use.",
+        "version": 2,
+        "share": 0.5,
+        "append": true
+      }
+    },
+    "rebuild_move": {
+      "name": "rebuild_move",
+      "version": 1,
+      "kinds": ["build"],
+      "ids": ["pair-", "neon-"],
+      "lanes": ["fireworks", "vercel"],
+      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
+      "next": {
+        "tail": "A move keeps behaviour line for line: same error handling, same names callers use; run the tests of every file you move or delete.",
+        "version": 2,
+        "share": 0.5,
+        "append": true
+      }
+    }
   }
 }
