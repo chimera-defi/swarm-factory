@@ -1,0 +1,129 @@
+"""Dropped work: what counts as lost, what is requeued, and what a drop needs."""
+import os
+import subprocess
+import sys
+import time
+
+from conftest import REPO, git, lane, mkrepo
+
+
+def _root(swarm_stack, tmp_path):
+    st = swarm_stack({"plain": lane()})
+    repo = mkrepo(tmp_path / "repo")
+    (st.root / "LAND_READY.tsv").write_text("")
+    return st.root, repo
+
+
+def _brief(root, place, tid, repo):
+    (root / place).mkdir(exist_ok=True)
+    (root / place / f"{tid}.md").write_text(f"cwd: {repo}\nlane: any\nfix {tid}\n")
+
+
+def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    git(repo, "checkout", "-qb", "lane/new-swarm")
+    (repo / "n").write_text("n")
+    git(repo, "add", "n")
+    git(repo, "commit", "-qm", "n")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "land new", "lane/new-swarm")
+    sha = git(repo, "rev-parse", "HEAD").strip()[:8]
+    for tid in ("old", "new", "fail", "rvb-b"):
+        _brief(root, "done", tid, repo)
+    (root / "dropped.tsv").write_text(
+        "lane/old-swarm\tsuperseded-by:new\tnew\n"
+        "lane/fail-swarm\tsuperseded-by:fail2\tfail2\n"
+        "lane/op-swarm\toperator: obsolete\t\n"
+        f"lane/notyet-swarm\trejected: not yet merged at {sha}\t\n"
+        "lane/rvb-b-swarm\trejected: tests failed\t\n")   # a review is never bought again
+    (root / "STATUS.tsv").write_text("2026-01-01T00:00Z\tplain\tfail2\tfail rc=1\tboom\n")
+    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
+    assert got == {"old": "replaced-landed", "fail": "LOST", "op": "operator", "notyet": "LOST", "rvb-b": "closed"}
+
+
+def test_lost_work_is_requeued_once_and_a_vetoed_drop_never(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    import ops_loop as o
+    rows = []
+    for tid, why in [*((f"lost{i}", "rejected: tests failed") for i in range(4)),
+                     ("veto", "operator: do not build"), ("void", "void")]:
+        _brief(root, "done", tid, repo)
+        rows.append(f"lane/{tid}-swarm\t{why}\t\n")
+    (root / "dropped.tsv").write_text("".join(rows))
+    adds = []
+
+    def add(*a):
+        adds.append(a[3])
+        (root / "queue" / f"{a[3]}.md").write_text(open(a[1]).read())
+        return 0, "queued"
+
+    monkeypatch.setattr(o, "ROOT", root)
+    monkeypatch.setattr(o, "DRY", False)
+    monkeypatch.setattr(o, "swarm", add)
+    monkeypatch.setattr(o, "post", lambda *a, **k: True)
+    monkeypatch.setattr(o.recipient, "resolve", lambda *a, **k: "asker")
+    state, now = {}, time.time()
+    for i in range(3):
+        o.drops_neverland(state, now + i)
+        if i == 0:
+            assert len(adds) == 3, "capped per pass"
+    assert sorted(adds) == [f"lost{i}-again" for i in range(4)]
+
+
+def test_swarm_drop_needs_a_structured_reason(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "queue", "b1", repo)
+
+    def drop(why):
+        return subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "b1", "--why", why],
+                              capture_output=True, text=True, env=dict(os.environ))
+
+    assert drop("operator").returncode != 0 and (root / "queue" / "b1.md").exists()
+    ok = drop("operator: duplicate")
+    assert ok.returncode == 0 and (root / "done" / "b1.md").exists(), ok.stderr
+    assert "lane/b1-swarm\toperator: duplicate" in (root / "dropped.tsv").read_text()
+
+
+def test_dropping_an_ended_job_takes_its_waiting_continuation_along(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    (root / "STATUS.tsv").write_text("2026-12-24T13:14Z\tplain\tj1\tfail rc=124\tcommits=5\t2026-12-24T13:14Z\n")
+    for tid in ("j1-cont", "j1-more"):
+        _brief(root, "queue", tid, repo)
+    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "j1", "--why", "void (hold)"], capture_output=True, text=True, env=dict(os.environ))
+    assert r.returncode == 0, r.stderr
+    assert [p.stem for p in (root / "queue").glob("*.md")] == ["j1-more"] and "lane/j1-cont-swarm\tvoid" in (root / "dropped.tsv").read_text()
+
+
+def test_a_landed_claim_with_unmerged_files_is_refused(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    from swarm.core import history
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-qb", "lane/x-swarm")
+    assert history.validate_why("landed:" + sha, str(repo), ["lane/x-swarm"])[0]
+    (repo / "c").write_text("c")
+    git(repo, "add", "c")
+    git(repo, "commit", "-qm", "real work")
+    assert not history.validate_why("landed:" + sha, str(repo), ["lane/x-swarm"])[0]
+    assert not history.validate_why("landed:" + "0" * 40, str(repo))[0]
+
+
+def test_a_half_ported_branch_is_still_lost_work(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    from swarm.core.landing import proof
+    monkeypatch.setattr(proof, "ROOT", root)   # numstats digests stay in the test root
+    git(repo, "checkout", "-qb", "lane/part-swarm")
+    for name in ("first", "second"):
+        (repo / name).write_text(name)
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", name)
+    git(repo, "checkout", "-q", "main")
+    git(repo, "cherry-pick", "lane/part-swarm~1")   # only half of it reached main
+    git(repo, "update-ref", "refs/archive/lane/part-swarm", "lane/part-swarm")
+    git(repo, "branch", "-qD", "lane/part-swarm")
+    _brief(root, "done", "part", repo)
+    (root / "dropped.tsv").write_text("lane/part-swarm\trejected: leftover\t\n")
+    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    assert [r["class"] for r in classify_dropped(root, cache={})] == ["LOST"]

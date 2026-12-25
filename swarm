@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""swarm: one entry point for the swarm queue. `swarm status` is the hourly read; `swarm add` validates and queues a brief. Config lives in routing.json (routing.py)."""
+# The subcommands, argument parsing and formatting live in swarm.cli. This flat script wires the still-flat
+# helpers into that module as globals and re-homes its functions, so a monkeypatch on this module still reaches them.
+import importlib, os, pathlib, sys, time, types
+from swarm_paths import CODE, CRSS, ROOT, only_installed, tool
+CRSS_LEDGER = os.environ.get("CRSS_LEDGER") or os.path.expanduser("~/.local/bin/crss-ledger")
+PASSTHROUGH = {**dict.fromkeys(("tasks", "asks", "fleet", "repeats", "tool"), CRSS_LEDGER), **dict.fromkeys(("fable", "handoff"), CRSS)}   # `swarm asks ...` runs `crss-ledger asks ...`
+sys.path.insert(0, str(CODE))
+import routing, feed
+from swarm.core.landing import proof as lp
+from routing import load, offpeak_backlog, go_meter, go_summary, lane_windows, quota_pulse_lines, write_operator_meter, PATH as ROUTING, reexec_uv
+from swarm.core import brief as _brief, campaign as camp, history as _history, notify as recipient
+from swarm.core.requeue import repo_candidates as _repo_candidates
+brief_reason = _brief
+_brief.PRIVACY_HIT = lambda text: bool(routing.privacy_scan(text or ""))
+_brief.PRIVACY_SCAN = lambda text: routing.privacy_scan(text or "")
+_brief.CONF_LOADER = lambda: routing.load()
+_brief.REPO_CANDIDATES = _repo_candidates
+from swarm.core.history import counts as status_counts, report_outcome as outcome, restart_ages, resumed_attempts, running
+from swarm.addons import feedback as fb
+from swarm.addons.feedback import hamster_feed
+from swarm.core.landing import state as _landing_state
+sr = _history
+from swarm.boxes import agent37 as _agent37
+from swarm.addons import reports as _reports
+_agent37._notice = recipient.run_notice   # `swarm a37-watch` alerts go through the guarded transport
+
+def ready_rows(root):
+    """LAND_READY.tsv rows for a root: cli.py names no state file, so its status and land commands call this."""
+    try: return [r.split("\t") for r in (pathlib.Path(root) / "LAND_READY.tsv").read_text(errors="replace").splitlines()]
+    except OSError: return []
+
+def train_line(root, ready):
+    import merge_train
+    return merge_train.status_line(root, ready)
+
+class _Lazy:
+    """A flat module the reports add-ons may not import, loaded on first use."""
+    def __init__(self, name): self.__dict__["_name"] = name
+    def __getattr__(self, attr): return getattr(importlib.import_module(self._name), attr)
+    def __setattr__(self, attr, value): setattr(importlib.import_module(self._name), attr, value)
+
+_reports.PULSE.update(ROOT=ROOT, ready_tsv="LAND_READY.tsv", train_json="train.json", routing=routing, routing_source="routing.json", sandbox_a37=_agent37,
+                      telemetry=_Lazy("swarm.core.telemetry"), archive_land=_Lazy("archive_land"),
+                      notify_once=lambda *a: importlib.import_module("ops_loop").notify_once(*a))
+
+_history.HOOKS.update(routing_load=routing.load, ready_rows=ready_rows, train_line=train_line, git_text=recipient.git_text, notify_load=recipient.notify_load)
+
+camp._CAMPAIGN_HOOKS.update(
+    lp=lp, routing=routing, sr=sr, brief=_brief, history=_history,
+    land_ready=_Lazy("land_ready"), merge_train=_Lazy("merge_train"), ROOT=ROOT)
+camp.ROOT, camp.KNOWN = ROOT, routing.HEADER_KEYS
+
+def _tested_owner_pr(root):
+    try:
+        st = recipient.notify_load(root / "train.json", {})
+        if not isinstance(st, dict) or "auto_repos" not in st: return {}
+        import merge_train as mt
+        dropped = mt._dropped(root)
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for branch, v in st.get("branches", {}).items():
+        repo = v.get("repo")
+        if v.get("state") != "tested" or branch in dropped or not repo or os.path.realpath(repo) in st["auto_repos"]: continue
+        vs = mt._tested_verdicts(root, branch, v)
+        if "land" not in vs and ("drop" in vs or not any(mt._review_none(root, t) for t in mt._tested_tids(branch, v))): continue
+        train = v.get("train") or f"lane/{mt._tested_tids(branch, v)[0]}-train"
+        sha = recipient.branch_sha(branch, {}, {"r": [repo]}, "r") or v.get("src") or ""
+        out[branch] = ([os.path.basename(repo), branch, "", "land", "owner PR from " + train, "READY"], sha)
+    return out
+
+def _nudge_held():
+    try: return {os.path.basename(x.rstrip("/")) for x in (routing.load().get("landing") or {}).get("hold", [])}
+    except BaseException: return set()
+
+def _nudge_ctx():
+    r = nudge.ROOT
+    return recipient.NudgeCtx(
+        root=r, crss=nudge.CRSS, now=nudge.NOW,
+        rows_fn=lambda: ready_rows(r),
+        status_rows_fn=lambda: _history.rows(sr.status_file(r)),
+        row_stamp=sr.row_stamp, brief_owner=sr.brief_owner,
+        resolve_recipient=recipient.run_notice,
+        send_fn=lambda s, m: recipient.crss_send(nudge.CRSS, recipient.run_notice, s, m, timeout=120),
+        held_fn=_nudge_held, tested_prs_fn=lambda: _tested_owner_pr(r),
+        is_automated=recipient.is_automated, seen_file=recipient.seen_file,
+        base_of=recipient._base, pending_bases=recipient.pending_bases)
+
+nudge = types.SimpleNamespace(
+    ROOT=ROOT, CRSS=CRSS, NOW=time.time, _LIVE=[None], OWNER=recipient.OWNER,
+    parked_names=lambda: recipient.parked_names(nudge._LIVE[0]),
+    wake_failures=lambda live, parked, now: recipient.wake_failures(live, parked, now, _nudge_ctx()),
+    main=lambda: recipient.nudge_main(_nudge_ctx()),
+)
+
+def _dp_landed_info(tid, cells):
+    import ops_loop
+    return ops_loop._landed_info(tid, cells)
+
+def _dp_note(*cells):
+    import run
+    run.note(*cells)
+
+def _dp_post(*a, **kw):
+    import land_ready
+    return land_ready.post_bus(*a, **kw)
+
+recipient.ROOT = ROOT
+recipient.CRSS = CRSS
+recipient.POST = _dp_post
+recipient.HOOKS.update(
+    land_ready=_Lazy("land_ready"), campaign=camp, nudge=nudge, history=_history,
+    landed_info=_dp_landed_info, note=_dp_note, db_path=lambda root: db_path(root))
+
+def ready_write(root, text):
+    """Write LAND_READY.tsv for a root."""
+    (pathlib.Path(root) / "LAND_READY.tsv").write_text(text)
+
+def ready_path(root):
+    """Path of LAND_READY.tsv for a root (cmd_tick checks its age)."""
+    return pathlib.Path(root) / "LAND_READY.tsv"
+
+def db_path(root=None):
+    """The unified telemetry db path (cmd_quota_pulse reads it)."""
+    from swarm.core import telemetry
+    return telemetry.db_path(root)
+
+def session_taken(name):
+    """A crss session of this name exists now; False when crss cannot say."""
+    try:
+        r = subprocess.run([CRSS, "ls", "--json"], capture_output=True, text=True, timeout=30)
+        return any(s.get("name") == name for s in json.loads(r.stdout))
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        return False
+
+def problems(text, tid):
+    """Why this brief would not run as written ([] when it is fine): shared by add and lint-brief."""
+    L = load()["lanes"]
+    h, body = header(text)
+    at = tid.startswith("rv") and h.get("commit") and pathlib.Path(h.get("repo", "")).is_dir()   # an rv brief outlives its worktree
+    err = _brief.problems(text)
+    if at:
+        err = [why for why in err if not why.startswith(brief_reason.CWD_NOT_DIR)]
+    if (h.get("repo") or h.get("commit")) and not tid.startswith("rv"): err.append("repo: and commit: are for rv-* briefs only")
+    for x in re.split(r"[,\s]+", h.get("after", "")):
+        if x and not known_job(x) and not (ROOT / "queue-merged" / f"{x}.md").exists(): err.append(f"after: no job {x}; add it first")
+    if h.get("lane", "any").strip() not in {*L, "any"}: err.append(f"lane {h.get('lane')!r} unknown (known: any, {', '.join(L)})")
+    if h.get("frame") not in (None, "none"):
+        from swarm.core import prompt as frames
+        if frames.frame_of("build", h.get("frame")) is None: err.append(f"frame {h.get('frame')!r} unknown (none, or a frame name/kind)")
+    if h.get("session") and not brief_reason.session_reason(h["session"]) and session_taken(h["session"]):
+        err.append(f"session {h['session']!r} already exists in crss, so its spawn would fail: session: names a NEW session for this job (to name yourself as submitter use by:)")
+    if (e := id_err(tid)): err.append(e)
+    return err
+
+
+def brief_limit(lane, lanes=None):
+    """A lane's brief byte limit from routing lanes.<lane>.brief_max, else its built-in default (0 = no limit)."""
+    try:
+        L = (lanes if lanes is not None else load()["lanes"]).get(lane, {})
+        return int(L.get("brief_max", LANE_BRIEF_DEFAULT.get(lane, 0)) or 0)
+    except (TypeError, ValueError): return 0
+
+def brief_note(kind, bid, detail="", root=None):
+    """Append one BRIEFS.tsv row for the status counts; only beside a live queue, never in a bare checkout."""
+    root = pathlib.Path(root or ROOT)
+    if not (root / "queue").is_dir(): return
+    row = "\t".join((time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), kind, bid, re.sub(r"\s+", " ", detail)[:160]))
+    try:
+        with open(root / "BRIEFS.tsv", "a") as fh: fh.write(row + "\n")
+    except OSError: pass
+
+def post_bus(summary, key, to="unknown", sender="swarm-intake"):
+    """One bus line; land_ready.post_bus is the existing poster (tests stub this)."""
+    import land_ready; return land_ready.post_bus(summary, key, to=to, sender=sender)
+
+def submitter_for(tid, text=""):
+    """Mailbox for a brief's bounce: job_submitters, source: line or repo owner, else the status seat (recipient.resolve)."""
+    rec = None
+    try:
+        from swarm.core import telemetry
+        con = telemetry.connect(ro=True)
+        try: r = con.execute("SELECT submitter FROM job_submitters WHERE brief_id=? AND submitter!='rv' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        finally: con.close()
+        rec = r[0] if r else None
+    except Exception: pass
+    owner = sr.brief_owner(tid, text)
+    return recipient.resolve(rec, text, rec or owner)
+
+def bounce_reason(errs):
+    for e in errs:
+        if (c := brief_reason.cause(e)): return c
+    t = " ".join(errs).lower()
+    if "duplicate" in t or "already exists" in t: return "duplicate"
+    for e in errs:
+        if (c := brief_reason.cause(e)): return c
+    if "first two lines" in t or "frontmatter" in t: return "bad_format"
+    if "cwd" in t: return "cwd_missing"
+    if "id " in t: return "bad_id"
+    if "large" in t or "size" in t or "bytes" in t: return "brief_too_large"
+    if "output" in t: return "missing_output"
+    if "check" in t or "test" in t: return "no_check"
+    if "task" in t: return "empty_task"
+    return "bad_format"
+
+def bounce(tid, errs, text="", root=None, post=None):
+    """Never silently drop a rejected brief: one bus line to its submitter (key = brief id) and a copy in queue-rejected/.
+    A duplicate id is labelled duplicate and logged apart, never counted as a bounce."""
+    root = pathlib.Path(root or ROOT)
+    reason = bounce_reason(errs)
+    try:   # same rule as run.note(): text quoted from a brief is scrubbed before it leaves this host
+        from swarm.core.telemetry import scrub
+        scrub_text = scrub
+    except Exception:
+        scrub_text = lambda s: s
+    if reason == "duplicate":
+        summary = scrub_text(f"swarm brief {tid} duplicate: {'; '.join(errs)[:280]}")
+        brief_note("duplicate", tid, summary, root=root)
+        return summary
+    summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
+    if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
+        (post or post_bus)(summary, f"brief-{tid}", to=submitter_for(tid, text), sender="swarm-intake")
+        try:
+            d = root / "queue-rejected"; d.mkdir(exist_ok=True)
+            (d / f"{tid}.md").write_text(text or "\n".join(errs) + "\n")
+        except OSError: pass
+    return summary
+
+def splice_context(text, tid, root=None):
+    """Move repeated multi-paragraph context out of a brief into work/<id>-context.md, referenced by path."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) >= 120]
+    dup = sorted((p for p, n in collections.Counter(paras).items() if n > 1), key=len, reverse=True)[:10]
+    if not dup: return text, ""
+    p = pathlib.Path(root or ROOT) / "work" / f"{tid}-context.md"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("\n\n".join(dup) + "\n")
+    except OSError:
+        return text, ""
+    short = f"(shared context is in {p}; read it first)"
+    for block in dup: text = text.replace(block, short)
+    return text, f"spliced {len(dup)} repeated block(s) into {p}"
+
+def split_brief(text, tid, limit, root=None):
+    """Numbered parts that each fit the lane limit plus a final merge job; [] when it cannot split."""
+    root = pathlib.Path(root or ROOT)
+    h, body = header(text)
+    head = f"cwd: {h.get('cwd', '')}\nlane: {h.get('lane', 'any')}\n" + "".join(f"{k}: {h[k]}\n" for k in h if k not in ("cwd", "lane"))   # every option (where/run/collect/tier/priority) must reach each part
+    budget = max(200, limit - len(head.encode()) - 120)
+    parts, cur = [], []
+    lines = []
+    for line in body.splitlines():   # a single huge line is cut too, so every part fits
+        while len(line.encode()) > budget:
+            cut = line.encode()[:budget].decode("utf-8", "ignore")
+            cut = cut[:cut.rfind(" ")] if " " in cut else cut
+            lines.append(cut); line = line[len(cut):].lstrip()
+        lines.append(line)
+    for line in lines:
+        if cur and len("\n".join(cur + [line]).encode()) > budget:
+            parts.append("\n".join(cur)); cur = [line]
+        else:
+            cur.append(line)
+    if cur: parts.append("\n".join(cur))
+    if len(parts) < 2: return []
+    ids = []
+    for i, part in enumerate(parts, 1):
+        pid = f"{tid}-p{i}"
+        (root / "queue" / f"{pid}.md").write_text(head + f"Part {i} of {len(parts)} of {tid}: {part.strip()}\n")
+        ids.append(pid)
+    mid = f"{tid}-merge"
+    (root / "queue" / f"{mid}.md").write_text(
+        head + f"Final merge of {tid}: the work is in parts {', '.join(ids)} (branches lane/<part>-swarm). "
+        "Merge their commits into one change on this branch, run the check once, and report.\n")
+    return ids + [mid]
+
+def brief_fix(text, tid, root=None, lanes=None):
+    """Mechanical fixes before bouncing: splice repeated context, then route or split an oversized brief.
+    Returns (text, notes); text is '' when it was written as numbered parts instead."""
+    root = pathlib.Path(root or ROOT)
+    lanes = lanes if lanes is not None else load()["lanes"]
+    notes = []
+    h, _ = header(text)
+    lane, cwd = h.get("lane", "any"), pathlib.Path((h.get("cwd") or "").strip())
+    if not (cwd.is_absolute() and cwd.is_dir()) or (lane != "any" and lane not in lanes):
+        return text, notes   # not a fixable brief: problems() reports it and add bounces it
+    lim, size = brief_limit(lane, lanes), len(text.encode())
+    if lim and size > lim and h.get("where") not in ("sandbox", "sandbox-or-local") and lane != "hamster":   # a box or a host without the repo cannot read a work/ path
+        text, sn = splice_context(text, tid, root)
+        if sn: notes.append(sn)
+        h, _ = header(text)
+        size = len(text.encode())
+    if lim and size > lim:
+        pub = None
+        def usable(n):   # a lane that will actually take a `lane: <n>` build brief: a worker, not reviews-only, and can read this repo
+            nonlocal pub
+            L = lanes.get(n, {})
+            if (L.get("cap") or 0) <= 0 or L.get("tool") == "subq": return False
+            if L.get("privacy", "any") == "any": return True
+            if routing.privacy_scan(text): return False
+            if pub is None:
+                try:
+                    from run import public
+                    pub = public(str(cwd))
+                except Exception: pub = False
+            return pub
+        fits = sorted((n for n in lanes if n != lane and (brief_limit(n, lanes) == 0 or brief_limit(n, lanes) >= size) and usable(n)),
+                      key=lambda n: brief_limit(n, lanes) or size)
+        if fits:
+            text = re.sub(r"(?m)^lane:.*$", f"lane: {fits[0]}", text, count=1)
+            notes.append(f"oversized {size}>{lim} for {lane}: routed to {fits[0]}")
+        else:
+            ids = split_brief(text, tid, lim, root)
+            if ids:
+                notes.append(f"oversized {size}>{lim}: split into {', '.join(ids)}")
+                text = ""
+    return text, notes
+
+def _repo_key(cwd):
+    if not cwd: return ""
+    r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return os.path.realpath(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else os.path.realpath(str(cwd))
+
+def _files_named(text):
+    h, body = header(text)
+    files = set()
+    if h.get("paths"):
+        files.update(x for x in re.split(r"[,\s]+", h["paths"].strip()) if x)
+    for tok in re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+", body):
+        tok = tok.strip(".,;:()[]{}\"'`")
+        if tok.startswith("./"): tok = tok[2:]
+        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200: files.add(tok)
+    return files
+
+def covers(named, path):
+    """True when a brief's named files or directories (`tools/`, or `tools` in paths:) include path."""
+    return path in named or any(path.startswith(n.rstrip("/") + "/") for n in named)
+
+def overlap_warnings(text, tid, root=None):
+    """Warn when a brief shares a repo and names a write-set file another queued brief names."""
+    from run import write_files   # the runner's own write-set parser
+    root = pathlib.Path(root or ROOT)
+    h, body = header(text)
+    repo, mine = _repo_key(h.get("cwd", "")), write_files(h, body)
+    out = []
+    if not mine: return out
+    for p in sorted((root / "queue").glob("*.md")):
+        if p.stem == tid: continue
+        try: t2 = p.read_text(); h2, b2 = header(t2)
+        except OSError: continue
+        if _repo_key(h2.get("cwd", "")) != repo: continue
+        theirs = write_files(h2, b2)
+        ov = {f for f in mine if covers(theirs, f)} | {f for f in theirs if covers(mine, f)}
+        if ov: out.append(f"warning: overlaps queued brief {p.stem} on {', '.join(sorted(ov))}")
+    return out
+
+def pin_warning(h):
+    """A pinned lane skips load balancing and can use up one plan; only Devin is pinned for what it is (a browser)."""
+    lane = (h.get("lane") or "any").strip()
+    if lane == "any" or lane.startswith("devin"): return ""
+    return f"warning: pinned to {lane}, so it skips balancing between plans; use lane: any unless this lane is the point"
+
+def artifact_warning(text):
+    """Warn (never refuse) when a brief links a Claude artifact: a swarm job has no Claude sign-in and cannot open it."""
+    m = re.search(r"claude\.ai/(?:public/)?artifacts?|claudeusercontent\.com", text or "")
+    if not m: return ""
+    return f"warning: brief links {m.group(0)}: a swarm job has no Claude sign-in and cannot open it; save the page's text or a screenshot to a file and name that path"
+
+def queued_twin(cwd, body, tid):
+    """Id of a queued or taken brief with the same cwd and task text (run.brief_key, the runner's own hash), else None."""
+    from run import brief_key   # imported here: only swarm add needs the runner's module
+    key = brief_key(cwd, body)
+    for d in ("queue", "taken"):
+        for p in (ROOT / d).glob("*.md"):
+            if p.stem == tid: continue
+            try: h2, b2 = header(p.read_text(errors="replace"))
+            except OSError: continue
+            if brief_key(h2.get("cwd", ""), b2) == key: return p.stem
+    return None
+
+def drain_rate(hours=2, root=None, now=None):
+    """Recent completed jobs per hour over the last hours (telemetry.db, else dated terminal status rows)."""
+    root = pathlib.Path(root or ROOT)
+    now = time.time() if now is None else now
+    stamp = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    n = None
+    p = root / "telemetry.db"
+    if p.exists():
+        try:
+            import sqlite3
+            con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            try:
+                n = con.execute("SELECT count(*) FROM jobs WHERE ended>=? AND ended<=?", (stamp(now - hours * 3600), stamp(now + 60))).fetchone()[0]
+            finally: con.close()
+        except Exception: n = None
+    if not n:
+        n = sum(1 for f in sr.status_rows(root, hours, at=now) if f[3] in ("ok", "reviewed", "noop", "no_work", "dropped") or f[3].startswith("fail"))
+    return n / hours if n else None
+
+def queue_eta(tid):
+    """Queue position among queued briefs in the runner's order (tier, priority higher first, then age) and ETA from the recent drain rate."""
+    import run as run_mod
+    qd = ROOT / "queue"
+    if not qd.exists(): return ""
+    files = [p for p in qd.glob("*.md")]
+    try:
+        prios = {p: run_mod.priority_of(p) for p in files}
+        tiers = {p: run_mod.tier_of(p) for p in files}
+        files.sort(key=lambda p: (tiers[p], -prios[p], p.stat().st_mtime))
+    except Exception:
+        return ""
+    ids = [p.stem for p in files]
+    if tid not in ids: return ""
+    pos = ids.index(tid) + 1
+    rate = drain_rate()
+    if rate:
+        eta = pos / rate * 60
+        return f"queue position {pos} of {len(ids)}, ETA ~{eta:.0f} min ({rate:.1f} jobs/h recent drain)"
+    kind = "rv" if tid.startswith("rv") else "work"
+    med = median_wait(kind)
+    if med is None: return f"queue position {pos} of {len(ids)}, ETA unknown (no recent drain)"
+    eta = pos * med / 60
+    return f"queue position {pos} of {len(ids)}, ETA ~{eta:.0f} min (median wait {kind} {med / 60:.0f} min)"
+
+def median_wait(kind, hours=168):
+    """Median wait_s of finished jobs of this kind in the window, from telemetry.db."""
+    p = ROOT / "telemetry.db"
+    if not p.exists(): return None
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT wait_s FROM jobs WHERE kind=? AND wait_s IS NOT NULL AND ended>=strftime('%Y-%m-%dT%H:%MZ','now','-" + str(hours) + " hours') ORDER BY wait_s", (kind,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+    v = sorted(r[0] for r in rows)
+    return v[len(v) // 2] if v else None
+
+def dup_head(body):
+    """The first 3 non-header lines of a brief body: blank lines and header lines (key: value with a known key) skipped."""
+    out = []
+    for line in body.splitlines():
+        s = line.strip()
+        if not s: continue
+        if re.match(r"[A-Za-z0-9_-]+:", s) and s.split(":", 1)[0].strip() in KEYS: continue
+        out.append(s)
+        if len(out) == 3: break
+    return "\n".join(out)
+
+def dup_of(cwd, body, root=None):
+    """Id of a brief already in queue/, taken/ or done/ (done/ only when younger than 24 h) with the same cwd and the same first 3 non-header lines, else None."""
+    root = pathlib.Path(root or ROOT)
+    head = dup_head(body)
+    if not head: return None
+    cutoff = time.time() - 86400
+    for d in ("queue", "taken", "done"):
+        for p in sorted((root / d).glob("*.md")):
+            if d == "done":
+                try:
+                    if p.stat().st_mtime < cutoff: continue
+                except OSError: continue
+            try: h2, b2 = header(p.read_text(errors="replace"))
+            except OSError: continue
+            if os.path.realpath((h2.get("cwd") or "").strip()) == os.path.realpath((cwd or "").strip()) and dup_head(b2) == head:
+                return p.stem
+    return None
+
+def pane_session():
+    """The tmux pane's session name when $TMUX is unset (crss and a sanitized shell strip it): '' when no pane holds this process."""
+    if os.environ.get("TMUX"):
+        return ""
+    try:
+        r = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_pid} #{session_name}"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if r.returncode != 0:
+        return ""
+    pids, p = set(), os.getpid()
+    for _ in range(24):
+        try:
+            with open(f"/proc/{p}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1: break
+        pids.add(ppid)
+        p = ppid
+    for line in r.stdout.splitlines():
+        pid, _, name = line.partition(" ")
+        try:
+            if int(pid) in pids and re.fullmatch(r"[\w.:-]+", name.strip()): return name.strip()
+        except ValueError:
+            continue
+    return ""
+
+MIN_GAP = 7200   # a restart kills every running job: code restarts are at least this far apart unless --now
+DRAIN_LIMIT = 600   # drain restart: running jobs finish up to this many seconds (routing.json schedule.drain_limit_s overrides)
+
+def service_age():
+    """Seconds since swarm.service became active; a large number when it is not running."""
+    us = sh("systemctl", "--user", "show", "swarm.service", "-p", "ActiveEnterTimestampMonotonic", "--value")
+    active = sh("systemctl", "--user", "is-active", "swarm.service") == "active"
+    return time.clock_gettime(time.CLOCK_MONOTONIC) - int(us) / 1e6 if active and us.isdigit() else MIN_GAP
+
+def drain_limit():
+    """Seconds a drain restart waits for running jobs to finish; routing.json schedule.drain_limit_s, default 600."""
+    try:
+        v = (load().get("schedule") or {}).get("drain_limit_s")
+        return max(0, int(DRAIN_LIMIT if v is None else v))
+    except (OSError, ValueError, TypeError): return DRAIN_LIMIT
+
+def drain_wait(limit=None):
+    """Stop taking new briefs (DRAIN) and wait until taken/ empties or the limit (default 10 min) passes."""
+    lim = drain_limit() if limit is None else limit
+    if not (ROOT / "DRAIN").exists(): (ROOT / "DRAIN").write_text("restart\n")   # the tick clears a leftover of ours, never one the operator set
+    t0 = time.time()
+    while time.time() - t0 < lim:
+        if not any((ROOT / "taken").glob("*.md")): return True
+        if subprocess.run(["systemctl", "--user", "is-active", "swarm.service"], capture_output=True, text=True).stdout.strip() != "active": break   # service down: nothing will finish the jobs
+        time.sleep(10)
+    return not any((ROOT / "taken").glob("*.md"))
+
+def restart(a):
+    """One graceful restart, coalesced. Plain call drains: DRAIN on, running jobs finish up to drain_limit (10 min), then restart; --now keeps the old kill-and-requeue restart."""
+    if a.no_restart: print("routing.json saved; takes effect at the next graceful restart (batch edits, then `swarm restart`)"); return
+    pend = ROOT / ".restart_pending"   # coalesce: every request touches this; the first caller waits for 30 s of quiet, then ONE restart serves all edits saved before it
+    first = not (pend.exists() and time.time() - pend.stat().st_mtime < 900)
+    pend.touch()
+    if not first: print("a restart is already pending; your edits go live with it"); return
+    while time.time() - pend.stat().st_mtime < 30: time.sleep(5)
+    wait = int(MIN_GAP - service_age())
+    if wait > 0 and not getattr(a, "now", False):
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--on-calendar=" + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + wait)), "--timer-property=AccuracySec=1s", "--unit=swarm-restart-later"]   # a clock time: every daemon-reload starts an --on-active countdown again, so it kept slipping (12-22)
+        for k in ("SWARM_ROUTING", "CRSS_HOME"):
+            if os.environ.get(k): cmd.append(f"--setenv={k}={os.environ[k]}")
+        r = subprocess.run([*cmd, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)   # the deferred restart drains when it fires
+        pend.unlink(missing_ok=True)
+        err = "" if r.returncode == 0 else getattr(r, "stderr", "")
+        if err and "already" not in err: print("could not schedule the restart:", err.strip()[:200], "(--now to force)")
+        else: print(f"restart scheduled in {wait // 60} min" if r.returncode == 0 else "a restart is already scheduled; your edits go live with it", "(--now to force)")
+        return
+    manual_drain = (ROOT / "DRAIN").exists()
+    if getattr(a, "now", False):
+        drained = True   # --now keeps the current behaviour: restart at once, jobs are saved and requeued
+    else:
+        drained = drain_wait()
+        print("drained" if drained else f"drain limit reached with jobs still running; restarting anyway")
+    subprocess.run(["systemctl", "--user", "stop", "swarm-restart-later.timer"], capture_output=True)   # this restart serves it; a later one would kill jobs again
+    subprocess.run(["systemctl", "--user", "restart", "swarm.service"]); pend.unlink(missing_ok=True)
+    if not manual_drain: (ROOT / "DRAIN").unlink(missing_ok=True)   # the new service takes briefs again at once; a manual `swarm drain` stays
+    print("swarm restarted (WIP saved, leftovers requeued, boxes adopted)" + ("" if drained else " after drain limit"))
+
+def fill_bucket(now=None, hungry=True):
+    """Fill round bucket in one format t<MMDD><HH>; non-hungry rounds the hour down to a 10-hour block."""
+    t = time.gmtime(now)
+    hour = t.tm_hour if hungry else (t.tm_hour // 10) * 10
+    return f"t{t.tm_mon:02d}{t.tm_mday:02d}{hour:02d}"
+
+def tick_state():
+    """tick.json state: the tick's own memory (stuck count, round). A corrupt or half-written file is logged and read as {}."""
+    f = ROOT / "tick.json"
+    try: st = json.loads(f.read_text()) if f.exists() else None
+    except (OSError, ValueError) as e:
+        print(f"tick.json corrupt ({e}); using {{}}", file=sys.stderr); st = None
+    return st if isinstance(st, dict) else {"stuck": 0, "round": ""}
+
+def notify_load():
+    d = _landing_state.json_read(ROOT / "notify.json", {})
+    return {**{"watch": [], "seen": {}}, **(d if isinstance(d, dict) else {})}
+
+def notify_save(d):
+    _landing_state.json_write(ROOT / "notify.json", d)
+
+def brief_place(tid):
+    for d in ("queue", "taken", "queue-parked"):
+        if (ROOT / d / f"{tid}.md").exists(): return d
+    return None
+
+def known_job(tid):
+    if brief_place(tid) or (ROOT / "done" / f"{tid}.md").exists(): return True
+    return tid in latest_rows_all()
+
+def session_of(tid):
+    """The crss session name a brief runs under (`session: NAME`), else None."""
+    p = next((ROOT / d / f"{tid}.md" for d in ("taken", "queue", "done", "queue-parked") if (ROOT / d / f"{tid}.md").exists()), None)
+    try: return p and header(p.read_text(errors="replace"))[0].get("session") or None
+    except OSError: return None
+
+ASK_REVIEW_LANES = ("astra", "neon", "opus", "haiku", "sonnet")
+
+def ask_usage_tokens(text):
+    """Total tokens a provider run reports (usage json keys), else 0."""
+    keys = dict(re.findall(r'"(input_tokens|output_tokens|total_tokens|completion_tokens|prompt_tokens|tokens)"\s*:\s*(\d+)', text or ""))
+    if not keys: return 0
+    if "total_tokens" in keys: return int(keys["total_tokens"])
+    tot = int(keys.get("input_tokens", 0) or 0) + int(keys.get("output_tokens", 0) or 0)
+    if tot: return tot
+    return int(keys.get("completion_tokens", 0) or 0) + int(keys.get("prompt_tokens", 0) or 0) or int(keys.get("tokens", 0) or 0)
+
+def ask_cost_usd(text, lane, tokens):
+    """Cost the provider reported (run.parse_cost, else effort.parse_cost), else the lane's per-Mtok prices times the tokens."""
+    c = None
+    try:
+        import run as runmod
+        c = runmod.parse_cost(text)
+    except Exception:
+        pass
+    if c is None:
+        try:
+            import effort
+            c = effort.parse_cost(text)
+        except Exception:
+            pass
+    if c is None:
+        L = load()["lanes"].get(lane, {})
+        try:
+            pin, pout = float(L.get("price_in") or 0), float(L.get("price_out") or 0)
+        except (TypeError, ValueError):
+            pin = pout = 0.0
+        c = (tokens * (pin + pout) / 2) / 1e6 if (pin or pout) and tokens else 0.0
+    return float(c or 0.0)
+
+def ask_lane_free(k, runmod, held, now):
+    """True when lane k can start one prompt now: unheld, under cap, meter ok, host ok."""
+    R = load()
+    L = R["lanes"].get(k) or {}
+    if k not in R["lanes"] or L.get("fallback"): return False
+    gw = L.get("gateway")
+    if held.get(gw, 0) > now and not runmod.live_ok(k): return False
+    if runmod.paid_halted(k): return False
+    try:
+        import routing
+        q = routing.lane_quota(R, k, ROOT, now)
+        if q.get("meter_used") is not None and float(q["meter_used"]) >= 0.98: return False
+    except Exception:
+        pass
+    try:
+        rows = list(status_rows(6, True))
+        taken = [p.stem for p in (ROOT / "taken").glob("*.md")]
+        run = running(rows, taken)
+    except Exception:
+        run = {}
+    if run.get(k, 0) >= runmod.eff_cap(k): return False
+    if runmod.host_hold(k): return False
+    if k == "devin" and not runmod.devin_ok(): return False
+    if k == "haiku" and runmod.claude_meter() >= 98: return False
+    if (ROOT / "DRAIN").exists(): return False
+    return L.get("tool") in ("opencode", "claude", "subq", "grok")
+
+def ask_run_lane(lane, prompt, scratch):
+    """Run one read-only prompt on a lane synchronously; (reply text, rc, err). Never touches a repo: scratch cwd."""
+    import run as runmod
+    R = load()
+    L = R["lanes"].get(lane) or {}
+    if (L.get("privacy") or "any") != "any":   # a public-only lane gets the worktree guard (jobs carry it too)
+        prompt = routing.PUBLIC_ONLY_LINE + "\n\n" + prompt
+    tool = L.get("tool")
+    env = dict(os.environ)
+    if tool == "opencode":
+        try:
+            model, variant = runmod.pool_model(L, {})
+        except Exception:
+            model, variant = L.get("model"), None
+        try:
+            cmd = runmod.opencode_argv(model, variant, scratch, prompt)
+        except Exception:
+            cmd = runmod.opencode_argv(model, None, scratch, prompt)
+        if "key" in L:
+            env.pop("OPENCODE_API_KEY", None); env.update(runmod.pool_env(L))
+        env.update(OPENCODE_PRINT_LOGS="1", OPENCODE_LOG_LEVEL="ERROR")
+        timeout = int(L.get("time_limit_s") or 3600)
+    elif tool == "claude":
+        name = lane if lane in ASK_REVIEW_LANES else str(L.get("model") or lane).split("/")[-1]
+        pf = pathlib.Path(scratch) / "prompt.txt"
+        pf.write_text(prompt)
+        if name in ASK_REVIEW_LANES:
+            cmd = ["lane-review", name, str(pf)]
+        else:
+            cmd = ["/usr/bin/claude", "-p", "--model", L.get("model") or lane, "--tools", "Read", "--allowedTools", "Read", "--permission-mode", "dontAsk", prompt]
+        timeout = int(L.get("time_limit_s") or 600)
+    elif tool == "subq":
+        cmd = ["subq", "--timeout", str(min(540, int(L.get("time_limit_s") or 540))), prompt]
+        timeout = int(L.get("time_limit_s") or 900)
+    elif tool == "grok":
+        cmd = ["grok", "-p", prompt, "--cwd", scratch, "--always-approve", "--no-subagents"]
+        timeout = int(L.get("time_limit_s") or 600)
+    else:
+        return "", f"ask: lane {lane} tool {tool} has no read-only call", 127, None
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL, cwd=scratch)
+        return r.stdout or "", r.stderr or "", r.returncode, None
+    except subprocess.TimeoutExpired as e:
+        err = (e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")) or str(e)
+        return (e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")), err, 124, None
+    except FileNotFoundError as e:
+        return "", str(e), 127, f"ask: {e}"
+
+def ask_queue_fallback(prompt):
+    """No lane free: queue the text as a lane-any brief and return its job id."""
+    home = pathlib.Path.home() / ".cache" / "swarm-ask"
+    home.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    tid = f"ask-{stamp}"
+    while any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")):
+        stamp = stamp + "x"
+        tid = f"ask-{stamp}"
+    asker = recipient.asker(env=os.environ)
+    by = f"by: {asker}\n" if asker and re.fullmatch(r"[\w.:-]+", asker) else ""   # so done_push wakes whoever ran `swarm ask`
+    text = f"cwd: {home}\nlane: any\n{by}\n{prompt.strip()}\n"
+    text = routing.redact(text, load())   # never queue a literal key/token from a mined prompt
+    if routing.privacy_scan(text):
+        text = routing.mark_private(text)
+    tmp = ROOT / "queue" / f".{tid}.tmp"
+    tmp.write_text(text)
+    tmp.rename(ROOT / "queue" / f"{tid}.md")
+    return tid
+
+def runner():
+    """The queue runner, wired with the helpers the package may not import: they still live at the top of the repository."""
+    import land_ready, merge_train, sandbox_ssh
+    from swarm.core import telemetry
+    from swarm.core.landing import restack as rebase
+    from swarm.addons import media as media_jobs
+    from swarm.boxes import agent37 as sandbox_a37, hamster, job as sandbox
+    sandbox_a37._notice = recipient.run_notice
+    from swarm.core import runner as core_runner
+    def ops_todo(key, text=None):
+        try: import ops_loop; ops_loop.todo(key, text)   # imported late: ops_loop imports run
+        except Exception: pass
+    return core_runner.wire(
+        done_push=recipient, feed=feed, hamster=hamster, land_ready=land_ready, media_jobs=media_jobs,
+        merge_train=merge_train, rebase=rebase, recipient=recipient, routing=routing, sandbox=sandbox, sandbox_a37=sandbox_a37, sandbox_ssh=sandbox_ssh,
+        telemetry=telemetry, lp=lp, sr=sr, ops_todo=ops_todo, ROUTING=routing.PATH, BUS=str(routing.site_path("bus") or ""),
+        CODE=CODE, CRSS=CRSS, ROOT=ROOT, only_installed=only_installed, tool=tool)
+
+def _adopt():
+    """Copy swarm.cli's public names here, re-homing functions so a monkeypatch on this module reaches them."""
+    for _n, _v in list(vars(_cli).items()):
+        if _n.startswith("__"):
+            continue
+        if isinstance(_v, types.FunctionType):
+            _f = types.FunctionType(_v.__code__, globals(), _v.__name__, _v.__defaults__, _v.__closure__)
+            _f.__kwdefaults__ = _v.__kwdefaults__
+            _f.__dict__.update(_v.__dict__)
+            globals()[_n] = _f
+        else:
+            globals().setdefault(_n, _v)
+
+from swarm import cli as _cli   # noqa: E402  (swarm_paths put src/ on sys.path above)
+_HOOK_MODS = {"done_push": recipient, "nudge": nudge}
+_cli.hooks.__class__.resolve = lambda name: _HOOK_MODS[name] if name in _HOOK_MODS else importlib.import_module("swarm.core.telemetry" if name == "telemetry" else name)
+_adopt()
+
+def cmd_run(_):
+    """The queue runner, what swarm.service starts."""
+    runner().main()
+
+if __name__ == "__main__":
+    reexec_uv(__file__)
+    main()

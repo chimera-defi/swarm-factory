@@ -1,0 +1,90 @@
+"""Keys in, keys out of text: `env:`/`file:` refs resolved once and never printed, scrubbed from logs and env copies."""
+import base64
+import os
+import pathlib
+import re
+
+from swarm.core.paths import ROOT
+
+BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S)
+_KEYS = {}
+
+
+def file_value(text):
+    """Value from a secrets file: the whole raw token (it may carry base64 '=' padding) or NAME=value.
+    Only NAME=value with a real value is unwrapped, so padding at the end of a token is kept."""
+    text = text.strip()
+    name, sep, val = text.partition("=")
+    val = val.strip()
+    if sep and val and not re.fullmatch(r"=+", val):
+        return val.strip("\"'")
+    if sep and not val and re.fullmatch(r"[A-Z][A-Z0-9_]*", name.strip()):
+        return ""
+    return text.strip("\"'")
+
+
+def _secrets_dir():
+    return pathlib.Path(os.environ.get("SWARM_SECRETS_DIR") or (ROOT / "secrets"))
+
+
+def get(ref):
+    """One key by reference: env:NAME reads the variable, file:NAME reads the secrets dir (or an absolute path).
+    A missing ref is None and is never cached; values are never printed."""
+    if not ref:
+        return None
+    if ref in _KEYS:
+        return _KEYS[ref]
+    kind, _, name = ref.partition(":")
+    if kind == "env":
+        value = os.environ.get(name)
+    elif kind == "file":
+        p = pathlib.Path(name).expanduser()
+        if not p.is_absolute():
+            p = _secrets_dir() / p
+        try:
+            value = file_value(p.read_text())
+        except OSError:
+            value = None
+    else:
+        value = None
+    if value:
+        _KEYS[ref] = value
+    return value
+
+
+def _variants(value):
+    raw = value.encode()
+    b64 = base64.b64encode(raw).decode()
+    out = {b64, b64.rstrip("=")}
+    safe = base64.urlsafe_b64encode(raw).decode()
+    out |= {safe, safe.rstrip("=")}
+    out.add("\n".join(b64[i:i + 76] for i in range(0, len(b64), 76)))
+    return {v for v in out if v}
+
+
+def _known():
+    return [v for v in _KEYS.values() if v]
+
+
+def _all_variants(values):
+    out = set()
+    for v in values:
+        out |= _variants(v)
+    return out
+
+
+def scrub(text, refs=None):
+    """Remove every known key from text: plain, base64-wrapped and whole PEM blocks that carry one."""
+    values = [get(r) for r in refs] if refs is not None else _known()
+    values = [v for v in values if v]
+    if not values or not text:
+        return text
+    variants = _all_variants(values)
+    for block in BLOCK.findall(text):
+        if any(v in block for v in values) or any(x in block for x in variants):
+            text = text.replace(block, "")
+    for v in values:
+        text = text.replace(v, "[redacted]")
+        for variant in _variants(v):
+            text = text.replace(variant, "[redacted]")
+    return text

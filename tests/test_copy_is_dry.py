@@ -1,0 +1,75 @@
+"""A worktree or scratch copy of the code never acts for real (23 Dec: a copy ran a full maintenance pass on the live host)."""
+import os, pathlib, shutil, subprocess, sys
+
+import pytest
+
+TOP = pathlib.Path(__file__).resolve().parents[1]
+ACTING = ["ops_loop.py", "merge_train.py", "run.py", "swarm groom", "fill.py", "swarm flyrouter-guard", "swarm a37-watch", "swarm fw-meter", "swarm drops --requeue",
+          "swarm train", "swarm tune", "swarm hamster-feed", "swarm restart", "swarm tick", "swarm caps deepseek=1", "swarm tidy", "swarm nudge", "swarm add x.md"]
+
+
+def start(code, line, tmp, **env):
+    script, *args = line.split()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp), "SWARM_UV_RUN": "1", "SWARM_ROUTING": os.environ.get("SWARM_ROUTING") or os.path.expanduser("~/.config/crss/routing.json"), **env}
+    return subprocess.run([sys.executable, str(code / script), *args], env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+
+
+def copy_code(to):
+    to.mkdir(parents=True)
+    for f in [*TOP.glob("*.py"), *TOP.glob("*.json"), *TOP.glob("*.tsv"), TOP / "swarm"]:
+        if f.name != "STATUS.tsv": shutil.copy2(f, to / f.name)
+    shutil.copytree(TOP / "src", to / "src")
+    return to
+
+
+@pytest.mark.parametrize("line", ACTING)
+def test_a_copy_refuses_to_act(line, tmp_path):
+    code = copy_code(tmp_path / "copy")
+    r = start(code, line, tmp_path)
+    assert r.returncode == 1 and "is a copy, not the installed swarm" in r.stderr, r.stdout + r.stderr
+    assert not [p for p in code.iterdir() if p.is_dir() and p.name not in ("__pycache__", "src")], "the copy left state behind"
+
+
+def test_a_copy_may_only_read_an_installed_swarm(tmp_path):
+    code = copy_code(tmp_path / "copy"); root = tmp_path / "state"
+    rel = root / "releases" / "abc"; rel.mkdir(parents=True); (rel / "STATE_ROOT").write_text(str(root)); (root / "current").symlink_to("releases/abc"); (root / "queue").mkdir()
+    brief = root / "queue" / "x.md"; brief.write_text("cwd: /tmp\nlane: any\ndo it\n")
+    for line in ("swarm drop x --why void", "swarm bump x 3", "swarm land", "swarm digest", "swarm drain", "swarm status", "swarm pulse", "swarm quota-pulse", "swarm wait x --on-done"):
+        r = start(code, line, tmp_path, SWARM_ROOT=str(root)); assert r.returncode == 1 and "is a copy" in r.stderr, line + r.stdout + r.stderr
+    for line in ("show x", "stats", "fails", "study", "news", "peek x", "queue", "ls", "wait y", "ab any model", "sql select+1", f"lint-brief {brief}"):
+        r = start(code, f"swarm {line}", tmp_path, SWARM_ROOT=str(root)); assert "is a copy" not in r.stderr, line
+    r = subprocess.run([sys.executable, "-c", "import sys, swarm_paths; from swarm.core import telemetry as T; T.connect().close(); T.query(sys.argv[1])", f"ATTACH DATABASE '{tmp_path}/new.db' AS x"], cwd=code, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, capture_output=True, text=True)
+    assert "too many attached" in r.stderr and not (tmp_path / "new.db").exists(), r.stderr
+    assert brief.read_text().endswith("do it\n") and sorted(p.name for p in root.iterdir()) == ["current", "queue", "releases"]
+
+
+def test_a_worktree_does_not_install_itself(tmp_path):
+    code = copy_code(tmp_path / "copy"); (code / ".git").write_text("gitdir: elsewhere\n")
+    r = start(code, "swarm deploy", tmp_path)
+    assert r.returncode == 1 and "is a copy" in r.stderr and not (code / "releases").exists(), r.stdout + r.stderr
+
+
+def test_the_guard_covers_the_ledger_and_the_bus(monkeypatch, tmp_path):
+    import testguard
+    monkeypatch.setattr(testguard, "LIVE", "/srv/ledger/swarm"); monkeypatch.setattr(testguard, "HITS", [])
+    for event, args in (("open", ("/srv/ledger/ASKS.md", "a", os.O_WRONLY)), ("sqlite3.connect", ("/srv/ledger/swarm/telemetry.db",)), ("sqlite3.connect", ("file:/srv/ledger/swarm/telemetry.db?mode=rw",))):
+        with pytest.raises(PermissionError): testguard.hook(event, args)
+    testguard.hook("sqlite3.connect", ("file:/srv/ledger/swarm/telemetry.db?mode=ro",)); testguard.hook("sqlite3.connect", (":memory:",))
+    assert len(testguard.HITS) == 3
+    (tmp_path / testguard.BUS_CLI).write_text("")
+    fd = os.open(tmp_path, os.O_RDONLY); testguard.hook("os.remove", ("x", fd)); monkeypatch.setattr(testguard, "TMP", ()); monkeypatch.setattr(testguard, "LIVE", str(tmp_path / "swarm"))
+    with pytest.raises(PermissionError): testguard.hook("os.remove", ("x", fd))
+    os.close(fd)
+    with pytest.raises(FileNotFoundError): testguard.hook("subprocess.Popen", ("python3", ["python3", testguard.BUS_CLI, "post"], str(tmp_path), None))
+
+
+def test_installed_knows_the_release_the_checkout_and_a_stranger(tmp_path):
+    root = tmp_path / "state"
+    rel = copy_code(root / "releases" / "abc"); (rel / "STATE_ROOT").write_text(str(root))
+    copy_code(tmp_path / "other")
+    for f in rel.glob("*.py"): shutil.copy2(f, root / f.name)
+    (root / "current").symlink_to("releases/abc")
+    ask = lambda code, **env: subprocess.run([sys.executable, "-c", "import swarm_paths; print(swarm_paths.installed())"], cwd=code, env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True).stdout.strip()
+    assert ask(rel) == "True" and ask(root) == "True"
+    assert ask(tmp_path / "other") == "False"
+    assert ask(tmp_path / "other", SWARM_ROOT=str(root)) == "False"   # naming the live state does not make a copy the live code

@@ -1,0 +1,285 @@
+"""Merge-train conflicts and resolver briefs: merge-tree probes, the commands a resolver runs, the conflict and review-fix briefs, and the resolver lifecycle. merge_train.py injects the names this one may not import and forwards every moved name back."""
+import hashlib, os, pathlib, re, shlex, shutil, subprocess, time
+from swarm.core import history
+from swarm.core.landing import proof, ready, state as landing_state
+
+# Injected by merge_train.py; each default keeps this module importable and testable on its own.
+_CFG = ("user.name=swarm-train", "user.email=swarm@localhost")
+REPORT_FILE, _REPORT_NOTE = re.compile(r"$^"), re.compile(r"$^")      # merge_train.REPORT_FILE, ._REPORT_NOTE
+_FORK, _BASE_TID = (lambda repo, branch, upstream: ""), (lambda tid: tid or "")                   # merge_train._fork, ._base_tid
+_PARSE_WHY, _REJECTED = (lambda text: ("", "")), (lambda root: set())                             # drop_record.parse_why, .rejected_branches
+_VALIDATE_WHY, _APPEND_DROPPED = (lambda *a: (False, "", "", "")), (lambda *a, **k: None)         # drop_record.validate_why, .append_dropped
+MERGIRAF_SHA256 = "2312337d88d152900832e325a3662cfadde5ae310c6fb2d0e2ca2892727bed46"; _MGF_SHA = {}   # mergiraf v0.20.0 x86_64 static binary; only this exact binary runs as a merge driver
+RESOLVER_PREFIXES = ("rb-", "rbb-", "res-", "resb-"); RESOLVER_QUEUE_GRACE_S = 600   # RCA Rule 4: an unstarted queued resolver holds the repo slot at most 10 min
+
+def _run(repo, *a, timeout=900):
+    r = landing_state.run_git(repo, *a, timeout=timeout, config=_CFG)
+    return (124, "git unavailable or timed out") if r is None else (r.returncode, (r.stdout + r.stderr).strip())
+
+def _git(repo, *a):
+    rc, out = _run(repo, *a)
+    return out if rc == 0 else ""
+
+def _mergiraf_exe():
+    """Verified mergiraf command (quoted if off PATH), or "" when missing or its checksum differs from the pin."""
+    on_path = shutil.which("mergiraf"); mgf = pathlib.Path(on_path or pathlib.Path.home() / ".local/bin/mergiraf")
+    if not mgf.is_file(): return ""
+    if mgf not in _MGF_SHA:
+        try: _MGF_SHA[mgf] = hashlib.sha256(mgf.read_bytes()).hexdigest() == MERGIRAF_SHA256
+        except OSError: _MGF_SHA[mgf] = False
+    return ("mergiraf" if on_path else shlex.quote(str(mgf))) if _MGF_SHA[mgf] else ""
+
+def _merge_tree(repo, main, branch, base=None):
+    return landing_state.merge_tree(repo, main, branch, base=base, messages=False, timeout=300, fail=99)
+
+def _conflict_count(repo, main, branch, base=None):
+    rc, out = _merge_tree(repo, main, branch, base)
+    return 0 if rc == 0 else len([l for l in out.splitlines()[1:] if l.strip()]) or 1
+
+def _conflict_hash(repo, main, branch, base=None):
+    """The conflicted stage entries (mode, oid, stage, path): an unrelated main move leaves them alone."""
+    seen = _merge_tree(repo, main, branch, base)[1].splitlines()[1:]
+    if not seen:   # only an inner commit conflicts: the branch tip and main's copy of every file its commits touch
+        files = sorted(set(_git(repo, "log", "--format=", "--name-only", f"{base or main}..{branch}").split("\n")) - {""})
+        seen = [_git(repo, "rev-parse", branch), _git(repo, "ls-tree", main, "--", *files) if files else ""]
+    return "2:" + hashlib.sha1("\n".join(seen).encode()).hexdigest()[:16]
+
+def _how(repo, branch, main, base):
+    """What a resolver runs to bring the branch onto main. A branch with merge commits is never rebased: that drops the resolutions in them."""
+    joins = _git(repo, "rev-list", "--merges", "-n1", f"{base or main}..{branch}")
+    if not joins and not base: return f"On your worktree rebase {branch} onto {main}. "
+    own = 'b=$(git branch --show-current) && [ "${b#lane/}" != "$b" ] && git checkout -B "$b"'
+    if not base: run, then = f"{own} {branch} && git merge --no-ff {main}", ""
+    elif joins: run, then = f"{own} {main} && git diff --binary {base} {branch} | git apply --3way --index", "Resolve and commit as one commit. "
+    else: run, then = f"{own} {main} && git rev-list --reverse --no-merges {base}..{branch} | git cherry-pick --stdin", "After each conflict: git cherry-pick --continue. "
+    why = f"{branch} holds merge commits: a rebase would lose the resolutions in them, so do not rebase. " if joins else ""
+    keep = f"Commits before {base} must not come along; do not check out or move {branch}. " if base else ""
+    return f"{why}Run exactly, on your own branch:\n    {run}\n{then}{keep}"
+
+def _rebase_fresh_brief(repo, branch, main, stale, base=None, owner="unknown"):
+    text = (f"cwd: {repo}\nlane: any\nreview: none\n"
+            f"rebase on fresh main: resolve conflicts of {branch} onto {main}, keep both intents, run the repo's tests\n"
+            f"{_how(repo, branch, main, base)}It was refused stale-base ({stale}). "
+            "Keep both sides' intent, run the repo's tests and commit on your branch so the result sits on your own HEAD. "
+            "Do not force-push or reset --hard.\nLast line: REPORT: sha, files resolved, test result.\n")
+    return history.with_by(text, f"merge_train:{owner}")
+
+def _had_brief(root, bid):
+    return any(re.fullmatch(re.escape(bid) + r"(-[0-9a-f]{6})?\.md", p.name) for d in ("done", "queue-merged") for p in (root / d).glob(bid + "*.md"))
+
+def _dropped_landed(root, bid):
+    """True once brief bid (or its -<sha6> repeat, or the base whose -<sha6> repeat it is) was dropped as landed."""
+    pats = [re.compile(re.escape(bid) + r"(?:-[0-9a-f]{6})?$")]
+    m = re.fullmatch(r"(.*)-[0-9a-f]{6}", bid)
+    if m: pats.append(re.compile(re.escape(m[1]) + r"(?:-[0-9a-f]{6})?$"))
+    for r in history.rows(history.status_file(root)):
+        if any(p.fullmatch(r.job_id or "") for p in pats) and r.status == "dropped" and _PARSE_WHY(r.detail)[0] == "landed": return True
+    for c in landing_state.tsv_rows(root / "dropped.tsv"):
+        br = c[0] if c else ""
+        if len(c) > 1 and br.startswith("lane/") and br.endswith("-swarm") and any(p.fullmatch(br[5:-6]) for p in pats) and _PARSE_WHY(c[1])[0] == "landed": return True
+    return False
+
+def _conflict_text(wt, files):
+    chunks = []
+    for f in files:
+        try: txt = (pathlib.Path(wt) / f).read_text(errors="replace")
+        except OSError: continue
+        blocks = re.findall(r"<<<<<<<.*?>>>>>>>[^\n]*", txt, re.S)
+        chunks.append(f"--- {f}\n" + ("\n".join(blocks)[:3000] if blocks else txt[:1000]))
+    return "\n".join(chunks)[:5000]
+
+_brief_text = landing_state.brief_text
+
+def _task_text(root, tid):
+    if text := _brief_text(root, tid):
+        lines = text.splitlines(); i = 0
+        while i < len(lines) and re.match(r"^\w+:\s", lines[i]): i += 1
+        return "\n".join(lines[i:]).strip()[:1500]
+    return "(original brief not found)"
+
+def _main_intent(repo, main, branch, files):
+    mb = _git(repo, "merge-base", main, branch)
+    return _git(repo, "log", "--format=%s", f"{mb}..{main}", "--", *files)[:1200] if mb and files else ""
+
+def _enqueue(root, rid, text):
+    (root / "queue").mkdir(exist_ok=True)
+    if any((root / d / f"{rid}.md").exists() for d in ("queue", "taken", "queue-merged")): return False
+    p = root / "queue" / f"{rid}.md"; tmp = p.with_name("." + p.name + ".tmp")
+    tmp.write_text(text); tmp.replace(p)
+    return True
+
+def _queue_resolve(root, wt, tid, branch, rid, files, hunks, task, intent, attempts, dry, how=""):
+    text = (f"cwd: {wt}\nlane: any\nparallel: yes\nreview: none\n"
+            f"Resolve the rebase conflict of {branch} onto main (merge train, attempt {attempts}/1).\n{how}"
+            f"Branch intent (brief {tid}):\n{task}\n"
+            f"Main-side intent (commits on main):\n{intent or '(see git log)'}\n"
+            f"Conflicting files: {', '.join(files)}\n{hunks}\n"
+            + ("" if how else f"In your worktree merge {branch} into your branch, ") + "Resolve the conflicts keeping both sides' intent, "
+            "run the repo's tests and commit. Do not force-push or reset --hard.\nLast line: REPORT: sha, files resolved, test result.\n")
+    return False if dry else _enqueue(root, rid, history.with_by(text, f"merge_train:{history.brief_owner(tid, _brief_text(root, tid))}"))
+
+def _queue_rv_resolve(root, wt, tid, branch, candidate, rid, why, reviews, task, attempts, dry):
+    rvs = ", ".join(br for br, _ in reviews) or "the review branch"
+    text = (f"cwd: {wt}\nlane: any\nparallel: yes\nreview: none\n"
+            f"Resolve the review-fix conflict of {branch} (merge train, attempt {attempts}/1).\n{why}\n"
+            f"Review branch: {rvs}\nBranch intent (brief {tid}):\n{task}\n"
+            f"In your worktree merge {branch} into your branch, apply the review fix from {rvs} (report files stay out), "
+            "resolve the conflicts keeping both sides' intent, run the repo's tests and commit on your branch so the result sits on your own HEAD. "
+            "Do not force-push or reset --hard.\nLast line: REPORT: sha, files resolved, test result.\n")
+    return False if dry else _enqueue(root, rid, history.with_by(text, f"merge_train:{history.brief_owner(tid, _brief_text(root, tid))}"))
+
+def _brief_cwd(text):
+    m = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t]*$", text or "")
+    return os.path.expanduser(m.group(1).strip()) if m else ""
+
+def _resolver_targets(text, stem):
+    """(branches, task ids) a resolver brief was bought for, from its own wording (single or batched)."""
+    text = text or ""
+    branches = {m[1].rstrip(".,;:)") for m in re.finditer(r"(?i)\bconflicts?\s+of\s+(\S+)", text)}
+    branches |= {m[1] for m in re.finditer(r"(?m)^\s*\d+\.\s+(\S+)\s+onto\s+\S+", text)}
+    tids = {m[1] for m in re.finditer(r"(?m)^##\s+\d+\.\s+(\S+)", text)}
+    tids |= {m[1].strip() for m in re.finditer(r"Branch intent \(brief ([^)]+)\)", text)}
+    if stem.startswith("res-"): tids.add(stem[4:])
+    tids = {t for t in tids if t}
+    branches = {b for b in branches if b} | {f"lane/{t}-swarm" for t in tids}
+    return branches, tids
+
+def _resolver_target_state(root, cwd, branches, tids):
+    """('landed', target, sha) or ('dropped', target, '') ONLY when EVERY target in the resolver brief is resolved."""
+    root = pathlib.Path(root)
+    if not branches and not tids: return None
+    last = {_BASE_TID(r.job_id): r for r in history.rows(history.status_file(root)) if r.job_id}
+    dropped = ready.dropped_branches(root) | set(_REJECTED(root))
+    landed, is_git = proof.landed_set(root), bool(cwd) and _run(cwd, "rev-parse", "--show-toplevel")[0] == 0
+    main = ready.base_of(cwd) if is_git else ""
+    first = None
+    for item in sorted(branches or tids):
+        tid = item.removeprefix("lane/").removesuffix("-swarm") if branches else item
+        c = last.get(_BASE_TID(tid))
+        if item in dropped or (c and (c.status == "dropped" or c.status.startswith("drop"))):
+            first = first or ("dropped", item, ""); continue
+        if branches:
+            tip = _git(cwd, "rev-parse", "--verify", "-q", item) if is_git else ""
+            main_ref = _git(cwd, "rev-parse", main) if is_git and main else ""
+            if item in landed or (is_git and main and proof.landed_proof(cwd, item, main, status_file=history.status_file(root))[0]):
+                first = first or ("landed", item, tip or main_ref); continue
+        return None   # at least one target in this brief is still open
+    return first
+
+def _drop_queued_brief(root, p, why, branches):
+    root = pathlib.Path(root); cwd = _brief_cwd(p.read_text(errors="replace"))
+    own = [b for b in sorted(branches) if b] or [f"lane/{p.stem}-swarm"]
+    ok = _VALIDATE_WHY(why, cwd or ".", own)[0]
+    if not ok:
+        why = f"operator: target already landed or dropped ({p.stem})"; ok = _VALIDATE_WHY(why, cwd or ".", own)[0]
+    if not ok: return False
+    d = root / "done"; d.mkdir(exist_ok=True); dst = d / p.name
+    if dst.exists(): dst = d / f"{p.stem}.dropped-{int(time.time())}.md"
+    try: p.rename(dst)
+    except OSError: return False
+    history.append(history.status_file(root), history.ts_stamp(), p.stem, "-", "dropped", why)
+    for b in own: _APPEND_DROPPED(root, [b], why)
+    return True
+
+def _resolver_live(root, repo, name, queued=False, *, now=None, grace_s=RESOLVER_QUEUE_GRACE_S):
+    """True when a resolver brief (rb/rbb/res/resb) for this repo runs in taken/; a freshly queued one (<grace_s) for an open target also counts."""
+    root = pathlib.Path(root); now = time.time() if now is None else now
+    wt = str(root / "work" / f"train-{name}"); real = os.path.realpath(str(repo))
+    def mine(cwd):
+        rc = os.path.realpath(cwd)
+        return rc == real or rc == os.path.realpath(wt) or cwd.startswith(wt + os.sep)
+    fresh_queued, qd = False, root / "queue"
+    if qd.is_dir():
+        for p in list(qd.glob("*.md")):
+            if not p.stem.startswith(RESOLVER_PREFIXES): continue
+            try: text = p.read_text(errors="replace")
+            except OSError: continue
+            cwd = _brief_cwd(text)
+            if not cwd or not mine(cwd): continue
+            branches, tids = _resolver_targets(text, p.stem)
+            if state := _resolver_target_state(root, cwd, branches, tids):
+                kind, target, sha = state
+                _drop_queued_brief(root, p, f"landed:{sha}" if kind == "landed" and sha else f"operator: target {target} already {kind}", branches)
+                continue
+            if queued:
+                try: age = now - p.stat().st_mtime
+                except OSError: age = grace_s
+                if age < grace_s: fresh_queued = True
+    td = root / "taken"
+    if td.is_dir():
+        for p in td.glob("*.md"):
+            if not p.stem.startswith(RESOLVER_PREFIXES): continue
+            try: cwd = _brief_cwd(p.read_text(errors="replace"))
+            except OSError: continue   # it finished between the listing and the read
+            if cwd and mine(cwd): return True
+    return fresh_queued
+
+def _brief_done(root, rid):
+    root = pathlib.Path(root); stem = _BASE_TID(rid)
+    pat = re.compile(re.escape(stem) + r"(?:-(?:cont|retry\d*|r\d+|t\d+|rq|[0-9a-f]{6}))*\.md")
+    if any(pat.fullmatch(p.name) for d in ("queue", "taken") for p in (root / d).glob(stem + "*.md")): return False   # still in flight
+    if any(pat.fullmatch(p.name) for p in (root / "done").glob(stem + "*.md")): return True
+    # groom batched this brief: it moved to queue-merged/ and its carrier batch is the thing that runs and finishes
+    if any(pat.fullmatch(p.name) for p in (root / "queue-merged").glob(stem + "*.md")):
+        carrier = next((c[0] for c in landing_state.tsv_rows(root / "queue-merged" / "INDEX.tsv") if len(c) > 1 and pat.fullmatch(c[1] + ".md")), "")
+        if not carrier: return True
+        if carrier != rid: return _brief_done(root, carrier)
+    last = None
+    for r in history.rows(history.status_file(root)):
+        if _BASE_TID(r.job_id) == stem: last = r
+    return bool(last and (last.status in ("ok", "no-change", "stopped") or last.status.startswith("fail")))
+
+def _touched(note):
+    marker = "touches files the build did not:"
+    return [x.strip() for x in note.split(marker, 1)[1].split(",") if x.strip()] if marker in note else None
+
+def _report_only_rv_conflict(note):
+    files = _touched(note)
+    return bool(files) and all(REPORT_FILE.search(f) for f in files)
+
+def _rv_conflict_needs_resolve(why):
+    """A real review fix that cannot be applied or touches files outside the build needs one resolver."""
+    if "does not apply" in why: return True
+    files = _touched(why)
+    return files is not None and not (files and all(_REPORT_NOTE.search(f) for f in files))
+
+def _review_branches(repo, root, job_tid):
+    """(branch, sha) of each review branch of this job whose verdict is land."""
+    vtid = ready.CHAIN.sub("", job_tid)
+    mine = re.compile(rf"lane/((rv2?)-{re.escape(vtid)}(?:(?:-cont|-retry|-rq)+)?)-swarm")
+    dropped, out = ready.dropped_branches(root), []
+    for line in _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/rv*").splitlines():
+        br, sha = line.split()
+        if not (m := mine.fullmatch(br)) or br in dropped: continue
+        stem, p = m.group(1), m.group(2)
+        own = [f.name for f in (root / "out").glob(f"{stem}.*.log")]   # this attempt's logs only
+        if "land" in ready.verdict(p, stem.removeprefix(p + "-"), root=root, names=own).split(","): out.append((br, sha))
+    return out
+
+def _take_review_commits(repo, wt, reviews, candidate, main, branch):
+    """Apply the reviewers' code commits on top of the train branch, report files left out; "" or why one failed."""
+    if not reviews: return ""
+    own = set(_git(repo, "diff", "--no-renames", "--name-only", _FORK(repo, candidate, main), candidate).splitlines())
+    dirs = {os.path.dirname(f) for f in own}
+    old = [f"^{s}" for s in dict.fromkeys(_git(repo, "log", "-g", "--format=%H", f"refs/heads/{branch}").split())]   # every tip the branch had: after a rewrite the old build commits are not review fixes
+    for br, _ in reviews:
+        if not old and _run(repo, "merge-base", "--is-ancestor", candidate, br)[0]:   # rewritten and no record of the old tips
+            return f"{branch} was rewritten since {br} and has no reflog: not cherry-picking"
+        for c in _git(repo, "log", "--reverse", "--no-merges", "--cherry-pick", "--right-only", "--format=%h",   # --cherry-pick skips patches the candidate already has
+                      f"{candidate}...{br}", f"^{main}", f"^{ready.base_of(repo)}", *old).split():
+            files = [f for f in _git(repo, "diff", "--no-renames", "--name-only", f"{c}~1", c).splitlines() if not REPORT_FILE.search(f) or f in own]
+            clines = proof.cherry_lines(repo, main, c, f"{c}~1")
+            if not files or (clines and clines[0].startswith("-")): continue
+            outside = [f for f in files if f not in own and not (
+                pathlib.Path(f).match("test_*.py") and (os.path.dirname(f) in dirs or pathlib.Path(f).parent.name == "tests")
+                and _run(repo, "cat-file", "-e", f"{candidate}:{f}")[0])]
+            if outside:
+                return f"review fix {c} from {br} touches files the build did not: {', '.join(outside)[:120]}"
+            patch = subprocess.run(["git", "-C", str(repo), "diff", "--no-renames", "--binary", "--full-index", f"{c}~1", c, "--", *files], capture_output=True).stdout
+            if subprocess.run(["git", "-C", str(wt), "apply", "--index", "--3way"], input=patch, capture_output=True).returncode:
+                _run(wt, "reset", "-q", "--hard", "HEAD"); return f"review fix {c} from {br} does not apply"
+            if _run(wt, "diff", "--cached", "--quiet")[0]:
+                rc, o = _run(wt, "commit", "-q", "-C", c)
+                if rc:
+                    _run(wt, "reset", "-q", "--hard", "HEAD"); return f"review fix {c} from {br} could not commit: {o[-60:]}"
+    return ""

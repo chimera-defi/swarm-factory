@@ -1,0 +1,200 @@
+"""Releases: code runs from ROOT/releases/<sha> behind the ROOT/current link, so a merge into main is not live until `swarm deploy`,
+and `swarm deploy --back` undoes one. State stays in ROOT. The release a process started from stays on disk until it is pruned.
+A release also carries a routing.snapshot.json of the live routing config, so `--back` can put it back only while nobody edited it since."""
+import contextlib, fcntl, hashlib, io, os, pathlib, shutil, subprocess, sys, tarfile, time
+
+from swarm.core.paths import CODE, ROOT
+
+KEEP = 5
+GRACE_S = 86400   # a pass or a deferred restart may still run from a release that was live this recently
+SMOKE = "import run, ops_loop, merge_train, land_ready, swarm.core.notify, swarm.core.telemetry"
+OUTSIDE = "import land_ready"   # what tools with their own python3 import (coland, costate): no dependency here until they use the release's python
+
+
+def _smoke(dst):
+    """Import the runner's package modules a release has, plus app.py on older releases that still carry it."""
+    sw = dst / "src" / "swarm"
+    mods = [f"swarm.{m}" for m in ("core.pools", "core.reviews", "core.gates") if (sw / m.replace(".", "/")).with_suffix(".py").exists()]
+    if (sw / "app.py").exists(): mods.append("swarm.app")
+    return SMOKE + (", " + ", ".join(mods) if mods else "")
+
+
+def _git(root, *a, **k):
+    return subprocess.run(["git", "-C", str(root), *a], capture_output=True, check=True, **k).stdout
+
+
+def current(root=ROOT):
+    """sha12 of the live release, "" when the service still runs from the checkout."""
+    p = pathlib.Path(root) / "current"
+    return os.path.basename(os.readlink(p)) if p.is_symlink() else ""
+
+
+def running(root=ROOT):
+    """sha12 of the release the runner started from, "" when it never ran from one."""
+    try: return (pathlib.Path(root) / "releases" / "RUNNING").read_text().strip()
+    except OSError: return ""
+
+
+def mark_running(root=ROOT):
+    """Called by the runner at start: which release it is."""
+    f = pathlib.Path(root) / "releases" / "RUNNING"
+    if (CODE / "STATE_ROOT").exists(): f.parent.mkdir(parents=True, exist_ok=True); f.write_text(CODE.name + "\n")
+    else: f.unlink(missing_ok=True)
+
+
+def behind(root=ROOT):
+    """Commits on main that are not live yet; 0 when the service runs from the checkout."""
+    live = current(root)
+    try: return int(_git(root, "rev-list", "--count", "--first-parent", f"{live}..main")) if live else 0
+    except (subprocess.CalledProcessError, ValueError): return 0
+
+
+def history(root=ROOT):
+    try: return [l.split("\t") for l in (pathlib.Path(root) / "releases" / "LOG.tsv").read_text().splitlines()]
+    except OSError: return []
+
+
+@contextlib.contextmanager
+def lock(root=ROOT):
+    (pathlib.Path(root) / "releases").mkdir(exist_ok=True)
+    with open(pathlib.Path(root) / "releases" / ".lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX); yield
+
+
+def _check(name, cmd, cwd):
+    """Run cmd as a timer would: none of our own uv environment, or a release that cannot build its own would pass."""
+    env = {k: v for k, v in os.environ.items() if k not in ("SWARM_ROOT", "PYTHONPATH", "SWARM_UV_RUN", "VIRTUAL_ENV")}
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if sys.prefix == sys.base_prefix or p != os.path.join(sys.prefix, "bin"))
+    try: r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired: raise SystemExit(f"deploy: {name} did not start in 300 s, nothing changed")
+    if r.returncode: raise SystemExit(f"deploy: {name} does not start, nothing changed: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
+
+
+def python(dst):
+    """The python units run a release with: its own environment, exactly the versions in its uv.lock. Built once, kept with the release."""
+    py, done = dst / ".venv" / "bin" / "python", dst / ".venv" / "BUILT"
+    if not (dst / "uv.lock").exists():
+        if (dst.parent.parent / "current" / ".venv").exists(): raise SystemExit(f"deploy: {dst.name} has no uv.lock, and the units run a release's own python; nothing changed")
+        return shutil.which("python3", path=os.defpath) or sys.executable
+    if not done.exists():   # a sync that was cut off is finished, not trusted
+        _check(f"environment of {dst.name}", ["uv", "sync", "--frozen", "--no-dev", "--no-install-project", "-q"], dst)
+        _check(dst.name, [str(py), "-c", _smoke(dst)], dst); done.touch()
+    return str(py)
+
+
+def build(sha="main", root=ROOT):
+    """Unpack sha into releases/, check it, return its name. Only a release with a VERIFIED file passed; anything else is built again."""
+    root = pathlib.Path(root)
+    name = _git(root, "rev-parse", "--short=12", sha + "^{commit}").decode().strip()
+    dst = root / "releases" / name
+    if (dst / "VERIFIED").exists(): python(dst); return name
+    shutil.rmtree(dst, ignore_errors=True); dst.mkdir(parents=True)
+    try:
+        with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", name))) as t: t.extractall(dst, filter="data")
+        (dst / "STATE_ROOT").write_text(str(root) + "\n")
+        py = python(dst)
+        if not (dst / ".venv").exists(): _check(name, [py, "-c", _smoke(dst)], dst)
+        if (dst / "land_ready.py").exists(): _check(f"{name} for tools outside it", [shutil.which("python3", path=os.defpath) or sys.executable, "-c", OUTSIDE], dst)
+        if (dst / "swarm").exists(): _check(name, [str(dst / "swarm"), "--help"], dst)
+        (dst / "VERIFIED").touch()
+    finally:
+        if not (dst / "VERIFIED").exists(): shutil.rmtree(dst, ignore_errors=True)
+    return name
+
+
+def point(name, why, root=ROOT):
+    root = pathlib.Path(root)
+    if not (root / "releases" / name).is_dir(): raise SystemExit(f"deploy: no release {name}")
+    link = root / f".current.{os.getpid()}"
+    link.symlink_to(f"releases/{name}"); os.replace(link, root / "current")   # one rename: no moment without a release
+    with open(root / "releases" / "LOG.tsv", "a") as f: f.write(f"{time.strftime('%FT%H:%MZ', time.gmtime())}\t{name}\t{why}\n")
+    rows, cut = history(root), time.strftime("%FT%H:%MZ", time.gmtime(time.time() - GRACE_S))
+    recent = list(dict.fromkeys(r[1] for r in reversed(rows)))[:KEEP] + [r[1] for r, after in zip(rows, rows[1:]) if after[0] >= cut]
+    for d in (root / "releases").iterdir():
+        if d.is_dir() and not d.name.startswith(".") and d.name not in recent and d.name != running(root): shutil.rmtree(d, ignore_errors=True)
+
+
+def routing_path(config_path=None):
+    """The live routing config path: explicit config_path, else $SWARM_ROUTING (caller passes routing.PATH when unset)."""
+    p = config_path or os.environ.get("SWARM_ROUTING")
+    return pathlib.Path(p) if p else None
+
+
+def _sha256(p):
+    try: return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+    except OSError: return ""
+
+
+def _first_sha(p):
+    """The first 64-hex token on any line of a sha256 file (sha256sum format), or "" when absent."""
+    try: lines = pathlib.Path(p).read_text().splitlines()
+    except OSError: return ""
+    for line in lines:
+        tok = line.split()
+        if tok and len(tok[0]) == 64 and all(c in "0123456789abcdefABCDEF" for c in tok[0]): return tok[0]
+    return ""
+
+
+def snapshot(name, prev="", root=ROOT, config_path=None):
+    """Copy the live routing config into the release as routing.snapshot.json, with routing.snapshot.sha256 naming its digest
+    (and the previous release's recorded digest, when there is one) so `back` can tell an edited file from an untouched one."""
+    src, dst = routing_path(config_path), pathlib.Path(root) / "releases" / name
+    if not src or not src.exists() or not dst.is_dir(): return
+    try: data = src.read_bytes()
+    except OSError: return
+    (dst / "routing.snapshot.json").write_bytes(data)
+    shutil.copymode(src, dst / "routing.snapshot.json")
+    lines = [f"{hashlib.sha256(data).hexdigest()}  routing.snapshot.json"]
+    psha = _first_sha(pathlib.Path(root) / "releases" / prev / "routing.snapshot.sha256") if prev else ""
+    if psha: lines.append(f"{psha}  releases/{prev}/routing.snapshot.json")
+    (dst / "routing.snapshot.sha256").write_text("\n".join(lines) + "\n")
+
+
+def restore_routing(target, cur, root=ROOT, config_path=None):
+    """Put the target release's routing.snapshot.json back on the live path, but only while the live file is byte-for-byte what it
+    was when the current release was deployed: an edit by hand since then is left in place and named so an operator can compare."""
+    root = pathlib.Path(root)
+    snap = root / "releases" / target / "routing.snapshot.json"
+    if not snap.exists(): return
+    live, want = routing_path(config_path), _first_sha(root / "releases" / cur / "routing.snapshot.sha256") if cur else ""
+    if not live: return
+    if not want:
+        print(f"deploy: no routing snapshot digest recorded for release {cur or 'checkout'}; leaving {live} untouched ({snap} not restored)", file=sys.stderr)
+        return
+    with open(live.with_suffix(".lock"), "a") as lk:   # config.save_routing's lock: a concurrent save is never overwritten
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if _sha256(live) != want:
+            print(f"deploy: {live} was edited since release {cur} was deployed; NOT restoring {snap}: compare the two files by hand", file=sys.stderr)
+            return
+        tmp = live.with_name(f"{live.name}.tmp.{os.getpid()}"); tmp.write_bytes(snap.read_bytes())
+        shutil.copymode(live, tmp); os.replace(tmp, live)
+    print(f"deploy: restored {live.name} from release {target} ({snap})")
+
+
+def back(root=ROOT, config_path=None):
+    """Point at the release that was live before this one; two calls in a row go back two. Restores its routing snapshot when the live file is untouched."""
+    stack = []
+    for _, name, why in history(root):
+        if why == "back": stack = stack[:-1] or stack
+        elif not stack or stack[-1] != name: stack.append(name)
+    if len(stack) < 2: raise SystemExit("deploy: no earlier release")
+    target, cur = stack[-2], current(root) or stack[-1]
+    point(build(target, root), "back", root)   # built again if it was pruned
+    restore_routing(target, cur, root, config_path=config_path)
+    return target
+
+
+def main(a, root=ROOT, config_path=None):
+    if a.list:
+        for r in history(root): print("\t".join(r))
+        return print(f"current: {current(root) or 'checkout'}")
+    for d in ("queue", "taken", "done", "out", "work"): (pathlib.Path(root) / d).mkdir(exist_ok=True)   # a fresh clone has no state yet
+    with lock(root):
+        old = current(root)
+        if a.back:
+            name = back(root, config_path=config_path)
+        else:
+            name = build(a.sha, root)
+            snapshot(name, old, root, config_path=config_path)
+            if name != old: point(name, "deploy", root)
+    print(f"current: {old or 'checkout'} -> {name}. Timers and the swarm command use it from their next start; the runner after `swarm restart`.")

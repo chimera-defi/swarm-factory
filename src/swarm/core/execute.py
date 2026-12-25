@@ -1,0 +1,398 @@
+"""A job's finish and close: git result, WIP, restarts, recovery, stop hooks and close_job for every end (a cancel still uses end_cancelled); runner helpers and state arrive through configure(); never imports a flat module."""
+import os, pathlib, re, subprocess, time
+from swarm.core import config as _config
+from swarm.core import paths as _paths
+from swarm.core import brief as _brief
+from swarm.core import causes as _causes
+from swarm.core import history as _history
+from swarm.core import pools
+from swarm.core import task as _task_mod
+from swarm.core import telemetry_parse as _telemetry_parse
+_run = None
+def configure(run_module=None):
+    global _run, ROOT, OUT, QUEUE, DONE, TAKEN, WORK
+    if run_module is not None:
+        _run = run_module
+        ROOT, OUT, QUEUE, DONE, TAKEN, WORK = run_module.ROOT, run_module.OUT, run_module.QUEUE, run_module.DONE, run_module.TAKEN, run_module.WORK
+def log_text(log, out_dir=None, tail=None):
+    """Text of a job log (a name under out_dir/OUT, or a path); '' when missing or unreadable."""
+    try: text = (pathlib.Path(out_dir or OUT) / (log or "")).read_text(errors="replace")
+    except (OSError, TypeError): return ""
+    return text[-tail:] if tail else text
+def reset_tree(path, ref):
+    """Drop a job worktree's uncommitted and extra commits back to ref (a leaked key or private report never stays)."""
+    _run.git(path, "reset", "--hard", ref); _run.git(path, "clean", "-fdq")
+def commit_all(path, task, msg):
+    """Stage and commit everything in a job worktree, keeping submodule pins out unless the brief names one."""
+    subprocess.run(["git", "-C", path, "add", "-A"], capture_output=True)
+    if not re.search(r"(?i)\bsubmodule", task.get("brief", "")): unstage_pins(path)
+    _run.git(path, "commit", "-m", msg)
+def tier_next(plans, i, errors):
+    """Next tier index when the plan allows a 429 fallback and errors is a rate limit; 0 when there is none."""
+    return i + 1 if plans and i + 1 < len(plans) and plans[i].get("fallback_on_429") and pools.is_429(errors) else 0
+def quota_hold(lane, task, qline, label="quota line", box=False):
+    """Pause or back off the lane or its gateway for a quota line; the box path files its own hold fields first."""
+    provider = pools.LANES[lane][1]; L = pools.R["lanes"].get(lane, {})
+    raw = qline or ""; conc = bool(_run.CONCURRENCY.search(raw)) or bool(task.get("conc")); qline = " ".join(raw.split())[:160]
+    lane_only = _run.quota_lane_only(task, L, lane)
+    if box and lane_only: task["lane_hold"] = True
+    key = lane if lane_only else provider; pools.held_at[key] = time.time()
+    if conc:
+        if not box and task.get("hold"):
+            hold = task["hold"]
+        else:
+            gk = L.get("gateway") or ""; b = pools.conc_backoff.get(gk) or 60
+            pools.conc_backoff[gk] = min(300, b * 2); hold = time.time() + b
+    else:
+        hold = (pools.pool_hold(L, qline) if "pool" in L else None) if box else task.get("hold")
+    if hold and not pools.long_hold_backed(lane, hold):
+        _run.note(lane, "-", f"{provider} quota line not backed by the Go meter: no long hold", qline); hold = None
+    cause = "balance-lane" if lane_only else ("concurrency" if conc else "quota")
+    live = ROOT / "live" / lane
+    if not hold and time.time() < pools.paused.get(key, 0):
+        if box:
+            live.unlink(missing_ok=True)
+            if _run.pooled(lane) or lane_only: pools.save_pauses()
+        return lane_only
+    if hold:
+        if box: task["hold"] = hold
+        paused, detail = max(pools.paused.get(key, 0), hold), f"held until {time.strftime('%m-%d %H:%MZ', time.gmtime(hold))}"
+    else:
+        b = pools.backoff[key] = min(7200, pools.backoff.get(key, 450) * 2)
+        paused = max(pools.paused.get(key, 0), time.time() + b); detail = f"paused {b // 60} min"
+    pools.paused[key] = paused; pools.hold_causes[key] = cause; live.unlink(missing_ok=True)
+    _run.note(lane, "-", f"{key} {detail}", f"{label}: {qline}")
+    if _run.pooled(lane) or lane_only or (hold and not box): pools.save_pauses()
+    return lane_only
+def activity(path):
+    st = _run.git(path, "status", "--porcelain") or ""
+    def mt(line):
+        try: return str(int(os.stat(os.path.join(path, line[3:].strip().split(" -> ")[-1])).st_mtime))
+        except OSError: return None
+    return "\n".join([_run.git(path, "rev-parse", "HEAD") or "", st] + [x for l in st.splitlines() if (x := mt(l))])
+def opencode_argv(model, variant, cwd, brief):
+    return ["opencode", *_run.sandbox_a37.opencode_args(model, variant), "--dir", cwd, brief]
+def search_hint(L):
+    if not L.get("search") or L.get("tool") in _run.API_TOOLS: return ""
+    return f"\nWeb search (use it when a fact is not in the repo): {_run.CODE / 'swarm'} search QUERY. Put no code or private names in the query."
+def _git(path, *a, env=None, inp=None):
+    return subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, input=inp, env=env)
+
+# One canonical model trailer per swarm commit. A commit that already carries one canonical trailer keeps it,
+# so a -cont job does not re-attribute an earlier lane's work.
+TRAILER_LINE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:[ \t]*\S")
+
+def _trailer_block(lines, add=None):
+    """Collapse blank lines inside the trailing trailer block and optionally append one trailer to it, so trailers stay one block."""
+    i = len(lines)
+    while i > 0 and (TRAILER_LINE.match(lines[i - 1]) or not lines[i - 1].strip()): i -= 1
+    block = [l for l in lines[i:] if l.strip()]
+    if not block: return lines + (["", add] if add else [])
+    return lines[:i] + ([""] if i else []) + block + ([add] if add else [])
+
+def fix_message(msg, mine, canon):
+    lines = [l for l in msg.rstrip("\n").split("\n") if not l.startswith("Claude-Session:")]
+    co = [l for l in lines if l.lower().startswith("co-authored-by:")]
+    if len(co) == 1 and co[0].split(":", 1)[1].strip() in canon: return "\n".join(_trailer_block(lines)) + "\n"
+    lines = [l for l in lines if not re.match(r"co-authored-by:.*(noreply@|gpt|codex|deepseek|devin|grok|claude|gemini|subq|opencode)", l, re.I)]
+    return "\n".join(_trailer_block("\n".join(lines).rstrip("\n").split("\n"), "Co-Authored-By: " + mine)) + "\n"
+
+def rewrite_trailers(path, base, mine, lanes):
+    """Rebuild base..HEAD with commit-tree (author/committer kept), preserving merge parents; the worktree and index are untouched, so no stash is needed."""
+    canon = {v["trailer"] for v in lanes.values() if "trailer" in v} | {t for v in lanes.values() for t in v.get("trailer_by_model", {}).values()}
+    base = _git(path, "merge-base", base, "HEAD").stdout.strip() or base   # base may be a newer main than the branch forked from: parenting on it would revert main
+    mapped, parent = {}, base
+    lines = _git(path, "rev-list", "--reverse", "--topo-order", "--parents", f"{base}..HEAD").stdout.splitlines()
+    for line in lines:
+        sha, *parents = line.split()
+        ps = []
+        for p in parents or [base]:
+            ps.append(mapped.get(p, p))   # a parent outside the range stays: moved onto a newer main, the commit's old tree would undo main
+        ps = list(dict.fromkeys(ps)) or [base]
+        msg = _git(path, "log", "-1", "--format=%B", sha).stdout
+        meta = _git(path, "log", "-1", "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI", sha).stdout.rstrip("\n").split("\0")
+        env = {"PATH": "/usr/bin:/bin", "GIT_AUTHOR_NAME": meta[0], "GIT_AUTHOR_EMAIL": meta[1], "GIT_AUTHOR_DATE": meta[2], "GIT_COMMITTER_NAME": meta[3], "GIT_COMMITTER_EMAIL": meta[4], "GIT_COMMITTER_DATE": meta[5]}
+        r = _git(path, "commit-tree", f"{sha}^{{tree}}", *[a for p in ps for a in ("-p", p)], env=env, inp=fix_message(msg, mine, canon))
+        if r.returncode: return False
+        mapped[sha] = parent = r.stdout.strip()
+    if lines and parent != base: _git(path, "update-ref", "HEAD", parent)
+    return True
+
+
+def used_model(lane, task):
+    """Model id the lane actually ran (per-model lanes use the brief's valid `model:` line) and its commit trailer."""
+    L = pools.R["lanes"][lane]; m = L.get("model") or lane
+    if "trailer_by_model" in L and (L.get("tool") != "opencode" or not L.get("model")):
+        dm = task.get("opts", {}).get("model", ""); m = dm if dm in L["trailer_by_model"] else m
+        return m, L["trailer_by_model"].get(m)
+    return m, L.get("trailer")
+def _submitter(task):
+    try: to = _run.telemetry.submitter(task["id"], task.get("brief", ""))
+    except Exception: to = ""
+    return to if to and to != "unknown" else _config.site("launcher")
+def _post_stuck(task, key, text, resolve=False):
+    to = _submitter(task)
+    if resolve: to = _run.recipient.resolve(_run.done_push.recorded_of(task["id"], _run.base(task["id"])), f"cwd: {task.get('cwd', '')}\n{task.get('brief', '')}", to)
+    try: _run.recipient.run_notice(["python3", _run.BUS, "post", "--idempotency-key", key, "--sender", "swarm-run", "--recipient", to, "--kind", "report", "--summary", text[:900]], capture_output=True, text=True, timeout=30)
+    except Exception: pass
+def notify_stuck_owner(task, lane):
+    """One bus line to the brief's owner after a second no-op (idempotency key: once per brief base)."""
+    _post_stuck(task, f"noop-stuck-{_run.base(task['id'])}", f"swarm STUCK: {task['id']} no-op twice (last lane {lane}); see swarm/STUCK.md", resolve=True)
+def resolver_src(task):
+    m = re.search(r"(?:rebase on fresh main: )?resolve conflicts of (lane/\S+) onto \S+", task.get("brief") or "")
+    return f"lane/{t}-rs" if (t := _run.rebase.tid(m[1]) if m else None) else None
+def point_resolver_src(top, src, wt):
+    if old := _run.git(top, "rev-parse", "-q", "--verify", src): _run.git(top, "update-ref", f"refs/swarm-rebased/{src}", old)
+    w = _run.branch_worktree(top, src)
+    if w and _run.owns_worktree(w) and not _run.git(w, "status", "--porcelain"): _run.git(w, "checkout", "-q", "--detach")
+    return _run.git(wt, "branch", "-f", src, "HEAD") is not None
+def receipt(task, tree, lane=None, state="ok"):
+    """What actually landed in git. Empty worktrees are removed; successful jobs with a substantive diff get a review."""
+    tid = task["id"]; state = task.get("state", state); ok = state is True or state == "ok"; pp = OUT / f"{tid}.patch"
+    if not tree: return "no branch, applied live" + (f" patch={pp}" if pp.exists() else "")
+    top, path, branch, base = tree; o = task.get("opts", {})
+    raw = _run.git(path, "rev-list", "--count", f"{base}..HEAD"); ahead = int(raw) if raw and raw.isdigit() else 0; n = str(ahead) if raw and raw.isdigit() else "?"
+    dirty = len((_run.git(path, "status", "--porcelain") or "").splitlines()); refs = task.get("box_refs")
+    brought = f"branches={len(refs)} {','.join(refs)}" if refs else ""
+    if n == "0" and not dirty:
+        if _run.owns_worktree(path) and not task.get("kept") and (not ok or not (o.get("output") or o.get("check"))):
+            _run.git(top, "worktree", "remove", str(path)); _run.git(top, "branch", "-d", branch)
+        return brought or "no-change"
+    model = ""
+    moved = ahead > 0
+    if lane and moved:
+        model, tr = used_model(lane, task)
+        if tr: rewrite_trailers(path, base, tr, pools.R["lanes"])
+        _run.note_shas(tid, lane, base, _run.git(path, "rev-parse", "HEAD"))
+    if ok and moved and (src := resolver_src(task)):
+        try: point_resolver_src(top, src, path)
+        except Exception: pass
+    if ok and moved and not tid.startswith("rv") and o.get("review") != "none" and _run.reviewable_diff(path, base):
+        _run.queue_branch_review(_paths.CHAIN.sub("", tid), path, branch, top, spawn_by_line(task))
+    return f"commits={n} sha={_run.git(path, 'rev-parse', '--short', 'HEAD')} dirty={dirty}" + (f" model={model}" if model else "") + (f" patch={pp}" if pp.exists() else "") + (f" {brought}" if brought else "")
+def status_rows():
+    return [r.cells for r in _history.rows(_history.status_file(ROOT))]
+def restart_stopped(job, rows=None):
+    for c in reversed(status_rows() if rows is None else rows):
+        if len(c) <= 4 or c[2] != job: continue
+        if c[3] == "stopped": return c[4] in ("requeued", "cont queued")
+        if c[3] in ("ok", "noop", "oom") or c[3].startswith("fail"): return False
+    return False
+def fail_cause_of(cells):
+    try:
+        cause = _telemetry_parse.classify(cells[3], cells[4] if len(cells) > 4 else "", log_text(cells[6] if len(cells) > 6 else "", tail=2000), cells[2] if len(cells) > 2 else "")[0]
+    except Exception: cause = cells[3] if len(cells) > 3 else ""
+    sha = re.search(r"sha=([0-9a-f]+)", cells[4] if len(cells) > 4 else "")
+    return cause, (sha[1] if sha else "")
+def cont_capped(task, current=None, rows=None):
+    """True when another -cont must not be queued: depth past 3 non-restart -cont segments, or the same fail_cause twice with an unchanged sha."""
+    tid = task["id"]; b = _run.base(tid); rows = status_rows() if rows is None else rows; sources, t = [], tid or ""
+    while (m := re.search(r"(-cont|-retry|-rq)$", t)):
+        if m.group(1) == "-cont": sources.append(t[:m.start()])
+        t = t[:m.start()]
+    if len(sources) - sum(1 for j in sources if restart_stopped(j, rows)) >= 3: return True
+    if current: rows.append(current)
+    prev = None
+    for c in rows:
+        if len(c) <= 4 or _run.base(c[2]) != b: continue
+        if c[3] == "ok": prev = None; continue
+        if c[3] == "stopped": continue
+        if c[3].startswith("fail") or c[3] == "oom":
+            if prev is not None and (fc := (fail_cause_of(prev), fail_cause_of(c)))[0] == fc[1] and fc[0][0] and fc[0][1]: return True
+            prev = c
+    return False
+def unstage_pins(path):
+    raw = subprocess.run(["git", "-C", path, "diff", "--cached", "--raw", "--ignore-submodules=none"], capture_output=True, text=True).stdout
+    pins = [l.split("\t", 1)[1] for l in raw.splitlines() if l.startswith(":160000 160000 ")]
+    if pins: subprocess.run(["git", "-C", path, "reset", "-q", "HEAD", "--", *pins], capture_output=True)
+def save_wip(lane, task, tree, why, rc=None):
+    """WIP-commit a dirty worktree and queue <id>-cont.md so the rerun builds on it; capped chains park instead."""
+    tid = task["id"]; path, branch, base = tree[1], tree[2], tree[3]; b = _run.base(tid)
+    dirty = _run.git(path, "status", "--porcelain"); ahead = _run.git(path, "rev-list", "--count", f"{base}..HEAD") or "0"
+    if dirty: commit_all(path, task, f"WIP: {why}"); _run.note(lane, tid, "WIP committed", why)
+    if not (dirty or ahead != "0"): return None
+    prio = tier_line(task); o = dict(task.get("opts", {})); rows = status_rows()
+    if rc == 124 and any(len(c) > 3 and c[3] == "fail rc=124" and _run.base(c[2]) == b for c in rows): o["timeout"] = str(2 * pools.R["lanes"][lane]["time_limit_s"])
+    par = f"parallel: {o['parallel']}\n" if o.get("parallel") in ("yes", "no") else ""
+    keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "campaign", "timeout", "media", "privacy") if o.get(k))
+    if o.get("where") == "host": keep = "where: host\n" + (f"host_why: {o['host_why']}\n" if o.get("host_why") else "") + keep
+    if o.get("worktree") or o.get("branch"): keep = f"worktree: {pathlib.Path(path).name}\nbranch: {branch}\n" + keep
+    cont_cwd = task["cwd"]; top = _run.git(cont_cwd, "rev-parse", "--show-toplevel"); owner = _run.repo_root(cont_cwd) if top else ""
+    if top and owner and os.path.realpath(top) == os.path.realpath(cont_cwd) and os.path.realpath(owner) != os.path.realpath(cont_cwd): cont_cwd = owner
+    current = None
+    if rc is not None:
+        sha = _run.git(path, "rev-parse", "--short", "HEAD") or ""; count = _run.git(path, "rev-list", "--count", f"{base}..HEAD") or ahead
+        current = ["", lane, tid, f"fail rc={rc}", f"commits={count} sha={sha}", "", f"{tid}.{lane}.log"]
+    if cont_capped(task, current, rows):
+        state = f"fail rc={rc}" if rc else (why or "fail"); src = pathlib.Path(task["file"]) if task.get("file") else None
+        try:
+            parked = ROOT / "queue-parked"; parked.mkdir(exist_ok=True)
+            if src: dest = parked / src.name; src.rename(dest if not dest.exists() else parked / f"{src.stem}.{time.time_ns()}.md")
+        except OSError: pass
+        _run.stuck(task, lane, state, f"{tid}.{lane}.log")
+        _post_stuck(task, f"contcap-{b}", f"swarm STUCK: {tid} continuation capped (last lane {lane}, {state}); see swarm/STUCK.md")
+        task["parked_cont"] = True; return False
+    oom_hint = "oom: tests too heavy, run a narrow test selection\n" if rc in (-9, 137) else ""
+    _run.queue_brief(QUEUE / f"{tid}-cont.md", f"cwd: {cont_cwd}\nlane: any\n{spawn_by_line(task)}{par}{prio}{keep}Continue {tid}: your worktree already holds the commits and WIP of {branch} (git log, git status); do not restart from scratch. Finish the brief, run the tests and commit.\n{oom_hint}Original brief:\n{original_brief(task['brief'])}")
+def original_brief(b):
+    while b.startswith("Continue ") and "\nOriginal brief:\n" in b: b = b.split("\nOriginal brief:\n", 1)[1]
+    return b.strip("\n") + "\n"
+def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, row=True, row_state=None, row_detail=None,
+              row_extra=(), duration=False, gate=None, settle=False, receipt=True, receipt_result=None, receipt_detail=None,
+              task_state=None, task_detail=None, clean_empty=False, before_move=None, move_to=None):
+    """The one end of a job (ok, no commit, failed, quota, stopped, restart): STATUS row, gate, receipt, task attempt, brief move."""
+    end = end if end is not None else time.time(); tid = task["id"]; t0 = start if start is not None else end
+    if state == "cancelled":
+        if receipt and start is not None: _run._emit_receipt(lane, task, "cancelled", _run.scrub(str(detail)), start, end, log)
+        if task_state is not False: _run._task_end(lane, task, "cancelled", detail, t0, end)
+        _run.end_cancelled(lane, task["file"]); return None, "cancelled"
+    why = gate() if gate else None; result = why or state   # before the row: a job whose gate fails is never stored as ok
+    if why: detail = " ".join(x for x in (str(detail), (task.get("check_tail") or "")[:160]) if x)
+    if row:
+        cells = [why or row_state or state, row_detail if row_detail is not None else detail] + (list(row_extra) if row_extra else [f"{int(end - t0)}s", log] if duration else [])
+        _run.note(lane, tid, *cells)
+    if settle and not why: SETTLED.add(tid)
+    if receipt and start is not None: _run._emit_receipt(lane, task, receipt_result or result, _run.scrub(str(receipt_detail if receipt_detail is not None else (why or detail))), start, end, log)
+    if task_state is not False: _run._task_end(lane, task, task_state if task_state is not None else result, task_detail if task_detail is not None else (why or detail), t0, end)
+    if clean_empty and not why and clean_empty.startswith(("no-change", "branches=")) and (tree := task.get("tree")) and _run.owns_worktree(tree[1]) and pathlib.Path(tree[1]).exists() \
+            and not _run.git(tree[1], "status", "--porcelain") and _run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") == "0":
+        _run.git(tree[0], "worktree", "remove", str(tree[1])); _run.git(tree[0], "branch", "-d", tree[2])
+    if before_move: before_move()
+    if move_to is not None: _run.move(task["file"], move_to)
+    return why, result
+def restart_row(lane, task, tree):
+    tid = task["id"]; parked = task.get("parked_cont"); cont = (QUEUE / f"{tid}-cont.md").exists() and not parked
+    n = (_run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") or "0") if tree else "0"; pp = OUT / f"{tid}.patch"
+    saved = " ".join(([f"commits={n}"] if n != "0" else []) + ([f"patch={pp}"] if pp.exists() else []))
+    box = (f" box={_run.BOXED[tid]}" if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
+    reason = "parked cont cap" if parked else ("cont queued" if cont else "requeued"); target = None if parked else (DONE if cont else QUEUE)
+    close_job(lane, task, "stopped", reason, row_extra=(f"saved: {saved or 'none'}{box}",), receipt=False, task_state=False, move_to=target)
+YOUNG_REQUEUE_S = 60
+def stop_job(lane, task, tree):
+    if _run.cancel_requested(task["id"]):
+        close_job(lane, task, "cancelled", "-", start=task.get("t_start"), receipt=bool(task.get("t_start"))); return
+    try:
+        if tree and time.time() - float(task.get("t_start") or 0) >= YOUNG_REQUEUE_S: save_wip(lane, task, tree, "service stopped, continue")
+    except Exception as e: _run.note(lane, task["id"], "stop save failed", str(e)[:120])
+    restart_row(lane, task, tree)
+def on_term(sig, frame):
+    """SIGTERM/SIGINT: stop taking briefs, save every running job's work, kill its group, exit 0."""
+    pools.STOPPING[0] = True
+    for p, lane, task, tree in list(_run.live):
+        try: _run.kill_job(p, _run.job_unit(lane, task))
+        except ProcessLookupError: pass
+        try: p.wait(timeout=5)
+        except Exception: pass
+        stop_job(lane, task, tree)
+    for lane, task, tree, name in list(_run.SESSIONS.values()):
+        if _run.keeps_session(task):
+            close_job(lane, task, "stopped", "session kept", receipt=False, task_state=False, move_to=DONE); continue
+        _run.recipient.run_notice([_run.CRSS, "reap", name, "--force"], strict=True, capture_output=True); stop_job(lane, task, tree)
+    try: recover_taken()
+    except Exception as e: _run.note("-", "-", "stop recover failed", str(e)[:120])
+    os._exit(0)
+SETTLED = set()
+def recover_taken():
+    """Briefs left in taken/ by a hard kill or reboot, or missing after a graceful stop: keep dirty/committed work as a cont, else return the brief."""
+    rows = status_rows()
+    while rows and len(rows[-1]) > 3 and rows[-1][3] in ("stopped", "WIP committed", "stop save failed", "move failed"):
+        r = rows.pop(); tid = r[2]; src = DONE / f"{tid}.md"; names = (f"{tid}.md", f"{tid}-cont.md", f"{_run.base(tid)}-cont.md")
+        if r[3] != "stopped" or len(r) <= 4 or r[4] not in ("requeued", "cont queued") or any((d / n).exists() for d in (QUEUE, TAKEN) for n in names): continue
+        try:
+            if src.exists(): (QUEUE / f"{tid}.md").write_text(src.read_text())
+        except OSError as e: _run.note(r[1], tid, "recover failed", str(e)[:80]); continue
+        close_job(r[1], {"id": tid}, "dropped_on_restart", "restored from done" if src.exists() else "done brief missing", receipt=False, task_state=False)
+    lanes = {r[2]: r[1] for r in status_rows() if len(r) > 3 and r[3] == "start"}
+    for f in TAKEN.glob("*.md"):
+        tid = f.stem
+        if _run.cancel_requested(tid):
+            close_job(lanes.get(tid, "-"), {"id": tid, "file": f}, "cancelled", "-", receipt=False, task_state=False); continue
+        if tid in SETTLED: _run.move(f, DONE); continue
+        if _run.box_record(tid): continue   # its box still runs it: reattach_boxes() takes it over at the next start
+        task, tree = {"id": tid}, None
+        try:
+            text = f.read_text(); headers, brief = _brief.parse_headers(text); cwd = headers["cwd"]; opts = _brief.options(headers)
+            path, top = WORK / (opts.get("worktree") or tid), _run.git(cwd, "rev-parse", "--show-toplevel")
+            tree = (top, str(path), opts.get("branch") or f"lane/{tid}-swarm", _run.git(top, "rev-parse", "HEAD")) if top and path.exists() else None
+            task = {"id": tid, "cwd": cwd, "brief": brief, "opts": opts, "file": f}
+            if _run.keeps_session(task) and _run.session_live(opts.get("session")):
+                close_job("-", task, "stopped", "session kept", receipt=False, task_state=False, move_to=DONE); continue
+            if tree: save_wip("any", task, tree, "recovered after restart, continue")
+        except Exception as e: _run.note("-", tid, "recover failed", str(e)[:80])
+        restart_row(lanes.get(tid, "-"), task, tree)
+def _task_db():
+    return _run.telemetry.db_path(ROOT)
+
+def _task_project(task):
+    cwd = task.get("cwd") or ""
+    try: return _run.repo_root(cwd) if cwd else ""
+    except Exception: return cwd
+
+def _iso_ts(epoch):
+    return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(epoch)) if epoch else None
+
+def _task_open(lane, task):
+    tid = task.get("id") or ""
+    try:
+        branch = (task.get("opts") or {}).get("branch") or f"lane/{tid}-swarm"; db = _task_db()
+        _task_mod.open_task(db, tid, project=_task_project(task), kind=_run.telemetry.brief_type(tid, task.get("brief") or ""),
+                            ask=task.get("brief"), owner=spawn_owner(task), branch=branch)
+        _task_mod.set_step(db, tid, "running")
+    except Exception as e:
+        try: _run.note("-", tid or "-", "task row skipped", f"{type(e).__name__}: {e}"[:160])
+        except Exception: pass
+
+_TASK_STEPS = {"ok": "built", "reviewed": "done", "no_work": "done", "no-change": "done",
+               "requeued": "queued", "outage": "queued", "quota": "queued", "subq_over": "queued", "stopped": "queued", "cancelled": "cancelled"}
+def _task_step(state):
+    s = str(state)
+    return "queued" if s.startswith("held") else _TASK_STEPS.get(s, "failed")
+def _task_end(lane, task, state, detail, start, end):
+    tid = task.get("id") or ""
+    if state == "ok" and str(detail).startswith(("no-change", "no branch")): state = "no-change"
+    try:
+        step = _task_step(state); db = _task_db()
+        _task_mod.record_attempt(db, tid, lane=lane, model=task.get("model_eff"),
+                                 where_ran="box" if task.get("box_only") or task.get("box_id") else "host",
+                                 start=_iso_ts(start), end=_iso_ts(end), result=str(state),
+                                 cause="" if step in ("built", "done") else _causes.classify_error(f"{state} {detail}", rc=1),
+                                 receipt_path=str(OUT / f"{tid}.json"))
+        _task_mod.set_step(db, tid, step)
+    except Exception as e:
+        try: _run.note("-", tid or "-", "task row skipped", f"{type(e).__name__}: {e}"[:160])
+        except Exception: pass
+
+def tier_line(task):
+    o = task.get("opts", {}); t, p = o.get("tier"), o.get("priority")
+    return (f"tier: {t}\n" if t else "") + (f"priority: {p}\n" if p else "")
+
+def spawn_owner(task):
+    try: text = pathlib.Path(task.get("file")).read_text(errors="replace")
+    except (OSError, TypeError): text = ""
+    return _run.sr.brief_owner(task.get("id", ""), text or task.get("brief", ""), (task.get("opts") or {}).get("by"))
+
+def spawn_by_line(task):
+    return f"by: run:{spawn_owner(task)}\n"
+
+def orig_header_lines(orig, skip=()):
+    try: text = (DONE / f"{orig}.md").read_text(errors="replace")
+    except OSError: return ""
+    headers, _body = _brief.parse_headers(text)
+    out, seen = [], set(skip) | {"cwd", "lane"}
+    for k, v in headers.items():
+        key = "priority" if k == "pri" else k
+        if key not in seen: seen.add(key); out.append(f"{k}: {v}\n")
+    return "".join(out)
+
+def split_done(task, lane, state, log):
+    orig = _run.base(task["id"]).removeprefix("split-")
+    try: parts = [p.strip() for p in _run.BLOCK.findall(_run.ANSI.sub("", (OUT / log).read_text(errors="replace")))][-2:]
+    except OSError: parts = []
+    if len(parts) < 2 or not all(parts):
+        _run.stuck({**task, "id": orig}, lane, "fail split wrote no two briefs", log); return
+    why = task["brief"].split("(last: ", 1)[-1].split(")", 1)[0]
+    gen = spawn_by_line(task) + tier_line(task)
+    hdr = orig_header_lines(orig, set(_brief.parse_headers(gen)[0]))
+    for i, p in enumerate(parts, 1):
+        _run.queue_brief(QUEUE / f"{orig}-s{i}.md", f"cwd: {task['cwd']}\nlane: any\n{gen}{hdr}Split from {orig}, which failed twice (last: {why}).\n{p[:1000]}\n")
+    _run.note(lane, task["id"], "split-done", f"queued {orig}-s1 {orig}-s2")

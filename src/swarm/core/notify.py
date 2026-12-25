@@ -1,0 +1,878 @@
+"""Outgoing message filter, READY-branch nudge and completion push."""
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import pwd
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+from swarm.core import config as _config, secrets, brief as _brief, history as _history
+from swarm.core import paths as _paths
+from swarm.core import task
+from swarm.core.paths import CRSS, ROOT, json_load, json_save
+
+
+def _already_sent(db_path, task_id, recipient, kind):
+    """True when the message row is already there; reads through core/task's schema so a fresh db works too."""
+    conn = task.connect(db_path)
+    try: return conn.execute("SELECT 1 FROM message WHERE task=? AND recipient=? AND kind=?", (task_id, recipient, kind)).fetchone() is not None
+    finally: conn.close()
+
+
+def notify_once(db_path, task_id, recipient, kind, text, *, deliver_fn):
+    """Deliver one message at most once per (task, recipient, kind); record after success."""
+    if _already_sent(db_path, task_id, recipient, kind): return False
+    scrubbed = secrets.scrub(text)
+    if not deliver_fn(recipient, kind, scrubbed): return False
+    task.record_message(db_path, task_id, recipient, kind)
+    return True
+
+
+def run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
+    """CompletedProcess of one read-only `git -C cwd ...`; `run` is injectable for slow/broken git tests."""
+    runner = subprocess.run if run is None else run
+    return runner(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors=errors, stdin=subprocess.DEVNULL, timeout=timeout)
+
+def git(cwd, *args, timeout=30):
+    """(returncode, stdout.strip()) for git; (124, "") when git cannot run."""
+    try: r = run_git(cwd, args, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired): return 124, ""
+    return r.returncode, r.stdout.strip()
+
+def git_text(cwd, *args, timeout=30):
+    """Trimmed stdout of a successful read-only git command, else ''."""
+    rc, out = git(cwd, *args, timeout=timeout)
+    return out if rc == 0 else ""
+
+def notify_load(path, default=None): return json_load(path, default)
+
+def notify_save(path, data, indent=None): json_save(path, data, indent=indent, sort_keys=False)
+
+def crss_live(crss=None, run_notice=None, timeout=5):
+    """(names, records) from crss ls --json; no-arg call shares records with nudge and returns names."""
+    flat = crss is None and run_notice is None
+    if flat: crss, run_notice, timeout = CRSS, globals()["run_notice"], CALL_TIMEOUT_S   # the module's guarded runner, not the parameter
+    try:
+        r = run_notice([crss, "ls", "--json"], strict=True, capture_output=True, text=True, timeout=timeout)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError): return None if flat else (None, None)
+    if not isinstance(data, list): return None if flat else (None, None)
+    names = {x.get("name") for x in data if isinstance(x, dict) and x.get("name")}
+    if flat: HOOKS["nudge"]._LIVE[0] = data; return names
+    return names, data
+
+def crss_send(crss, run_notice, session, msg, timeout=5):
+    """True when `crss send` exits 0; missing crss or timeout is False."""
+    try: r = run_notice([crss, "send", session, msg], strict=True, capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "CRSS_NO_BUS_MIRROR": "1"})   # deliver() posts the bus row itself
+    except (OSError, subprocess.TimeoutExpired): return False
+    return r.returncode == 0
+
+def sent(target, rec):
+    """True when every channel target needs is already marked in rec."""
+    return not ((target.get("bus_to") and not rec.get("bus")) or (target.get("live_s") and not rec.get("wake"))) and bool(target.get("bus_to") or target.get("live_s"))
+
+def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
+    """Send to each target, marking each channel so retries never repeat."""
+    ok = True
+    for t in targets:
+        rec = done.setdefault(t["who"], {})
+        if t.get("bus_to") and not rec.get("bus"):
+            res = post(summary, key, to=t["bus_to"], sender=sender)
+            if not (res.returncode == 0 if hasattr(res, "returncode") else bool(res)):
+                ok = False; continue
+            rec["bus"] = True
+        if t.get("live_s") and not rec.get("wake"):
+            if wake(t["live_s"], summary): rec["wake"] = True   # a failed wake is retried; the bus line is never repeated
+            else: ok = False; continue
+        if rec.get("bus") or rec.get("wake"): rec["at"] = now
+    return ok
+
+def seen_told(seen, tid, live_owner, live, resolve):
+    """True when a job-end seen record (pushed.json) already delivered tid to live_owner's session."""
+    rec = seen.get(tid) if isinstance(seen, dict) else None
+    to = rec.get("to") if isinstance(rec, dict) else None
+    if not isinstance(to, dict): return False
+    for who, d in to.items():
+        if isinstance(d, dict) and (d.get("wake") or d.get("bus")) and (who if who in live else resolve(who, live)) == live_owner: return True
+    return False
+
+
+# ---- READY-branch nudge: classification, staleness/cooldown and message formatting (moved from flat nudge.py) ----
+OWNER = _config.site("owners")   # owner session -> the repos it lands
+DESK = _config.site("desks")   # desk session exceptions; others use <base>-desk
+FALLBACK = _config.site("fallback")   # takes branches of repos with no listed or live owner
+BASE_OWNERS = set(_config.site("base_owners"))
+
+BASE_GAP = 6 * 3600   # first gap between crss sends for one owner
+SEND_AFTER = 24 * 3600   # a branch must have waited this long before it may wake an owner
+FAIL_WINDOW = 6 * 3600   # a recent failure is urgent: it wakes its owner on this run, never batched into the digest
+
+
+class NudgeCtx:
+    """The old-module hooks the thin nudge.py wrapper injects; core/notify itself imports no flat root module."""
+    def __init__(self, *, root, crss, now, rows_fn, status_rows_fn, row_stamp, brief_owner, resolve_recipient,
+                 send_fn, held_fn, tested_prs_fn, is_automated, seen_file, base_of, pending_bases):
+        self.root, self.crss, self.now = root, crss, now
+        self.rows_fn, self.status_rows_fn, self.row_stamp = rows_fn, status_rows_fn, row_stamp
+        self.brief_owner, self.resolve_recipient, self.send_fn = brief_owner, resolve_recipient, send_fn
+        self.held_fn, self.tested_prs_fn, self.is_automated = held_fn, tested_prs_fn, is_automated
+        self.seen_file, self.base_of, self.pending_bases = seen_file, base_of, pending_bases
+
+
+def sig_of(branch, row, sha):
+    """Branch + tip sha + verdicts: only a new commit or a new verdict refreshes the stored signature; counters and text do not."""
+    verdict = "|".join(row[3:5]) if len(row) > 4 else ""
+    return branch + "|" + sha + "|" + verdict if sha else branch + "|" + verdict
+
+def last_sha(state):
+    """Tip sha inside a stored signature, '' for the no-sha form (branch + two verdict fields)."""
+    p = str(state).split("|")
+    return p[1] if len(p) == 4 else ""
+
+def only_sha_presence_differs(rec, new):
+    """Sha found on one run and not the other, same verdicts: nothing changed. A sha other than the last one seen is a change."""
+    old = str(rec.get("state"))
+    a, b = last_sha(old), last_sha(new)
+    if bool(a) == bool(b): return False
+    bare = lambda s: "|".join(p for i, p in enumerate(s.split("|")) if i != 1 or not last_sha(s))
+    return bare(old) == bare(new) and (not b or (rec.get("sha") or b) == b)
+
+def parked_names(data):
+    """Sessions whose crss state is parked, from the last crss ls --json records; a parked session is never woken."""
+    out = set()
+    if not isinstance(data, list): return out
+    for x in data:
+        if not isinstance(x, dict): continue
+        if x.get("parked") is True: out.add(x.get("name")); continue
+        if "park" in str(x.get("state") or x.get("status") or "").strip().lower(): out.add(x.get("name"))
+    return out
+
+def resolve_base(base, live):
+    """Base owner name -> the live session that owns it now: live desk first, else exact, else prefix, newest MMDD first."""
+    desk = DESK.get(base, base + "-desk")
+    if desk in live: return desk
+    if base in live: return base
+    hits = [n for n in live if n and n.startswith(base + "-")]
+    if not hits: return None
+    def day(n):
+        m = re.search(r"(\d{4})$", n.rsplit("-", 1)[-1])
+        return int(m.group(1)) if m else 0
+    return sorted(hits, key=lambda n: (day(n), n), reverse=True)[0]
+
+def first_of(rec, now):
+    """First time a branch was seen READY (falls back to the old at/now for migrated entries)."""
+    return now if not isinstance(rec, dict) else rec.get("first") or rec.get("at") or now
+
+def digest_path(root, owner):
+    return pathlib.Path(root) / "DIGEST" / f"{owner}.md"
+
+def write_digest(root, owner, waiting, ready, seen, now):
+    """DIGEST/<owner>.md, overwritten each run, newest wait first, so the owner reads it on its next natural wake."""
+    (pathlib.Path(root) / "DIGEST").mkdir(exist_ok=True)
+    items = sorted(waiting, key=lambda b: (first_of(seen.get(b), now), b), reverse=True)
+    out = [f"# READY swarm branches waiting for {owner}", f"_updated {time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime(now))}_", ""]
+    for b in items:
+        verdict = "|".join(ready[b][3:5]) if len(ready[b]) > 4 else ""
+        out.append(f"- {b} ({verdict}) — waited {int((now - first_of(seen.get(b), now)) / 3600)}h")
+    digest_path(root, owner).write_text("\n".join(out) + "\n")
+
+def drop_digest(root, owner):
+    try: digest_path(root, owner).unlink()
+    except OSError: pass
+
+def brief_text(root, tid):
+    """The job's brief as filed, wherever it now lives; '' when it is gone."""
+    for d in ("queue-merged", "done", "taken", "queue", "queue-parked"):
+        try: return (pathlib.Path(root) / d / f"{tid}.md").read_text(errors="replace")
+        except OSError: continue
+    return ""
+
+def job_repo(text):
+    """Repo dir name a brief ran in, from its cwd; '' when the brief names none."""
+    m = re.search(r"^cwd:[ \t]*(.+)$", text or "", re.M)
+    return pathlib.Path(m[1].strip()).name if m else ""
+
+def owner_for_job(tid, text, brief_owner):
+    """Repo owner a failed job belongs to: the brief's repo when listed, else its by:/source owner; '' when unknown."""
+    if repo := job_repo(text):
+        for owner, repos in OWNER.items():
+            if repo in repos: return owner
+    o = brief_owner(tid, text)
+    return "" if o in ("", "unknown") else o
+
+def latest_by_job(rows):
+    """{tid: latest STATUS row}: the last row a job wrote decides whether it is still a live failure."""
+    out = {}
+    for r in rows[-6000:]:
+        if r.job_id != "-": out[r.job_id] = list(r.cells)
+    return out
+
+def recent_failures(now, latest, row_stamp):
+    """{tid: STATUS row} for jobs whose LATEST row is a failure inside the window: those must wake their owner, not wait for the digest."""
+    out = {}
+    for tid, c in latest.items():
+        if not c[3].startswith("fail"): continue
+        ep, _, _ = row_stamp(c)
+        if ep is not None and now - ep <= FAIL_WINDOW: out[tid] = c
+    return out
+
+def chain_alive(tid, latest, root, base_of, pending_bases):
+    """True when a -cont/-retry/-rq successor is queued, taken or finished: the chain carries the work, so the base failure is not news."""
+    try:
+        if base_of(tid) in pending_bases(): return True
+    except Exception: pass
+    for suf in ("-cont", "-retry", "-rq"):
+        s = tid + suf
+        if s in latest or (pathlib.Path(root) / "done" / f"{s}.md").exists() or (pathlib.Path(root) / "queue-merged" / f"{s}.md").exists(): return True
+    return False
+
+def done_push_told(tid, live_owner, live, seen_file):
+    """True when done_push's completion push already delivered this job to the same live session (its seen file, resolved session)."""
+    try: f = seen_file()
+    except (OSError, ValueError): return False
+    return seen_told(notify_load(f, {}), tid, live_owner, live, resolve_base)
+
+def repos_by_branch(root):
+    """work/<id> dir -> (branch on HEAD, repo dir) once per run; READY branches live in these worktrees."""
+    root = pathlib.Path(root)
+    try: wts = sorted((root / "work").iterdir())
+    except OSError: return {}, {}
+    out, by_name = {}, {}
+    for w in wts:
+        if not w.is_dir(): continue
+        rc, br = git(w, "rev-parse", "--abbrev-ref", "HEAD", timeout=60)
+        if rc or not br: continue
+        repo = str(w)
+        rc2, common = git(w, "rev-parse", "--git-common-dir", timeout=60)
+        if rc2 == 0:
+            p = pathlib.Path(common)
+            if not p.is_absolute(): p = (w / p).resolve()
+            repo = str(p.parent)
+        out.setdefault(br, (str(w), repo)); by_name.setdefault(pathlib.Path(repo).name, set()).add(repo)
+    return out, by_name
+
+def branch_sha(branch, repos, by_name, repo_name=""):
+    if not (hit := repos.get(branch)):
+        for repo in sorted(by_name.get(repo_name, ())):   # worktree reaped: the repo ref still names the tip
+            rc, sha = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + branch + "^{commit}", timeout=60)
+            if rc == 0 and sha: return sha
+        return ""
+    w, repo = hit
+    rc, sha = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + branch + "^{commit}", timeout=60)
+    if rc != 0 or not sha: rc, sha = git(w, "rev-parse", "HEAD", timeout=60)
+    return sha if rc == 0 else ""
+
+def wake_failures(live, parked, now, ctx):
+    """A failed job wakes its live repo owner on this run, once per job."""
+    root = pathlib.Path(ctx.root)
+    if not live or (root / "NO_NUDGE").exists(): return
+    latest = latest_by_job(ctx.status_rows_fn())
+    fails = recent_failures(now, latest, ctx.row_stamp)
+    if not fails: return
+    f = root / "nudged_fail.json"; woken = notify_load(f, {})
+    if not isinstance(woken, dict): woken = {}
+    by_owner = {}
+    for tid, row in fails.items():
+        if tid in woken or ctx.is_automated(tid) or chain_alive(tid, latest, root, ctx.base_of, ctx.pending_bases): continue
+        owner = owner_for_job(tid, brief_text(root, tid), ctx.brief_owner)
+        if owner not in OWNER: continue
+        live_owner = resolve_base(owner, live) if owner in BASE_OWNERS else owner
+        if (live_owner is None or live_owner not in live) and FALLBACK in live: live_owner = FALLBACK
+        if live_owner is None or live_owner not in live or live_owner in parked: continue
+        if done_push_told(tid, live_owner, live, ctx.seen_file): continue
+        by_owner.setdefault(live_owner, []).append((tid, row))
+    for live_owner, items in by_owner.items():
+        msg = "swarm failure: " + "; ".join(f"{tid} {row[3]} ({row[4] if len(row) > 4 else '-'})" for tid, row in items) + "; requeue or fix now"
+        if ctx.send_fn(live_owner, msg):
+            for tid, _row in items:
+                woken[tid] = now; print(f"nudge: failure {tid} -> {live_owner} (at once)")
+    notify_save(f, {t: at for t, at in woken.items() if now - at <= FAIL_WINDOW})
+
+def nudge_main(ctx):
+    """One nudge run: pause check, failure wake, then per-owner READY digests."""
+    root = pathlib.Path(ctx.root)
+    if (root / "NO_NUDGE").exists():
+        print("nudge: paused (NO_NUDGE)"); return
+    live, data = crss_live(ctx.crss, ctx.resolve_recipient, timeout=120)
+    if live is None: print("nudge: crss ls --json unreadable; no owner checked"); return
+    parked, now = parked_names(data), ctx.now()
+    wake_failures(live, parked, now, ctx)   # failures/decisions/money wake their owner (job end normally did it); only routine READY lines go to the digest
+    seen_f, raw = root / "nudged.json", notify_load(root / "nudged.json", {})
+    seen = {b: dict(v) if isinstance(v, dict) else {"at": v, "state": None} for b, v in (raw.items() if isinstance(raw, dict) else ((b, now) for b in raw))}
+    own_f, owners = root / "nudge_owners.json", notify_load(root / "nudge_owners.json", {})
+    if not isinstance(owners, dict): owners = {}
+    rows, held = ctx.rows_fn(), ctx.held_fn()
+    ready = {r[1]: r for r in rows if len(r) > 5 and r[5] == "READY" and r[0] not in held}
+    repos, by_name = repos_by_branch(root)
+    sig = {b: sig_of(b, r, branch_sha(b, repos, by_name, r[0])) for b, r in ready.items()}
+    for b, (row, sha) in ctx.tested_prs_fn().items():
+        if row[0] not in held: ready[b], sig[b] = row, sig_of(b, row, sha)
+    mapped = {x for v in OWNER.values() for x in v}
+    orphans = sorted({r[0] for r in ready.values()} - mapped)   # a repo with no owner here would wait for ever: the lander takes it
+    for owner, owner_repos in [*OWNER.items(), *([(FALLBACK, orphans)] if orphans else [])]:
+        waiting = [b for b, r in ready.items() if r[0] in owner_repos]
+        st = owners.get(owner); st = dict(st) if isinstance(st, dict) else {}
+        prev = set(st.get("branches") or [])
+        if not waiting:
+            drop_digest(root, owner); owners.pop(owner, None); continue
+        for b in waiting:
+            rec = seen.get(b)
+            if rec is None: seen[b] = {"at": now, "first": now, "state": sig[b], "sha": last_sha(sig[b])}; continue
+            if rec.get("state") is None or "\t" in str(rec.get("state")): rec["state"] = sig[b]
+            rec.setdefault("first", rec.get("at") or now)
+            # kept apart from the signature so sha A -> none -> sha B still refreshes; a real new sha/verdict updates the record
+            rec["sha"] = last_sha(rec["state"]) or rec.get("sha", "")
+            if rec["state"] != sig[b] and not only_sha_presence_differs(rec, sig[b]):
+                rec["state"], rec["sha"] = sig[b], last_sha(sig[b])
+        write_digest(root, owner, waiting, ready, seen, now)
+        if prev and (prev - set(waiting)): st["gap"], st["unanswered"], st["branches"] = BASE_GAP, 0, list(waiting)
+        live_owner = resolve_base(owner, live) if owner in BASE_OWNERS else owner
+        if (live_owner is None or live_owner not in live) and FALLBACK in live: live_owner = FALLBACK
+        waited = [b for b in waiting if now - first_of(seen.get(b), now) >= SEND_AFTER]
+        gap, last = st.get("gap", BASE_GAP), st.get("last")
+        reason = None
+        if live_owner is None or live_owner not in live: reason = "not in crss ls --json"
+        elif live_owner.endswith("-desk"): reason = "desk session; the secretary passes up decisions"
+        elif live_owner in parked: reason = "parked"
+        elif not waited: reason = "no branch has waited 24 h yet"
+        elif last is not None and now - last < gap: reason = f"within the {int(gap / 3600)}h gap"
+        if reason: print(f"nudge: {owner} digest only ({reason})")
+        else:
+            msg = ("READY swarm branches for your repos, a land verdict each: " + ", ".join(waiting)
+                   + f". Full digest: swarm/DIGEST/{owner}.md. The merge train lands them (auto repos merge --no-ff on local main; "
+                   "product repos owner-PR on lane/<id>-train). Never hand-edit landed" + ".txt; a deliberate close goes through "
+                   "swarm drop ID --why dup-of:<id>|landed:<sha>|superseded-by:<id>|operator:<reason>|void|rejected:<reason>, recorded in dropped.tsv.")
+            if ctx.send_fn(live_owner, msg):
+                st["last"], st["branches"] = now, list(waiting)
+                st["unanswered"] = int(st.get("unanswered") or 0) + 1
+                st["gap"] = BASE_GAP * (2 ** st["unanswered"])   # loops back off until the owner answers
+                for b in waiting:
+                    seen[b]["at"], seen[b]["state"] = now, sig[b]
+                    seen[b]["sha"] = last_sha(sig[b]) or seen[b].get("sha", "")
+        owners[owner] = st
+    notify_save(seen_f, {b: rec for b, rec in seen.items() if b in ready})
+    notify_save(own_f, owners)
+
+
+# ---- completion push: delivery tracking, asker resolution and the job-end failure wake (moved from flat done_push.py) ----
+# No flat root module is imported here: the thin done_push.py shim injects the old-module hooks (the land_ready,
+# campaign, nudge and history modules, ops_loop._landed_info, run.note and telemetry's db_path) through HOOKS; ROOT, CRSS
+# and POST are module globals so a test or caller that patches the flat module reaches the running code.
+HOOKS = {}   # {land_ready, campaign, nudge, history, landed_info, note, db_path}; set by the flat done_push shim
+POST = None   # land_ready.post_bus, wired by the shim (tests patch done_push.POST)
+CALL_TIMEOUT_S = 5   # bus/crss calls never hold a slot or the ops tick for long
+SEEN_F = "pushed.json"
+LOCK_F = "pushed.lock"
+CATCHUP_S = 48 * 3600   # only recent completions: a first run must not replay the whole STATUS history onto the bus
+DROP_CATCHUP_S = 2 * 3600   # drops were silent before 12-23: two days of old ones must not wake their askers
+MAX_POSTS = 25   # per run/process tick: a backlog drains over ticks instead of one burst
+BAD = ("rv", "unknown", "-", "")
+AUTOMATED = frozenset("rv rv2 rvy split probe sec hunt gaps audit slim perf edge docs docs2 lint cover supply surge backlog fill feed groom swarm hamster rb rbb res resb land lp selfcheck fixf".split())
+
+def _base(tid):
+    return _paths.CHAIN.sub("", tid or "")
+
+def seen_file(root=None):
+    return (root or ROOT) / SEEN_F
+
+def is_automated(tid):
+    return (_base(tid).split("-", 1)[0] or "").lower() in AUTOMATED
+
+def recorded_of(tid, base):
+    """This job's job_submitters rows (own id, then -cont/-retry base), ignoring rv's placeholder; the first that is a mailbox, else the first."""
+    p, rows = HOOKS["db_path"](ROOT), []
+    if p.exists():
+        try:
+            con = task.connect(p, ro=True)
+            try:
+                for b in (tid, base):
+                    try: rows.append(con.execute("SELECT submitter FROM job_submitters WHERE id LIKE ? AND submitter!='rv' ORDER BY id DESC LIMIT 1", (f"{b}|%",)).fetchone())
+                    except sqlite3.Error: rows.append(None)
+            finally: con.close()
+        except sqlite3.Error: pass
+    found = [r[0] for r in rows if r and r[0] not in ("rv", "unknown", "-")]
+    return next((s for s in found if is_mailbox(s)), found[0] if found else None)
+
+def brief_text_of(tid):
+    """The job's brief as filed, wherever it now lives; '' when it is gone (the flat done_push name for brief_text)."""
+    return brief_text(ROOT, tid)
+
+def _text_of(tid, base):
+    own = brief_text_of(tid)
+    if base != tid:
+        bt = brief_text_of(base)
+        who = by_of(bt) or source_of(bt)
+        if bt and who and who.lower() not in BAD: return bt
+    return own
+
+def asker_of(tid, base, failed=False, automated=None, text=None):
+    """Who asked: by: header (dated session names map to their mailbox; -cont inherits base), recorded submitter, else source/repo owner."""
+    automated = is_automated(tid) if automated is None else automated
+    rec = recorded_of(tid, base)
+    text = _text_of(tid, base) if text is None else text
+    if automated:
+        for name in (rec, by_of(text)):
+            if not name:
+                continue
+            if is_mailbox(m := mailbox_of(name)):
+                return m
+            if (c := _clean(name)) and c in live_sessions():
+                return c
+        return None
+    to = resolve(rec, text, rec or HOOKS["history"].brief_owner(tid, text), INTAKE_FALLBACK if failed else None)
+    return None if not to or to in BAD else to
+
+def submitter_of(tid, base, brief_text=""):
+    """Session that queued this job: recorded row, else source: line, else id prefix (crss send; bus posts go through recipient_for)."""
+    if found := recorded_of(tid, base): return found
+    owner = HOOKS["history"].brief_owner(tid, brief_text or "")
+    return None if owner == "unknown" else owner
+
+def latest_rows():
+    """{tid: latest STATUS row cells} for the completion push: the last row a job wrote."""
+    return latest_by_job(HOOKS["history"].rows(HOOKS["history"].status_file(ROOT)))
+
+def chain_pending(tid):
+    """A later attempt of this job (-cont, -retry, -rq, any depth) is queued or running."""
+    return any(p.stem != tid and _base(p.stem) == _base(tid) for d in ("queue", "taken") for p in (ROOT / d).glob("*.md"))
+
+def pending_bases():
+    out = set()
+    for d in ("queue", "taken", "queue-parked"):
+        try: out.update(_base(p.stem) for p in (ROOT / d).glob("*.md"))
+        except OSError: pass
+    return out
+
+def send_crss(session, msg):
+    return crss_send(CRSS, run_notice, session, msg, timeout=CALL_TIMEOUT_S)
+
+def live_match(name, live):
+    if not name or not live: return None
+    if name in live: return name
+    try: return resolve_base(name, live)
+    except Exception: return None
+
+def _same_person(a, b):
+    """Same person/mailbox, so a dropped job's own dropper is not woken by its completion."""
+    if not a or not b: return False
+    return mailbox_of(a) == mailbox_of(b)
+
+def _target(who, live):
+    if not who or who in BAD: return None
+    names = mailboxes(); m = mailbox_of(who, names) if names is not None else who
+    bus_to = m if names is None or m in names else None
+    live_s = (live_match(who, live) or live_match(m, live)) if live else None
+    return {"who": m if bus_to else who, "bus_to": bus_to, "live_s": live_s} if (bus_to or live_s) else None
+
+def _deliver(summary, key, targets, done, now, sender="swarm"):
+    """Send to each target person, marking each person/channel so retries never repeat a delivered message."""
+    return deliver(summary, key, targets, done, now, post=POST, wake=send_crss, sender=sender)
+
+def _rv(base):
+    out = []
+    for p in ("rv", "rv2"):
+        try: v = HOOKS["land_ready"].verdict(p, base, root=ROOT)
+        except Exception: v = ""
+        if v and v != "none": out.append(v)
+    return ",".join(out)
+
+def _line(base, info):
+    parts = [f"{base} {info['verdict']}"]
+    if info.get("lane"): parts.append(f"lane={info['lane']}")
+    if info.get("branch"): parts.append(f"branch={info['branch']}")
+    if info.get("detail"): parts.append(info["detail"])
+    if (rv := _rv(base)): parts.append(f"rv={rv}")
+    return " ".join(parts)
+
+def completion_push(ids=None, wait=True, background=False, flush=False, now=None):
+    """Push one message per finished/failed/stuck job to each asker, per person."""
+    if background:
+        threading.Thread(target=lambda: _quiet(completion_push, ids, now), daemon=True).start()
+        return "push scheduled"
+    try: fd = open(ROOT / LOCK_F, "a+")
+    except OSError: return _completion_push(ids, now)
+    try:
+        try: fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError: return "push busy, deferred to the next tick"
+        return _completion_push(ids, now)
+    finally: fcntl.flock(fd, fcntl.LOCK_UN); fd.close()
+
+def _quiet(fn, ids, now):
+    try: fn(ids, False, False, False, now)   # non-blocking: a busy lock defers to the next tick instead of piling up threads
+    except Exception as e:
+        try: HOOKS["note"]("-", ids[0] if ids else "-", "completion push failed", f"{type(e).__name__}: {e}"[:160])
+        except Exception: pass
+
+def _completion_push(ids=None, now=None):
+    rows = latest_rows()
+    last = {_base(t): t for t in rows}   # the last attempt of a job posts its own line
+    f, seen_all = seen_file(), notify_load(seen_file(), {})
+    if not isinstance(seen_all, dict): seen_all = {}
+    stale = [k for k in seen_all if rows and k not in rows and not k.startswith("campaign:")]   # rows left the STATUS window: never read again
+    for k in stale: del seen_all[k]
+    pending, now = pending_bases(), (time.time() if now is None else now)
+    try: live = crss_live()
+    except Exception: live = None
+    posted, skipped, failed, deferred, chain_skipped = [], [], [], 0, False
+    campaign_posted, waiting = set(), {}
+    campaign, landed_info = HOOKS["campaign"], HOOKS["landed_info"]
+
+    def save_seen(): notify_save(f, seen_all, indent=1)
+
+    def drop_skip(tid, base, text, automated):
+        if automated: return True   # sweeps/fills/groom/rv nobody asked for stay silent
+        reason = "missing by:" if not (by_of(text) or source_of(text)) else "no mailbox"
+        skipped.append(f"{base} ({reason})"); return True
+
+    for tid in ids or list(rows):
+        cells = rows.get(tid)
+        if not cells: continue
+        old = seen_all.get(tid)
+        if old is not None and not (isinstance(old, dict) and isinstance(old.get("to"), dict)): continue
+        ep, _, _ = HOOKS["history"].row_stamp(cells)
+        if ep is None or now - ep > (DROP_CATCHUP_S if cells[3] == "dropped" else CATCHUP_S): continue
+        base, automated = _base(tid), is_automated(tid)
+        try:
+            text = _text_of(tid, base)
+            cid = campaign.brief_campaign(tid, ROOT) or campaign.brief_campaign(base, ROOT)
+        except FileNotFoundError: skipped.append(tid); continue
+        if not cid and tid.startswith(("rv-", "rv2-")): continue   # the build's own completion woke the asker
+        if base in pending:
+            if chain_pending(tid) and landed_info(tid, cells):
+                seen_all[tid] = {"at": time.time(), "skipped": "retry-pending"}; chain_skipped = True
+            continue
+        if (later := last.get(base, tid)) != tid and rows[later][3] != "dropped": continue   # a later try posts its own line, unless it was dropped by hand
+        info = landed_info(tid, cells)
+        if not info: continue
+        nobr = not info.get("branch") or "no branch" in " ".join(cells[4:])
+        info = {**info, "branch": "" if nobr else f"lane/{base}-swarm"}
+        if cid:
+            ck = f"campaign:{cid}"
+            if cid in campaign_posted: continue
+            if cid not in waiting:
+                try: waiting[cid] = campaign.pending(cid, ROOT)
+                except FileNotFoundError: skipped.append(tid); continue
+            if waiting[cid]: continue   # wait for the last job of the campaign
+            if len(posted) >= MAX_POSTS: deferred += 1; continue
+            try: mem = campaign.members(cid, ROOT)
+            except FileNotFoundError: skipped.append(tid); continue
+            lines_out, targets, bad = [f"campaign {cid} done: {len(mem)} job(s)"], [], False
+            for mid in mem[:18]:
+                mtid = last.get(mid, mid); mc = rows.get(mtid) or {}
+                mi = landed_info(mtid, mc) if mc else None
+                if mi:
+                    mb = "" if not mi.get("branch") or "no branch" in " ".join(mc[4:]) else f"lane/{mid}-swarm"
+                    lines_out.append(_line(mid, {**mi, "branch": mb}))
+                else: lines_out.append(f"{mid} state={mc[3] if len(mc) > 3 else '?'}")
+                auto, failed_m = is_automated(mid), bool(mi and mi["verdict"] not in ("ok", "no-change"))
+                bad = bad or bool(mi and not auto and failed_m)
+                try: tgt = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
+                except FileNotFoundError: tgt = None
+                if tgt and all(tgt["who"] != t["who"] for t in targets): targets.append(tgt)
+            if len(mem) > 18: lines_out.append(f"... and {len(mem) - 18} more")
+            if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
+                targets.append({"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None})
+            if not targets: skipped.append(f"{tid} (no mailbox)"); continue
+            prev = seen_all.get(ck)
+            if isinstance(prev, dict) and "to" not in prev: continue   # legacy campaign mark: already delivered
+            done = dict(prev.get("to", {})) if isinstance(prev, dict) and isinstance(prev.get("to"), dict) else {}
+            todo = [t for t in targets if not sent(t, done.get(t["who"], {}))]
+            if not todo: continue
+            key = "swarm-campaign-" + hashlib.sha1((cid + "|" + ",".join(mem)).encode()).hexdigest()[:16]
+            if not _deliver("\n".join(lines_out[:20]), key, todo, done, now):
+                if any(r.get("bus") or r.get("wake") for r in done.values()):
+                    seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done}; save_seen()
+                campaign_posted.add(cid); failed.append(tid); continue
+            stamp = time.time()
+            seen_all[ck] = {"at": stamp, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done}
+            for mid in mem: seen_all[mid] = {"at": stamp, "verdict": "campaign-done"}
+            save_seen(); campaign_posted.add(cid); posted.append(cid); continue
+        if len(posted) >= MAX_POSTS: deferred += 1; continue
+        who = asker_of(tid, base, failed=info["verdict"] not in ("ok", "no-change"), automated=automated, text=text)
+        if info["verdict"] == "dropped":
+            m = re.search(r"\bby=([\w.:-]+)", " ".join(cells[4:]))
+            if m and _same_person(m[1], who): skipped.append(f"{base} (self-drop)"); continue
+        tgt = _target(who, live) if who else None
+        if not tgt: drop_skip(tid, base, text, automated); continue
+        done = old["to"] if isinstance(old, dict) and isinstance(old.get("to"), dict) else {}
+        if sent(tgt, done.get(tgt["who"], {})): continue
+        if not _deliver(f"swarm job {_line(base, info)}", tid, [tgt], done, now):
+            if any(r.get("bus") or r.get("wake") for r in done.values()):
+                seen_all[tid] = {"at": now, **{k: info[k] for k in ("verdict", "branch", "sha", "commits")}, "to": done}; save_seen()
+            failed.append(tid); continue
+        seen_all[tid] = {"at": time.time(), **{k: info[k] for k in ("verdict", "branch", "sha", "commits")}, "to": done}
+        save_seen(); posted.append(tid)
+    if chain_skipped or stale: save_seen()
+    nudge_mod = HOOKS["nudge"]
+    if not notice_blocked([nudge_mod.CRSS], strict=True):   # job end: wake a failed job's repo owner now, not in 2 h
+        try: nudge_mod.wake_failures(live, nudge_mod.parked_names(), now)
+        except Exception: pass
+    return f"pushed {len(posted)}: {', '.join(sorted(posted))}" + (f"; no mailbox {', '.join(sorted(skipped))}" if skipped else "") + (f"; post failed, retry later {', '.join(sorted(failed))}" if failed else "") + (f"; {deferred} deferred to the next tick" if deferred else "")
+
+
+def wait_rows(root, ids, place_of):
+    """swarm wait --json: one object per job, keys id, state (final STATUS state, or queued/running/parked), lane, verdict ("" while unfinished)."""
+    out = []
+    for tid in ids:
+        c, p = _history.final_row(root, tid), place_of(tid)
+        lane = c[1] if c else ((_brief.parse_headers((root / p / f"{tid}.md").read_text(errors="replace"))[0].get("lane") if p else None) or "-")
+        state = {"queue": "queued", "taken": "running", "queue-parked": "parked"}.get(p) or (c[3] if c else "unknown")
+        out.append({"id": tid, "state": state, "lane": lane, "verdict": "" if p or not c else _history.report_outcome(c)})
+    return out
+
+
+def register_on_done(root, ids, who, place_of, resolve):
+    """`swarm wait --on-done`: detach instead of blocking. Name the caller as each job's asker (by:) so done_push's
+    existing completion wake fires for it; never overwrite another asker, and never claim a wake that was not set."""
+    if not who:
+        sys.exit("wait --on-done: no calling session ($CRSS_SESSION or tmux); block with `swarm wait ID` instead")
+    if not resolve(who, "", None, fallback=None):
+        sys.exit(f"wait --on-done: asker {who!r} cannot be resolved (neither a registered mailbox nor a live crss session); block with `swarm wait {' '.join(ids)}` instead")
+    for tid in ids:
+        place = place_of(tid)
+        if not place:
+            c = _history.final_row(root, tid)
+            if c:   # already finished: print its result line and exit like `swarm wait`
+                print("\t".join(c[:7]))
+                raise SystemExit(0 if _history.report_outcome(c) == "ok" else 1)
+            sys.exit(f"wait --on-done: no brief {tid} in queue, taken or queue-parked; nothing to wake you for")
+        p = root / place / f"{tid}.md"
+        try:
+            text = p.read_text(errors="replace")
+        except OSError:
+            sys.exit(f"wait --on-done: cannot read {tid} ({place}/); nothing registered")
+        existing = _history.by_value(text)
+        if existing and _history.owner_part(existing).removeprefix("ah_") != _history.owner_part(who).removeprefix("ah_"):
+            sys.exit(f"wait --on-done: {tid} already names asker {existing}; not overwriting it — block with `swarm wait {tid}`")
+        if not existing:
+            new = _history.with_by(text, who)
+            if new == text:
+                sys.exit(f"wait --on-done: {tid} brief is malformed; by: was not added, nothing registered")
+            tmp = p.with_name(p.name + f".ondone-{os.getpid()}.tmp")
+            try:
+                tmp.write_text(new)
+                if place_of(tid) != place:   # moved between read and write: do not clobber the copy in its new folder
+                    tmp.unlink(missing_ok=True)
+                    sys.exit(f"wait --on-done: {tid} left {place}/ before by: could be set; nothing registered")
+                os.replace(tmp, p)
+            except OSError as e:
+                try: tmp.unlink(missing_ok=True)
+                except OSError: pass
+                sys.exit(f"wait --on-done: could not write {tid} by: ({e}); nothing registered")
+    handle = "on-done " + ",".join(ids)
+    print(f"{handle}: done_push will wake you at completion (no polling) (asker {who})")
+    return handle
+
+
+def wait_jobs(root, ids, *, place_of, session_of, crss, timeout, as_json):
+    """Block until every job in `ids` (and its -cont/-retry) left the queue; exit 0 ok, 1 failed, 2 on timeout.
+    A `session: NAME` job that is running is waited for with `crss wait` first."""
+    rc, local, sess, allids = 0, [], [], list(ids)
+    for tid in ids:
+        name = session_of(tid)
+        if not name or place_of(tid) != "taken": local.append(tid); continue
+        sess.append(tid)
+        r = subprocess.run([crss, "wait", name, *(["--timeout", str(timeout)] if timeout else [])], stdout=sys.stderr if as_json else None)
+        rc = max(rc, 2 if r.returncode == 1 else 0)
+    ids = local
+    if not ids and not sess: raise SystemExit(rc)
+    watch = list(ids)
+    t0, deadline = time.time(), (time.time() + timeout if timeout else None)
+    while True:
+        for t in list(watch):
+            if not place_of(t):
+                for suf in ("-cont", "-retry"):
+                    c = t + suf
+                    if place_of(c) and c not in watch: watch.append(c)
+        if not any(place_of(t) for t in watch):
+            break
+        if deadline and time.time() > deadline:
+            if as_json: print(json.dumps(wait_rows(root, allids, place_of)))
+            else: print(f"wait: timeout after {int(time.time() - t0)} s still waiting for {', '.join(sorted({t for t in watch if place_of(t)}))}")
+            raise SystemExit(2)
+        time.sleep(5 if not deadline else min(5.0, max(0.2, deadline - time.time())))
+    rows = _history.latest_rows_all(root)
+    for tid in sess:
+        for _ in range(8):
+            if rows.get(tid) or not place_of(tid): break
+            time.sleep(0.25); rows = _history.latest_rows_all(root)
+    bad = []
+    for tid in ids + sess:
+        c = _history.final_row(root, tid)
+        if c and not as_json: print("\t".join(c[:7]))
+        if c and c[3] == "dropped": continue
+        verdict = _history.report_outcome(c) if c else ""
+        if tid in sess and not c: continue
+        if verdict != "ok": bad.append(tid)
+    if as_json: print(json.dumps(wait_rows(root, allids, place_of)))
+    raise SystemExit(max(rc, 0 if not bad else 1))
+
+
+def watch_command(watches, action, prefix, to, sender):
+    """`swarm notify ls|add|rm` on the notify.json watches; returns the changed watches to save, else None."""
+    d = watches
+    if action == "ls":
+        for w in d["watch"]: print(f"{w.get('prefix')} -> {w.get('to')} (sender {w.get('sender')})")
+        if not d["watch"]: print("no watches")
+        return None
+    if not prefix: sys.exit("notify: prefix required")
+    if action == "rm":
+        old = len(d["watch"]); d["watch"] = [w for w in d["watch"] if w.get("prefix") != prefix]
+        if len(d["watch"]) == old: sys.exit(f"notify: no watch for prefix {prefix!r}")
+        print(f"removed watch {prefix}"); return d
+    d["watch"] = [w for w in d["watch"] if w.get("prefix") != prefix] + [{"prefix": prefix, "to": to, "sender": sender}]
+    print(f"watch {prefix} -> {to} (sender {sender})")
+    return d
+
+
+# ---- who gets the bus line for a swarm job: a registered mailbox or a live crss session, never a made-up job-id prefix ----
+REGISTRY = pathlib.Path.home() / ".config/agent-host/mailbox-owners.json"
+INTAKE_FALLBACK = _config.site("status")   # bounces, stuck jobs and failures with no match are still read here
+BY_RE = re.compile(r"(?im)^by[ \t]*:[ \t]*([\w.:-]+)")
+SESSION_ENVS = ("BUS_SENDER", "CRSS_SESSION", "CRSS_SESSION_NAME")   # crss sets CRSS_SESSION for the session a command runs in
+_cache = (None, None)
+_live_cache = (0.0, None, None)
+
+
+_HOME = pwd.getpwuid(os.getuid()).pw_dir   # the account's real home: a test that moves HOME must not move the guard
+_REAL_CRSS = _HOME + "/.local/bin/crss"
+_REAL_BUS = _HOME + "/agent-host-chat-control"
+_REAL_RUN = subprocess.run
+
+
+def in_test():
+    """True inside pytest/unittest or a test_*.py script run directly."""
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"): return True
+    argv = getattr(sys, "argv", None) or []
+    return bool(argv) and pathlib.Path(str(argv[0])).name.startswith("test_")
+
+
+def _prod_notice(args):
+    if not args: return False
+    exe = args[0]
+    if exe == "crss" or exe == _REAL_CRSS or (pathlib.Path(exe).name == "crss" and pathlib.Path(exe).resolve() == pathlib.Path(_REAL_CRSS).resolve()):
+        return True
+    if any(_REAL_BUS in a or a.endswith("/bin/coordination_bus_cli.py") for a in args): return True
+    return "bin/coordination_bus_cli.py" in args
+
+
+def notice_blocked(cmd, strict=False):
+    """True when a test is about to invoke the production bus/crss (not a test fake; strict also blocks spy runners)."""
+    if not in_test(): return False
+    args = [str(x) for x in cmd] if isinstance(cmd, (list, tuple)) else str(cmd).split()
+    if not _prod_notice(args): return False
+    return strict or subprocess.run is _REAL_RUN
+
+
+def run_notice(cmd, strict=False, **kw):
+    """subprocess.run for bus/crss notices: one guard keeps tests off the production transports; test fakes still run."""
+    if notice_blocked(cmd, strict):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="blocked in test")
+    return subprocess.run(cmd, **kw)
+
+
+def mailboxes():
+    """Mailbox and alias names (cached by mtime), or None when the registry cannot be read."""
+    global _cache
+    try:
+        key = (str(REGISTRY), REGISTRY.stat().st_mtime_ns)
+        if _cache[0] != key:
+            d = notify_load(REGISTRY)
+            if not isinstance(d, dict): raise ValueError("bad mailbox registry")
+            _cache = (key, frozenset([m["mailbox"] for m in d["mailboxes"]] + list(d.get("aliases") or {})))
+        return _cache[1]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def is_mailbox(name):
+    return name in (mailboxes() or ())
+
+
+def by_of(text):
+    m = BY_RE.search((text or "")[:400])
+    return (m[1].rsplit(":", 1)[-1] or None) if m else None
+
+
+def source_of(text):
+    """The name on a brief's source:/submitter:/from:/by: line (first 400 characters), or None; by: tool:owner names the owner."""
+    m = re.search(r"(?im)^(?:source|submitter|from|by)\s*:\s*([\w.:-]+)", (text or "")[:400])
+    return (m[1].rsplit(":", 1)[-1] or None) if m else None
+
+
+def asker(text="", env=None):
+    """Who asked at intake: by: header, else BUS_SENDER, else the crss session env (dated names map to their mailbox)."""
+    if (v := by_of(text)): return v
+    env = os.environ if env is None else env
+    for k in SESSION_ENVS:
+        if (v := (env.get(k) or "").strip()): return v
+
+
+def _clean(name):
+    if not isinstance(name, str): return name
+    return name.rsplit(":", 1)[-1].removeprefix("ah_")
+
+
+def live_sessions(ttl=30):
+    """Live crss session names (without ah_, cached for ttl s), or frozenset() when crss ls is unavailable."""
+    global _live_cache
+    crss = CRSS or _REAL_CRSS
+    now = time.monotonic()
+    if _live_cache[2] is not None and _live_cache[1] == crss and now < _live_cache[0]:
+        return _live_cache[2]
+    names, _ = crss_live(crss=crss, run_notice=run_notice, timeout=5)
+    out = frozenset(_clean(n) for n in (names or ()) if isinstance(n, str) and n)
+    _live_cache = (now + ttl, crss, out) if names is not None else (0.0, None, None)
+    return out
+
+
+def mailbox_of(name, names=None):
+    """Map a dated session name (desk-1221, ah_desk-1221) to its registered mailbox (desk); exact names win."""
+    names = mailboxes() if names is None else names
+    if not name or not names or name in names: return name
+    clean = _clean(name)
+    if clean in names: return clean
+    base = re.sub(r"(?:-\d{2,8})+$", "", clean)
+    return next((c for c in (base, base.lower(), clean.lower()) if c in names), name)
+
+
+def _repo_owner(text):
+    """OWNER mailbox of the repo on the brief's cwd: line (a worktree maps to its main repo)."""
+    if not (m := re.search(r"(?m)^cwd:[ \t]*(\S.*?)[ \t]*$", text or "")): return None
+    cwd = m[1]
+    if os.path.isdir(cwd):
+        common = git_text(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip("/")
+        if os.path.basename(common) == ".git": cwd = os.path.dirname(common)
+    name = os.path.basename(os.path.realpath(cwd))
+    for owner, repos in OWNER.items():
+        if name in repos:
+            return (resolve_base(owner, live_sessions()) or owner) if owner in BASE_OWNERS else owner
+    return ""
+
+
+def resolve(recorded, text, today=None, fallback=INTAKE_FALLBACK):
+    """First mailbox or live crss session of: recorded submitter, the brief's by:/source: line, the repo owner; else fallback.
+    An unreadable registry returns `today`, the caller's old derivation."""
+    retired = _config.site("retired")   # seats that are gone; the successor reads their mail
+    recorded = retired.get(_clean(recorded), recorded)
+    today = retired.get(_clean(today), today)
+    names = mailboxes()
+    if names is None: return today
+    src = by_of(text) or source_of(text)
+    live = None
+    for cand in (recorded, src):
+        if not cand: continue
+        cand = retired.get(_clean(cand), cand)
+        if (m := mailbox_of(cand, names)) in names: return retired.get(m, m)
+        if live is None: live = live_sessions()
+        clean = _clean(cand)
+        if clean and clean in live: return clean
+    owner = _repo_owner(text)
+    return owner if owner in names else fallback

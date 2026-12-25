@@ -1,0 +1,30 @@
+{
+  "enabled": true,
+  "ab": 0.5,
+  "off_lanes": ["godeepseek", "vercel", "subq", "fireworks"],
+  "build": {
+    "name": "build-frame",
+    "head": "Do the work directly: do not over-think or re-plan, no exploratory side quests, stop when the checks pass. Reuse existing code and helpers instead of duplicating them (DRY).",
+    "tail": "Run the named check once and state the verdict in under 20 lines."
+  },
+  "build-good": {
+    "name": "build-good-frame",
+    "head": "Do the work directly: do not over-think or re-plan, no exploratory side quests, stop when the checks pass. Reuse existing code and helpers instead of duplicating them (DRY).\n\nMake this actually good: before you stop, self-review the diff like its reviewer — cut weak code, fix sloppy work, and do not ship anything you would not merge.",
+    "tail": "Run the named check once and state the verdict in under 20 lines."
+  },
+  "rv": {
+    "name": "rv-frame",
+    "head": "Review with fresh eyes, as an adversarial reviewer on the frozen diff: assume it is wrong. Hunt for what was asked but not done, silent deletions, stale-base damage, untested paths. Recompute key numbers with your own code rather than trusting the report.",
+    "tail": "Verdict first, then findings with file:line. No pedantic findings: block only on correctness, asked-but-missing, or regression."
+  },
+  "scan": {
+    "name": "scan-frame",
+    "head": "Survey directly: report what is there, no fixes, no exploratory side quests.",
+    "tail": "Verdict first, then findings with file:line, under 20 lines."
+  },
+  "plan": {
+    "name": "plan-frame",
+    "head": "Plan directly: propose the design, no exploratory side quests, no implementation. Reuse existing code and helpers instead of duplicating them (DRY).",
+    "tail": "Verdict first, then the plan with file:line, under 20 lines."
+  }
+}

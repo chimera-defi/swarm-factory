@@ -1,0 +1,783 @@
+"""Reading finished jobs into rows: STATUS events, opencode sessions and box logs, plus the token-usage study. telemetry.py's own names are read through `_T`; parsers, views and schema SQL are imported directly."""
+import collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
+import time as _time
+
+from swarm.core import config as _config
+from swarm.core import history as _history
+from swarm.core import telemetry_parse as _tp
+from swarm.core import telemetry_views as _tv
+from swarm.core.telemetry_schema import _Median, migrate
+
+_T = None   # telemetry.py's globals, set once when it loads
+
+BRANCHES_RE = re.compile(r"\bbranches=[1-9]")   # a box job that only moved lane branches did work
+APPLIED_RE = re.compile(r"\bapplied live\b")   # a host job with no branch landed its change in place
+
+def _verdict(detail, log):   # review/scan success: a written VERDICT line, in the row or the log
+    return bool((detail or "").startswith("verdict=") or _T["has_verdict"](detail) or _T["has_verdict"](log))
+
+def _changed(detail):   # a build that really changed something: a commit, a moved branch or an applied-live patch
+    m = _T["COMMITS_RE"].search(detail or "")
+    return bool((m and int(m.group(1)) > 0) or BRANCHES_RE.search(detail or "") or APPLIED_RE.search(detail or ""))
+
+def success_of(kind, btype, ok, detail="", text="", log="", report=False, expected=False):
+    """Build success = a real change (commit, moved branch, applied live, report present); review/scan = written VERDICT, or a scan's named report; no-change counts only when the report is there or no change was the expected answer."""
+    if not ok: return False
+    detail = detail or ""
+    if kind == "rv" or btype in ("review", "scan"): return _verdict(detail, log) or (kind != "rv" and btype == "scan" and report)
+    if detail.startswith("no-change"): return report or expected
+    return (_changed(detail) or report or not detail) if btype == "build" else True   # legacy ok rows with no detail stand
+
+def _noop_ok(job, text="", ltext="", expect_noop=True):
+    """True when a no-change/noop outcome is expected for this job (maintenance kind, report-only brief, completed rulings, or work already present)."""
+    base, R = _tp._base(job or ""), _T["routing"]
+    return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext)
+
+_SETTINGS_COLS = ("base_sha", "head_sha", "mem_peak_kb", "cpu_s")
+_CAUSE_RULES = (
+    (r"^fail.priv-report-in-diff", "priv_report_in_diff"),
+    (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
+    (r"quota|insufficient|(?s:credit.*exhaust|exhaust.*credit)|credit balance is too low|out of credits|credit[_ ]depleted|balance is empty", "quota"),
+    (r"rate limit|429", "rate_limit"),
+    (r"timeout", "timeout"),
+    (r"\b5\d\d\b|overload|provider|model_call|econn|unavailable|api error", "provider_error"),
+    (r"no such file|errno 2|not a git|no-repo", "tool_error"),
+)
+
+def _epoch(s):
+    return dt.datetime.strptime(s, "%Y-%m-%dT%H:%MZ").replace(tzinfo=dt.timezone.utc)
+
+def _model_of(det, L):
+    m = re.search(r"model=(\S+)", det or "")
+    return m[1] if m else (L or {}).get("model", "")
+
+def _ruling_log(root, job, lane, base=None, fallback="", filename=None):
+    return _log_text(root, job, lane, filename) if (base or _tp._base(job)).startswith(("residue-", "rnl-")) else fallback
+
+def _valid_wait(st, q):
+    if not q: return None
+    w = (st - q).total_seconds()
+    return max(w, 0) if -120 <= w < 7 * 86400 else None   # start is rounded down to the minute, q is not: a job taken at once looks a little early
+
+def _read_status():
+    try: return _history.status_file(_T["ROOT"]).read_text()
+    except OSError: return ""
+
+def _tlog(ts, lane, job, msg):
+    try:
+        with open(_T["ROOT"] / "TELEMETRY.log", "a") as fh: fh.write(f"{_tp.iso(ts)}\t{lane}\t{job}\t{msg}\n")
+    except OSError: pass
+
+def _match_sessions(sess, job, lane, st, en, claimed=None, nxt=None):
+    """Sessions of one attempt: by its work/<job> directory, else by the folder the runner recorded (a job that ran in its own cwd)."""
+    lo, hi, found = st.timestamp() - 120, en.timestamp() + 300, sess.get(job)
+    if not found and (rec := _tp.settings_of(job, lane, st, root=_T["ROOT"]) or {}).get("cwd"): lo, hi, found = rec["started"] - 5, rec["ended"], sess.get(rec["cwd"])
+    return [s for s in found or [] if lo <= s[1] <= hi and (nxt is None or s[1] < nxt.timestamp())   # later sessions are the next attempt's
+            and (claimed is None or s[0] not in claimed)]
+
+def _collect_sources(job, lane, st, en, mm, db, since, claimed, require_line=False):
+    sv = session_vals(mm, db, since)
+    if mm: claimed.update(s[0] for s in mm)
+    d, btps, bv = _box_sources(job, lane, st, en, require_line=require_line)
+    rec, rv = _settings_vals(job, lane, st)
+    return sv, d, btps, bv, rec, rv
+
+def status_success(row, root=None):
+    """Shared success definition on a STATUS row (work build vs review)."""
+    if len(row) < 4: return False
+    lane, job, ev = row[1], row[2], row[3]
+    if ev == "reviewed": return True
+    if ev != "ok": return False
+    det, log = row[4] if len(row) > 4 else "", _log_text(root, job, lane, row[6] if len(row) > 6 else None)
+    kind, text = ("rv" if job.startswith("rv") else "work"), _T["brief_text_at"](root, job)
+    btype = _T["brief_type"](job, text) if text else ("review" if kind == "rv" else "build")
+    if kind != "rv" and btype not in ("build", "review", "scan"): return True
+    rep = bool(_T["report_name"](text) and report_present(root, job, text))
+    return success_of(kind, btype, True, det, text, log, rep, btype == "build" and _noop_ok(job, text, log))
+
+def status_nochange(row, root=None):
+    """True for an ok/noop build row that changed nothing (its own no-change% column)."""
+    if len(row) < 4 or row[2] == "-": return False
+    job, ev, det = row[2], row[3], row[4] if len(row) > 4 else ""
+    if job.startswith("rv") or ev not in ("ok", "noop", "no_work"): return False
+    text = _T["brief_text_at"](root, job)
+    lg = _T["routing"].tail_bytes(pathlib.Path(root or _T["ROOT"]) / "out" / f"{job}.{row[1]}.log", 6000)
+    ltext = _ruling_log(root, job, row[1], fallback=lg, filename=row[6] if len(row) > 6 else None)   # rulings may sit only in the log
+    if _noop_ok(job, text, ltext) or (text and _T["brief_type"](job, text) != "build"): return False
+    return ev in ("noop", "no_work") or det.startswith("no-change")
+
+def _backfill_success(con):
+    """Populate jobs.success once on an older db from STATUS rows (build: commit/report; review: VERDICT line)."""
+    root = _T["ROOT"]
+    smap = {(r[2], r[1]): r for l in _read_status().splitlines() if len(r := l.split("\t")) > 3 and r[2] != "-"}
+    for sid, job, lane, kind, btype, ok, fc in con.execute("SELECT id, job, lane, kind, brief_type, ok, fail_cause FROM jobs").fetchall():
+        row = smap.get((job, lane))
+        if not ok: succ = 0
+        elif row is not None:
+            succ = int(status_success(row, root) and not (btype == "build" and status_nochange(row, root)))
+        elif kind == "rv" or btype in ("review", "scan"):
+            succ = int(_T["has_verdict"](_log_text(root, job, lane)))
+        else: succ = int(not (btype == "build" and fc == "noop"))
+        con.execute("UPDATE jobs SET success=? WHERE id=?", (succ, sid))
+
+def _terminals(ev):
+    """(job, lane, own, start, t, e, det, dur, seen, next) per terminal STATUS event; own=True if it had its own start row; next is when the same job started again, else None; other rows are seen evidence (shared by ingest and backfill)."""
+    start, seen, later, nxts = {}, {}, {}, []
+    ev = list(ev)
+    for t, _lane, job, e, _det, _dur in reversed(ev):
+        nxts.append(later.get(job))
+        if e == "start": later[job] = t
+    for (t, lane, job, e, det, dur), nxt in zip(ev, reversed(nxts)):
+        k = (lane, job)
+        if e == "start": start[k] = t; seen[k] = []; continue
+        if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e == "quota"):
+            seen.setdefault(k, []).append(e); continue
+        st = start.pop(k, None)
+        yield job, lane, st is not None, st or t, t, e, det, dur, seen.get(k, []), nxt
+
+def cause(ev, det, seen, tail):
+    """Failure cause from the row, the job's earlier rows and the log tail: restart kills are their own bucket (not the lane's fault)."""
+    if ev in ("noop", "no_work"): return "noop"
+    if re.search(r"rc=-(9|15)\b", ev): return "restart"
+    if any(w in ev for w in ("missing_output", "stale_output", "no_receipt")): return "missing_output"
+    if "check_failed" in ev: return "check_failed"
+    txt = f"{ev} {det} {' '.join(seen)} {tail}".lower()
+    for pat, lab in _CAUSE_RULES:
+        if (lab == "timeout" and "rc=124" in ev) or re.search(pat, txt): return lab
+    return "bad_format" if ev == "bad brief" else "other"   # no reason found: said as such, never filed under a named cause
+def status_events(now, hours=72, unknown=None, dated_only=False):
+    """(ts, lane, job, ev, det, dur) for STATUS rows of the last hours, dated rows exactly; undated uses out log mtime or goes to `unknown` (job, lane), never guessed."""
+    text = _read_status()
+    if not text: return   # no STATUS yet, or it vanished under a prune
+    if not text.endswith("\n"): text = text.rpartition("\n")[0]
+    nowts = now.timestamp()
+    for line in text.splitlines():
+        raw = line.split("\t")
+        if len(raw) <= 3 or raw[1] in ("host", "go"): continue
+        ep, _md, cells = _history.row_stamp(raw)
+        if ep is None:
+            if dated_only: continue
+            job = cells[2] if len(cells) > 2 else ""
+            ep = _log_ts(job, cells[1]) if job and job != "-" else None
+            if ep is None:
+                if unknown is not None and job and job != "-": unknown.append((job, cells[1]))
+                continue
+        if ep <= nowts + 60 and (nowts - ep) / 3600 <= hours:
+            cells += [""] * (6 - len(cells))
+            yield (dt.datetime.fromtimestamp(ep, dt.timezone.utc), *cells[1:6])
+def _rv_base(job):
+    """The reviewed job id inside an rv-/rv2-/rv3- review, or None."""
+    return m[1] if (m := re.match(r"rv\d*-(.+)$", job or "")) else None
+def _known_submitter(con, brief):
+    """A job's recorded submitter: its own row first, then its -cont/-retry base, ignoring rv's placeholder."""
+    try:
+        for b in (brief, _tp._base(brief)):
+            r = con.execute("SELECT submitter FROM job_submitters WHERE id LIKE ? AND submitter!='rv' ORDER BY id DESC LIMIT 1", (f"{b}|%",)).fetchone()
+            if r: return r[0]
+    except sqlite3.Error: return None
+    return None
+
+def submitter(job, text, known=None):
+    """Owner attribution: by: first, then an rv/rv2 review inherits its base job's submitter, the id prefix, a legacy source note, else 'unknown'."""
+    if (by := _history.owner_part(_history.by_value(text) or "")) and by != "unknown": return by
+    if (rv := _rv_base(job)): return (known(rv) if known else None) or "rv"
+    if m := re.match(r"([A-Za-z][A-Za-z0-9_]*)-", job or ""): return m[1].lower()
+    if m := _history.SOURCE_RE.search((text or "")[:400]): return _history.owner_part(m[1]) or "unknown"
+    return "unknown"
+def _failed(e, det, job):
+    if e == "noop" and _T["routing"].noop_expected(_tp._base(job)): return False
+    return e.startswith("fail") or e in ("quota", "bad brief", "stopped", "oom", "outage", "noop", "no_work")
+
+def ingest_failures(now=None, lanes=None, hours=72):
+    """Idempotent ingest of failed STATUS rows (attempts, brief metadata, blame) into failures."""
+    now = now or dt.datetime.now(dt.timezone.utc); lanes = _T["_cfg_lanes"]() if lanes is None else lanes
+    root, R, btext_at = _T["ROOT"], _T["routing"], _T["brief_text_at"]
+    try: ev = list(status_events(now, hours))
+    except OSError: return 0
+    con, att, recs, last_sha, carry = _T["connect"](), {}, {}, {}, set()   # carry: bases a restart stopped; their resumed start is one attempt
+    for t, lane, job, e, det, _dur in ev:
+        det = det or ""
+        b = _tp._base(job); sha_m = re.search(r"sha=([0-9a-f]+)", det); prior_sha = last_sha.get(b)
+        if sha_m: last_sha[b] = sha_m[1]
+        if e == "start":
+            if b not in carry: att[b] = att.get(b, 0) + 1
+            carry.discard(b); continue
+        text = btext_at(root, job) or (btext_at(root, b) if b != job else "")
+        logp = root / "out" / f"{job}.{lane}.log"
+        lg = R.tail_bytes(logp, 6000)
+        cwd = re.match(r"cwd:\s*(\S+)", text); lm = re.search(r"^lane:\s*(\S+)", text, re.M)
+        ltext = _ruling_log(root, job, lane, b, lg)   # the rulings may sit far above the log's end
+        if e in ("noop", "no_work") and _noop_ok(b, text, ltext, expect_noop=(e == "noop")): continue   # its answer, not a lane no-op
+        ok_noop = e == "ok" and det.startswith("no-change") and ok_noop_row(job, text, cwd[1] if cwd else None, ltext)
+        if not _failed(e, det, job) and not ok_noop: continue
+        model, nbytes = _model_of(det, lanes.get(lane)), len(text.encode())
+        bhead = text[:400] if text and not _tp.KEY_RE.search(text) else ""
+        detail = _tp.ANSI_RE.sub("", det or e)[:200] if e in ("bad brief", "stopped", "oom") else _tp.last_error(lg, det)
+        dur_m = re.fullmatch(r"\s*(\d+)s?\s*", _dur or "")
+        no_sha_advance = det.startswith("no-change") or bool(re.search(r"\bcommits=0\b", det)) or bool(sha_m and prior_sha == sha_m[1])
+        sigterm_self = e == "fail rc=-15" and bool(dur_m) and int(dur_m[1]) <= 600 and no_sha_advance
+        cause, blame = ("noop", "lane") if ok_noop else _tp.classify(e, det, lg, job, nbytes, sigterm_self=sigterm_self)
+        if blame == "restart": carry.add(b)
+        if cause == "crash":   # the provider's refusal can sit far above the tail; only opencode's own error line counts
+            try: full = logp.read_text(errors="replace")
+            except OSError: full = ""
+            if line := _tp.concurrent_error(_tp.ANSI_RE.sub("", full), model):
+                cause, blame, detail = "rate_limit_429", "provider", _tp.scrub(line)[:200]
+        if cause == "job_timeout": detail = _tp.timeout_detail(lg, det)
+        sub_c, log_tail = (_tp.noop_subcause(e, det, lg, text), _tp.ANSI_RE.sub("", lg or "")[-120:]) if cause == "noop" else (None, "")
+        pm = re.search(r"-(cont|retry|-rq)$", job or ""); att_n = att.get(b, 1)
+        recs[(job, lane, att_n)] = [job, lane, model, _tp.iso(t), cause, _tp.scrub(detail), b, submitter(job, text),
+            _tp.scrub(pathlib.Path(cwd[1]).name) if cwd else "", nbytes, _T["brief_type"](job, text), "rv" if job.startswith("rv") else "work",
+            int(bool(lm and lm[1] != "any")), att_n, job[:pm.start()] if pm else None, blame, bhead, sub_c, log_tail]
+    subs = {}
+    for r in recs.values():
+        if r[7] != "rv": subs.setdefault(r[0], r[7]); subs.setdefault(r[6], r[7])
+    try:
+        for bid, sub in con.execute("SELECT brief_id, submitter FROM job_submitters WHERE submitter!='rv'"): subs.setdefault(bid, sub)
+    except sqlite3.Error: pass
+    for r in recs.values():   # an rv/rv2 review is not its own submitter: inherit the reviewed base job's
+        if (b := _rv_base(r[0])) and (sub := subs.get(b) or _known_submitter(con, b)): r[7] = sub
+    n = 0
+    for r in recs.values():
+        job, lane, ts, cs, bid, sub = r[0], r[1], r[3], r[4], r[6], r[7]
+        try:
+            if con.execute("SELECT 1 FROM failures WHERE job=? AND lane=? AND cause=? AND abs(strftime('%s',ts)-strftime('%s',?))<=180 LIMIT 1", (job, lane, cs, ts)).fetchone(): continue   # retry echo within 3 minutes, not a new row
+            cur = con.execute("""INSERT INTO failures (job, lane, model, ts, cause, detail, brief_id, submitter, repo, brief_bytes, brief_type, kind, has_lane_pin, attempt, parent, blame, brief_head, sub_cause, log_tail) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job, lane, ts) DO UPDATE SET cause=excluded.cause, detail=excluded.detail, model=excluded.model, blame=excluded.blame, submitter=excluded.submitter, repo=excluded.repo, brief_id=excluded.brief_id, brief_bytes=excluded.brief_bytes, brief_type=excluded.brief_type, kind=excluded.kind, has_lane_pin=excluded.has_lane_pin, attempt=excluded.attempt, parent=excluded.parent, brief_head=excluded.brief_head, sub_cause=excluded.sub_cause, log_tail=excluded.log_tail WHERE failures.cause IS NOT excluded.cause OR failures.blame IS NOT excluded.blame OR failures.detail IS NOT excluded.detail OR failures.sub_cause IS NOT excluded.sub_cause OR failures.log_tail IS NOT excluded.log_tail""", r)
+            n += cur.rowcount   # a re-classified row is one repair too, so a tick after a classifier fix reports it
+            con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (f"{job}|{lane}|{ts}", sub, bid))
+        except sqlite3.Error: pass
+    con.execute("DELETE FROM failures WHERE cause='no_diff_rv'")   # stale rows from before rv no-change was a clean review
+    con.execute("UPDATE failures SET blame='restart' WHERE cause='stopped_requeued' AND blame!='restart'"); con.commit()
+    for job, in con.execute("SELECT DISTINCT job FROM failures WHERE submitter='rv'").fetchall():   # a review filed before its base job was known
+        if (who := _known_submitter(con, _rv_base(job) or "")): con.execute("UPDATE failures SET submitter=? WHERE job=? AND submitter='rv'", (who, job))
+    con.commit()
+    for rid, bid, job, lane in con.execute("SELECT rowid, brief_id, job, lane FROM failures WHERE cause='noop'").fetchall():
+        con.commit(); bid = bid or ""
+        lg = R.tail_bytes(root / "out" / f"{job or bid}.{lane or ''}.log", 6000) if job and lane else ""
+        if _noop_ok(bid, btext_at(root, bid), _ruling_log(root, job or "", lane or "", bid, lg)):
+            con.execute("DELETE FROM failures WHERE rowid=?", (rid,))   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
+    con.commit(); con.close()
+    return n
+def session_vals(mm, db, since_ms):
+    """jobs columns from the claimed sessions of one attempt."""
+    if not mm: return {}
+    dets = [s[5] for s in mm]; ids = [s[0] for s in mm]
+    total = lambda k: sum(d[k] or 0 for d in dets) if any(d[k] is not None for d in dets) else None
+    vals = {k: total(k) for k in ("tok_in_fresh", "tok_output", "tok_reasoning", "tok_cache_read", "tok_cache_write")}
+    vals.update(session_ids=",".join(ids), model_res=next((d["model_res"] for d in dets if d["model_res"]), None),
+                effort=next((v for d in dets for v in [d.get("variant")] if v not in (None, "", "-")), _T["THINK_DEFAULT"]))
+    try:
+        ms = [m for _p, _m, m in _tp.messages(db, since_ms, sessions=ids)]
+        gt, gs, basis = _tp.gen_stats(ms)
+        if gs: vals.update(gen_tokens=gt, gen_s=round(gs, 3), speed_basis=basis)
+    except (sqlite3.Error, OSError, ValueError): pass
+    return vals
+
+def box_vals(d, tps=None):
+    """jobs columns from a box log's closing lines; old lines carry combined cache and tool-inclusive speed; tok_cache_read is exposed too so old rows are not called cache-less."""
+    if not d: return {}
+    if d["gen_ms"] is None:
+        out = dict(tok_in_fresh=d["in"], tok_cache_read=d["cache"], tok_cache_combined=d["cache"], where_run="box")
+        return out | (dict(gen_tokens=d["out"], gen_s=round(d["out"] / tps, 3), speed_basis="msg_incl_tool") if tps else {})
+    model = d["model"] if d["model"] != "-" else None; var = d.get("variant")
+    return dict(tok_in_fresh=d["in"], tok_cache_read=d["cr"], tok_cache_write=d["cw"], tok_reasoning=d["reason"], tok_output=d["out"] - d["reason"],
+                model_res=None if (model or "").endswith("/auto") else model, effort=(var if var not in (None, "", "-") else _T["THINK_DEFAULT"]) if var is not None else None,
+                gen_s=round(d["gen_ms"] / 1000, 3) if d["gen_tok"] else None, gen_tokens=d["gen_tok"] or None, speed_basis="msg_net" if d["gen_tok"] else None, where_run="box")
+
+def _box_sources(job, lane, st, t, require_line=False):
+    d = _tp.box_line(job, lane, st, t, log=False, root=_T["ROOT"])
+    tps = _tp.box_tps(job, lane, st, t, root=_T["ROOT"])
+    bv = _merge_vals(box_vals(d, tps), _tp.box_res(job, lane, st, t, root=_T["ROOT"]) or {}) if d or not require_line else {}
+    return d, tps, bv
+
+
+def _settings_vals(job, lane, st):
+    rec = _tp.settings_of(job, lane, st, root=_T["ROOT"])
+    return rec, {k: rec.get(k) for k in _SETTINGS_COLS} if rec else {}
+
+
+def caller_of(text):
+    """Caller attribution from a brief's by: header: its owner component, else None."""
+    return _history.owner_part(_history.by_value(text)) or None
+
+def outcome(job, lane, e, det, t, st, seen):
+    """(brief fields, outcome fields) of one terminal STATUS event."""
+    root = _T["ROOT"]
+    f = next((p for d in ("done", "taken", "queue") if (p := root / d / f"{job}.md").exists()), None)
+    text, q = "", None
+    if f:   # a running job/prune can move the brief between the glob and the read
+        try: text = f.read_text(errors="replace"); q = dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc)
+        except OSError: pass
+    base = _tp._base(job)
+    logp = root / "out" / f"{job}.{lane}.log"
+    lg = _T["routing"].tail_bytes(logp, 6000) if e in ("ok", "noop", "no_work") else ""
+    ltext = _ruling_log(root, job, lane, base, lg)   # a residue job's rulings or an already-done answer may sit only in the log
+    expected_noop = e in ("noop", "no_work") and _noop_ok(base, text, ltext, expect_noop=(e == "noop"))   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
+    ok = int(e in ("ok", "reviewed") or expected_noop)
+    wait = _valid_wait(st, q)
+    tail = _T["routing"].tail_bytes(logp, 1500) if not ok else ""
+    cwd = re.match(r"cwd:\s*(\S+)", text); cwd_s = cwd[1] if cwd else None; btype = _T["brief_type"](job, text)
+    ok_noop = ok and (det or "").startswith("no-change") and ok_noop_row(job, text, cwd_s, ltext)
+    if ok_noop: ok = 0
+    fail_cause = None if expected_noop else ("noop" if ok_noop else (None if ok else cause(e, det, seen, tail)))
+    kind = "rv" if job.startswith("rv") else "work"
+    log_text = _log_text(root, job, lane) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
+    rep = bool(_T["report_name"](text) and report_present(root, job, text, cwd_s))
+    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, btype == "build" and _noop_ok(base, text, ltext)) or e == "reviewed")
+    return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text))
+
+def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
+    cols = dict(id=sid, job=job, lane=lane, provider=(L.get("model") or "").split("/")[0], model=model, kind=o["kind"], repo=pathlib.Path(o["cwd"]).name if o["cwd"] else "",
+                brief_type=o["btype"], queued=_tp.iso(o["q"]) if o["q"] else None, started=_tp.iso(st), ended=_tp.iso(t), dur_s=int(dur[:-1]) if dur.endswith("s") and dur[:-1].isdigit() else (t - st).total_seconds(),
+                wait_s=o["wait"], ok=o["ok"], fail_cause=o["fail_cause"], success=o["success"], landed=0, caller=o.get("caller"), **more)
+    return con.execute(f"INSERT OR IGNORE INTO jobs ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(cols.values())).rowcount
+def ingest(now=None, lanes=None, db=None, hours=72):
+    """Idempotent: finished jobs (ok, fail*, quota rows) from STATUS joined to opencode sessions by work/<job> directory and time."""
+    db = _T["OCDB"] if db is None else db; root = _T["ROOT"]
+    now = now or dt.datetime.now(dt.timezone.utc); lanes = lanes if lanes is not None else _T["_cfg_lanes"]()
+    ev, con, n = list(status_events(now, hours)), _T["connect"](), 0
+    _repair_undated(con, now); con.commit()
+    sess, tps, since = {}, {}, int((now.timestamp() - hours * 3600) * 1000)
+    try:
+        sess = _T["read_sessions"](db, since)
+        for _p, _m, m in _tp.messages(db, since, net=False):
+            if m["dur"] and m["out"]: o = tps.setdefault(m["sid"], [0, 0]); o[0] += m["out"]; o[1] += m["dur"]
+    except (sqlite3.Error, OSError): pass
+    has_claude = any(l.get("tool") == "claude" or k == "haiku" for k, l in lanes.items())   # no Claude lane (or a test lane set): never read the transcripts
+    job_cwd, _cr = {}, []
+    def claude_recs():
+        if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1, root=root))
+        return _cr[0]
+    try:
+        _T["sync_lanes"](con, lanes, now); con.commit()
+        claimed, used = _claimed(con), set()   # used: a row stands for one STATUS end, so a retry 2 minutes later is its own attempt
+        def record(own, st, t, lane, job, e, det, dur, sn, nxt):
+            mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
+            ts = _tp.iso(t)
+            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
+            row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
+            if row:
+                used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
+                if any(v is None for v in row[1:]):
+                    sv, _, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                    if vals := _merge_vals(sv, bv, rv): enrich(con, row[0], vals, "late ingest")
+                if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
+                    if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
+                        con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
+                con.commit(); return
+            sid = f"{job}|{lane}|{ts}"; used.add(sid)
+            o = outcome(job, lane, e, det, t, st, sn)
+            L0 = lanes.get(lane); L = _tv._lane_cfg(lane, L0) or {}; model = _model_of(det, L)
+            text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
+            if cwd: job_cwd.setdefault(job, cwd)
+            cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(lane, L) and (cr := claude_recs()) else []
+            cti, cto, cv = _tp.claude_sums(cl)
+            sq = _tp.subq_log(job, lane, root=root); usage = sq and sq[1:3]
+            bt = _tp.box_tokens(job, lane, st, t, _T["_cfg_lanes"]().get(lane) if L0 is None else L0, root=root) or usage
+            hi, ho = (sum(s[2] for s in mm), sum(s[3] for s in mm)) if mm else (cti, cto)
+            bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
+            ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
+            reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else None)
+            if bt and mm and reported: reported += _tp.job_cost(L0, bt[0], bt[1])[0] or 0
+            ccost = sum(r["cost_usd"] for r in cl)
+            if ccost: reported = (reported or 0) + ccost   # Claude's list cost is kept even on a plan lane (list_usd)
+            cost, csrc, lst = _tp.claude_job_cost(L, ti, to, reported, ccost, claude_only=bool(not mm and not bt and cl))
+            if mr := _tp.media_receipt(job, root=root):
+                charge = mr.get("settled_charge_usd") if mr.get("settled_charge_usd") is not None else mr.get("booked_usd")
+                if type(charge) in (int, float) and math.isfinite(charge) and charge > 0:
+                    before = cost or 0.0; cost = round(before + float(charge), 8)
+                    if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
+            # read every source before the first write so the write lock is never held for I/O
+            sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+            sq_gen = bool(sq and sq[2] and sq[3])
+            if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
+            sub = submitter(job, text, lambda b: _known_submitter(con, b))
+            tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None)
+            insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst)
+            con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
+            if rec:   # the effective model/settings run.py recorded at start (jobs.model is the lane's configured one)
+                js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason")
+                con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge") else rec.get(c) for c in js_cols)))
+            fill(con, lanes, [sid], rec, live=True)
+            enrich(con, sid, _merge_vals(sv, bv, cv)); con.commit()   # every source is read: a partial one never hides the rest
+        for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
+            try: record(own, st, t, lane, job, e, det, dur, sn, nxt)
+            except Exception as ex:   # one bad job row is reported and skipped, never stops the pass
+                _tlog(dt.datetime.now(dt.timezone.utc), lane, job, f"bad row skipped: {type(ex).__name__}: {_tp.scrub(str(ex))[:200]}")
+        _finalize_jobs(con, lanes, now); con.commit()
+        stamp = root / ".claude_usage_ts"   # the day/model table is rebuilt at most hourly: a scan reads recent multi-GB transcripts (~20 s)
+        if has_claude and not (stamp.exists() and _time.time() - stamp.stat().st_mtime < 3600):
+            try: stamp.write_text("")
+            except OSError: pass
+            cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
+            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3, root=root)])
+            con.commit()
+            prows, psess = _tp.claude_usage_proj(root=root)   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
+            cp_cols = ("day", "project", *cu_cols[1:])
+            con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
+            con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
+        gw = {v.get("gateway", k): k for k, v in lanes.items()}
+        for line in _T["_lines"]("POOL_USAGE.tsv"):
+            p = line.split()
+            if len(p) < 4 or not p[0].isdigit(): continue
+            t0, ln = _tp.iso(dt.datetime.fromtimestamp(int(p[0]), dt.timezone.utc)), gw.get(p[1], p[1])
+            for kv in p[3:]:
+                w, _, v = kv.partition("=")
+                if w == "balance":   # vercel credit balance (run.py), an account flag and not a quota window
+                    con.execute("INSERT OR IGNORE INTO account_flag (ts, lane, flag, value) VALUES (?,?,?,?)", (t0, ln, "vercel_balance", v)); continue
+                try: fv = float(v)
+                except ValueError: continue
+                if w == "pass": con.execute("INSERT OR IGNORE INTO account_flag (ts, lane, flag, value) VALUES (?,?,?,?)", (t0, ln, "pass_remaining", f"{1 - fv:.4f}"))
+                con.execute("INSERT OR IGNORE INTO meter (ts, lane, window, used_frac, remaining, spend) VALUES (?,?,?,?,?,NULL)", (t0, ln, w, fv, 1 - fv))
+        con.commit()
+        for line in _T["_lines"]("POOL_TUNE.tsv")[1:]:
+            p = line.split("\t")
+            if len(p) >= 5: con.execute("INSERT OR IGNORE INTO tune (ts, lane, old, new, reason) VALUES (?,?,?,?,?)", p[:5])
+        con.commit()   # git proofs take seconds: never under the write lock
+        _T["credit_lands"](con, now=now, cwds=job_cwd)
+        con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
+        try: rollup_day(SWARM_DAY_START, con, db)   # the token-usage study's daily numbers (swarm_day), from the backfill day on
+        except Exception as e:   # the study's scripts live in another repo: without them swarm_day keeps its last rows and the jobs still count
+            con.rollback()
+            _tlog(now, "-", "-", f"swarm_day rollup skipped: {type(e).__name__}: {e}")
+        n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
+        con.commit()
+    finally: con.close()
+    return n
+TOKEN_USAGE = pathlib.Path(os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage") or "/nonexistent")
+SWARM_DAY_START = "2026-12-14"   # first day of the swarm_day backfill (overlaps the study's daily.csv)
+
+def _study():
+    d = str(TOKEN_USAGE)
+    if d not in sys.path: sys.path.append(d)
+    import delegate_yield, build_daily, commit_sweep
+    return delegate_yield, build_daily, commit_sweep
+
+def _study_tokens(acc, db, since_day, de, bi):
+    """Per UTC day and study lane: tokens and sessions of every opencode session since since_day (no 72 h window); each distinct model string gets one probe session on its own day so the result day names it."""
+    if not os.path.isfile(db): return
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        raws = [r[0] for r in con.execute("SELECT DISTINCT model FROM session")]
+        rows = con.execute("""SELECT model, date(time_created/1000,'unixepoch') d, count(*), sum(coalesce(tokens_input,0)), sum(coalesce(tokens_output,0)), sum(coalesce(tokens_reasoning,0)), sum(coalesce(tokens_cache_read,0)), sum(coalesce(tokens_cache_write,0)), sum(cost) FROM session WHERE date(time_created/1000,'unixepoch') >= ? GROUP BY model, d""", (since_day,)).fetchall()
+    finally: con.close()
+    by_day, probes = {}, []
+    for i, raw in enumerate(raws):
+        d = dt.datetime(2026, 6, 1, 12, tzinfo=dt.timezone.utc) + dt.timedelta(days=i)
+        by_day[d.date().isoformat()] = raw
+        probes.append((raw, int(d.timestamp() * 1000)))
+    with tempfile.TemporaryDirectory() as tmp:
+        pdb = pathlib.Path(tmp) / "probe.db"; pc = sqlite3.connect(pdb)
+        pc.execute("CREATE TABLE session (model TEXT, time_created INTEGER, tokens_input INTEGER, tokens_output INTEGER, tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, cost REAL)")
+        pc.executemany("INSERT INTO session (model, time_created, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write, cost) VALUES (?,?,1,1,0,0,0,NULL)", probes)
+        pc.commit(); pc.close()
+        pacc = collections.defaultdict(de.blank)
+        de.opencode_tokens(pacc, str(pdb), bucket=lambda d: d, by_model=True)
+    probe = {by_day[day]: (lane, model) for (lane, model, day) in pacc if day in by_day}
+    for raw, day, n, ti, to, tr, cr, cw, cost in rows:
+        lane, model = probe.get(raw, (None, None))
+        if not lane or lane not in bi.LANE_COLUMN: continue   # the study's token lanes only
+        a = acc[(day, lane, model)]
+        for k, v in (("sessions", n), ("tokens_in", ti), ("tokens_out", to), ("tokens_reasoning", tr), ("tokens_cache_read", cr), ("tokens_cache_write", cw), ("tokens_total", ti + to + tr + cr + cw)):
+            a[k] = a.get(k, 0) + v
+        if cost is not None: a["cost_usd"] = (a.get("cost_usd") or 0.0) + cost
+
+def _study_landed(acc, since_day, repo, de, cs):
+    """Per UTC author day: commits on main's first-parent line and their code lines, by the co-author trailer (author text as fallback)."""
+    rs, us = "\x1e", "\x1f"
+    fmt = rs + us.join(["%H", "%aI", "%an", "%P", "%B"]) + us + "END"
+    since = (dt.date.fromisoformat(since_day) - dt.timedelta(days=2)).isoformat()   # margin: git filters on committer date
+    p = subprocess.run(["git", "-C", str(repo), "log", "main", "--first-parent", "--diff-merges=first-parent", f"--since={since}", "--numstat", "--format=" + fmt], capture_output=True, text=True, errors="replace", timeout=600, check=False)
+    if p.returncode != 0: return
+    for rec in p.stdout.split(rs)[1:]:
+        head, _, stat = rec.partition(us + "END"); f = head.split(us)
+        if len(f) < 5: continue
+        adate, author, body = f[1], f[2], us.join(f[4:])
+        day = dt.datetime.fromisoformat(adate).astimezone(dt.timezone.utc).strftime("%Y-%m-%d")
+        if day < since_day: continue
+        lane, model = de.attribution_of_coauthors(cs.coauthors(body))
+        if not lane: lane, model = de.attribution_of_text(author)
+        lane, model = lane or "Unattributed", model or ""
+        files, add = 0, {c: 0 for c in cs.CATS}
+        for l in stat.strip().splitlines():
+            x = l.split("\t")
+            if len(x) != 3: continue
+            files += 1
+            if not x[0].isdigit(): continue   # binary: counted as a file, no lines
+            add[cs.category(x[2])] += int(x[0])
+        a = acc[(day, lane, model)]
+        a["commits_landed"] = a.get("commits_landed", 0) + 1
+        a["code_added"] = a.get("code_added", 0) + de.code_lines({"files": files, "added_src": add["src"], "added_test": add["test"]})
+
+def rollup_day(since_day=SWARM_DAY_START, con=None, db=None):
+    """Rebuild swarm_day from since_day on: the token-usage study's daily numbers per lane and model (see the module doc above)."""
+    de, bi, cs = _study()
+    db = str(db or _T["OCDB"])
+    own = con is None
+    con = con or _T["connect"]()
+    try:
+        acc = collections.defaultdict(dict)
+        _study_tokens(acc, db, since_day, de, bi); _study_landed(acc, since_day, _T["ROOT"], de, cs)
+        for day, lane, model, n in con.execute("SELECT substr(ended,1,10), lane, model, count(*) FROM jobs WHERE landed=1 AND substr(ended,1,10)>=? GROUP BY 1,2,3", (since_day,)).fetchall():
+            a = acc[(day, de.RUN_LANE.get(lane, lane), de.model_of_id(model))]; a["jobs_landed"] = a.get("jobs_landed", 0) + n
+        con.execute("DELETE FROM swarm_day WHERE day>=?", (since_day,))
+        cols = ("sessions", "tokens_in", "tokens_out", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "tokens_total", "cost_usd", "commits_landed", "code_added", "jobs_landed")
+        con.executemany("INSERT INTO swarm_day VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [(d, l, m, *(a.get(c) for c in cols)) for (d, l, m), a in sorted(acc.items())])
+        n = con.execute("SELECT count(*) FROM swarm_day WHERE day>=?", (since_day,)).fetchone()[0]
+        if own: con.commit()
+        return n
+    finally:
+        if own: con.close()
+BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "session_ids", "attempt_no", "brief_id")
+
+def _nulls(con):
+    have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
+    return n, {c: con.execute(f"SELECT count(*) FROM jobs WHERE {c} IS NULL").fetchone()[0] if c in have else n for c in BACKFILL_COLS}
+
+def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
+    """Exact keys only, NULL-only, tagged in prov; root is the swarm dir, db the telemetry db; dry works on an in-memory copy and writes nothing."""
+    old = _T["ROOT"]
+    _T["ROOT"] = pathlib.Path(root or old)
+    path = pathlib.Path(db) if db else _T["db_path"](_T["ROOT"])
+    t0, now = _time.monotonic(), now or dt.datetime.now(dt.timezone.utc)
+    con = None
+    try:
+        lanes = _T["_cfg_lanes"]() if lanes is None else lanes
+        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        n_before, before = _nulls(src)
+        if dry:
+            con = sqlite3.connect(":memory:"); src.backup(con); src.close()
+            con.create_aggregate("median", 1, _Median); migrate(con, T=_T)
+        else:
+            src.close(); con = _T["connect"](path=path)
+        changes = con.total_changes
+        rep = dict(dry_run=dry, **_backfill(con, lanes, now, str(ocdb or _T["OCDB"])))
+        rep["rows_changed"] = con.total_changes - changes
+        n_after, after = _nulls(con)
+        con.commit()
+        rep.update(rows=(n_before, n_after), nulls={c: (before[c], after[c]) for c in BACKFILL_COLS}, seconds=round(_time.monotonic() - t0, 1))
+        return rep
+    finally:
+        if con: con.close()
+        _T["ROOT"] = old
+def _backfill(con, lanes, now, ocdb):
+    unknown, events, counts, nxts = [], {}, collections.Counter(), {}
+    for job, lane, _own, st, t, e, det, dur, sn, nxt in _terminals(status_events(now, 24 * 400, unknown)):
+        nxts[job, lane, _tp.iso(t)] = nxt
+        events.setdefault((job, lane), []).append((t, st, e, det, dur, sn))
+    counts["undated_status_pairs"] = len(set(unknown))
+    dated = {(t, lane, job) for t, lane, job, *_ in status_events(now, 24 * 400, dated_only=True)}
+    for (job, lane), evs in events.items():
+        rows = con.execute("SELECT id, ended, success FROM jobs WHERE job=? AND lane=?", (job, lane)).fetchall()
+        have = [(r, _epoch(r[1]).timestamp()) for r in rows if r[1]]
+        newest = max((x for _r, x in have), default=0)
+        taken, matched = set(), set()   # one row per STATUS end, nearest first: a retry 2 minutes later is its own attempt
+        for _d, i, rid in sorted((abs(x - ev[0].timestamp()), i, r[0]) for i, ev in enumerate(evs) for r, x in have if abs(x - ev[0].timestamp()) <= 120):
+            if i not in matched and rid not in taken: matched.add(i); taken.add(rid)
+        for i, (t, st, e, det, dur, sn) in enumerate(evs):
+            near = [r for r, x in have if abs(x - t.timestamp()) <= 120]
+            if i in matched or near and ((t, lane, job) not in dated or st == t):   # no start of its own: an echo
+                for r in near:
+                    if r[2] is None: counts["success_filled"] += bool(enrich(con, r[0], dict(success=outcome(job, lane, e, det, t, st, sn)["success"]), "status backfill"))
+            elif not rows or t.timestamp() < newest:
+                # restore every missing attempt, including a whole lineage with no rows and undated STATUS rows dated by their out log
+                L = lanes.get(lane) or {}; ts = _tp.iso(t); sid = f"{job}|{lane}|{ts}"; o = outcome(job, lane, e, det, t, st, sn)
+                counts["attempts_inserted"] += insert_job(con, sid, job, lane, L, _model_of(det, L), o, st, t, dur,
+                                                          prov=json.dumps({"provider_key": "inferred", "row": "status backfill"}))
+                have.append(((sid, ts, o["success"]), t.timestamp()))
+    for rid, queued, ended, dur, raw_prov in con.execute("SELECT id, queued, ended, dur_s, prov FROM jobs WHERE started=ended AND dur_s>0").fetchall():
+        st = _epoch(ended) - dt.timedelta(seconds=dur)
+        if _tp.iso(st) == ended: continue
+        prov = json.loads(raw_prov or "{}"); prov.update(started="ended-dur_s", wait_s="ended-dur_s")
+        con.execute("UPDATE jobs SET started=?, wait_s=?, prov=? WHERE id=?", (_tp.iso(st), _valid_wait(st, _epoch(queued) if queued else None), json.dumps(prov), rid))
+        counts["started_repaired"] += 1
+    # sessions: work/<job> directory and start time; then box logs and Claude transcripts
+    try: sess = _T["read_sessions"](ocdb, 0)
+    except (sqlite3.Error, OSError): sess = {}; counts["opencode_db_unreadable"] = 1
+    claimed, matches = _claimed(con), collections.Counter()
+    rows = con.execute("""SELECT id, job, lane, started, ended, session_ids,
+        (tokens_in IS NULL OR tokens_out IS NULL OR tok_in_fresh IS NULL OR tok_output IS NULL OR tok_cache_read IS NULL OR tok_cache_write IS NULL OR model_res IS NULL OR cost_usd IS NULL OR cost_source IS NULL)
+        FROM jobs WHERE started IS NOT NULL AND ended IS NOT NULL ORDER BY started, rowid""").fetchall()
+    need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, miss in rows if miss and _tp.claude_lane(lane, lanes.get(lane) or {})}
+    cl_rows = {}
+    if need_claude:
+        keys = sorted({k for job, _lane, _st, _en in need_claude.values() for k in (job.lower(), _tp._base(job).lower()) if k})
+        oldest = min(_epoch(ended).timestamp() for _job, _lane, _started, ended in need_claude.values())
+        recs = _tp._claude_records(max_age_d=max(_tp.CLAUDE_MAX_AGE_D, (_time.time() - oldest) / 86400 + 1), keys=keys, root=_T["ROOT"])
+        cl_rows = {rid: cl for rid, (job, lane, started, ended) in need_claude.items() if (cl := _tp.claude_job_records(recs, job, _epoch(started), _epoch(ended)))}
+    for rid, job, lane, started, ended, sids, _miss in rows:
+        st, en = _epoch(started), _epoch(ended)
+        mm = _match_sessions(sess, job, lane, st, en, nxt=nxts.get((job, lane, ended)))
+        matches.update(s[0] for s in mm)
+        mm = [s for s in mm if s[0] not in claimed] if not sids else []   # a row that already has session ids still misses other columns: never skip it
+        sv, d, _tps, bv, _rec, rv = _collect_sources(job, lane, st, en, mm, ocdb, 0, claimed, require_line=True)
+        if mm: sv.update(tokens_in=sum(s[2] for s in mm) or None, tokens_out=sum(s[3] for s in mm) or None)
+        if d: bv.update(tokens_in=d["in"] or None, tokens_out=d["out"] or None)   # cache never joins here: that rule stays with ingest
+        cv = _tp.claude_job_vals(cl_rows[rid], lanes.get(lane) or {}) if cl_rows.get(rid) else {}
+        for ck, vals, src in (("rows_from_sessions", sv, "session backfill"), ("rows_from_box_logs", bv, "box log backfill"), ("rows_from_claude", cv, "claude backfill"), ("rows_from_settings", rv, "settings backfill")):
+            counts[ck] += bool(vals and enrich(con, rid, vals, src))
+    counts["sessions_matching_two_rows"] = sum(v > 1 for v in matches.values())
+    counts["repriced"] = _finalize_jobs(con, lanes, now, legacy=True)
+    counts["rows_without_tokens"] = con.execute("SELECT count(*) FROM jobs WHERE tokens_in IS NULL AND tokens_out IS NULL").fetchone()[0]
+    return dict(counts)
+
+def _finalize_jobs(con, lanes, now, legacy=False):
+    _T["sync_lanes"](con, lanes, now); fill(con, lanes); number_attempts(con)
+    if legacy: _T["_legacy_lands"](con, now)
+    return _T["backfill_costs"](con, lanes)
+
+def enrich(con, rid, vals, src=None):
+    """NULL-only fill of one jobs row; src names where a value not captured live came from (kept in prov)."""
+    vals = {k: v for k, v in vals.items() if v is not None}
+    if not vals: return 0
+    cur = con.execute(f"SELECT prov, {', '.join(vals)} FROM jobs WHERE id=?", (rid,)).fetchone()
+    if cur is None: return 0
+    new = {k: vals[k] for k, old in zip(vals, cur[1:]) if old is None}
+    if not new: return 0
+    prov = json.loads(cur[0] or "{}")
+    if src: prov.update({k: src for k in new})
+    con.execute(f"UPDATE jobs SET {', '.join(k + '=?' for k in new)}, prov=? WHERE id=?", (*new.values(), json.dumps(prov) if prov else None, rid))
+    if new.get("model_res") and _tv.model_key(new["model_res"]) != "alias:auto":
+        con.execute("UPDATE jobs SET model_key=? WHERE id=?", (_tv.model_key(new["model_res"]), rid))
+    return len(new)
+
+def fill(con, lanes, ids=None, rec=None, live=False):
+    """Lineage, provider, plan and settings columns for rows without a provider_key (or the given ids)."""
+    params = ids or tuple(_tv.LANE_DEFAULTS); qs = ",".join("?" * len(params))
+    where = f"j.id IN ({qs})" if ids else f"j.provider_key IS NULL OR (j.billing IS NULL AND j.lane IN ({qs}))"
+    rows = con.execute("SELECT j.id, j.job, j.lane, j.provider, j.model, j.ended, s.model_eff, s.variant, s.speed, s.boost, s.where_run, s.id FROM jobs j LEFT JOIN job_settings s ON s.id=j.id WHERE " + where, params).fetchall()
+    for rid, job, lane, prov, model, ended, meff, variant, spd, boost, where, has_s in rows:
+        r, L0, h = rec or {}, lanes.get(lane) or {}, _T["lane_at"](con, lane, ended)
+        g, hg, L, known = r.get, h.get, _tv._lane_cfg(lane, L0), bool(rec) or has_s is not None or live
+        meff, variant, spd, where = g("model_eff") or meff, g("variant") or variant, g("speed") or spd, g("where_run") or where
+        req = meff or model or (L.get("model") if live else L0.get("model"))
+        pk = g("provider_key") or hg("provider_key") or _tv.provider_of(lane, L, prov, req)
+        billing, usd = g("billing") or hg("billing") or _tv.LANE_DEFAULTS.get(lane, {}).get("billing"), g("plan_usd") or hg("plan_usd")
+        devin = re.search(r"-(minimal|low|medium|high|xhigh|max)$", req or "") if (hg("tool") or L.get("tool")) == "devin" else None
+        think = variant if variant not in (None, "", "-") else devin[1] if devin else L.get("effort") if L.get("effort") in _T["EFFORTS"] else _T["THINK_DEFAULT"] if known else None
+        fast_v = g("fast") if g("fast") is not None else int("fast" in (spd, variant) or str(req or "").endswith("-fast")) if known else None
+        boost_v = g("boost") if rec else boost if boost is not None else (0 if live else None)
+        vals = dict(brief_id=_tp._base(job), provider_key=pk, route=g("route") or hg("route"), billing=billing, plan_usd=usd, plan_name=g("plan_name") or _T["plan_name"](pk, billing, usd, hg("plan_period")), model_req=req, model_key=_tv.model_key(req), effort=g("effort") or think, fast=fast_v, boost=boost_v, where_run={"local": "host", "agent37": "box"}.get(where, where), **{k: g(k) for k in _SETTINGS_COLS})
+        enrich(con, rid, vals, None if live and rec else "config" if live else "inferred")
+    return len(rows)
+
+def number_attempts(con):
+    n = collections.Counter(); up = []
+    for rid, brief, old in con.execute("SELECT id, brief_id, attempt_no FROM jobs WHERE brief_id IS NOT NULL ORDER BY brief_id, ended, rowid").fetchall():
+        n[brief] += 1
+        if old != n[brief]: up.append((n[brief], rid))
+    con.executemany("UPDATE jobs SET attempt_no=? WHERE id=?", up)
+
+def _seed_plan_hist(con, lanes, now):
+    """Seed the pre-schema-2 plan table into lane_hist before sync_lanes, so old plan prices stay in force for their dates."""
+    for lane, usd, period, source, ts in con.execute("SELECT lane, plan_usd, period, source, ts FROM plan ORDER BY ts, lane, plan_usd").fetchall():
+        if not lane or not usd or not period: continue
+        m = _T["lane_meta"](lane, lanes.get(lane) or {})
+        con.execute("INSERT OR IGNORE INTO lane_hist (lane, ts, provider_key, route, billing, model, plan_usd, plan_period, tool, active, source) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (lane, ts or "1970-01-01T00:00Z", m["provider_key"], m["route"], "plan", m["model"], float(usd), period, m["tool"], m["active"], source or "plan"))
+
+def _repair_undated(con, now):
+    """Replace jobs rows old ingest dated by guessed clock age for undated STATUS: re-derive from out log mtime where it exists, else drop the guessed row."""
+    raw, sr = [l.split("\t") for l in _read_status().splitlines()], _T["sr"]
+    if not raw: return
+    raw = [r + [""] * (7 - len(r)) for r in raw if len(r) > 3 and (sr.ts_epoch(r[0]) is not None or sr.ts_minute(r[0]) is not None) and r[1] not in ("host", "go")]
+    try: ages = _history.ages(raw, now)
+    except Exception: ages = []
+    t0 = now.replace(second=0, microsecond=0)
+    for r, age in zip(raw, ages):
+        ep, _md, cells = sr.row_stamp(r)
+        job = cells[2] if len(cells) > 2 else ""
+        if ep is not None or not job or job == "-": continue
+        lane = cells[1]
+        old_id = f"{job}|{lane}|{_tp.iso(t0 - dt.timedelta(minutes=age))}"
+        lep = _log_ts(job, lane)
+        new_id = f"{job}|{lane}|{_tp.iso(dt.datetime.fromtimestamp(lep, dt.timezone.utc))}" if lep else None
+        if new_id != old_id:
+            old_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone()
+            if new_id and old_exists and not con.execute("SELECT 1 FROM jobs WHERE id=?", (new_id,)).fetchone():
+                con.execute("UPDATE jobs SET id=? WHERE id=?", (new_id, old_id))   # preserve rows older than a 72 h ingest window
+                con.execute("UPDATE OR IGNORE job_settings SET id=? WHERE id=?", (new_id, old_id))
+                con.execute("UPDATE OR IGNORE job_submitters SET id=? WHERE id=?", (new_id, old_id))
+            else:
+                con.execute("DELETE FROM jobs WHERE id=?", (old_id,))
+
+def _dedupe_failures(con):
+    """One-off collapse of existing twin failures rows: same job, lane and cause within 3 minutes, newest kept."""
+    by = {}
+    for rowid, job, lane, cause, ts in con.execute("SELECT rowid, job, lane, cause, ts FROM failures").fetchall():
+        try: epts = _epoch(ts).timestamp()
+        except (TypeError, ValueError): epts = 0
+        by.setdefault((job, lane, cause), []).append((epts, rowid))
+    drop = []
+    for grp in by.values():
+        grp.sort(reverse=True)
+        kept = []
+        for epts, rowid in grp:
+            if any(abs(epts - k) <= 180 for k in kept): drop.append(rowid)
+            else: kept.append(epts)
+    for i in range(0, len(drop), 500):
+        chunk = drop[i:i + 500]; q = ",".join("?" * len(chunk))
+        con.execute(f"DELETE FROM failures WHERE rowid IN ({q})", chunk)
+
+def _claimed(con):
+    return {s for (x,) in con.execute("SELECT session_ids FROM jobs WHERE session_ids IS NOT NULL") for s in x.split(",")}
+
+def read_sessions(db, since_ms):
+    """{work dir name, and full path: [(id, created_s, tokens_in, output+reasoning, cost, detail)]} from opencode.db (read-only); detail = token split, model, effort; router aliases use the replied model."""
+    out = {}
+    oc = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        have = {r[1] for r in oc.execute("PRAGMA table_info(session)")}
+        extra = ",".join(c if c in have else "NULL" for c in ("tokens_cache_read", "tokens_cache_write", "model"))
+        def routed(sid):   # the model a router alias resolved to, from the session's last assistant message
+            try: r = oc.execute("SELECT json_extract(data,'$.providerID'), json_extract(data,'$.modelID') FROM message WHERE session_id=? AND json_extract(data,'$.role')='assistant' AND coalesce(json_extract(data,'$.modelID'),'auto')!='auto' ORDER BY time_created DESC LIMIT 1", (sid,)).fetchone()
+            except sqlite3.Error: r = None
+            return dict(providerID=r[0], id=r[1]) if r else {}
+        for sid, d, tc, a, b, r, c, cr, cw, model in oc.execute(f"SELECT id, directory, time_created, tokens_input, tokens_output, tokens_reasoning, cost, {extra} FROM session WHERE time_created>=?", (since_ms,)):
+            try: m = json.loads(model or "{}")
+            except ValueError: m = {}
+            if m.get("id") == "auto": m = {**m, "id": None, **routed(sid)}   # a router alias is not a reported model
+            mid = m.get("id")
+            det = dict(tok_in_fresh=a, tok_output=b, tok_reasoning=r, tok_cache_read=cr, tok_cache_write=cw, model_res=f"{m.get('providerID')}/{mid}" if mid else None, variant=m.get("variant"))
+            for key in {pathlib.Path(d).name, d}: out.setdefault(key, []).append((sid, tc / 1000, a or 0, (b or 0) + (r or 0), c, det))
+    finally: oc.close()
+    return out
+
+def _merge_vals(*ds):
+    """First non-None value wins per column, so a partial source never hides a fuller one (session > box > Claude > tool line)."""
+    out = {}
+    for d in ds:
+        for k, v in (d or {}).items():
+            if v is not None and out.get(k) is None: out[k] = v
+    return out
+
+def _log_ts(job, lane):
+    """Epoch end time from the job's out/<job>.<lane>.log (then out/<job>.log) mtime, or None when no log exists."""
+    for n in (f"{job}.{lane}.log", f"{job}.log"):
+        try: return (_T["ROOT"] / "out" / n).stat().st_mtime
+        except OSError: pass
+    return None
+
+def _log_text(root, job, lane, filename=None):
+    root = pathlib.Path(root or _T["ROOT"])
+    ps = ([root / "out" / filename] if filename and not str(filename).startswith("-") else []) + [root / "out" / f"{job}.{lane}.log"]
+    for p in ps:
+        try: return p.read_text(errors="replace")
+        except OSError: pass
+    return ""
+
+def report_present(root, job, text, cwd=None):
+    """True when the brief's named output/report file exists in the job worktree, live cwd or collected sandbox files."""
+    name = _T["report_name"](text)
+    if not name: return False
+    root = pathlib.Path(root or _T["ROOT"]); np = pathlib.Path(name)
+    cands = [np] if np.is_absolute() else [root / "work" / job / name, root / "out" / f"{job}.files" / name] + ([pathlib.Path(cwd) / name] if cwd else [])
+    return any(p.exists() for p in cands)
+
+def ok_noop_row(job, text, cwd=None, log_text=""):
+    """Legacy 'ok no-change' row: a build brief, or a brief naming a report file that did not appear, is a lane no-op; residue-*/rnl-* with complete rulings is done."""
+    if _noop_ok(job, text, log_text): return False
+    if _T["report_name"](text): return not report_present(_T["ROOT"], job, text, cwd)
+    return _T["brief_type"](job, text) == "build"

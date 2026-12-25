@@ -1,0 +1,72 @@
+{
+ "lanes": {
+  "local": {
+   "tool": "opencode",
+   "model": "provider/model-name",
+   "gateway": "provider",
+   "privacy": "any",
+   "cap": 1,
+   "time_limit_s": 3600,
+   "cost": "your plan"
+  }
+ },
+ "kinds": {
+  "build": [
+   "local"
+  ],
+  "review": [
+   "local"
+  ],
+  "scan": [
+   "local"
+  ]
+ },
+ "repos": {
+  "workspace": "~/workspace",
+  "public": [],
+  "safe": [],
+  "private": [],
+  "shared_dirs": []
+ },
+ "quota": {
+  "go_stop_percent": {}
+ },
+ "schedule": {
+  "total": 4,
+  "step_s": 10,
+  "spacing_s": 1,
+  "limit_s": 1200,
+  "hard_limit_s": 2400,
+  "progress_window_s": 300,
+  "poll_s": 5,
+  "subq_max_bytes": 200000
+ },
+ "limits": {
+  "job_mem_max": "4G"
+ },
+ "site": {
+  "launcher": "",
+  "coordinator": "",
+  "status": "",
+  "fallback": "",
+  "org": "",
+  "bus": "",
+  "owners": {},
+  "desks": {},
+  "base_owners": [],
+  "workspace_roots": [],
+  "private_paths": [],
+  "routing_docs": [],
+  "retired": {},
+  "own_sessions": [],
+  "repeats": "",
+  "dup_lint": "",
+  "weekly_limit": "",
+  "supply_only": {},
+  "supply_words": [],
+  "first_repos": [],
+  "first_jobs": [],
+  "usual_places": [],
+  "project_prefixes": []
+ }
+}

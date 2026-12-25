@@ -1,0 +1,786 @@
+"""Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
+Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
+train after a merge and by the tidy sweep. `python3 archive_land.py [--root DIR]` is a dry run."""
+import argparse, collections, fcntl, functools, os, pathlib, re, sqlite3, time
+
+from swarm.core import brief, config, history, task as task_store
+from swarm.core.landing import proof as lp, restack as rebase, state as landing_state
+from swarm.core.paths import CHAIN, ROOT
+
+# Injected by archive_land.py; each default keeps this module importable and testable on its own.
+_ROUTING_LOAD = lambda: {}                                            # routing.load
+_REPORT_ONLY = lambda job, text: False                                # routing.report_only
+_VERDICT = lambda *a: "none"                                          # land_ready.verdict
+_VERDICT_RX = re.compile(r"$^")                                       # land_ready.RX
+_PARSE_VERDICT = lambda text: None                                    # land_ready.parse_verdict
+_DROPPED_BRANCHES = lambda root: set()                                # land_ready.dropped_branches
+_CHAIN = re.compile(r"$^")                                            # land_share.CHAIN
+_VALIDATE_WHY = lambda *a: (False, "", "", "")                        # drop_record.validate_why
+_APPEND_DROPPED = lambda *a, **k: None                                # drop_record.append_dropped
+_APPEND_LANDED = lambda *a, **k: None                                 # merge_train._append_landed
+_REPORT_FILE = re.compile(r"$^")                                      # merge_train.REPORT_FILE
+_TIDY_CHANGES = lambda path: (False, False, None)                     # ops_loop.tidy_changes
+_TIDY_REAP = lambda *a, **k: None                                     # ops_loop.tidy_reap
+_TIDY_GATHER = lambda root: {"cwds": []}                              # ops_loop.gather
+_TIDY_READ = lambda p: ""                                             # ops_loop.read
+_TIDY_BUSY = lambda *a, **k: False                                    # ops_loop.tidy_busy
+_STATUS_FILE = lambda root: pathlib.Path(root) / ("STATUS" + ".tsv")  # core.history.status_file
+CAP = 40
+KEEP = ("sw-blocked-not-ok-1222", "rb-session-flag-1221", "eth2-2")
+_PREFIX = re.compile(r"^(?:rv\d*|rbb?|resb?)-")
+_UNFINISHED = ("start", "starting", "claimed", "offload", "offloaded", "relaned", "requeued")
+_FINISHED = ("dropped", "no-change", "noop", "no_work", "stuck", "landed", "split-done", "skipped", "bad")
+
+
+def _status(root):
+    return _STATUS_FILE(root)
+
+
+def _git(repo, *a):
+    """stdout, or None when git failed (rebase.git answers '' for both)."""
+    rc, out = landing_state.git_output(repo, *a, timeout=60, errors="replace")
+    return out if rc == 0 else None
+
+
+def conf(root, R=None):
+    if R is None:
+        try: R = _ROUTING_LOAD()
+        except (Exception, SystemExit): R = {}
+    c = R.get("archive") if isinstance(R, dict) else None
+    c = c if isinstance(c, dict) else {}
+    # another root (a test, a copy) never inherits the configured repos: the config names live checkouts
+    more = c.get("repos") if pathlib.Path(root).resolve() == ROOT else None   # another root never inherits live configured repos
+    return [os.path.realpath(os.path.expanduser(str(x))) for x in more or [root]], int(c.get("cap", CAP)), {*KEEP, *map(str, c.get("keep") or [])}
+
+
+def job_of(name):
+    return name[len("lane/"):-len("-swarm")] if name.startswith("lane/") and name.endswith("-swarm") else ""
+
+
+_FAM_END = re.compile(r"(?:-(?:swarm|train|rs))+$")
+_FAM_PREFIX = re.compile(r"^(?:rv\d*|rvb|rbb?|resb?)-")
+
+family = landing_state.branch_family
+
+
+def _prefixed(name):
+    return bool(_FAM_PREFIX.match(_FAM_END.sub("", str(name).removeprefix("lane/"))))
+
+
+def _train_state(root, name, sha):
+    """The train row's last state for a -train copy: row key, candidate or the tip it was cut from."""
+    for k, v in landing_state.train_rows(root).items():
+        if k == name or v.get("candidate") == name or v.get("src") == sha: return str(v.get("state") or "")
+    return ""
+
+
+@functools.lru_cache(maxsize=8192)
+def _brief_names(path, mtime_ns, size):
+    """Job and branch names one brief mentions, also inside a range (X..HEAD) or a file name (done/X.md, out/X.lane.log)."""
+    p, out = pathlib.Path(path), set()
+    for tok in [p.stem, *re.findall(r"[\w.-]+", p.read_text(errors="replace"))]:
+        for part in re.split(r"\.{2,}", tok):
+            bits = part.strip(".").split(".")
+            for i in range(len(bits)):
+                t = ".".join(bits[:i + 1])
+                while t and t not in out:
+                    out.add(t)
+                    t = _PREFIX.sub("", _CHAIN.sub("", t.removesuffix("-swarm")))
+    return frozenset(out)
+
+
+def named(root):
+    """Every job or branch a waiting brief names: an rv, rb or cont brief may need its parent's ref."""
+    root, out = pathlib.Path(root), set()
+    queued = [d for d in root.glob("queue*") if d.name not in ("queue-merged", "queue-rejected")]
+    queued += [*root.glob("parked*")]
+    for d in [*queued, root / "taken", root / "held", *queued]:   # a brief is claimed or requeued while we read
+        for f in d.glob("*.md") if d.is_dir() else []:
+            try:
+                st = f.stat()
+                out |= _brief_names(str(f), st.st_mtime_ns, st.st_size)
+            except OSError: continue
+    return out
+
+
+def _status_maps(root):
+    """({job: "ok" or "end" when its status ends finished}, {job: last status word})."""
+    finals, last = {}, {}
+    for r in history.rows(_status(root)):
+        if r.job_id == "-": continue
+        word = last[r.job_id] = r.status.split(" ")[0]
+        kind = history.report_outcome(r.cells)
+        if kind == "ok": finals[r.job_id] = "ok"
+        elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
+        elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
+    return finals, last
+
+
+def train_open(root):
+    """Branches an unfinished train row still needs: its own, its candidate and its resolver's output."""
+    out = set()
+    for br, v in landing_state.train_rows(root).items():
+        if v.get("state") in ("merged", "empty", "dropped", "gone", "", None): continue
+        out.update(x for x in (br, v.get("candidate"), v.get("parent")) if x)
+        if v.get("res_id"): out.update((f"lane/{v['res_id']}-swarm", f"lane/{rebase.tid(br)}-rs"))
+    return out
+
+
+checked_out = landing_state.checked_out
+
+
+def _worktree_skip(path, is_main, root):
+    if is_main or not os.path.isdir(path): return "checked-out"
+    gitdir = _git(path, "rev-parse", "--absolute-git-dir") or ""
+    if any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")): return "busy"
+    bad, ignored, _ = _TIDY_CHANGES(path)
+    if bad: return "dirty"
+    taken = [p for p in (pathlib.Path(root) / "taken").glob("*.md")]
+    c = {**_TIDY_GATHER(root), "stems": [p.stem for p in taken], "texts": [_TIDY_READ(p) for p in taken]}
+    if os.path.realpath(path) in {os.path.realpath(x) for x in c["cwds"]} or _TIDY_BUSY(pathlib.Path(path), c): return "busy"
+    return "ignored-files" if ignored else ""   # the tidy sweep archives those before it removes the tree
+
+
+def _dropped_map(root):
+    """{branch or job: why} from dropped.tsv rows, last row wins."""
+    return {c[0].strip(): c[1].strip() for c in landing_state.tsv_rows(pathlib.Path(root) / "dropped.tsv")
+            if len(c) > 1 and c[0].strip() and c[0].strip() != "-"}
+
+
+def _non_code(path):
+    """A doc, report or log path: a branch that changes only these carries no code."""
+    return bool(re.match(r"(?:^|/)(?:docs|reports|out)/", path) or re.search(r"\.(?:md|tsv)$", path, re.I) or _REPORT_FILE.search(path))
+
+
+_REVIEW_JOB = re.compile(r"^(?:rv\d*|rvb(?!-land-)|hamster-rv|ulrv)-")
+
+
+def _verdict_saved(root, job):
+    """True when a finished review job's land/drop verdict is in out/ logs or reports/."""
+    root = pathlib.Path(root)
+    if any(job.startswith(pref + "-") and _VERDICT(pref, job[len(pref) + 1:], root) != "none" for pref in ("rv", "rv2")):
+        return True
+    if (root / "reports" / f"{job}.md").exists(): return True
+    for p in (root / "out").glob(f"{job}*.log"):
+        if p.name.endswith(".box.log"): continue
+        try: text = p.read_text(errors="replace")
+        except OSError: continue
+        if _VERDICT_RX.search(text) and _PARSE_VERDICT(text): return True
+    return False
+
+
+def _report_only(root, job, files):
+    if "OPERATOR_ASKS.md" in files: return False   # a ledger edit has to land, not be archived
+    if files: return all(_non_code(f) for f in files)
+    return bool(_REPORT_ONLY(job, landing_state.brief_text(root, job, dirs=("done", "queue-merged", "queue", "taken", "queue-parked"))))
+
+
+def _copy_source(name, repo, known):
+    """The source branch a -train/-rs/rb-/res- copy was made from, else ''. known: every branch name ever seen here."""
+    stem = name.removeprefix("lane/")
+    stem = stem[:-len("-swarm")] if stem.endswith("-swarm") else stem
+    base = next((stem[:-len(s)] for s in ("-train", "-rs") if stem.endswith(s)), "")
+    cands = [base] if base else []
+    names = {os.path.basename(os.path.realpath(str(repo).rstrip("/")))}
+    common = lp._run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]
+    if common: names.add(os.path.basename(os.path.dirname(common)))
+    for x0 in ([base] if base else []) + [stem]:
+        m = re.match(r"^(?:(?:rbb|rb|resb|res))-(.+)$", x0)
+        if not m: continue
+        rest = re.sub(r"-r\d+$", "", m[1])
+        for x in (rest, re.sub(r"-\d+$", "", rest)):
+            for y in [x, *(x[len(rn) + 1:] for rn in sorted(names, key=len, reverse=True) if rn and x.startswith(rn + "-"))]:
+                for z in (y,) if y == x else (y, re.sub(r"-\d+$", "", y)):
+                    if z and z not in cands: cands.append(z)
+    return next((f"lane/{c}-swarm" for c in cands if f"lane/{c}-swarm" in known), f"lane/{cands[0]}-swarm" if cands else "")
+
+
+def _source_state(root, repo, main, src, dropped, last, key):
+    """('landed'|'dropped', evidence) for a copy's source branch, else ('', '')."""
+    from_main = _status(root)
+    for k in (src, src.removeprefix("lane/"), src.removeprefix("lane/").removesuffix("-swarm")):
+        if k in dropped: return "dropped", dropped[k] or "dropped.tsv"
+    job = job_of(src)
+    if job and last.get(job) == "dropped": return "dropped", "status dropped"
+    v = landing_state.train_rows(pathlib.Path(root)).get(src) or {}
+    if v.get("state") in ("dropped", "empty"): return "dropped", f"train {v['state']}"
+    ok, how = lp.landed_proof(repo, src, main, status_file=from_main)
+    if ok: return "landed", how
+    name = src.removeprefix("lane/")
+    for r in lp.ledger(root):
+        if r[1] == key and r[2] == name and r[6] and lp._on(repo, r[6], main): return "landed", r[5] or "ledger"
+    return "", ""
+
+
+def plan(root, repo, trains=True, keep=KEEP, only=None, lists=None):
+    """(items, skip counts). Reads only. only: look at these branch names and no others. An item: repo, name, sha, how, landing ('' = finished, nothing landed), job.
+    Also retires, with reason and no landing claimed, a finished dropped branch, a finished review/report-only branch with no code once its verdict is saved,
+    and a -train/-rs/rb-/res- copy whose source landed or dropped. Finished review branches carrying code go to lists['review_code'] instead."""
+    root, items, skips = pathlib.Path(root), [], collections.Counter()
+    main = rebase.default_branch(repo)
+    all_heads = dict(l.split(" ") for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines())
+    heads = {n: s for n, s in all_heads.items() if only is None or n in only}
+    if not main or not heads: return items, skips
+    merged = set((_git(repo, "for-each-ref", f"--merged={main}", "--format=%(refname:short)", "refs/heads/lane/") or "").split())
+    names, held, out = named(root), train_open(root), checked_out(repo)
+    done, last = _status_maps(root)
+    taken = set((_git(repo, "for-each-ref", "--format=%(refname)", lp.ARCHIVE_REF) or "").split())
+    dropped, key = _dropped_map(root), lp.repo_key(repo)
+    known = set(all_heads) | set(lp.archived(repo)) | {r[2] for r in lp.ledger(root)} | set(dropped) | {f"lane/{j}-swarm" for j in last}
+    for name, sha in sorted(heads.items()):
+        job = job_of(name)
+        trained = lp.landing(root, repo, name, sha, main)[0]
+        landed = name in merged or bool(trained)
+        how_item, copy_item = "", False
+        if not landed:
+            why = dropped.get(name) or (dropped.get(f"lane/{job}-swarm") or dropped.get(job) if job else None)
+            finished = bool(done.get(job)) if job else True
+            if why is not None and finished:
+                how_item = "dropped: " + why if why else "dropped"
+            else:
+                src = _copy_source(name, repo, known)
+                state, evidence = _source_state(root, repo, main, src, dropped, last, key) if src else ("", "")
+                if state:
+                    how_item, copy_item = f"copy of {state} source {src}" + (f" ({evidence})" if evidence else ""), True
+                elif finished:
+                    files = [f for f in (_git(repo, "diff", "--no-renames", "--name-only", f"{main}...{sha}") or "").splitlines() if f]
+                    if job and _REVIEW_JOB.match(job):
+                        if any(not _non_code(f) for f in files):
+                            if lists is not None: lists.setdefault("review_code", []).append(name)
+                            skips["review-code"] += 1; continue
+                        if _verdict_saved(root, job): how_item = "review, no code (verdict saved)"
+                    elif _report_only(root, job, files):
+                        how_item = "report-only, no code"
+            if not how_item: skips["unproven"] += 1; continue
+        full = name.removeprefix("lane/")
+        short = full.removesuffix("-swarm").removesuffix("-train").removesuffix("-rs")
+        keys = {full, short, family(full)}
+        if short in keep or _CHAIN.sub("", short) in keep or keys & set(keep): skips["protected"] += 1; continue
+        if keys & names: skips["named-by-brief"] += 1; continue
+        if name in held: skips["train-open"] += 1; continue
+        parts = (lp.ARCHIVE_REF + name).split("/")   # a ref at a parent path: nothing can be created below it
+        if any("/".join(parts[:i]) in taken for i in range(2, len(parts))): skips["archive-conflict"] += 1; continue
+        if (not trained or not landed) and name.endswith("-train"):
+            if not trains: skips["train-running"] += 1; continue
+        elif not landed and not copy_item:
+            if job and not done.get(job): skips["not-final"] += 1; continue
+            if not job: skips["no-job"] += 1; continue
+        elif landed and not trained and not name.endswith("-train"):
+            if not job:
+                ok0, how0 = lp.landed_proof(repo, name, main, status_file=_status(root))
+                if not ok0 and how0 != "empty": skips["no-job"] += 1; continue
+            elif not done.get(job): skips["not-final"] += 1; continue
+        if name in out and (why := _worktree_skip(*out[name], root)): skips[why] += 1; continue
+        if landed:
+            ok, how = lp.landed_proof(repo, name, main, status_file=_status(root))
+            land = (trained or sha) if ok else ""
+            how_item = how if ok else f"finished, nothing landed ({how})"
+        else:
+            land = ""
+        item = {"repo": repo, "name": name, "sha": sha, "how": how_item, "landing": land, "job": job, "trained": bool(trained), "keep": keep}
+        if copy_item: item["copy"] = True
+        items.append(item)
+    return items, skips
+
+
+def _target(repo, item):
+    """(archive ref, its current sha or ''): an archive ref at another sha is never overwritten."""
+    ref = lp.ARCHIVE_REF + item["name"]
+    have = lp._rev(repo, ref)
+    if (have and have != item["sha"]) or _git(repo, "for-each-ref", "--count=1", "--format=x", ref + "/"):   # taken, or a directory
+        ref += "-" + item["sha"][:12]
+        have = lp._rev(repo, ref)
+    return ref, have
+
+
+def _record(root, item):
+    """the landed ledger first, then one ledger row per (name, sha): both outlive the reflog this deletes."""
+    if item["landing"] and not item["name"].endswith("-train"):
+        _APPEND_LANDED(root, item["name"], item["repo"], None, rebase.default_branch(item["repo"]))
+    key = lp.repo_key(item["repo"])
+    if not any(r[1:4] == [key, item["name"], item["sha"]] and r[6] == item["landing"] for r in lp.ledger(root)):
+        with open(root / lp.LEDGER, "a") as f:
+            f.write("\t".join((time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), key, item["name"], item["sha"],
+                                _target(item["repo"], item)[0], item["how"], item["landing"], item["job"] or "-")) + "\n")
+
+
+def mark_siblings(root, item):
+    """The rest of a landed job's family is recorded superseded and archived in the same step: build, rv/rvb, rb/res,
+    -cont/-again and -train copies. Each one is proved (its landing, a recorded train state, or the supersede written here),
+    never taken by name; a waiting brief, a checkout, dirty work or KEEP leaves it alone. Returns the names archived."""
+    root, repo, job, src = pathlib.Path(root), item["repo"], item["job"], item["sha"]
+    if not job or not item["landing"]: return []
+    fam = family(job)
+    heads = [l.split(" ", 1) for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines()]
+    kin = [(n, s) for n, s in heads if n != item["name"] and n in set(landing_state.sibling_branches([h for h, _ in heads], job))]
+    if not kin: return []
+    main, names, done, dropped = rebase.default_branch(repo), named(root), _status_maps(root)[0], _DROPPED_BRANCHES(root)
+    checked, keep, out = checked_out(repo), item.get("keep") or (), []
+    waiting = train_open(root) | landing_state.ready_set(root)   # still on their way to main; so is an ok attempt, which the train takes unreviewed
+    for name, sha in kin:
+        other, short = job_of(name), name.removeprefix("lane/").removesuffix("-swarm").removesuffix("-train")
+        if name in dropped or name in waiting or name in checked and _worktree_skip(*checked[name], root): continue
+        if {name, short, *filter(None, (other, fam))} & names: continue
+        if short in keep or _CHAIN.sub("", short) in keep or fam in keep: continue
+        if lp.landed_proof(repo, name, main, status_file=_status(root))[0]: continue   # its own landing records it
+        if other:
+            state = done.get(other)
+            if state is False or state is None: continue
+            if state == "ok" and (not _prefixed(name) or _git(repo, "merge-base", "--is-ancestor", sha, item["landing"]) is None): continue
+        elif not (name.endswith("-train") and (_train_state(root, name, sha) in ("empty", "dropped", "gone")
+                  or _git(repo, "merge-base", "--is-ancestor", sha, src) is not None)): continue
+        if sha != src and any(_git(repo, "merge-base", "--is-ancestor", x, sha) is not None for x in (src, item["landing"])): continue   # follow-up work on top of it
+        if not _VALIDATE_WHY(f"superseded-by:{job}", repo)[0]: continue
+        _APPEND_DROPPED(root, [name], f"superseded-by:{job}", successor=job)
+        dropped.add(name)
+        _move(root, repo, {"repo": repo, "name": name, "sha": sha, "how": f"superseded-by:{job}", "landing": "", "job": other, "trained": False, "keep": keep})
+        out.append(name)
+    return out
+
+
+def _stale(root, repo, item):
+    """Why a planned item may no longer move, read fresh ('' when it may): a new job can claim a branch at any time."""
+    name = item["name"]
+    if lp._rev(repo, "refs/heads/" + name) != item["sha"]: return "ref-moved"
+    full = name.removeprefix("lane/")
+    short = full.removesuffix("-swarm").removesuffix("-train").removesuffix("-rs")
+    if {full, short, family(full)} & named(root): return "named-by-brief"
+    if name in train_open(root): return "train-open"
+    if not item.get("copy") and not item["trained"] and not name.endswith("-train") and item["job"] and not _status_maps(root)[0].get(item["job"]): return "not-final"
+    return ""
+
+
+def _refs(repo, commands):
+    done = landing_state.run_git(repo, "update-ref", "--stdin", input=commands, timeout=60)
+    return done is not None and done.returncode == 0
+
+
+def _archive_task(root, item):
+    try:
+        task_id = item.get("job") or item.get("name") or ""
+        why = item.get("reason") or item.get("how") or "archived"
+        if task_id and why:
+            task_store.archive_task(pathlib.Path(root) / ("telemetry" + ".db"), task_id, why=why)
+    except Exception:
+        pass
+
+
+def _move(root, repo, item):
+    """Archive one branch; '' when moved, else why it stays. A rerun finishes a crashed one."""
+    name, sha = item["name"], item["sha"]
+    if why := _stale(root, repo, item): return why
+    _record(root, item)
+    mark_siblings(root, item)
+    if name in checked_out(repo): _TIDY_REAP(repo, [name], root=root)
+    if why := _stale(root, repo, item): return why
+    if name in checked_out(repo): return "checked-out"
+    ref, have = _target(repo, item)
+    train = None
+    if name.endswith("-train"):   # a train run may be using it; held for the one transaction, so a landing tick is not skipped
+        train = _lock(root / ".train.lock")
+        if not train: return "train-running"
+    try: done = landing_state.archive_branch(repo, name, reason=item["how"], archive_ref=ref, expected_sha=sha)
+    finally:
+        if train: train.close()
+    if not done: return "ref-moved"
+    if name in checked_out(repo):   # a worktree added since that listing now points at nothing: put the head back
+        _refs(repo, f"create refs/heads/{name} {sha}\n" + ("" if have else f"delete {ref} {sha}\n"))
+        return "checked-out"
+    _archive_task(root, item)
+    return ""
+
+
+def apply(root, repo, items):
+    """Per branch: re-check, record, mark siblings, drop a clean idle worktree, then move the ref in one transaction."""
+    root, moved, skips = pathlib.Path(root), [], collections.Counter()
+    for item in items:
+        why = _move(root, repo, item)
+        if why: skips[why] += 1
+        else: moved.append(item["name"])
+    return moved, skips
+
+
+def _linked(repo):
+    a = _git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
+    return a is None or a != _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+
+
+def _lock(path):
+    f = open(path, "a+")
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close(); return None
+    return f
+
+
+def sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
+    """{"items": planned within the cap, "moved", "deferred", "skips"}. dry writes nothing."""
+    root = pathlib.Path(root)
+    repos, cap, keep = conf(root, R)
+    res = {"items": [], "moved": [], "deferred": [], "skips": collections.Counter(), "review_code": []}
+    lock = None
+    try:
+        if not dry:
+            lock = _lock(root / ".archive.lock")
+            if not lock: res["skips"]["sweep-running"] += 1; return res
+        lists, stayed = {}, collections.Counter()
+        for repo in repos:
+            if _git(repo, "rev-parse", "--git-dir") is None: continue
+            if not dry and _linked(repo):   # a linked worktree shares its main checkout's refs: never move those from here
+                res["skips"]["linked-worktree-repo"] += 1; continue
+            items, skips = plan(root, repo, trains, keep, only, lists)
+            res["skips"] += skips
+            res["review_code"] = lists.get("review_code", res["review_code"])
+            if not dry:
+                room = max(cap - len(res["items"]), 0)
+                items, late = items[:room], items[room:]
+                res["deferred"] += [i["name"] for i in late]
+            res["items"] += items
+            if not dry and items:
+                moved, skips = apply(root, repo, items)
+                res["moved"] += moved; res["skips"] += skips; stayed += skips
+        if not dry and (res["moved"] or res["deferred"] or stayed):
+            with open(root / "ARCHIVE.log", "a") as f:
+                f.write(f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())} {line(res)}"
+                        + (f"; stayed: {', '.join(f'{k} {v}' for k, v in stayed.items())}" if stayed else "")
+                        + (f"; deferred: {' '.join(res['deferred'])}" if res["deferred"] else "") + "\n")
+    finally:
+        if lock: lock.close()
+    return res
+
+
+def line(res):
+    return f"archived {len(res['moved'])} lane branches, deferred {len(res['deferred'])} over the cap"
+
+
+def hook(root, trains=True, R=None, only=None):
+    """For the landing paths: never raises, so archiving can neither fail nor undo a landing. '' when nothing moved.
+    The train passes only what it just merged: a full plan takes seconds and it holds the train lock; tidy does the rest."""
+    try:
+        res = sweep(root, trains=trains, R=R, only=only)
+        return line(res) if res["moved"] or res["deferred"] else ""
+    except Exception as e:
+        try:
+            with open(pathlib.Path(root) / "ARCHIVE.log", "a") as f: f.write(f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())} failed: {e!r}\n")
+        except OSError: pass
+        return f"archive failed: {e!r}"
+
+
+def kind(name):
+    n = str(name).removeprefix("refs/heads/").removeprefix("lane/")
+    if n.endswith("-train"): return "landing"
+    n = n[:-len("-swarm")] if n.endswith("-swarm") else n
+    if n.startswith(("rv-", "rvb-", "hamster-rv", "ulrv")) or re.match(r"^rv\d+-", n): return "review"
+    if n.startswith(("rb-", "rbb-", "rb4-", "res-", "resb-")): return "resolver"
+    return "landing" if n.startswith(("land-", "prep-land", "train-", "merged-")) else "build"
+
+def backlog(root=ROOT, now=None, R=None):
+    """{"unmerged", "oldest_days", "superseded", "by_repo", "by_kind"} over the archive repos' lane heads (archived ones are not heads); None without one."""
+    root, now = pathlib.Path(root), time.time() if now is None else now
+    dropped = {c[0] for c in landing_state.tsv_rows(root / "dropped.tsv") if len(c) > 1 and c[1].startswith("superseded-by:")}
+    ages, superseded, seen = [], 0, False
+    by_repo, by_kind = collections.Counter(), collections.Counter()
+    for repo in conf(root, R)[0]:
+        main = rebase.default_branch(repo) if _git(repo, "rev-parse", "--git-dir") is not None else ""
+        if not main: continue
+        seen = True; rname = os.path.basename(repo.rstrip("/")) or repo; by_repo[rname] += 0   # zero is the baseline for a later rise
+        for l in (_git(repo, "for-each-ref", f"--no-merged={main}", "--format=%(refname:short) %(objectname) %(committerdate:unix)", "refs/heads/lane/") or "").splitlines():
+            name, sha, ts = l.split(" ")
+            if lp.landing(root, repo, name, sha, main)[0]: continue   # landed rebased, waiting for the sweep
+            if name in dropped: superseded += 1
+            else: ages.append(now - int(ts)); by_repo[rname] += 1; by_kind[kind(name)] += 1
+    return None if not seen else {"unmerged": len(ages), "oldest_days": round(max(ages, default=0) / 86400, 1), "superseded": superseded, "by_repo": dict(by_repo), "by_kind": dict(by_kind)}
+
+def _backlog_history(root):
+    hist = collections.defaultdict(dict)
+    for c in landing_state.tsv_rows(pathlib.Path(root) / "BACKLOG_DAILY.tsv"):
+        if len(c) == 3:
+            try: hist[c[0]][c[1]] = int(c[2])
+            except ValueError: pass
+    return hist
+
+def backlog_daily(root=ROOT, now=None, R=None, write=True, counts=None):
+    root, now = pathlib.Path(root), time.time() if now is None else now
+    now = now.timestamp() if hasattr(now, "timestamp") else now
+    if counts is None:
+        b = backlog(root, now=now, R=R)
+        if not b: return {}
+        counts = b["by_repo"]
+    day = time.strftime("%Y-%m-%d", time.gmtime(now)); hist = _backlog_history(root)
+    if write:
+        hist[day] = dict(counts)
+        tmp = root / f".BACKLOG_DAILY.tsv.{os.getpid()}.tmp"
+        tmp.write_text("".join(f"{d}\t{r}\t{n}\n" for d in sorted(hist)[-30:] for r, n in sorted(hist[d].items()))); os.replace(tmp, root / "BACKLOG_DAILY.tsv")
+    prev, out = max((d for d in hist if d < day), default=None), {}
+    for repo, n in counts.items():
+        y = hist.get(prev, {}).get(repo) if prev else None
+        out[repo] = {"today": n, "yesterday": y, "change": None if y is None else n - y}
+    return out
+
+
+def backlog_rises(daily):
+    return sorted(((r, x["today"], x["yesterday"], x["change"]) for r, x in daily.items() if x["change"] is not None and x["change"] > 0), key=lambda t: -t[3])
+
+# ---- landed ledger audit (swarm landed-verify): check each row against git proof, requeue the false ones ----
+CONT = CHAIN
+PLACES = ("queue", "taken", "done", "queue-parked", "queue-merged", "queue-rejected")
+
+
+def base_id(tid):
+    return CONT.sub("", tid)
+
+
+def tid_of_branch(branch):
+    b = branch.removeprefix("refs/heads/")
+    return rebase.tid(b) if b.startswith("lane/") and b.endswith("-swarm") else ""
+
+
+_git_rc = lambda repo, *a: landing_state.git_output(repo, *a, timeout=30, errors="replace")
+
+
+def branch_exists(repo, branch):
+    return bool(lp.lane_ref(repo, branch)) or _git_rc(repo, "rev-parse", "--verify", "-q", branch + "^{commit}")[0] == 0
+
+
+def brief_records(root):
+    root, out = pathlib.Path(root), {}
+    for place in PLACES:
+        d = root / place
+        for p in (sorted(d.glob("*.md")) if d.is_dir() else []):
+            try: text, mt = p.read_text(errors="replace"), p.stat().st_mtime
+            except OSError: continue
+            out[p.stem] = {"id": p.stem, "place": place, "text": text, "mtime": mt, "cwd": brief.parse_headers(text)[0].get("cwd", "")}
+    return out
+
+
+def configured_repos(root):
+    """Existing repo checkouts from routing plus every cwd named by a brief, most specific first."""
+    out = []
+    def add(p, ws=""):
+        if not isinstance(p, str) or not p.strip(): return
+        p = os.path.expanduser(p.strip())
+        if not os.path.isabs(p) and ws: p = os.path.join(ws, p)
+        p = os.path.realpath(p)
+        if os.path.isdir(p) and p not in out: out.append(p)
+    try: r = config.load()
+    except Exception: r = {}
+    repos = r.get("repos") if isinstance(r, dict) else {}
+    ws = os.path.expanduser(str(repos.get("workspace", "") or "")) if isinstance(repos, dict) else ""
+    if isinstance(repos, dict):
+        for key, vals in repos.items():
+            if key in ("workspace", "shared_dirs", "parallel_max"): continue
+            for x in ([vals] if isinstance(vals, str) else vals if isinstance(vals, (list, tuple)) else []): add(x, ws)
+    landing = r.get("landing") if isinstance(r, dict) else {}
+    if isinstance(landing, dict):
+        for x in [*(landing.get("auto") or []), *(landing.get("pr_only") or [])]: add(x, ws)
+    for rec in brief_records(root).values(): add(rec.get("cwd", ""), ws)
+    return out
+
+
+def lane_ref_index(repos):
+    """branch -> {repo: (full ref, tip)}, one git listing per repo instead of one ref lookup per landed row."""
+    out, read = {}, {}
+    for repo in repos:
+        if (key := lp.repo_key(repo)) not in read: read[key] = lp.lane_tips(repo)   # heads, then archived lanes
+        for branch, at in read[key].items(): out.setdefault(branch, {})[repo] = at
+    return out
+
+
+def repo_for_branch(branch, tid, records, repos, index=None):
+    """The repo checkout containing this branch ref, preferring the brief's own cwd."""
+    cands = []
+    if (rec := records.get(tid)) and rec.get("cwd"):
+        p = os.path.realpath(os.path.expanduser(rec["cwd"]))
+        if os.path.isdir(p): cands.append(p)
+    cands += [r for r in repos if r not in cands]
+    if index is not None:
+        have = set(index.get(branch, ()))
+        return next((r for r in cands if r in have), "")
+    return next((r for r in cands if branch_exists(r, branch)), "")
+
+
+def active_lineage(root, tid):
+    b = base_id(tid)
+    return next((i for i, _, _ in rebase.live_briefs(root) if base_id(i) == b), "")
+
+
+def lineage_source(records, tid):
+    b = base_id(tid)
+    recs = [r for r in records.values() if base_id(r["id"]) == b]
+    if not recs: return None
+    order = {"done": 0, "queue-merged": 1, "queue-parked": 2, "taken": 3, "queue": 4, "queue-rejected": 5}
+    return sorted(recs, key=lambda r: (order.get(r["place"], 9), -r["mtime"]))[0]
+
+
+def lineage_id_exists(root, tid):
+    return any((pathlib.Path(root) / d / f"{tid}.md").exists() for d in PLACES)
+
+
+def next_requeue_id(root, tid):
+    for suffix in ["-cont", "-retry", "-rq", *(f"-rq{n}" for n in range(2, 20))]:
+        if not lineage_id_exists(root, tid + suffix): return tid + suffix
+    return tid + "-cont-" + time.strftime("%H%M%S", time.gmtime())
+
+
+def requeue_brief(root, entry, records):
+    """Queue one continuation with a lineage note; return (state, id)."""
+    tid = entry["tid"]
+    if active := active_lineage(root, tid): return "active", active
+    rec = lineage_source(records, tid)
+    if rec is None: return "no-brief", ""
+    newid = next_requeue_id(root, tid)
+    note = (f"\n\nLineage note: requeued by `swarm landed-verify` because {entry['branch']} was falsely marked landed "
+            f"({entry['category']}: {entry['how']}). Continue the original work; do not trust the old landed-ledger row.\n")
+    q = pathlib.Path(root) / "queue"; q.mkdir(exist_ok=True)
+    tmp = q / f".{newid}.tmp"; tmp.write_text(rec["text"].rstrip() + note); os.replace(tmp, q / f"{newid}.md")
+    return "requeued", newid
+
+
+def reset_telemetry(root, tids, db):
+    """Delete only the lands rows these false landed-ledger rows disprove (same branch; a legacy row by lineage), clear their jobs.landed and reopen disproved landed tasks."""
+    db = pathlib.Path(db)
+    if not db.exists() or not tids: return 0
+    try:
+        con = task_store.connect(db, timeout=30, isolation_level="")
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name='lands'").fetchone(): return 0
+            n = 0
+            for t in set(tids):
+                rows = con.execute("SELECT brief_id, job_row_id FROM lands WHERE branch=? OR (branch IS NULL AND (brief_id=? OR job_row_id IN (SELECT id FROM jobs WHERE job=?)))", (f"lane/{t}-swarm", t, t)).fetchall()
+                for brief, row in rows:
+                    con.execute("DELETE FROM lands WHERE brief_id=?", (brief,))
+                    n += con.execute("UPDATE jobs SET landed=0 WHERE id=? AND landed<>0", (row,)).rowcount
+            if con.execute("SELECT 1 FROM sqlite_master WHERE name='task'").fetchone():
+                left = {task_store.canonical(b) for (b,) in con.execute("SELECT brief_id FROM lands").fetchall()}
+                reopen = {task_store.canonical(t) for t in tids} - left
+                now = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+                con.executemany("UPDATE task SET state='open', step='queued', why='landing disproved', source_sha=NULL, landed_sha=NULL, changed=? WHERE id=? AND (state='landed' OR step='merged')",
+                                [(now, t) for t in sorted(reopen)])
+            con.commit(); return n
+        finally: con.close()
+    except sqlite3.Error: return 0
+
+
+def _surely_missing(root, e, main_cache, main_sha):
+    """Only a row whose work is nowhere on main is requeued: 23 Dec, 365 finished briefs would have been queued again for a missing proof."""
+    repo, sha = e["repo"], main_sha.get(e["repo"], "")
+    if not (repo and sha and e.get("tip")): return False   # main or the tip could not be read: no answer, no action
+    raw = landing_state.json_read(pathlib.Path(root) / "train.json", {})
+    train = raw.get("branches", {}) if isinstance(raw, dict) else {}
+    if (train.get(e["branch"]) or {}).get("state") == "merged": return False
+    if e["category"] == "EMPTY": return e["how"] == "empty" and lp._rev(repo, e["tip"]) in lp.first_parents(repo, sha)
+    return not lp.same_tree(repo, main_cache[repo], e["tip"])
+
+
+def scan(root, db, apply=False, repos=None):
+    root = pathlib.Path(root); sf = _status(root)
+    try: lines = lp.landed_file(root).read_text(errors="replace").splitlines()
+    except OSError: lines = []
+    records = brief_records(root)
+    repos = list(repos or configured_repos(root))
+    index = lane_ref_index(repos)
+    entries, main_cache, main_sha = [], {}, {}
+    def main_of(repo):
+        if repo not in main_cache:
+            main_cache[repo] = rebase.default_branch(repo)
+            main_sha[repo] = lp._rev(repo, main_cache[repo]) if main_cache[repo] else ""
+        return main_sha[repo] or main_cache[repo]
+    for lineno, line in enumerate(lines, 1):
+        token = line.split()[0] if line.split() else ""
+        tid = tid_of_branch(token)
+        e = {"line": line, "lineno": lineno, "branch": token, "tid": tid, "category": "NO_BRANCH", "how": "no-branch", "repo": ""}
+        if token:
+            repo = repo_for_branch(token, tid, records, repos, index)
+            if repo:
+                e["repo"] = repo
+                main = main_of(repo)   # one sha for every row: resolved once
+                ref, e["tip"] = index[token][repo]   # done_gaps runs later: the ref may be archived by then
+                gone = e["gone"] = ref.startswith(lp.ARCHIVE_REF)
+                if gone and main_sha[repo]: ok, how = lp.archived_job(repo, token, e["tip"], main, sf)   # no git call for most: thousands of rows
+                else: ok, how = lp.landed_proof(repo, token, main, status_file=sf) if main else (False, "no-main")
+                e["how"] = how
+                e["category"] = "PROVEN" if ok else "ARCHIVED" if gone or how == "archived, not proven" else "NOT_ANCESTOR" if how == "not-ancestor" else "EMPTY"
+        entries.append(e)
+
+    facts, gaps, unreadable, common, want = {}, [], 0, {}, []
+    shas = lp.status_shas(sf)
+    for e in entries:   # done standard: reported only, a gap never changes the category or requeues
+        repo, tip = e["repo"], e.get("tip", "")
+        if e.get("gone"): tip = shas.get(e["tid"], "") or (tip if e["category"] == "PROVEN" else "")   # one commit for proof and gaps: STATUS's
+        if e["category"] == "NO_BRANCH":   # a cleaned-up job has no branch left: its brief names the repo, STATUS the commit
+            cwd, tip = records.get(e["tid"], {}).get("cwd", ""), shas.get(e["tid"], "")
+            if not (cwd and tip): continue
+            if cwd not in common:
+                rc, d = _git_rc(os.path.expanduser(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir")
+                common[cwd] = "" if rc else d.removesuffix("/.git")
+            repo = common[cwd]
+        elif e["category"] not in ("PROVEN", "ARCHIVED"): continue
+        if repo and tip: want.append((e, repo, tip))
+    full = {repo: lp.revs(repo, [t for _, r, t in want if r == repo]) for repo in {r for _, r, _ in want}}
+    for e, repo, tip in want:
+        if not (tip := full[repo].get(tip)): continue
+        if repo not in facts:
+            main_of(repo)
+            facts[repo] = lp.done_facts(repo, main_cache[repo], root)
+        if facts[repo] is None: unreadable += 1; continue
+        e["gaps"] = lp.done_gaps(facts[repo], [e["tid"]], tip, branches=[e["branch"]])
+        if e["gaps"] == ["merge"] and lp.same_tree(repo, main_cache[repo], tip):   # main holds the content under other commits
+            e["gaps"] = lp.done_gaps(facts[repo], [e["tid"]], tip, branches=[e["branch"]], landed=True)
+        gaps.append(e["gaps"])
+    bad = [e for e in entries if e["category"] in ("EMPTY", "NOT_ANCESTOR")]
+    if apply: bad = [e for e in bad if _surely_missing(root, e, main_cache, main_sha)]
+    counts = collections.Counter(e["category"] for e in entries)
+    result = {"entries": entries, "done": lp.done_line(gaps, unreadable), "counts": counts, "rows": len(entries), "apply": bool(apply),
+              "removed": 0, "requeued": 0, "active": 0, "no_brief": 0, "telemetry_reset": 0, "actions": []}
+    if not apply: return result
+
+    for e in bad:
+        state, newid = requeue_brief(root, e, records)
+        e["action"] = state + (":" + newid if newid else "")
+        result[{"requeued": "requeued", "active": "active", "no-brief": "no_brief"}.get(state, "no_brief")] += 1
+        result["actions"].append(f"{e['branch']}\t{e['category']}\t{e['action']}")
+    bad_branches = {e["branch"] for e in bad if e["branch"]}
+    with lp.landed_lock(root):
+        ledger = lp.landed_file(root)
+        try: current = ledger.read_text(errors="replace").splitlines()
+        except OSError: current = []
+        keep = [line for line in current if not (line.split() and line.split()[0] in bad_branches)]
+        tmp = ledger.with_name("." + ledger.name + ".tmp")
+        tmp.write_text("".join(line + "\n" for line in keep)); os.replace(tmp, ledger)
+        result["removed"] = len(current) - len(keep)
+    result["telemetry_reset"] = reset_telemetry(root, [e["tid"] for e in bad if e["tid"]], db)
+    return result
+
+
+def render(result):
+    c, mode = result["counts"], "apply" if result.get("apply") else "dry"
+    head = (f"landed-verify {mode}: rows={result['rows']} proven={c.get('PROVEN', 0)} empty={c.get('EMPTY', 0)} "
+            f"not_ancestor={c.get('NOT_ANCESTOR', 0)} no_branch={c.get('NO_BRANCH', 0)}" + (f" archived_unproven={c['ARCHIVED']}" if c.get("ARCHIVED") else ""))
+    if result.get("apply"):
+        head += (f" removed={result['removed']} requeued={result.get('requeued', 0)} active={result.get('active', 0)} "
+                 f"no_brief={result.get('no_brief', 0)} telemetry_reset={result['telemetry_reset']}")
+    lines = [head, "landed rows: " + result["done"]]
+    for e in result["entries"]:
+        if e["category"] != "PROVEN":
+            lines.append(f"{e['category']}\t{e['branch']}\t{e['how']}" + (" unchanged" if e["category"] in ("NO_BRANCH", "ARCHIVED") else "") + (f" action={e['action']}" if e.get("action") else ""))
+    return "\n".join(lines) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Dry run: what the sweep would archive, and why the rest stays. Writes nothing.")
+    ap.add_argument("--root", default=str(ROOT))
+    a = ap.parse_args(argv)
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    res = sweep(a.root, dry=True)
+    for i in res["items"]:
+        print(i["name"], i["sha"], i["how"], sep="\t")
+    for name in res["review_code"]:
+        print(f"review-code\t{name}")
+    print(f"would archive {len(res['items'])} (cap {conf(a.root)[1]} per sweep); skipped {sum(res['skips'].values())}")
+    for why, n in res["skips"].most_common():
+        print(f"skip\t{why}\t{n}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
