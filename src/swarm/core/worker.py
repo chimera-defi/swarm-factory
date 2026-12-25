@@ -181,6 +181,7 @@ def run_session(lane, task, tree, brief, limit, name):
     if taken: state = "stopped"
     elif state is None: state = "ok" if rc == 0 else f"fail rc={rc}"
     if pools.STOPPING[0]: return state, "-", log.name
+    if cancel_requested(tid): return "cancelled", "-", log.name   # no WIP commit, no continuation
     dirty = bool(tree and (git(tree[1], "status", "--porcelain") or ""))
     if tree and not taken and not task.get("kept") and (state != "ok" or dirty):
         _execute.save_wip(lane, task, tree, "session timed out, continue" if rc == 124 else "session uncommitted work, continue" if state == "ok" else "session failed, continue", rc)
@@ -460,6 +461,9 @@ def _observe(lane, task):
                 for p, _l, _t, _tr in list(live):
                     if _t is t: kill_job(p, job_unit(l, t))
                 killed = True
+            if s := _run.SESSIONS.pop(t["id"], None):   # no process or box to kill: the session is the job
+                try: _crss("reap", s[3], "--force", capture_output=True)
+                except Exception: pass
             if (did := (t.get("box_id") or _run.BOXED.get(t["id"]))) and did not in done:
                 done.add(did)
                 try:

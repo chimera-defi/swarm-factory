@@ -91,6 +91,16 @@ def test_the_flat_module_forwards_writes_and_sets_the_hook():
     assert r.returncode == 0, r.stderr
 
 
+def test_post_bus_result_carries_the_message_id(tmp_path, monkeypatch):
+    import land_ready
+    bus = tmp_path / "bin" / "coordination_bus_cli.py"
+    monkeypatch.setattr(land_ready, "BUS", bus)
+    monkeypatch.setattr(land_ready.recipient, "run_notice",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout='{"message_id":"msg-1"}', stderr=""))
+    res = land_ready.post_bus("summary", "key", to="alice", sender="swarm")
+    assert res.returncode == 0 and json.loads(res.stdout)["message_id"] == "msg-1"
+
+
 def test_listing_and_starting_cache_invalidation(tmp_path):
     """listing() refreshes when a directory's mtime moves, and _ordered caches all 5 review dirs."""
     import os

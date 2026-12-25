@@ -75,13 +75,23 @@ MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|
 
 
 def blocked_report(text, tree, head):
-    """("all", line) or ("part", line) when a box run reports a blocked/missing path it committed nothing about, else ("", "")."""
+    """("all", line) or ("part", line) when a box run reports a blocked/missing path it committed nothing about, else ("", "").
+    A blocked run whose missing data is absent even on this host never half-passes: undone, the host reruns it fresh."""
     final = (text or "").rsplit("\x1b[0m", 1)[-1].strip()
-    if BLOCKED_LINE.match(final) and all(f.endswith(".md") for f in (_run.git(tree[1], "diff", "--name-only", head) or "").splitlines()):
+    commits = [f for f in (_run.git(tree[1], "diff", "--name-only", head) or "").splitlines() if f]
+    if BLOCKED_LINE.match(final) and all(f.endswith(".md") for f in commits):
         return "all", " ".join(final.splitlines()[0].split())
+    absent = []
     for line in final.splitlines():
-        if BLOCKED_LINE.match(line) and MISSING.search(line) and any(os.path.exists(p.rstrip(".")) for p in re.findall(r"(?<![\w.~/])/\w[\w./+-]+", line)):
-            return "part", " ".join(line.split())
+        if BLOCKED_LINE.match(line) and MISSING.search(line):
+            paths = [p.rstrip(".") for p in re.findall(r"(?<![\w.~/])/\w[\w./+-]+", line)]
+            if any(os.path.exists(p) for p in paths):
+                return "part", " ".join(line.split())
+            absent.append(line)
+    if absent:
+        return "all", " ".join(absent[0].split())
+    if BLOCKED_LINE.match(final) and commits and not all(f.endswith(".md") for f in commits):
+        return "part", " ".join(final.splitlines()[0].split())
     return "", ""
 
 

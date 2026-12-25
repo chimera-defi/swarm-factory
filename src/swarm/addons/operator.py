@@ -7,7 +7,7 @@ testable and keeps ownership of state in the composition layer.
 """
 from __future__ import annotations
 
-import datetime, fnmatch, hashlib, importlib, json, os, pathlib, re, sys, tempfile, time, urllib.request
+import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys, tempfile, time, urllib.request
 
 from swarm.boxes import hamster
 from swarm.core import config, secrets
@@ -19,10 +19,8 @@ def restartable(sessions, version, protect, todo, used_chrome, idle_s):
           and s["name"] not in todo and not used_chrome(s) and idle_s(s) > 1800]
     return sorted(ok, key=lambda s: s["name"].startswith(tuple(config.site("own_sessions"))))
 
-
 def transcript(s, *, env):
     return next(env.HOME.glob(f".claude/projects/*/{s['sid']}.jsonl"), None)
-
 
 def apt_security(*, env):
     """Apply security updates, one log line per package for rollback; docker/containerd restarts wait for a person."""
@@ -35,10 +33,8 @@ def apt_security(*, env):
     rc, out = env.run("sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "apt-get", "install", "--only-upgrade", "-y", *pkgs, timeout=1200)
     return f"apt security applied {len(pkgs)} rc={rc}" + (f", held {' '.join(held)}" if held else "") + ("" if not rc else f" {out[-200:]}")
 
-
 def git_free_version(pkg, *, env):
     return env.run("dpkg-query", "-W", "-f=${Version}", pkg)[1]
-
 
 def reboot(st, sessions, now=None, *, env):
     """Reboot only for a new kernel, announced on the bus a day ahead, in quiet hours, with no busy session and no
@@ -67,7 +63,6 @@ def reboot(st, sessions, now=None, *, env):
     if not env.DRY:
         st.pop("reboot_announced"); env.put("ops_state.json", json.dumps(st)); env.run("sudo", "-n", "systemctl", "reboot")
     return "; rebooting"
-
 
 def upgrades(st, *, env):
     day, hour = time.strftime("%F", time.gmtime()), time.gmtime().tm_hour
@@ -103,7 +98,6 @@ def upgrades(st, *, env):
     st["daily"] = day
     return f"claude {version}: {'would restart' if env.DRY else 'restarted'} {', '.join(done) or 'none'} of {len(stale)} eligible; {sec}; deps {dep}{pending}"
 
-
 def deps_brief(st, *, env):
     """At most one deps brief a day, only for a repo whose default-branch CI is green, each repo once a week."""
     R = env.sw.load()["repos"]
@@ -122,7 +116,6 @@ def deps_brief(st, *, env):
 
 
 LOCKS = {"uv.lock", "package-lock.json"}
-
 
 def deps_merge(st, *, env):
     """A deps branch that touches only lock files is pushed as a PR and merged once its checks pass."""
@@ -154,7 +147,6 @@ def repeats(*, env):
     for line in env.read(path).splitlines() if path else ():
         c = [x.strip() for x in line.split("|")]
         if len(c) >= 12 and c[1].isdigit(): yield c[1], c[2], c[9], c[8]
-
 
 def self_improve(st, *, env):
     """Count rules that recurred after their fix, and queue one brief that turns one of them into a DUE.tsv check."""
@@ -237,14 +229,20 @@ def credit_todo_clear(st=None, now=None, *, env):
 # A DUE.tsv row may only run a registered duty. Self-improvement writes new rule rows; they stay inert until a
 # person reviews the command and adds its key here, so a bad draft cannot run arbitrary shell as the agent user.
 DUE_DUTIES = frozenset({"passes-1219", "backlog-1220", "go-reset-1221", "claude-login", "hamster-empty",
-                        "rule-1", "rule-2", "rule-3", "rule-4", "rule-5", "rule-60", "lane-parity-1221", "go-plan-1227"})
+                        "rule-1", "rule-2", "rule-3", "rule-4", "rule-5", "rule-6", "rule-60", "lane-parity-1221", "go-plan-1227"})
 
 
 def _append_ask(f, body, text):
-    rid = max((int(n) for n in re.findall(r"^\| *(\d+)", body, re.M)), default=0) + 1
     f.parent.mkdir(parents=True, exist_ok=True)
-    with open(f, "a") as fh:
-        fh.write(("" if body.endswith("\n") else "\n") + f"| {rid} | {time.strftime('%m-%d %H:%MZ', time.gmtime())} | {text} | {config.role('coordinator') or '-'} | us | OPEN: see swarm/OPS_LOOP.log | | |\n")
+    with open(f, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)   # held until close, which also flushes: an earlier unlock let two rows take one id
+        fh.seek(0); body = fh.read()
+        ids = {line.strip().strip("|").split("|", 1)[0].strip() for line in body.splitlines() if line.startswith("|")}
+        rid = max((int(n) for n in re.findall(r"^\| *(\d+)", body, re.M)), default=0) + 1
+        while str(rid) in ids: rid += 1
+        fh.seek(0, os.SEEK_END)
+        who = config.role('coordinator') or '-'
+        fh.write(("" if body.endswith("\n") or not body else "\n") + f"| {rid} | {time.strftime('%m-%d %H:%MZ', time.gmtime())} | {text} | {who} | us | OPEN: see swarm/OPS_LOOP.log | {who} | RECEIPT owed: see swarm/OPS_LOOP.log |\n")
 
 
 def _due_ask(st, key, *, env):

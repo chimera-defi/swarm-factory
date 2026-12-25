@@ -267,12 +267,11 @@ def restart_row(lane, task, tree):
     box = (f" box={_run.BOXED[tid]}" if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
     reason = "parked cont cap" if parked else ("cont queued" if cont else "requeued"); target = None if parked else (DONE if cont else QUEUE)
     close_job(lane, task, "stopped", reason, row_extra=(f"saved: {saved or 'none'}{box}",), receipt=False, task_state=False, move_to=target)
-YOUNG_REQUEUE_S = 60
 def stop_job(lane, task, tree):
     if _run.cancel_requested(task["id"]):
         close_job(lane, task, "cancelled", "-", start=task.get("t_start"), receipt=bool(task.get("t_start"))); return
     try:
-        if tree and time.time() - float(task.get("t_start") or 0) >= YOUNG_REQUEUE_S: save_wip(lane, task, tree, "service stopped, continue")
+        if tree: save_wip(lane, task, tree, "service stopped, continue")
     except Exception as e: _run.note(lane, task["id"], "stop save failed", str(e)[:120])
     restart_row(lane, task, tree)
 def on_term(sig, frame):

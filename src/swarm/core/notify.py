@@ -17,13 +17,11 @@ from swarm.core import paths as _paths
 from swarm.core import task
 from swarm.core.paths import CRSS, ROOT, json_load, json_save
 
-
 def _already_sent(db_path, task_id, recipient, kind):
     """True when the message row is already there; reads through core/task's schema so a fresh db works too."""
     conn = task.connect(db_path)
     try: return conn.execute("SELECT 1 FROM message WHERE task=? AND recipient=? AND kind=?", (task_id, recipient, kind)).fetchone() is not None
     finally: conn.close()
-
 
 def notify_once(db_path, task_id, recipient, kind, text, *, deliver_fn):
     """Deliver one message at most once per (task, recipient, kind); record after success."""
@@ -32,7 +30,6 @@ def notify_once(db_path, task_id, recipient, kind, text, *, deliver_fn):
     if not deliver_fn(recipient, kind, scrubbed): return False
     task.record_message(db_path, task_id, recipient, kind)
     return True
-
 
 def run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
     """CompletedProcess of one read-only `git -C cwd ...`; `run` is injectable for slow/broken git tests."""
@@ -78,6 +75,17 @@ def sent(target, rec):
     """True when every channel target needs is already marked in rec."""
     return not ((target.get("bus_to") and not rec.get("bus")) or (target.get("live_s") and not rec.get("wake"))) and bool(target.get("bus_to") or target.get("live_s"))
 
+def post_message_id(res):
+    if isinstance(res, dict): return str(res.get("message_id") or "")
+    if mid := getattr(res, "message_id", ""): return str(mid)
+    try: return str(json.loads(getattr(res, "stdout", "") or "").get("message_id") or "")
+    except (TypeError, ValueError, AttributeError): return ""
+
+def ack_bus(message_id, recipient, timeout=5):
+    if not message_id or not recipient or not (bus := _config.site_path("bus")): return False
+    try: return run_notice([sys.executable, str(bus), "ack", "--message-id", message_id, "--recipient", recipient], strict=True, cwd=bus.parents[1], capture_output=True, text=True, timeout=timeout).returncode == 0
+    except Exception: return False
+
 def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
     """Send to each target, marking each channel so retries never repeat."""
     ok = True
@@ -87,9 +95,9 @@ def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
             res = post(summary, key, to=t["bus_to"], sender=sender)
             if not (res.returncode == 0 if hasattr(res, "returncode") else bool(res)):
                 ok = False; continue
-            rec["bus"] = True
+            rec["bus"] = True; rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
         if t.get("live_s") and not rec.get("wake"):
-            if wake(t["live_s"], summary): rec["wake"] = True   # a failed wake is retried; the bus line is never repeated
+            if wake(t["live_s"], summary): rec["wake"] = True; ack_bus(rec.get("message_id", ""), t.get("bus_to") or "")   # a failed wake is retried; the bus line is never repeated
             else: ok = False; continue
         if rec.get("bus") or rec.get("wake"): rec["at"] = now
     return ok
@@ -124,7 +132,6 @@ class NudgeCtx:
         self.brief_owner, self.resolve_recipient, self.send_fn = brief_owner, resolve_recipient, send_fn
         self.held_fn, self.tested_prs_fn, self.is_automated = held_fn, tested_prs_fn, is_automated
         self.seen_file, self.base_of, self.pending_bases = seen_file, base_of, pending_bases
-
 
 def sig_of(branch, row, sha):
     """Branch + tip sha + verdicts: only a new commit or a new verdict refreshes the stored signature; counters and text do not."""
@@ -489,6 +496,9 @@ def _line(base, info):
     if info.get("branch"): parts.append(f"branch={info['branch']}")
     if info.get("detail"): parts.append(info["detail"])
     if (rv := _rv(base)): parts.append(f"rv={rv}")
+    if info.get("log"): parts.append(f"log={info['log']}")
+    for rv in (f"rv-{base}", f"rv2-{base}"):
+        if (ROOT / "reports" / f"{rv}.md").exists(): parts.append(f"verdict=reports/{rv}.md")
     return " ".join(parts)
 
 def completion_push(ids=None, wait=True, background=False, flush=False, now=None):
@@ -552,7 +562,8 @@ def _completion_push(ids=None, now=None):
         info = landed_info(tid, cells)
         if not info: continue
         nobr = not info.get("branch") or "no branch" in " ".join(cells[4:])
-        info = {**info, "branch": "" if nobr else f"lane/{base}-swarm"}
+        log = cells[6] if len(cells) > 6 and cells[6] not in ("", "-") else ""
+        info = {**info, "branch": "" if nobr else f"lane/{base}-swarm", "log": info.get("log") or log}
         if cid:
             ck = f"campaign:{cid}"
             if cid in campaign_posted: continue

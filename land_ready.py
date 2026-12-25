@@ -22,7 +22,7 @@ def post_bus(summary, key, to="", sender=""):
         r = recipient.run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return r.returncode == 0
+    return r if r.returncode == 0 else False
 
 if __name__ == "__main__":
     import routing

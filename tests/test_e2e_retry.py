@@ -93,6 +93,22 @@ def test_failure_timeout_ratelimit_and_attempt_cap_end_in_the_right_place(swarm_
     assert "stuck" not in states(run, "t-other") and (root / "queue" / "t-other.md").exists(), states(run, "t-other")
 
 
+def test_stop_saves_wip_even_for_a_young_host_job(swarm_stack, tmp_path, fake_bin):
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    wt = root / "work" / "s-young"
+    git(repo, "worktree", "add", "-q", "-b", "lane/s-young-swarm", str(wt))
+    (wt / "wip.txt").write_text("partial work\n")
+    taken = root / "taken" / "s-young.md"
+    taken.write_text(f"cwd: {repo}\nlane: any\nFix the bug.\n")
+    run.stop_job("laneA", {"id": "s-young", "cwd": str(repo), "brief": "Fix the bug.", "file": taken,
+                           "t_start": time.time()}, (str(repo), str(wt), "lane/s-young-swarm", base))
+    assert git(wt, "status", "--porcelain") == "" and git(wt, "log", "-1", "--format=%s").startswith("WIP")
+    assert (root / "queue" / "s-young-cont.md").exists()
+
+
 def test_service_stop_saves_uncommitted_work_and_requeues_once(swarm_stack, tmp_path, fake_bin, monkeypatch):
     stack = swarm_stack(LANES)
     root, run = boot(stack, fake_bin)

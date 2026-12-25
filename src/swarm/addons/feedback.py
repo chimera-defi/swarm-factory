@@ -294,7 +294,7 @@ def fb_landed(root, stem, *, env):
     cwd = env.sw.header(env.read(brief))[0].get("cwd")
     branch = f"lane/{stem}-swarm"
     branch = (env.lp.lane_ref(cwd, branch) or branch) if cwd else branch
-    if not cwd or env.run("git", "-C", str(cwd), "merge-base", "--is-ancestor", branch, "main")[0]:
+    if not cwd or env.run("git", "-C", str(cwd), "merge-base", "--is-ancestor", branch, "main")[0] != 0:
         return False, ""
     sha = env.git(cwd, "log", "main", "--merges", "-1", "--format=%H", f"--grep={stem}")
     if not sha:

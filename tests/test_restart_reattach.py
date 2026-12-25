@@ -145,3 +145,39 @@ def test_the_record_holds_no_key_and_a_keyed_box_survives_the_restart(rig):
     assert "box-1" in a.LIVE and "box-1" in a.SECRET and not a.POOL and not rig.deleted
     a._load()
     assert rig.deleted == ["box-1"], "a keyed box no job runs on is still deleted"
+
+
+def test_a_short_box_job_also_survives_a_restart(swarm_stack, fake_bin, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane(time_limit_s=60)}, agent37={"pool_max": 1})
+    r = Rig(st, fake_bin, tmp_path, monkeypatch)
+    try:
+        r.start_job(); r.stop()
+        r.start()
+        assert not (r.root / "queue" / "work.md").exists()
+        assert r.created == ["box-1"]
+        r.go.touch()
+        assert wait_for(lambda: r.rows("ok")), rows_for(r.run, "work")
+        assert git(r.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n" and r.ran.read_text() == "x\n"
+    finally:
+        r.go.touch(); r.run.pools.STOPPING[0] = False
+
+
+def test_a_restart_between_box_release_and_patch_apply_keeps_the_result(swarm_stack, fake_bin, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1})
+    r = Rig(st, fake_bin, tmp_path, monkeypatch)
+    stopped = threading.Event()
+    real = r.run._offload.job.park_refs
+    def park_then_crash(*a, **k):
+        if not stopped.is_set():
+            stopped.set(); r.stop(); threading.Event().wait()
+        return real(*a, **k)
+    monkeypatch.setattr(r.run._offload.job, "park_refs", park_then_crash)
+    try:
+        r.start_job(); r.go.touch()
+        assert stopped.wait(30), "the job never reached patch apply"
+        r.start()
+        assert wait_for(lambda: r.rows("ok")), rows_for(r.run, "work")
+        assert r.created == ["box-1"] and r.ran.read_text() == "x\n"
+        assert git(r.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
+    finally:
+        r.go.touch(); r.run.pools.STOPPING[0] = False

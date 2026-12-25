@@ -27,7 +27,6 @@ SUPPLY_VENDOR_HEAD = r"copyright \(c\)|@license|sha256 of the original|vendored 
 SUPPLY_DAYS, SUPPLY_OPEN, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 6, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts
 RUNNERS = re.compile(r"`((?:uv run|pytest|python3 -m pytest|sh test|bash test|npm test|npm run test|cargo test|go test)[^`;&|<>$()]*)`")
 
-
 def base(tid):
     """The job id without its -cont, -retry and -rq suffixes."""
     return CHAIN.sub("", tid or "")
@@ -166,7 +165,10 @@ def loop_outcome(st, ids, now=None, *, env):
 
 def add_brief(bid, text, *, env):
     if env.DRY: return True
-    text = env.routing.redact(text, env.sw.load())   # a self-improve/backfill brief is written from operator text: never carry a literal key/token
+    R = env.sw.load()
+    cwd = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", text)
+    if not bid.startswith("rv") and cwd and unowned(R) & set(pathlib.Path(cwd[1]).parts): return False   # no work on code with no live owner; a review may still run
+    text = env.routing.redact(text, R)   # a self-improve/backfill brief is written from operator text: never carry a literal key/token
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{bid}.md"; f.write_text(text)
         ok = env.swarm("add", str(f))[0] == 0
@@ -704,7 +706,7 @@ def supply(st, now=None, *, env):
                 mine[bid] = (max(t, was_t), live or was_live, h.get("paths") or was_mod)
     landed = _landed_set(env)
     L = R.get("landing") or {}
-    repos = {key(p) for p in [*(L.get("auto") or []), *(L.get("pr_only") or [])] if os.path.isdir(p) and os.path.basename(p) not in unowned(R) and not re.search(r"execution|autoarb", os.path.basename(p))}   # these repos are order and trading code
+    repos = {key(p) for p in [*(L.get("auto") or []), *(L.get("pr_only") or [])] if os.path.isdir(p) and os.path.basename(p) not in unowned(R) and not re.search("|".join(["execution", *_config.site("supply_words")]), os.path.basename(p))}   # these repos are order and trading code
     turn = []
     for repo in sorted(repos, key=lambda r: (max((t for t, _, _ in passes.get(r, {}).values()), default=0), r)):
         mods, room = env.supply_repo(repo, briefs.get(repo, []), passes.get(repo, {}), landed, now)

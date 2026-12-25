@@ -137,6 +137,7 @@ def box_brief(text, files):
 HOST_SAID = re.compile(r"(?im)(?:^|[.;:]\s+)where:\s*host\b")
 REF_READS = re.compile(r"(?i)(?<![\w/.-])(git (?:for-each-ref|show-ref|ls-remote)|git branch\b(?![ ]\w)|git tag\b(?![ ]\w)|rev-list --all|git log --all|git stash list)\b")
 _REF_GLOB_CARRY = re.compile(r"refs/heads/[\w./-]*\*")
+_CODE_USE = r"""(?i)\bsame(?::[^\n]*?)? NAME (?:lines|text)\b|\bsame (?:state )?keys in NAME|\b(?:nor|never reach) (?:[\w ./-]+, )*NAME|\bdirect [`"]*NAME|NAME[`"]* (?:readers?|writers?|parsers?|parsing|literals?)\b|\bhardcode[sd]? (?:[`"]*[\w.]+[`"]*,? (?:or |and )?)*?[`"]*NAME|"NAME"(?=`?(?:,? (?:and |or )?`?"[\w.]+"`?)*,? (?:filename )?(?:literals?|strings)\b)"""   # plainly about code; any other wording needs the file
 @functools.lru_cache(maxsize=2048)
 def live_file_named(cwd, body, dirs=False):
     marks = PATH_END.replace(".", "") + "`'\"()*"
@@ -144,7 +145,7 @@ def live_file_named(cwd, body, dirs=False):
     def there(w):
         try: return getattr(pathlib.Path(cwd or "/nowhere") / w, "exists" if dirs else "is_file")()
         except OSError: return False
-    here = [w for w in words if ("." in w or "/" in w) and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w)]
+    here = [w for w in words if ("." in w or "/" in w) and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", allowed_text(body))))]
     if not here or not _run.git(cwd, "rev-parse", "--show-toplevel"): return ""
     return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
 def host_file_brief(task, tree=None, home=None):
@@ -320,10 +321,11 @@ def _box_records():
 def attach_boxes():
     """Boxes that may still run a recorded job: agent37._load() keeps them out of the pool."""
     return {r["did"] for r in _box_records().values()}
-def _free_box(tid, did):
+def _drop_box(tid, did, delete=True):
     _box_file(tid).unlink(missing_ok=True)
-    try: agent37.delete(did)
+    try: (agent37.delete if delete else agent37.release)(did)
     except Exception: pass
+def _free_box(tid, did): _drop_box(tid, did, True)
 def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
     for tid, rec in _box_records().items():
@@ -386,8 +388,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                 order.append(p)
         if not order:
             raise RuntimeError(f"no sandbox provider: devin at its stop, agent37 unavailable ({agent37.HALT[0] or 'no key or low balance'}), ssh unreachable or unset")
-    task.pop("box_refs", None); task.pop("box_moves", None)
-    got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
+    task.pop("box_refs", None); task.pop("box_moves", None); got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
     ran = False
     started = [False]   # set once the job's command is about to run: after that no second provider runs it
     def starting(put_key):
@@ -397,7 +398,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         return before_run
     for i, p in enumerate(order):
         if got: got.clear()
-        held = False
+        held = False; left = False; box_cleanup = None
         if p == "ssh":
             if not _run.sandbox_ssh.take_slot(): continue
             held = True
@@ -429,13 +430,12 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                         rc, text, patch, files = job.run_job(did, task["id"], tree[1], o["run"], o.get("collect", ""), (timeout or pools.R["sandbox"]["run_timeout_s"]) if p == "agent37" else pools.R["sandbox"]["run_timeout_s"], paths, extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
                         if p == "agent37": _run.sandbox_a37.watch(task["id"], time.time() - t0, reused, getattr(agent37, "last_boot", 0), None, agent37.BTYPE.get(did, btype))
                         done = True
-                    finally:
-                        if p == "agent37" and not (left := _left_running(task["id"])):
-                            _box_file(task["id"]).unlink(missing_ok=True)
-                            try:
-                                if not done or o.get("env"): agent37.delete(did)
-                                else: agent37.release(did)
-                            except Exception: pass
+                    except BaseException:
+                        if p == "agent37" and not _left_running(task["id"]): _drop_box(task["id"], did, True)
+                        raise
+                    if p == "agent37":
+                        left = _left_running(task["id"])
+                        if not left: box_cleanup = lambda tb=task["id"], d=did, env=bool(o.get("env")): _drop_box(tb, d, delete=env)
             if p == "agent37" and left: return "stopped", "-", log.name
             ran = True
             break
@@ -449,43 +449,44 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         finally:
             if held: _run.sandbox_ssh.release_slot()
     if not ran: raise (SshBusy if ssh_only else RuntimeError)("no sandbox provider: no free slot")
-    text = _run.scrub(text)
-    secrets = [v for v in (o.get("env") or {}).values() if v] + _run.key_forms([lane])
-    pb = patch if isinstance(patch, bytes) else patch.encode()
-    if any(s.encode() in pb or s.encode() in (files or b"") for s in secrets): raise RuntimeError("key in box result")
-    kept, lost, moves = job.park_refs(tree[1], task["id"], got or {}, secrets)
-    adopted = bool(got and (rc != 0 or job.own_worth(tree[1], got)) and job.adopt_own(tree[1], task["id"], got))
-    if got: job.drop_own(tree[1], task["id"])
-    if got and got.get("warn"): _run.note(lane, task["id"], got["warn"])
-    if kept: _run.note(lane, task["id"], "box branches parked", ", ".join(kept))
-    if lost: _run.note(lane, task["id"], "box branches NOT brought back", "; ".join(lost)[:400])
-    refs_log = "".join(f"box branches {k}: {', '.join(v)}\n" for k, v in ((f"parked at refs/swarm-box/{task['id']}/", kept), ("NOT brought back", lost)) if v)
-    body = f"sandbox {p} {did} rc={rc}\n{refs_log}{text}"; log.write_text(body)
-    if rc != 0 or task.get("keep"):
-        log.with_suffix(".box.log").write_text(body)
-        task["tail"] = next((l.strip() for l in reversed(re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()) if l.strip()), "")[:160]
-    if patch.strip():
-        (_run.OUT / f"{task['id']}.patch").write_bytes(pb)
-        if not adopted:
-            for flags in (["--binary", "--index"], ["--binary", "--3way"], ["--binary", "--reject"]):
-                r = subprocess.run(["git", "-C", tree[1], "apply", *flags, "-"], input=patch, capture_output=True)
-                if r.returncode == 0: break
-                _run.note(lane, task["id"], f"patch apply {' '.join(flags)} failed", r.stderr.decode(errors="replace")[:300])
-            else: raise RuntimeError("patch did not apply: " + r.stderr.decode(errors="replace")[:200])
-    if files:
-        (_run.OUT / f"{task['id']}.files").mkdir(exist_ok=True)
-        subprocess.run(["tar", "xzf", "-", "-C", str(_run.OUT / f"{task['id']}.files")], input=files, check=True, capture_output=True)
-    if _run.git(tree[1], "status", "--porcelain"): _run.commit_all(tree[1], task, f"sandbox result of {task['id']}")
-    _run.note(lane, task["id"], "sandbox", p, did, f"rc={rc}")
-    state = f"fail rc={rc}" if rc != 0 else "fail box-branches" if lost else "ok"
-    if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
-    if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
-    if rc != 0 and _run.model_tool_run(task, lane):
-        bm = task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")
-        if _run.quota_check(task, lane, text, rc, bm): state = "quota"
-    if task.get("keep") and (state != "ok" or (_run.git(tree[1], "rev-parse", "HEAD") == task.get("start") and not _run.git(tree[1], "status", "--porcelain"))):
-        return state, "kept", log.name
-    return state, _run.receipt(task, tree, lane, state), log.name
+    try:
+        text = _run.scrub(text)
+        secrets = [v for v in (o.get("env") or {}).values() if v] + _run.key_forms([lane]); pb = patch if isinstance(patch, bytes) else patch.encode()
+        if any(s.encode() in pb or s.encode() in (files or b"") for s in secrets): raise RuntimeError("key in box result")
+        kept, lost, moves = job.park_refs(tree[1], task["id"], got or {}, secrets)
+        adopted = bool(got and (rc != 0 or job.own_worth(tree[1], got)) and job.adopt_own(tree[1], task["id"], got))
+        if got: job.drop_own(tree[1], task["id"])
+        if got and got.get("warn"): _run.note(lane, task["id"], got["warn"])
+        if kept: _run.note(lane, task["id"], "box branches parked", ", ".join(kept))
+        if lost: _run.note(lane, task["id"], "box branches NOT brought back", "; ".join(lost)[:400])
+        refs_log = "".join(f"box branches {k}: {', '.join(v)}\n" for k, v in ((f"parked at refs/swarm-box/{task['id']}/", kept), ("NOT brought back", lost)) if v)
+        body = f"sandbox {p} {did} rc={rc}\n{refs_log}{text}"; log.write_text(body)
+        if rc != 0 or task.get("keep"):
+            log.with_suffix(".box.log").write_text(body)
+            task["tail"] = next((l.strip() for l in reversed(re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()) if l.strip()), "")[:160]
+        if patch.strip():
+            (_run.OUT / f"{task['id']}.patch").write_bytes(pb)
+            if not adopted:
+                for flags in (["--binary", "--index"], ["--binary", "--3way"], ["--binary", "--reject"]):
+                    r = subprocess.run(["git", "-C", tree[1], "apply", *flags, "-"], input=patch, capture_output=True)
+                    if r.returncode == 0: break
+                    _run.note(lane, task["id"], f"patch apply {' '.join(flags)} failed", r.stderr.decode(errors="replace")[:300])
+                else: raise RuntimeError("patch did not apply: " + r.stderr.decode(errors="replace")[:200])
+        if files:
+            (_run.OUT / f"{task['id']}.files").mkdir(exist_ok=True)
+            subprocess.run(["tar", "xzf", "-", "-C", str(_run.OUT / f"{task['id']}.files")], input=files, check=True, capture_output=True)
+        if _run.git(tree[1], "status", "--porcelain"): _run.commit_all(tree[1], task, f"sandbox result of {task['id']}")
+        _run.note(lane, task["id"], "sandbox", p, did, f"rc={rc}")
+        state = f"fail rc={rc}" if rc != 0 else "fail box-branches" if lost else "ok"
+        if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
+        if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
+        if rc != 0 and _run.model_tool_run(task, lane):
+            if _run.quota_check(task, lane, text, rc, task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")): state = "quota"
+        if task.get("keep") and (state != "ok" or (_run.git(tree[1], "rev-parse", "HEAD") == task.get("start") and not _run.git(tree[1], "status", "--porcelain"))):
+            return state, "kept", log.name
+        return state, _run.receipt(task, tree, lane, state), log.name
+    finally:
+        if box_cleanup: box_cleanup()
 def _left_running(tid):
     """The runner is stopping and this job is on record: box, job and record stay for the next runner."""
     return pools.STOPPING[0] and _box_file(tid).exists()

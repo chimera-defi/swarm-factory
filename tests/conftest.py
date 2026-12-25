@@ -23,7 +23,9 @@ for p in (REPO / "src", REPO):
 
 if "SWARM_ROUTING" not in os.environ:   # never the machine's own config; a copy, since a test may write it
     _cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
-    shutil.copy(REPO / "examples/routing.example.json", _cfg)
+    _r = json.loads((REPO / "examples/routing.example.json").read_text())
+    _r["site"].update(launcher="claude-launcher", coordinator="coordinator-a", fallback="status-desk")   # the example leaves the seats empty
+    _cfg.write_text(json.dumps(_r))
     os.environ["SWARM_ROUTING"] = str(_cfg)
     atexit.register(shutil.rmtree, _cfg.parent, True)
 for _k, _v in (("NAME", "t"), ("EMAIL", "t@t")):   # a clean machine has no git identity
