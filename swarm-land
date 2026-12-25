@@ -7,7 +7,7 @@ Retests the branch merged onto main in a throwaway worktree (merge_train helpers
 merge_train.run_tick: the train rebases, tests and merges READY branches --no-ff into main itself.
 No push, no PR, no direct merge here: one lander, merge_train.py.
 """
-import argparse, pathlib, subprocess, sys, tempfile
+import argparse, pathlib, subprocess, sys, tempfile, time
 
 from swarm_paths import CODE, ROOT
 sys.path.insert(0, str(CODE))
@@ -18,6 +18,10 @@ from swarm.core import config
 def resolve_repo(name):
     p = pathlib.Path(name).expanduser()
     return p.resolve() if p.is_dir() else (pathlib.Path(config.load()["repos"]["workspace"]).expanduser() / name).resolve()
+
+
+WAIT_S = 5          # seconds between merge-train retries while another pass is running
+WAIT_ROUNDS = 120   # up to ten minutes of waiting before the manual retry the operator asked to avoid
 
 
 def main(argv=None):
@@ -66,8 +70,18 @@ def main(argv=None):
         if a.dry:
             print(f"RECEIPT: retested ok {repo.name} {a.branch} test={tail}; train would land it (--dry, nothing merged)")
             return 0
-        res = mt.run_tick(root=root, only_repo=repo, only_branch=a.branch, wait=660)
+        res = ""
+        waited = 0
+        for _ in range(WAIT_ROUNDS):
+            res = mt.run_tick(root=root, only_repo=repo, only_branch=a.branch)
+            if "another pass is running" not in res:
+                break
+            waited += 1
+            print(f"merge train busy ({res.strip()}); waiting {WAIT_S}s and retrying", flush=True)
+            time.sleep(WAIT_S)
         parts = res.split("; ")
+        if "another pass is running" in res:
+            print(f"merge train still busy after {waited} waits; rerun swarm-land", flush=True)
         merged = any(p.startswith(f"{repo.name} {a.branch}: merged ") for p in parts) or mt._g(repo, "merge-base", "--is-ancestor", a.branch, main)[0] == 0
         owner = any(p.startswith(f"{repo.name} {a.branch}: tested, ready for owner PR") for p in parts)
         if merged:

@@ -63,7 +63,7 @@ def price_table(path=None):
     for i, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#"): continue
         cols = [c.strip() for c in line.split("\t")]
-        if i == 1 and cols[:2] == ["model", "unit"]: continue
+        if cols[:2] == ["model", "unit"]: continue
         if len(cols) < 3 or not cols[0]: raise Refused(f"media_prices.tsv row {i} needs model, unit, usd")
         model, unit, usd = cols[:3]
         source = cols[3] if len(cols) > 3 else ""
@@ -177,7 +177,7 @@ def read_ledger(path):
     for i, line in enumerate(lines, 1):
         if not line.strip(): continue
         cols = line.split("\t")
-        if i == 1 and cols == list(LEDGER_COLS): continue
+        if cols == list(LEDGER_COLS): continue
         if len(cols) < 8 or cols[7] not in ("reserved", "settled"):
             raise Refused(f"media_spend.tsv row {i} is malformed: repair it before spending")
         usd = _num(cols[6], f"media_spend.tsv row {i} usd")

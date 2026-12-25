@@ -182,6 +182,27 @@ def test_a_forbidden_file_is_neither_needed_nor_written(repo):
     assert claim.write_files({}, "Write it under /home/x/.local/share/trial/blood-1") == set()
 
 
+def test_a_runtime_name_pins_a_swarm_build_unless_every_mention_is_about_code(repo):
+    repo_dir, run = repo
+    for name in ("STATUS.tsv", "telemetry.db", "landed.txt", "train.json"): (repo_dir / name).write_text("x\n")
+    need = lambda body: run.host_file_brief({"id": "fx-a", "cwd": str(repo_dir), "brief": body})
+    code = ("Refactor: same STATUS.tsv lines, same brief text.", 'Drop the "telemetry.db" literal in land_share.py.',
+            "One STATUS.tsv reader in core/history.", "Edit nothing under queue/, nor out/, STATUS.tsv.",
+            'Remove the `"STATUS.tsv"` and `"landed.txt"` filename literals.', 'You MUST NOT hardcode `"STATUS.tsv"` or `"telemetry.db"`.')
+    data = ("Read STATUS.tsv and report.", "Summarize telemetry.db.", "Find the slowest lane in telemetry.db.",
+            "Audit landed.txt and report stale rows.", "Fix the failures listed in STATUS.tsv.", "Data: telemetry.db",
+            "Get the last 24h of jobs out of telemetry.db.", "Load train.json and fit the classifier.", "Train the model on train.json.",
+            "Verify the counts against telemetry.db.", "Read the following file and report:\ntelemetry.db", "STATUS.tsv: report every row with exit 1.",
+            "In telemetry.db table jobs, over the last 1000 rows these are often empty.", "Table jobs in telemetry.db, 48 hours.",
+            "Confirm each against train.json and done/ before changing code.", "Top cause in the last 24 h of STATUS.tsv.",
+            "One STATUS.tsv reader in core/history. Then list the slow rows of STATUS.tsv.")
+    for body in code + data: assert need(body), body   # not the swarm repo: every name is that repo's own file
+    (repo_dir / "src/swarm/boxes").mkdir(parents=True); (repo_dir / "src/swarm/boxes/offload.py").write_text("x\n")
+    run.live_file_named.cache_clear()
+    for body in code: assert not need(body), body
+    for body in data: assert need(body), body
+
+
 def test_box_cost_line_shows_pace_days_left_and_cost_per_landed_job(tmp_path, monkeypatch):
     from swarm.boxes import agent37
     monkeypatch.setitem(pulse.PULSE, "sandbox_a37", agent37)

@@ -53,8 +53,8 @@ def _opts():
     return ["-i", key, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=30", "-o", "StrictHostKeyChecking=accept-new", "-o", "IdentitiesOnly=yes"]
 
 
-def _ssh_base(user=None):
-    return ["ssh", *_opts(), "-p", str(cfg("port")), _target(user)]
+def _ssh_base(user=None):   # LogLevel=ERROR: the login banner hid every real error
+    return ["ssh", "-o", "LogLevel=ERROR", *_opts(), "-p", str(cfg("port")), _target(user)]
 
 
 def _user(did):
@@ -185,7 +185,7 @@ def drs(did, cmd, timeout=300, env=None):
     r = _ssh(_user(did), ["bash", "-s"], "command", data=script.encode(), timeout=timeout + 60)
     out = r.stdout.decode(errors="replace")
     m = re.findall(r"<<<(.*?)>>>", out, re.S)
-    return r.returncode, (m[-1] if m else out)
+    return r.returncode, (m[-1] if m else out + r.stderr.decode(errors="replace"))   # no marker: the shell died, so its error is the answer
 
 
 def put(did, path, data):

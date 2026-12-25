@@ -140,3 +140,16 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as d:
         test_collect_and_render(pathlib.Path(d))
     print("ok token_report_core")
+
+
+def test_quota_meter_window_with_no_reading_is_skipped(tmp_path):
+    import sqlite3
+    m = tmp_path / "meters.json"
+    m.write_text('{"lane": {"windows": {"daily": {"used_pct": null}, "weekly": {"used_pct": 95}}}}')
+    con = sqlite3.connect(tmp_path / "t.db"); con.execute("CREATE TABLE jobs(id)"); con.commit()
+    try:
+        lines, pressure = R.token_quota_section(con, meter_files=(m,))
+    finally:
+        con.close()
+    assert any("lane" in l and "weekly 95%" in l for l in lines)
+    assert pressure == ["lane weekly 95%"]

@@ -37,6 +37,12 @@ def test_ledger_reserved_settled_and_base_job(tmp_path):
     assert media.ledger_totals(path, job="j-cont") == (media.Decimal("0.15"), media.Decimal("0.15"))
 
 
+def test_ledger_skips_a_header_after_blank_lines(tmp_path):
+    path = tmp_path / "media_spend.tsv"
+    path.write_text("\n" + media.LEDGER_HEADER + "\n2026-12-24T00:00:00Z\t2026-12-24\tj\tk\tm\t1\t0.2\treserved\t-\n")
+    assert media.ledger_totals(path, job="j")[1] == media.Decimal("0.2")
+
+
 def test_routing_hooks(tmp_path, monkeypatch):
     route = write_routing(tmp_path / "route.json", {"a": lane()}, media={"job_usd": 0.3, "day_usd": 1, "prices": {"img": 0.1}})
     monkeypatch.setattr(media.routing, "PATH", route)
@@ -102,3 +108,9 @@ def test_download_refuses_local_and_private_addresses():
                 "http://localhost/a", "file:///etc/passwd"):
         with pytest.raises(media.MediaError):
             media.validate_download_url(url)
+
+
+def test_price_table_skips_a_header_after_comments(tmp_path):
+    p = tmp_path / "prices.tsv"
+    p.write_text("# comment\nmodel\tunit\tusd\nsong\ttrack\t0.25\n")
+    assert media.price_table(p)["song"]["usd"] == "0.25"

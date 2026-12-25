@@ -177,6 +177,35 @@ def test_add_replace():
     assert (r / "queue" / "new3.md").exists(), "an old job that is already gone must not cost the new brief"
 
 
+def test_cancel_ends_a_session_job(monkeypatch):
+    """A session job has no process or box to kill: the runner reaps its crss session and queues no continuation."""
+    r = new_root(); repo = git_repo(r); set_root(r)
+    reaped = r / "reaped"; crss = r / "crss"
+    crss.write_text(f"""#!/bin/sh
+case "$1" in
+  ls) echo '[]';;
+  wait) echo 'operator: stop' > {r}/live/sc1.cancel
+        i=0; while [ ! -e {reaped} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+        [ -e {reaped} ] && exit 3; exit 1;;
+  reap) : > {reaped};;
+esac
+""")
+    crss.chmod(0o755); monkeypatch.setattr(run, "CRSS", str(crss))
+    seen = []; monkeypatch.setattr(run._execute, "save_wip", lambda *a, **k: seen.append(a))
+    real = run.worktree
+    def dirty(task):
+        cwd, tree = real(task)
+        (pathlib.Path(tree[1]) / "wip.txt").write_text("half done\n")
+        return cwd, tree
+    monkeypatch.setattr(run, "worktree", dirty)
+    f = r / "taken" / "sc1.md"; f.write_text(f"cwd: {repo}\nlane: free\nsession: owner-sc1\nDo the thing.\n")
+    task = {"id": "sc1", "cwd": str(repo), "brief": "Do the thing.\n", "file": f, "opts": {"session": "owner-sc1"}}
+    state, _got, _log = run._observe("free", task)
+    assert state == "cancelled", state
+    assert reaped.exists(), "the session keeps working after a cancel"
+    assert not seen, "a cancelled job must not be continued"
+
+
 def _worker_setup(r, task):
     run.running.append(task["key"])
     jobs = [task]

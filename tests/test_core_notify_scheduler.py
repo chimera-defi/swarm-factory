@@ -94,6 +94,47 @@ def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
     assert not notify.seen_told(seen, "j1", "nobody", {"desk-a-1221"}, lambda who, live: who)
 
 
+def _ack_spy(monkeypatch, tmp_path, calls, rc=0):
+    bus = tmp_path / "bin" / "coordination_bus_cli.py"
+    monkeypatch.setattr(notify._config, "site_path", lambda key: bus if key == "bus" else None)
+    monkeypatch.setattr(notify, "run_notice", lambda cmd, **kw: calls.append(cmd) or notify.subprocess.CompletedProcess(cmd, rc, stdout="{}", stderr=""))
+    return bus
+
+
+def test_deliver_acks_the_bus_row_only_after_a_successful_wake(tmp_path, monkeypatch):
+    calls, posts, wakes = [], [], []
+    bus = _ack_spy(monkeypatch, tmp_path, calls)
+
+    def post(summary, key, **kw):
+        posts.append(kw["to"])
+        return notify.subprocess.CompletedProcess([], 0, stdout='{"message_id":"msg-1"}', stderr="")
+
+    def wake(session, summary):
+        wakes.append(session)
+        return len(wakes) == 2
+
+    target = [{"who": "alice", "bus_to": "alice", "live_s": "alice-1221"}]
+    done = {}
+    assert notify.deliver("s", "k", target, done, 10.0, post=post, wake=wake) is False
+    assert calls == [], "a failed wake leaves the row for the mailbox"
+    assert notify.deliver("s", "k", target, done, 20.0, post=post, wake=wake) is True
+    assert posts == ["alice"] and wakes == ["alice-1221"] * 2, "the retry wakes without posting again"
+    assert calls == [[sys.executable, str(bus), "ack", "--message-id", "msg-1", "--recipient", "alice"]]
+    assert done["alice"]["message_id"] == "msg-1" and done["alice"]["wake"] is True
+
+
+def test_deliver_does_not_repeat_post_or_wake_when_the_ack_fails(tmp_path, monkeypatch):
+    calls, posts, wakes = [], [], []
+    _ack_spy(monkeypatch, tmp_path, calls, rc=1)
+    post = lambda summary, key, **kw: posts.append(kw["to"]) or {"message_id": "msg-2"}
+    wake = lambda session, summary: wakes.append(session) or True
+    target = [{"who": "bob", "bus_to": "bob", "live_s": "bob-1221"}]
+    done = {}
+    assert notify.deliver("s", "k", target, done, 10.0, post=post, wake=wake) is True
+    assert notify.deliver("s", "k", target, done, 20.0, post=post, wake=wake) is True
+    assert posts == ["bob"] and wakes == ["bob-1221"] and len(calls) == 1
+
+
 def test_scheduler_insights_records_findings_and_lane_table(tmp_path):
     import sqlite3, types
     import swarm.core.scheduler as scheduler
@@ -218,3 +259,13 @@ def test_sweep_line_flags_only_the_largest_day_on_day_rise(tmp_path, monkeypatch
     st, env = env_with({"big": {"today": 40, "yesterday": None, "change": None}})
     scheduler.sweep_line(st, now=1_700_000_000, env=env)
     assert not [x for x in st["exceptions"] if "unmerged up" in x]
+
+
+def test_wake_line_carries_log_and_verdict_path(tmp_path, monkeypatch):
+    import types
+    monkeypatch.setattr(notify, "ROOT", tmp_path)
+    monkeypatch.setattr(notify, "HOOKS", {"land_ready": types.SimpleNamespace(verdict=lambda *a, **k: "")})
+    (tmp_path / "reports").mkdir()
+    (tmp_path / "reports" / "rv-j1.md").write_text("VERDICT: land\n")
+    line = notify._line("j1", {"verdict": "ok", "lane": "free", "branch": "lane/j1-swarm", "detail": "commits=1", "log": "j1.free.log"})
+    assert "log=j1.free.log" in line and "verdict=reports/rv-j1.md" in line, line

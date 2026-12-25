@@ -734,11 +734,15 @@ def scan(root, db, apply=False, repos=None):
               "removed": 0, "requeued": 0, "active": 0, "no_brief": 0, "telemetry_reset": 0, "actions": []}
     if not apply: return result
 
+    rejected = []
     for e in bad:
         state, newid = requeue_brief(root, e, records)
         e["action"] = state + (":" + newid if newid else "")
         result[{"requeued": "requeued", "active": "active", "no-brief": "no_brief"}.get(state, "no_brief")] += 1
         result["actions"].append(f"{e['branch']}\t{e['category']}\t{e['action']}")
+        rejected.append(f"{e['branch']}\t{e['category']}\t{e['how']}\t{e['line']}")
+    if rejected:
+        with open(root / "landed.rejected.tsv", "a") as f: f.write("\n".join(rejected) + "\n")
     bad_branches = {e["branch"] for e in bad if e["branch"]}
     with lp.landed_lock(root):
         ledger = lp.landed_file(root)

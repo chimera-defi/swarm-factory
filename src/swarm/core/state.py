@@ -635,8 +635,9 @@ def _landed_info(tid, cells, *, env):
     commits, sha = (cm[1] if cm else ""), (sm[1] if sm else "")
     detail = " ".join(x for x in (f"commits={commits}" if commits else "", f"sha={sha}" if sha else "") if x) or got or "-"
     nobr = state == "dropped" or "no branch" in " ".join(cells[4:])
+    log = cells[6] if len(cells) > 6 and cells[6] not in ("", "-") else ""
     return {"id": tid, "lane": cells[1], "verdict": verdict, "commits": commits, "sha": sha,
-            "detail": detail, "branch": "" if nobr else f"lane/{tid}-swarm"}
+            "detail": detail, "branch": "" if nobr else f"lane/{tid}-swarm", "log": log}
 
 def landed_notify(st, *, env):
     """Batch new final watched briefs into one bus post per tick; mark seen after success."""

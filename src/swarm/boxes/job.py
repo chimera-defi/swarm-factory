@@ -391,7 +391,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
         depth = "" if bs.get("review") else f"--depth={bs.get('depth', 50)} "
         unpack = f"cd {w} && git init -q -b swarm-snapshot . && git fetch -q {depth}/tmp/{tid}.tgz {base_refs} {m}:refs/swarm/head && rm /tmp/{tid}.tgz"
         if delta is not None:
-            refs = " ".join(f"{r}:{r}" for r in bs["delta_refs"]); head_fetch = "HEAD:refs/swarm/head " if bs.get("head_in_delta") else ""
+            refs = " ".join(f"{r}:{r}" for r in bs["delta_refs"]); head_fetch = "+HEAD:refs/swarm/head " if bs.get("head_in_delta") else ""
             unpack += f" && git fetch -q /tmp/{tid}.delta {head_fetch}{refs} && rm /tmp/{tid}.delta"
         if s["head"] != bs["main_sha"] and not bs.get("head_in_delta"):
             unpack += f" && git update-ref refs/swarm/head {s['head']}"
@@ -401,9 +401,10 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     mf = getattr(b, "manifest_boot", None)
     boots = [mf(w), *(b.BOOTS[k] for k in getattr(b, "kinds", lambda c: [])(cmd))] if mf else []
     _t0 = time.time()
-    got = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > /tmp/{tid}.base && S=ok; }} 2>/tmp/{tid}.err; [ $S = ok ] || U=$(tail -c 300 /tmp/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
-        "if [ $S = ok ] && [ $U != none ]; then " + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > /tmp/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 /tmp/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))[1].strip().split("|")
-    if got[0] != "ok": raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or 'no error text'}")
+    rc, said = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > /tmp/{tid}.base && S=ok; }} 2>/tmp/{tid}.err; [ $S = ok ] || U=$(tail -c 300 /tmp/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
+        "if [ $S = ok ] && [ $U != none ]; then " + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > /tmp/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 /tmp/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
+    got = said.strip().split("|")
+    if got[0] != "ok": raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or f'rc={rc} ' + ' '.join(said.split())[-200:]}")
     if got[1:2] in ([], [""], ["none"]): raise RuntimeError("uv bootstrap failed in sandbox")
     installed = base64.b64decode(got[2]).decode(errors="replace")
     try: before = _heads(got[3])[1] if lane_refs is not None else {}
@@ -437,7 +438,7 @@ def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, 
     else:
         if before_run: before_run()
         beat(did); kw = {"env": env} if env else {}
-        if on_start and timeout > 500:
+        if on_start:
             kw["bg"] = f"/tmp/bg{time.time_ns()}"
             on_start(dict(bg=kw["bg"], end=time.time() + timeout, run=st))
         out = drs(did, run_cmd, timeout, **kw)

@@ -26,4 +26,6 @@
 !/examples/**
 !/tests/
 !/tests/**
+!/box/
+!/box/**
 __pycache__/

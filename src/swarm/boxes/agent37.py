@@ -342,7 +342,7 @@ def bg_state(did, n):
 
 def drs(did, cmd, timeout=300, env=None, bg=None):
     """One command, same return shape as sandbox.drs: (exit_code, text between the last <<< >>> or full std.  bg: the detached job's file stem, for a caller that must find it again."""
-    if timeout <= 500: return _marked(_exec(did, cmd, timeout, env=env))
+    if timeout <= 500 and not bg: return _marked(_exec(did, cmd, timeout, env=env))
     n = bg or f"/tmp/bg{time.time_ns()}"
     launch = (f"echo {base64.b64encode(cmd.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {PIDF}; for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
     end = time.time() + timeout

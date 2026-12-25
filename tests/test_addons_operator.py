@@ -474,3 +474,32 @@ def test_an_empty_site_block_skips_every_installation_reader(tmp_path, monkeypat
     assert tokens.owner_of("-home-u-x") == "home-u-x"
     assert gates.search_hygiene().endswith("use `command -v NAME` for tools.")
     assert op.restartable([{"name": "a", "status": "idle", "version": "1", "sid": "a"}], "2", "^$", "", lambda s: False, lambda s: 3600)
+
+
+def test_fb_landed_requires_the_branch_to_be_an_ancestor_of_main(tmp_path):
+    (tmp_path / "done").mkdir()
+    brief = tmp_path / "done" / "fb-job.md"
+    brief.write_text("cwd: /repo\nlane: any\nwork\n")
+    env = types.SimpleNamespace(
+        read=lambda p: pathlib.Path(p).read_text(),
+        sw=types.SimpleNamespace(header=lambda t: ({"cwd": "/repo"}, t)),
+        lp=types.SimpleNamespace(lane_ref=lambda cwd, br: None),
+        run=lambda *a: (0, ""),
+        git=lambda cwd, *a: "abc123",
+    )
+    assert feedback.fb_landed(tmp_path, "fb-job", env=env) == (True, "abc123")
+    env.run = lambda *a: (1, "")
+    assert feedback.fb_landed(tmp_path, "fb-job", env=env) == (False, "")
+
+
+def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path):
+    import threading
+    f = tmp_path / "ASKS.md"
+    f.write_text("| 41 | 01-01 00:00Z | old ask | desk-1214 | us | OPEN: see swarm/OPS_LOOP.log | | |\n")
+    threads = [threading.Thread(target=op._append_ask, args=(f, "", f"duty failed {i}")) for i in range(8)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in f.read_text().splitlines() if line.startswith("|")]
+    ids = [r[0] for r in rows]
+    assert len(ids) == len(set(ids)) == 9, ids
+    assert all("RECEIPT owed" in r[-1] and r[-2] == r[2 + 1] for r in rows[1:]), rows[1:]

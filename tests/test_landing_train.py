@@ -36,6 +36,42 @@ def _move_main(repo, name, text):
     git(repo, "commit", "-qm", "main moves")
 
 
+def test_swarm_repo_work_files_stay_out_of_main_but_the_report_is_saved(swarm_stack):
+    st = swarm_stack({"plain": lane()})
+    import merge_train as M
+    root = point_root(st.root, M)
+    repo = root
+    git(repo, "init", "-q", "-b", "main")
+    (repo / ".gitignore").write_text("/work/\n/out/\n/STATUS.tsv\n")
+    (repo / "a.txt").write_text("base\n")
+    git(repo, "add", ".gitignore", "a.txt")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "checkout", "-q", "-b", "lane/wp-swarm")
+    (repo / "feature.txt").write_text("feature\n")
+    (repo / "work" / "wp").mkdir(parents=True)
+    (repo / "work" / "wp" / "report.md").write_text("the report\n")
+    git(repo, "add", "feature.txt")
+    git(repo, "add", "-f", "work/wp/report.md")
+    git(repo, "commit", "-qm", "work wp")
+    git(repo, "checkout", "-q", "main")
+    add_worktree(root, repo, "wp")
+    ready(root, "wp")
+
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "feature.txt" in names and not any(p == "work" or p.startswith("work/") for p in names)
+    assert (root / "out" / "work-reports" / "wp" / "work" / "wp" / "report.md").read_text() == "the report\n"
+
+
+def test_work_files_in_other_repos_still_land_unchanged(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "ow", [("feature.txt", "feature\n"), ("work/ow/report.md", "other repo report\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "work" / "ow" / "report.md").read_text() == "other repo report\n"
+    assert not (root / "out" / "work-reports" / "ow").exists()
+
+
 def test_one_resolver_per_conflict(swarm_stack, tmp_path):
     """A resolve that ends without a branch parks: main moving elsewhere buys no second model job, a changed conflict does."""
     M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
@@ -311,3 +347,11 @@ def test_a_queued_resolver_does_not_stall_clean_work_and_a_batched_one_waits_for
     assert not M._brief_done(root, "rb-repo-bar")
     (root / "queue" / "rbb-1.md").rename(root / "done" / "rbb-1.md")
     assert M._brief_done(root, "rb-repo-bar")
+
+
+def test_root_REPORT_md_is_never_merged(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REPORT.md", "main report\n")])
+    _branch(root, repo, "rp", [("REPORT.md", "job report\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/rp-swarm")["state"] == "report-only"
+    assert (repo / "REPORT.md").read_text() == "main report\n"

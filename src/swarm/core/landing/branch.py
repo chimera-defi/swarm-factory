@@ -242,17 +242,39 @@ def _put_back(repo, main, train):
             meta, path = l.split("\t", 1); old.add((path, meta.split()[2]))
     return sorted(p for p, blob in now.items() if (p, blob) in old)
 
-def _tree_gate(repo, main, candidate, train, base=None):
+def _tree_gate(repo, main, candidate, train, base=None, exclude_work=False):
     """"" when the train tree is what a plain merge of candidate into main gives and undoes nothing on main; else why not, naming files.
     A merge that conflicts has no plain result: there the resolution and the tests decide."""
     rc, out = _merge_tree(repo, main, candidate, base)
     want = out.strip()
     if rc == 0 and want and want != git(repo, "rev-parse", f"{train}^{{tree}}"):
-        return "train tree differs from a plain merge in: " + ", ".join(git(repo, "diff", "--name-only", want, train).splitlines()[:20])
+        diff = git(repo, "diff", "--name-only", want, train).splitlines()
+        if exclude_work: diff = [f for f in diff if f != "work" and not f.startswith("work/")]
+        if diff: return "train tree differs from a plain merge in: " + ", ".join(diff[:20])
     said = set(git(repo, "log", "--no-merges", "--grep=This reverts commit ", "--name-only", "--format=", f"{main}..{train}").splitlines())   # a git revert names its files
     back = [f for f in _put_back(repo, main, train) if f not in said]
     if len(back) >= RESTORED_MAX: return f"undoes landed work on main in {len(back)} files: " + ", ".join(back[:20])
     return ""
+
+def _drop_swarm_work(root, repo, wt, train, tid):
+    """Drop committed work/ paths from a swarm-repo train after saving report blobs outside git; '' or why it failed."""
+    if os.path.realpath(repo) != os.path.realpath(root): return ""
+    paths = git(repo, "ls-tree", "-r", "--name-only", train, "--", "work").splitlines()
+    if not paths: return ""
+    box = pathlib.Path(root) / "out" / "work-reports" / re.sub(r"[^A-Za-z0-9._-]", "_", tid or "job")
+    for path in paths:
+        if not REPORT_FILE.search(path): continue
+        r = landing_state.run_git(repo, "show", f"{train}:{path}", text=False)
+        if r is None or r.returncode: return f"work report {path} could not be read"
+        parts = pathlib.PurePosixPath(path).parts
+        if any(p in ("", ".", "..") for p in parts): return f"work report {path} has an unsafe path"
+        try:
+            dst = box.joinpath(*parts); dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(r.stdout)
+        except OSError as e: return f"work report {path} could not be saved: {e}"
+    rc, o = _g(wt, "rm", "-r", "-q", "--ignore-unmatch", "--", "work")
+    if rc: return "git rm work failed: " + o[-80:]
+    rc, o = _g(wt, "commit", "-q", "-m", "Drop committed swarm work files before landing")
+    return "" if rc == 0 else "commit dropping work/ failed: " + o[-80:]
 
 def _park(st, repo, main, branch, ref, is_pr, attempts, name, bought=None):
     """Park on the conflict the resolve was bought for (res_hash), so a main that changed it meanwhile gets a new one; else on that of ref, the ref the next tick compares."""

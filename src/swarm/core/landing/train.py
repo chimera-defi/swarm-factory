@@ -6,9 +6,9 @@ import os, pathlib, time, types
 
 from swarm.core import history, task as task_store
 from swarm.core.landing import proof, ready as _rd, restack
-from swarm.core.landing.branch import (_active_holds, _append_landed, _base_tid, _dropped, _fork, _landed_skip, _main_ref, _ok_jobs, _park, _prep_repo, _proof,
-                                       _ready_rows, _report_only_branch, _resolver_id, _review_none, _save, _set, _stale_base, _state, _tree_gate, _undo_blocklist,
-                                       _upstream, _UP, _worktree, _write_landing, _g, git)
+from swarm.core.landing.branch import (_active_holds, _append_landed, _base_tid, _drop_swarm_work, _dropped, _fork, _landed_skip, _main_ref, _ok_jobs, _park, _prep_repo,
+                                       _proof, _ready_rows, _report_only_branch, _resolver_id, _review_none, _save, _set, _stale_base, _state, _tree_gate,
+                                       _undo_blocklist, _upstream, _UP, _worktree, _write_landing, _g, git)
 from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_count, _conflict_hash, _conflict_text, _dropped_landed, _had_brief, _how, _main_intent,
                                         _queue_resolve, _queue_rv_resolve, _rebase_fresh_brief, _report_only_rv_conflict, _resolver_live, _review_branches,
                                         _rv_conflict_needs_resolve, _take_review_commits, _task_text)
@@ -69,7 +69,6 @@ class Pass:
         """The one place a branch's outcome lands: set its state and record its result line."""
         if kw: _set(self.st, branch, **kw)
         self.results.append(f"{name} {branch}: {msg}" if name else f"{branch}: {msg}")
-
     # ---- gather
     def gather(self, only_repo, only_branch):
         ok_jobs, dropped, tstates = _ok_jobs(self.root), _dropped(self.root), _rd.train_states(self.root)
@@ -81,7 +80,6 @@ class Pass:
             if r[5] == "READY" or tstates.get(r[1]) == "empty" or (not verdicts and r[8] in ok_jobs and not r[8].startswith(OPERATIONAL)):   # test finished unaudited branches before spending review tokens; drop-only branches are dead
                 self.by_repo.setdefault(r[7], []).append((r[1], r[8], r[0], r[5] == "READY" or _review_none(self.root, r[8]) or _report_only_branch(r[7], r[1])))
         self._reenter_resolved(ok_jobs, dropped)
-
     def _listed(self, branch):
         return any(branch == it[0] for items in self.by_repo.values() for it in items)
 
@@ -132,7 +130,6 @@ class Pass:
                              note=f"resolver {rid} done; branch {_rd.CHANGED if changed and not verdicts else 'is not READY (no land verdict)'}")
                 continue
             self.by_repo.setdefault(repo, []).append((branch, job_tid, name, land or _review_none(root, job_tid) or _report_only_branch(repo, branch)))
-
     # ---- order
     def order(self):
         st = self.st
@@ -148,7 +145,6 @@ class Pass:
                 continue
             repos.append(repo)
         return repos
-
     def _repo(self, repo):
         """This repo's queues, set up the first time a phase serves it (None: nothing left to do there)."""
         if repo in self.runs: return self.runs[repo]
@@ -190,7 +186,6 @@ class Pass:
             repo=repo, name=name, is_pr=is_pr, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green=set(),
             approved=[x for x in items if x[3]], untested=[x for x in items if not x[3]])
         return run
-
     # ---- pick
     def _proven(self, repo, item):
         """Approved, and its present tip was tested green on the present main: merging it waits for no test."""
@@ -200,7 +195,6 @@ class Pass:
         ref = v["candidate"] if v.get("candidate") and git(repo, "rev-parse", "--verify", "-q", v["candidate"]) else branch
         return (v["tested"] == git(repo, "rev-parse", ref) and v.get("base") == git(repo, "rev-parse", _main_ref(repo))
                 and not _review_branches(repo, self.root, job_tid))
-
     def run(self):
         repos = self.order()
         deadline = self.deadline = time.monotonic() + float(self.cfg.get("pass_budget_s", 600))
@@ -230,7 +224,6 @@ class Pass:
                 if self.tested_any and time.monotonic() >= deadline: break
                 self.tested_any = True
                 self.branch(run, run.untested.pop(0))
-
     # ---- one branch
     def branch(self, run, item):
         branch, job_tid, _, approved = item
@@ -250,7 +243,6 @@ class Pass:
         b.brst = self.st["branches"].setdefault(branch, {})
         for step in (self.resolve_state, self.skip_unchanged, self.stale_base, self.bring_up_to_date, self.gates, self.test, self.land):
             if step(b): return
-
     def resolve_state(self, b):
         """Which ref this pass works on: the branch, its tested candidate or its resolver's output (True: still waiting)."""
         st, repo, branch = self.st, b.repo, b.branch
@@ -398,8 +390,7 @@ class Pass:
             rr += 1
             rc, _ = _g(wt, "commit", "-q", "--no-edit") if joins else _g(wt, "-c", "core.editor=true", "rebase", "--continue")
         b.rr = rr
-        if rc:
-            return self.conflict(b, joins)
+        if rc: return self.conflict(b, joins)
 
     def conflict(self, b, joins):
         """A real conflict: one resolve per conflict, else park."""
@@ -448,14 +439,23 @@ class Pass:
                      note="train branch holds none of the lane branch's commits")
             b.run.count -= 1
             return True
+        if "REPORT.md" in git(wt, "diff", "--no-renames", "--name-only", f"{main}..{train}").splitlines():
+            _g(wt, "checkout", "-q", "--detach", main)
+            _g(repo, "branch", "-D", train)
+            self.say(b.name, branch, "report-only (root REPORT.md is never merged)", state="report-only", train=train,
+                     sha=git(repo, "rev-parse", main), src=git(repo, "rev-parse", candidate), main=b.loc, base=b.sha_main, rv=b.rvkey,
+                     note="root REPORT.md is never merged")
+            b.run.count -= 1
+            return True
         b.src = git(repo, "rev-parse", candidate)
         brst = b.brst
-        if why := _tree_gate(repo, b.sha_main, candidate, train, b.mbase):   # before the review fixes, which are meant to differ
+        if why := _tree_gate(repo, b.sha_main, candidate, train, b.mbase, exclude_work=os.path.realpath(repo) == os.path.realpath(self.root)):   # before the review fixes, which are meant to differ
             _park(st, repo, b.sha_main, branch, b.source, b.is_pr, int(brst.get("attempts", 0)), b.name, brst.get("res_hash") if candidate != b.source else None)   # on the branch: a refused resolver output is not bought again
             self.say(b.name, branch, f"refused {why[:400]}", res_id=None, train=train, src=b.src, note="refused: " + why[:600], **b.ids)
             return True
-        if why := _take_review_commits(repo, wt, b.reviews, candidate, main, branch):
-            return self.review_conflict(b, why)
+        if why := _take_review_commits(repo, wt, b.reviews, candidate, main, branch): return self.review_conflict(b, why)
+        if why := _drop_swarm_work(self.root, repo, wt, train, b.tid):
+            self.say(b.name, branch, f"refused {why}", train=train, src=b.src, note="refused: " + why, **b.ids); return True
         branch_base = git(repo, "merge-base", main, branch)
         ahead = int(git(repo, "rev-list", "--count", f"{branch_base}..{branch}") or 0) if branch_base else 0
         # commits that add up to no change (their content is already on main): merging them only moves main, and every other branch is retested

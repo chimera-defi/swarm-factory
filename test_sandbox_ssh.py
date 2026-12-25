@@ -108,7 +108,7 @@ run.R.setdefault("tick", {}); run.R.setdefault("lanes", {}).setdefault("free", {
 run.LANES["free"] = ("free", "free", False, 1)
 created = []
 real = {n: getattr(sandbox_a37, n) for n in ("available", "create", "delete", "release", "watch", "drs", "put", "get")}
-def local_run(did, cmd, timeout=300, env=None):
+def local_run(did, cmd, timeout=300, env=None, bg=None):
     e = dict(os.environ, **(env or {}))
     r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=e, timeout=timeout + 60)
     m = re.findall(r"<<<(.*?)>>>", r.stdout, re.S)

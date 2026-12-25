@@ -134,13 +134,14 @@ def token_quota_section(con, meter_files=(), weekly_limit=None, provider_costs=N
         for lane in sorted(meters):
             m = meters[lane] if isinstance(meters[lane], dict) else {}
             win = m.get("windows") if isinstance(m.get("windows"), dict) else {}
-            bits = [f"{w} {num(v.get('used_pct')):.0f}%" for w, v in win.items() if isinstance(v, dict)]
+            pcts = [(w, num(v.get("used_pct"))) for w, v in win.items() if isinstance(v, dict) and v.get("used_pct") is not None]
+            bits = [f"{w} {pct:.0f}%" for w, pct in pcts]
             if not bits and m.get("used_pct") is not None:
                 pct = num(m.get("used_pct")); bits = [f"{pct:.0f}%"]
                 if pct >= 90: pressure.append(f"{lane} {pct:.0f}%")
             if bits:
                 lines.append(f"- {lane}: " + ", ".join(bits))
-                pressure += [f"{lane} {w} {num(v.get('used_pct')):.0f}%" for w, v in win.items() if isinstance(v, dict) and num(v.get("used_pct")) >= 90]
+                pressure += [f"{lane} {w} {pct:.0f}%" for w, pct in pcts if pct >= 90]
     if columns(con, "meter"):
         latest = {(l, w): (t, f) for t, l, w, f in rows(con, "SELECT ts, lane, window, used_frac FROM meter ORDER BY ts", default=[])}; near = []
         for (l, w), (t, f) in sorted(((k, v) for k, v in latest.items() if v[1] is not None), key=lambda kv: -kv[1][1]):

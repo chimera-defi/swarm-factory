@@ -55,3 +55,22 @@ def test_a_hand_edit_inside_a_merge_comes_back_from_a_box(repo, tmp_path):
     sandbox.park_refs(str(r), "mj", got)
     assert rc == 0 and b"+hand" in patch and b"made.txt" not in patch
     assert not sandbox.adopt_own(str(wt), "mj", got), "the branch still holds the setup commit: the patch carries the work"
+
+
+def test_a_branch_that_main_has_moved_past_still_sets_up_in_a_box(repo, tmp_path):
+    r, g = repo
+    class Box:
+        MAX_IN = None
+        BOOTS = {}
+        kinds = staticmethod(lambda cmd: [])
+        manifest_boot = staticmethod(lambda w: "true")
+        def put(self, did, path, data): pathlib.Path(path).write_bytes(pathlib.Path(data).read_bytes()); return True
+        def get(self, did, path): return pathlib.Path(path).read_bytes()
+        def drs(self, did, cmd, timeout=60, env=None):
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+            return p.returncode, p.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in p.stdout else p.stdout
+    wt = tmp_path / "wt"; g("worktree", "add", "-q", "-b", "lane/old-swarm", str(wt), "main")
+    (wt / "own").write_text("own\n"); g("add", "own", at=wt); g("commit", "-qm", "own", at=wt)
+    (r / "newer").write_text("main\n"); g("add", "newer"); g("commit", "-qm", "main moved on")
+    rc, log, patch, files = sandbox.run_job("box", "old", str(wt), "cat own; test ! -e newer", "", 60, backend=Box(), branches=["lane/old-swarm"], lane_refs={})
+    assert rc == 0 and "own" in log, "the box did not start on the branch's own tip"
