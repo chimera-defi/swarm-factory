@@ -1,0 +1,152 @@
+"""The queue runner: start, watch and finish jobs (format of a brief: README.md). `swarm run` is what swarm.service starts.
+
+The helpers that still live at the top of the repository may not be imported from the package, so the composition
+root (the `swarm` script) hands them to wire(). The core modules read them as attributes of this module."""
+import os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
+
+from swarm.core import brief as _brief, claim, execute as _execute, flat as _flat, gates, pools, reviews, worker as _worker, worktree as _worktree
+from swarm.core import brief as brief_reason, prompt as frames, release as deploy
+from swarm.core.config import NOOP_RETRY_LINE, load, noop_expected, reexec_uv, retry_brief, retry_lane
+from swarm.core.config import save_routing as _save_routing
+from swarm.core.privacy import secret_value
+from swarm.core.quota import lane_windows, meter_line, meter_stale, recheck_s, reset_window, window_of
+from swarm.boxes import offload as _offload
+
+_OWNERS = (pools, reviews, gates, claim, _worktree, _offload, _execute, _worker)
+
+
+def wire(**helpers):
+    """Take the helpers, point every owner module at this one, read the config; returns the module. `import run` answers with it."""
+    global QUEUE, TAKEN, DONE, OUT, WORK, S, stepped
+    this = sys.modules[__name__]
+    sys.modules["run"] = this   # a second copy would configure pools again and forget the running jobs
+    globals().update(helpers)
+    QUEUE, TAKEN, DONE, OUT, WORK = (ROOT / n for n in ("queue", "taken", "done", "out", "work"))
+    for m in _OWNERS: m.configure(run_module=this)
+    _flat.forward(globals(), *_OWNERS, _brief)
+    S = pools.R["schedule"]
+    _load_globals()
+    stepped = dict.fromkeys(pools.LANES, time.time())
+    return this
+
+
+def save_routing(mut):
+    return _save_routing(mut, ROUTING)
+
+def _load_globals():
+    """Refresh the tuning and repo values from the live pools.R/S config (import and routing reload share this)."""
+    global TOTAL, GO_STOP, STEP, SPACING, SUBQ_MAX, HARD_LIMIT, PROGRESS_WINDOW, POLL, W, PUBLIC, SAFE, SHARED
+    global MAX_ATTEMPTS, RATE_ATTEMPTS, GO_MAX_AGE_S, METER_RETRY_S, MEM_RESERVE_KB, HEAVY_BYTES, HAMSTER_MAX
+    global DEFAULT_PRIORITY, PROVIDER_RETRY_S, AFTER_GRACE_S, STREAM_QUIET_S, STALL_WORK_S, STALL_REVIEW_S, STALL_DEVIN_S
+    T = lambda k: routing.tuning(pools.R, k)
+    TOTAL, STEP, SPACING, GO_STOP = S["total"], S["step_s"], S["spacing_s"], pools.R["quota"]["go_stop_percent"]
+    SUBQ_MAX, HARD_LIMIT, PROGRESS_WINDOW, POLL = S["subq_max_bytes"], S["hard_limit_s"], S["progress_window_s"], S["poll_s"]
+    W, PUBLIC, SAFE, SHARED = pools.R["repos"]["workspace"], pools.R["repos"]["public"], pools.R["repos"]["safe"], tuple(pools.R["repos"]["shared_dirs"])
+    MAX_ATTEMPTS, RATE_ATTEMPTS = int(T("max_attempts")), int(T("rate_attempts"))
+    GO_MAX_AGE_S, METER_RETRY_S = float(T("go_max_age_s")), float(T("meter_retry_s"))
+    MEM_RESERVE_KB, HEAVY_BYTES = int(T("mem_reserve_kb")), int(T("heavy_bytes"))
+    HAMSTER_MAX = int(T("hamster_max"))
+    DEFAULT_PRIORITY, PROVIDER_RETRY_S = int(T("default_priority")), float(T("provider_retry_s"))
+    AFTER_GRACE_S, STREAM_QUIET_S = float(T("after_grace_s")), float(T("stream_quiet_s"))
+    STALL_WORK_S, STALL_REVIEW_S, STALL_DEVIN_S = (int(T(k)) for k in ("stall_work_s", "stall_review_s", "stall_devin_s"))
+USED_TTL = 10   # pools.used_up() caches one lane's answer this long
+GO_WINS = ("rolling", "weekly", "monthly")
+
+start_lock = threading.Lock()
+
+running = []
+start_due = {}   # provider (or "host") -> epoch before which it starts no further job
+
+
+busy = [False]
+
+
+BUS = ""   # wire() sets it from the installation settings
+
+
+def reload_routing():
+    """Apply edits of the config file (caps, models, time limits, schedule, quota) in place, so no restart kills running jobs."""
+    try: new = load(ROUTING, strict=True)
+    except SystemExit as e:
+        note("-", "-", "routing reload failed, keeping the old one", str(e)[:120]); return
+    with pools.lock:
+        old = pools.R["lanes"]
+        gone = {k: {**v, "cap": 0} for k, v in old.items() if k not in new["lanes"]}   # a removed lane keeps its settings for running jobs and takes no more
+        S.update(new["schedule"]); pools.R.update(new, schedule=S, lanes={**gone, **new["lanes"]})
+        if "tuning" not in new: pools.R.pop("tuning", None)   # a removed tuning block falls back instead of keeping stale values
+        _load_globals()
+        for k, l in pools.R["lanes"].items():
+            fresh = (l["model"] if l["tool"] == "opencode" else None, l["gateway"], l["privacy"] != "any", l["cap"])
+            if k not in pools.LANES or pools.LANES[k][3] != l["cap"]:
+                pools.cap[k] = l["cap"]
+            pools.LANES[k] = fresh
+            pools.active.setdefault(k, 0); stepped.setdefault(k, time.time())
+    note("-", "-", "routing reloaded", " ".join(f"{k}={v[3]}" for k, v in pools.LANES.items() if v[3]))
+
+
+def worker_guard(lane):
+    """worker() marked: a thread that dies on an exception is replaced by serve(), never counted as capacity (B8)."""
+    try:
+        worker(lane)
+    except BaseException as e:
+        threading.current_thread().crashed = True
+        note("-", lane, "worker died", f"{type(e).__name__}: {e}"[:120])
+
+
+def watchdog_ping():
+    """sd_notify WATCHDOG=1 on $NOTIFY_SOCKET (systemd WatchdogSec liveness); a no-op without it."""
+    sock = os.environ.get("NOTIFY_SOCKET")
+    if not sock: return
+    if sock.startswith("@"): sock = "\0" + sock[1:]
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); s.connect(sock); s.sendall(b"WATCHDOG=1\n"); s.close()
+    except OSError: pass
+
+
+def serve():
+    """One thread per cap slot; watch the config file and add threads when a cap grows; a crashed worker is replaced at once. Returns when every worker has stopped (STOP file)."""
+    threads, seen, next_reviews = {}, ROUTING.stat().st_mtime, 0.0
+    while True:
+        watchdog_ping()
+        nowt = time.time()
+        if nowt >= next_reviews:
+            try:
+                queue_tested_reviews()
+                next_reviews = nowt + 15
+            except Exception as e:
+                next_reviews = nowt + 60
+                note("-", "-", "review gate failed", f"{type(e).__name__}: {e}"[:120])
+        if not (ROOT / "STOP").exists():
+            for lane, v in list(pools.LANES.items()):
+                have = threads.setdefault(lane, [])
+                have[:] = [th for th in have if th.is_alive() or not getattr(th, "crashed", False)]   # dead crashed workers leave their slot so a replacement starts
+                while len(have) < (max(v[3], pools.R.get("bounds", {}).get(lane, [0, 0])[1]) if pooled(lane) or v[3] else 0):   # threads up to the bounds' top: slot_cap() may lend a lane that many
+                    have.append(threading.Thread(target=worker_guard, args=(lane,))); have[-1].start()
+        if not any(th.is_alive() for have in threads.values() for th in have) and (any(threads.values()) or (ROOT / "STOP").exists()):   # all caps 0: keep watching the config file
+            return
+        dump_skip_counts()
+        dump_idle_lanes()
+        time.sleep(10)
+        try: now = ROUTING.stat().st_mtime
+        except OSError: continue
+        if now != seen:
+            seen = now; reload_routing()
+
+
+def main():
+    only_installed("swarm run")
+    signal.signal(signal.SIGTERM, on_term)   # before any startup work: a stop at any point saves WIP like a restart
+    signal.signal(signal.SIGINT, on_term)
+    deploy.mark_running()
+    sandbox.cleanup_snaps()
+    sandbox_a37._load(_offload.attach_boxes())   # adopt boxes a previous process left; those with a recorded job stay with it
+    sandbox_a37.QUEUE_WORK = lambda: any(QUEUE.glob("*.md"))
+    A37_SLOTS._show()   # clear the count a previous process left
+    load_tried()
+    pools.load_pauses()
+    _sync_provider_retries()
+    recover_taken()
+    _offload.reattach_boxes()
+    job_slice()
+    threading.Thread(target=a37_sweeper, daemon=True).start()
+    serve()

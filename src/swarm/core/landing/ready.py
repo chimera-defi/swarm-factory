@@ -1,0 +1,350 @@
+"""List swarm branches with commits ahead of the default branch and their review verdicts (repo, branch, ahead, v1, v2, READY, warning)."""
+import bisect, functools, os, pathlib, re, time
+from swarm.core import config, history
+from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state
+from swarm.core.paths import CHAIN, CODE, ROOT   # noqa: F401  (land_ready's callers read CODE)
+
+_TIDY_REAP = None   # ops_loop.tidy_reap, set by the flat land_ready module
+
+
+_status = history.status_file
+RX = re.compile(r"VERDICT\s*:", re.I)
+
+
+def parse_verdict(text):
+    val = landing_review.parse_verdict(text)
+    return None if val == "unreadable" else ("drop" if val == "fix" else val)
+
+
+def review_outcome(text):
+    """(land|drop|None, the deciding line) of a review log; fix counts as drop for the lander."""
+    val, hit = landing_review.review_outcome(text)
+    return ("drop" if val == "fix" else val, hit)
+
+
+def final_message(text, limit=6000):
+    """What the agent said last: the text after opencode's last colour code (its tool lines), else the end of the log."""
+    return (text or "").rsplit("\x1b[0m", 1)[-1][-limit:].strip()
+
+
+def wants_fix(text):
+    """True when the deciding line asks for a fix (not a drop of the branch)."""
+    val, line = review_outcome(text)
+    return val == "drop" and not re.search(r"(?i)\b(?:drop|reject\w*)\b", line)   # anything else that is not a land asks for work
+def git(d, *a):
+    return landing_state.git_text(d, *a)
+OK_END = ("ok", "reviewed")   # a job that ended cleanly; a log from any other end (oom, fail, stopped, ...) is not a verdict
+_STATES = {}   # status ledger path -> (mtime, size, states): verdict() runs once per branch and the ledger has 40k rows
+def _log_states(root):
+    """How each (job, lane)'s last attempt ended, from the status ledger; a log is named <job>.<lane>.log."""
+    p = _status(root)
+    try:
+        s = p.stat(); key = (s.st_mtime_ns, s.st_size)
+        if (got := _STATES.get(str(p))) and got[0] == key: return got[1]
+    except OSError: return {}
+    out = {}
+    for r in history.rows(p):
+        k = (r.job_id, r.lane)
+        if r.lane != "-" and r.job_id != "-" and (r.status == "start" or out.get(k) not in OK_END): out[k] = r.status   # an ok end stands until the job starts there again
+    _STATES[str(p)] = (key, out)
+    return out
+_LISTS = {}   # directory -> (mtime_ns, names): out/ holds 30k files and was listed hundreds of times per review pass
+
+
+def listing(d):
+    """The names in a directory, listed again only when its mtime moves (every add, remove and rename does)."""
+    try:
+        stamp = os.stat(d).st_mtime_ns
+        if (got := _LISTS.get(str(d))) and got[0] == stamp: return got[1]
+        names = frozenset(os.listdir(d))
+    except OSError: return frozenset()
+    if time.time_ns() - stamp > 1_000_000_000: _LISTS[str(d)] = (stamp, names)   # a second change within the clock's tick would keep this mtime
+    return names
+
+
+@functools.lru_cache(maxsize=16)   # review_fixes walks five folders per task
+def _ordered(names):
+    return sorted(names)
+
+
+def starting(names, stem):
+    """The names that begin with stem, found by bisection instead of a regex over every file."""
+    ordered = _ordered(frozenset(names))
+    for i in range(bisect.bisect_left(ordered, stem), len(ordered)):
+        if not ordered[i].startswith(stem): return
+        yield ordered[i]
+
+
+def verdict(prefix, tid, root=None, names=None, only=None):
+    """The verdicts of this job's reviews, comma-joined, or "none". only: count just the review briefs with these ids."""
+    out = []
+    root = pathlib.Path(root or ROOT)
+    name = re.compile(rf"^{re.escape(prefix)}-{re.escape(tid)}(?:(?:-cont|-retry|-rq|-nodiff)+)?\..*\.log$")
+    if names is None: names = listing(root / "out")
+    states = _log_states(root)
+    for n in sorted(starting(names, f"{prefix}-{tid}")):
+        if n.endswith(".box.log") or not name.match(n): continue   # a box log quotes older verdicts
+        if only is not None and n.split(".")[0] not in only: continue
+        job, _, lane = (n[:-4] if n.endswith(".log") else n).partition(".")
+        if (st := states.get((job, lane))) is not None and st not in OK_END: continue   # an oom/fail/stopped attempt's log is not a verdict
+        text = (root / "out" / n).read_text(errors="replace")
+        if v := parse_verdict(text): out.append(v)
+    return ",".join(out) or "none"
+
+
+CHANGED = "changed after its review"
+LOCKFILE_ONLY = "lockfile-only"
+LOCKFILE_RE = re.compile(r"^(?:uv\.lock|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|go\.sum|go\.work\.sum|poetry\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|flake\.lock|pubspec\.lock)$")
+
+def _lockfile_only(repo, base, br):
+    """True when the branch changes only dependency lock files since it forked from base: not real work to list as READY."""
+    files = [f for f in git(repo, "diff", "--no-renames", "--name-only", f"{base}...{br}").splitlines() if f]
+    return bool(files) and all(LOCKFILE_RE.match(os.path.basename(f)) for f in files)
+@functools.lru_cache(maxsize=8)
+def _reviews_in(d, stamp):
+    """Names of the review briefs in a brief directory; done/ holds thousands of files, so it is read once per change."""
+    return tuple(n for n in os.listdir(d) if n.startswith("rv") and n.endswith(".md"))
+def _reads(root, stem):
+    """The commit a review brief names; a continuation or retry without one reads what the brief before it named."""
+    while True:
+        for d in ("done", "queue-merged"):
+            text = landing_state.brief_text(root, stem, dirs=(d,), limit=4000)
+            if (m := re.search(r"^commit: ([0-9a-f]{40})\b", text, re.M)): return m[1]
+        if (up := re.sub(r"-(cont|retry|nodiff)$", "", stem)) == stem: return ""
+        stem = up
+def reviewed_as_is(repo, main, br, tid, root=None):
+    """Review briefs of this job (stems) that read what br holds now, and those that read something else; one that names no commit, itself or in the brief it continues, is in neither."""
+    root, now, other = pathlib.Path(root or ROOT), [], []
+    stem = re.compile(rf"rv2?-{re.escape(tid)}(?:-cont|-retry|-rq|-nodiff)*")
+    if not (tree := git(repo, "rev-parse", "-q", "--verify", br + "^{tree}")): return now, other   # unreadable is unknown, not changed
+    tip, forks = git(repo, "rev-parse", br), ()
+    for f in sorted(d / n for d in (root / "done", root / "queue-merged") if d.is_dir() for n in _reviews_in(str(d), d.stat().st_mtime_ns) if stem.fullmatch(n[:-3])):
+        if not (sha := _reads(root, f.stem)): continue
+        if sha != tip and not forks: forks = {git(repo, "merge-base", b, br) for b in (main, restack.default_branch(repo))} - {"", tip}   # a restack goes onto origin's main when local main is behind it; no fork point is the branch itself
+        (now if sha == tip or any(lp.matches_tree(repo, fork, sha, tree) for fork in forks) else other).append(f.stem)
+    return now, other
+def standing(repo, main, br, tid, root=None, names=None):
+    """The review verdicts that count for what br holds now, and whether it changed after a review: then only reviews of its present content count."""
+    same, other = reviewed_as_is(repo, main, br, tid, root)
+    got = (verdict(p, tid, root, names, same if other else None) for p in ("rv", "rv2"))
+    return [x for v in got for x in v.split(",") if x != "none"], bool(other)
+
+
+LANDED_F = lp.landed_file(ROOT)
+LANDED = lp.landed_set(ROOT)  # proven-landed receipts (a hint only; proof decides)
+
+
+def rebase_spent(root, branch):
+    """True when a rebase brief for this branch family is queued, running or already ran (one rebase per branch).
+    A brief parked before it ever started was no attempt."""
+    root = pathlib.Path(root)
+    if restack.conflict_live_briefs(root, branch): return True
+    started = {r.job_id for r in history.rows(_status(root)) if r.status == "start"}
+    t, fam = restack.tid(branch), restack.family(branch)
+    # a queue-merged member counts through its carrier batch
+    return any(p.stem.startswith(("rb-", "rbb-")) and (d == "done" or p.stem in started)
+               and restack._brief_for_branch(p.stem, landing_state.brief_text(root, p.stem, dirs=(d,)), branch, t, fam)
+               for d in ("done", "queue-parked") for p in (root / d).glob("*.md"))
+
+
+def dropped_branches(root=None):
+    """Branches with a deliberate drop row in dropped.tsv (first column); never land them."""
+    return {c[0].strip() for c in landing_state.tsv_rows(pathlib.Path(root or ROOT) / "dropped.tsv") if c and c[0].strip() and c[0].strip() != "-"}
+
+
+def _repo_of_branch(br):
+    try: wts = sorted((ROOT / "work").iterdir())
+    except OSError: return ""
+    for w in wts:
+        if w.is_dir() and git(str(w), "rev-parse", "--abbrev-ref", "HEAD") == br:
+            if common := git(str(w), "rev-parse", "--git-common-dir"): return str(pathlib.Path(common).parent)
+    return ""
+
+
+def mark_landed(br, repo=None, main=None):
+    """Append br to the landed ledger only after landed_proof; otherwise log the refused write."""
+    repo = str(repo or _repo_of_branch(br) or "")
+    if not repo:
+        lp.log_no_landed(ROOT, br, "no repo")
+        return False
+    main = main or base_of(repo)
+    if not lp.landed_add(ROOT, br, repo, main, status_file=_status(ROOT), early=False):
+        return False
+    LANDED.add(br)
+    return True
+BASES = ("main", "master", "origin/main", "origin/master")
+def base_of(repo, cache=None):
+    """The repo's default branch ref; one lookup per repo when a caller passes a cache dict."""
+    if cache is not None and repo in cache: return cache[repo]
+    if lp.pass_active():
+        b = next((b for b in BASES if lp._rev(repo, b)), "HEAD")
+    else:
+        b = next((b for b in BASES if git(repo, "rev-parse", "--verify", "-q", b)), "HEAD")
+    if cache is not None: cache[repo] = b
+    return b
+def _job_states(root):
+    out = {}
+    for r in history.rows(_status(root)):
+        if r.job_id != "-": out.pop(r.job_id, None); out[r.job_id] = r.status   # ordered by latest row
+    return out
+def _reap(root, repo, branch):
+    """Merged/dropped branch detected: remove its clean idle worktree right away (reuse ops_loop tidy helper)."""
+    if _TIDY_REAP is None: return
+    try: _TIDY_REAP(repo, [branch], root=root)
+    except Exception: pass
+
+
+def _tidied(repos, states, cache=None):
+    """Unmerged branches whose worktree is gone and whose chain (a, a-cont, ...) ended ok, one per chain: still work to land.
+    An earlier attempt's branch stands in only when the last attempt has none of its own."""
+    last, order = {CHAIN.sub("", t): t for t in states}, {t: i for i, t in enumerate(states)}   # states run oldest to newest
+    dropped = dropped_branches()
+    for repo in repos:
+        found = {}
+        for line in git(repo, "for-each-ref", "--no-merged", base_of(repo, cache), "--format=%(refname:short)%09%(worktreepath)", "refs/heads/lane/*-swarm").splitlines():
+            br, _, wt = line.partition("\t")
+            tid = restack.tid(br); end = last.get(CHAIN.sub("", tid))
+            if br not in dropped and restack.OPEN.match(br) and states.get(end) == "ok" and f"lane/{end}-swarm" not in LANDED and (tid == end or not lp.lane_ref(repo, f"lane/{end}-swarm")):
+                found[end] = max(found.get(end, (-2, "", "")), (order.get(tid, -1), br, wt))
+        yield from ((end, br, repo) for end, (_, br, wt) in found.items() if not wt)
+def train_branches(root=None):
+    """Branch -> merge-train row from train.json ({} when there is none); the one reader for callers that need more than the state."""
+    return landing_state.train_rows(root or ROOT)
+
+def train_states(root=None):
+    """Branch -> merge-train state from train.json (merged/empty branches are no longer READY)."""
+    return {k: v.get("state", "") for k, v in train_branches(root).items() if isinstance(v, dict)}
+
+def owned(by_repo):
+    """by_repo (keyed by repo path) without the repos nobody owns: the train neither lists, tests nor merges those."""
+    skip = config.unowned()
+    return {repo: v for repo, v in by_repo.items() if os.path.basename(os.path.realpath(repo)) not in skip}
+
+
+def owned_rows(rows):
+    """Train rows (branch -> row) outside the repos nobody owns."""
+    skip = config.unowned()
+    return {b: v for b, v in rows.items() if os.path.basename(str(v.get("repo") or "").rstrip("/")) not in skip}
+
+
+def listed_repos(cfg, root):
+    """Repos whose tidied-away branches stay listed: every landing repo, plus any repo a tested train.json row waits in.
+    Listing is not merging: the train merges auto repos only."""
+    st = landing_state.train_rows(root)
+    more = {os.path.realpath(v["repo"]) for v in st.values() if v.get("state") == "tested" and v.get("repo") and os.path.isdir(v["repo"])}
+    return sorted(owned(dict.fromkeys(set(restack.landing_repos(cfg, root)) | more)))
+def _worktree_map(wts):
+    """{worktree path: (branch, repo)} from one git worktree list per repo named by the worktrees' .git files."""
+    groups, index = {}, {}
+    for w in wts:
+        try:
+            if not w.is_dir(): continue
+            g = w / ".git"
+            if not g.is_file(): continue
+            text = g.read_text(errors="replace").strip()
+            if not text.startswith("gitdir:"): continue
+            gd = pathlib.Path(text[7:].strip())
+            if not gd.is_absolute(): gd = w / gd
+            gd = gd.resolve()
+            if not gd.exists():
+                index[str(w)] = index[os.path.realpath(str(w))] = None   # git would fail: no repository here
+                continue
+            cf = gd / "commondir"
+            if cf.is_file():
+                common = (gd / cf.read_text(errors="replace").strip()).resolve()
+            elif gd.parent.name == "worktrees":
+                common = gd.parent.parent
+            else:
+                continue
+            repo = pathlib.Path(common).parent
+            if not common.exists() or not repo.is_dir(): continue
+            groups.setdefault(str(repo), []).append(w)
+        except OSError:
+            continue
+    for repo in groups:
+        porcelain = git(repo, "worktree", "list", "--porcelain")
+        if not porcelain: continue
+        cur = ""
+        for line in porcelain.splitlines():
+            if line.startswith("worktree "):
+                cur = line[9:]
+            elif cur and line.startswith("branch "):
+                br = line[7:]
+                if br.startswith("refs/heads/"): br = br[len("refs/heads/"):]
+                index[cur] = index[os.path.realpath(cur)] = (br, repo)
+            elif cur and line == "detached":
+                index[cur] = index[os.path.realpath(cur)] = ("HEAD", repo)
+            elif not line:
+                cur = ""
+    return index
+
+
+def rows(repos=()):
+    """Branches of the worktrees in work/, plus tidied-away ones in repos. A job closed by `swarm drop` is never listed."""
+    with lp.ref_pass():
+        return _rows(repos)
+
+
+def _rows(repos=()):
+    out, found = [], []
+    try: wts = sorted((ROOT / "work").iterdir())
+    except OSError: wts = []
+    windex = _worktree_map(wts)
+    states = _job_states(ROOT)
+    dropped, unowned = dropped_branches(), config.unowned()
+    tstates = train_states(ROOT)
+    cache, trees, vcache, attempts = {}, {}, {}, {}
+    try: out_names = sorted(p.name for p in (ROOT / "out").iterdir())
+    except OSError: out_names = []
+    def verdict_cached(prefix, tid):
+        if (prefix, tid) not in vcache: vcache[prefix, tid] = verdict(prefix, tid, names=out_names)
+        return vcache[prefix, tid]
+    for w in wts:
+        attempts.setdefault(CHAIN.sub("", w.name), []).append(w.name)
+        tid = w.name
+        key = str(w) if str(w) in windex else os.path.realpath(str(w))
+        if key in windex:
+            got = windex[key]
+            if got is None: continue
+            br, repo = got
+            if br != "HEAD" and not lp._rev(repo, "refs/heads/" + br): br = ""   # unborn/deleted branch: as git rev-parse fails
+        else:
+            br = git(str(w), "rev-parse", "--abbrev-ref", "HEAD")
+            common = git(str(w), "rev-parse", "--git-common-dir")
+            repo = str(pathlib.Path(common).parent) if common else ""
+        if br in dropped or not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/rv2-")) or br.endswith("-train") or not repo or tid.startswith(("rv-", "rv2-", "train-")):
+            continue
+        found.append((tid, br, repo))
+    tidied = list(_tidied(repos, states, cache))
+    for tid, br, repo in found + tidied:
+        if br in dropped or states.get(tid) == "dropped": continue
+        base = base_of(repo, cache)
+        if br in LANDED:
+            ok, how = lp.landed_proof(repo, br, base, status_file=_status(ROOT))
+            if ok:
+                _reap(ROOT, repo, br)
+                continue
+            lp.log_no_landed(ROOT, br, how)   # a stale landed-ledger row must not hide real unmerged work
+        ahead = git(repo, "rev-list", "--count", f"{base}..{br}") or "?"
+        # content already on base is a landing candidate only when the branch tip itself proves landed
+        if (repo, base) not in trees: trees[repo, base] = git(repo, "rev-parse", f"{base}^{{tree}}")
+        base_tree = trees[repo, base]
+        if ahead not in ("0", "?") and base_tree and lp.matches_tree(repo, base, br, base_tree):
+            if mark_landed(br, repo, base):
+                _reap(ROOT, repo, br)
+                continue
+            if (tid, br, repo) in tidied: continue   # nothing left to land
+        if os.path.basename(os.path.realpath(repo)) in unowned: continue   # after the landed checks, so a finished worktree is still cleared
+        vtid = CHAIN.sub("", tid)   # continuations share the logical job's one review
+        state = states.get(tid)
+        owns = (state == "ok") if state is not None else (tid != vtid or len(attempts.get(vtid, [tid])) == 1)
+        v1, v2 = (verdict_cached("rv", vtid), verdict_cached("rv2", vtid)) if owns else ("none", "none")   # a continuation's verdict never leaks onto its failed predecessor
+        vs = [x for x in (v1 + "," + v2).split(",") if x != "none"]
+        ready = "READY" if "land" in vs and ahead not in ("0", "?") and tstates.get(br) not in ("merged", "empty") else ""
+        warn = "warning: drop verdict also present" if ready and "drop" in vs else ""
+        if ready:   # the train merges what was reviewed: a verdict on an older state of the branch does not count
+            now, changed = standing(repo, base, br, vtid, names=out_names)
+            if changed and "land" not in now: ready, warn = "", CHANGED
+            elif _lockfile_only(repo, base, br): ready, warn = "", LOCKFILE_ONLY
+        out.append((pathlib.Path(repo).name, br, ahead, v1, v2, ready, warn, repo, tid))
+    return out

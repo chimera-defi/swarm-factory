@@ -1,0 +1,450 @@
+"""Canonical brief parser and checker (stdlib only).
+
+A brief is a short header of `key: value` lines with known keys, then free task
+text. This is the same header the `swarm` CLI and the runner read (one key list,
+copied from `routing.HEADER_KEYS`, with `timeout:` included), and the same
+reasons and wording `swarm.problems`/`brief_reason` report, so a brief accepted
+here is accepted there.
+
+`parse` returns the structured `Brief`; `render` turns it back into text;
+`problems` lists why a brief would not run; `repair` applies the mechanical fixes
+it can (BOM and CRLF, header order, a relative cwd, a missing lane) and says what
+it changed. It never touches the filesystem except to test a cwd when asked.
+Named reasons, fixes, causes and the removed-worktree repair also live here.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from swarm.core import config as _config
+
+# One header-key list (routing.HEADER_KEYS). `timeout:` is honoured by the
+# runner, so it must be recognised here too (REQUIREMENTS.md:40).
+KEYS = frozenset(
+    "cwd lane where host_why by run collect paths model tier priority pri session keep "
+    "variant speed parallel frame consumes scratch check output review worktree branch "
+    "campaign timeout after repo commit privacy media".split()
+)
+MAX_BRIEF = 64 * 1024
+PRIV_REPORT = _config.site_path("priv_reports")
+PRIV_REPORT_REL = re.compile(r"(?<![\w./-])(?:\./)?priv_reports/[^\s\"'`]+")
+SESSION_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+
+# Named reasons and the exact wording `brief_reason` uses.
+FRONTMATTER_NOT_CLOSED = "frontmatter not closed"
+NO_CWD = "no cwd: header"
+FEWER_LINES = "fewer than 3 lines"
+EMPTY_TASK = "empty task"
+FIRST_LINE = "first line must be cwd"
+SECOND_LINE = "second line must be lane"
+CWD_NOT_DIR = "cwd is not a directory"
+BAD_SESSION = "bad session"
+
+# Optional host hooks set by the flat compatibility facade (core stays stdlib-only).
+PRIVACY_HIT = None       # callable(text) -> bool
+CONF_LOADER = None       # callable() -> routing config dict
+REPO_CANDIDATES = None   # callable(conf) -> iterable of existing repo roots
+
+HEADER_RE = re.compile(r"(\w+):[ \t]*(.*)")
+
+# Fixes keyed by the stable name at the start of a reason.
+FIXES = {
+    FRONTMATTER_NOT_CLOSED: "close the --- frontmatter or drop it: line 1 cwd: /absolute/dir, line 2 lane: any|NAME",
+    NO_CWD: "line 1 must be cwd: /an/absolute/dir that exists (or a 'Repo <path>' line under frontmatter)",
+    FIRST_LINE: "line 1 must be cwd: /an/absolute/dir",
+    SECOND_LINE: "line 2 must be lane: any|NAME",
+    FEWER_LINES: "write cwd:, lane: and the task (3 lines minimum)",
+    CWD_NOT_DIR: "point cwd: at a directory that exists",
+    EMPTY_TASK: "write the task: what to change and the check to run",
+    BAD_SESSION: "use a crss session name: [a-z0-9][a-z0-9-]*",
+    "brief too large": "shorten it: repeated context goes to a file referenced by path, or pin a lane with a bigger brief_max",
+    "unknown lane": "use lane: any or a lane that exists",
+    "missing output": "name the output with paths: or collect:",
+    "no check": "name the one narrow check to run and the file it must produce",
+    "bad id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'",
+    "duplicate": "use a new id; the queue, taken and done folders already hold this id",
+}
+# Cause classes for telemetry.classify, matched by the start of the named reason.
+CAUSES = (
+    (NO_CWD, "cwd_missing"), (CWD_NOT_DIR, "cwd_missing"),
+    (FIRST_LINE, "bad_format"), (SECOND_LINE, "bad_format"), ("frontmatter", "bad_format"),
+    (FEWER_LINES, "bad_format"), (BAD_SESSION, "bad_format"), (EMPTY_TASK, "empty_task"),
+    ("brief too large", "brief_too_large"), ("unknown lane", "vague_pin"), ("lane ", "vague_pin"),
+    ("missing output", "missing_output"), ("no check", "no_check"),
+    ("bad id", "bad_id"), ("duplicate", "duplicate"),
+)
+_LEGACY = (("not enough values to unpack", FEWER_LINES),
+           ("frontmatter has no closing", FRONTMATTER_NOT_CLOSED),
+           ("frontmatter brief has no cwd", NO_CWD))
+
+@dataclass
+class Brief:
+    """A parsed brief: recognised headers, the task text, and the original."""
+    headers: dict[str, str] = field(default_factory=dict)
+    body: str = ""
+    raw: str = ""
+
+# "never touch a.tsv, b.db", "change no code and no live state (x.tsv)": up to the sentence end or a turn back to work
+FORBIDDEN = re.compile(r"(?i)(?:\b(?:never|do not|don'?t)\s+(?:hand-)?(?:touch|write|change|edit|modify|open)\b\s*:?|\b(?:change|touch|write|edit|modify)\s+no\b)"
+                       r"(?:(?!\.(?:\s|$)|[;]|\b(?:but|then|instead|only)\b|[,:]\s*(?:just\s+)?(?:add|change|check|count|create|edit|fix|inspect|modify|patch|read|run|write)\b).)*")
+
+def allowed_text(text):
+    """Brief text without what it forbids: a file named only there is neither needed nor written by the job."""
+    return FORBIDDEN.sub(" ", text or "")
+
+def parse_headers(text: str) -> tuple[dict[str, str], str]:
+    """(headers, body): leading known `key: value` lines, then free text.
+
+    A repeated key is task text, as in `run.take`/`swarm.header`."""
+    headers: dict[str, str] = {}
+    lines = (text or "").split("\n")
+    i = 0
+    while i < len(lines) and (m := HEADER_RE.match(lines[i])) and m[1] in KEYS and m[1] not in headers:
+        headers[m[1]] = m[2].strip()
+        i += 1
+    return headers, "\n".join(lines[i:])
+
+def _parse_brief(text):
+    """(headers, body) of a brief, via the one header parser."""
+    return parse_headers(text)
+
+BRIEF_CACHE_LIMIT = 1000
+_BRIEF_CACHE = {}
+_PRIVACY_SCAN_CACHE = {}
+_BRIEF_CACHE_LOCK = threading.RLock()
+PRIVACY_SCAN = None   # hook set by brief_reason: text -> [(line, marker name)]
+
+def _brief_cache_key(path):
+    p = pathlib.Path(path); st = p.stat()
+    return (str(p), st.st_mtime_ns, st.st_size)
+
+def _brief_cache_trim(cache):
+    while len(cache) > BRIEF_CACHE_LIMIT:
+        cache.pop(next(iter(cache)))
+
+def _read_brief_entry(path):
+    p = pathlib.Path(path); key = _brief_cache_key(p)
+    with _BRIEF_CACHE_LOCK:
+        if (hit := _BRIEF_CACHE.get(key)) is not None:
+            return hit
+        text = p.read_text(errors="replace"); headers, body = parse_headers(text)
+        entry = (text, headers, body)
+        _BRIEF_CACHE[key] = entry; _brief_cache_trim(_BRIEF_CACHE)
+        return entry
+
+def _read_brief_cached(path):
+    text, headers, _body = _read_brief_entry(path)
+    return text, headers
+
+def _privacy_scan_cached(path):
+    p = pathlib.Path(path); key = _brief_cache_key(p)
+    with _BRIEF_CACHE_LOCK:
+        if (hit := _PRIVACY_SCAN_CACHE.get(key)) is not None:
+            return list(hit)
+        text, _headers, _body = _read_brief_entry(p)
+        hits = tuple(PRIVACY_SCAN(text) if PRIVACY_SCAN else ())
+        _PRIVACY_SCAN_CACHE[key] = hits; _brief_cache_trim(_PRIVACY_SCAN_CACHE)
+        return list(hits)
+
+def _invalidate_brief_cache(path):
+    prefix = str(pathlib.Path(path))
+    with _BRIEF_CACHE_LOCK:
+        for cache in (_BRIEF_CACHE, _PRIVACY_SCAN_CACHE):
+            for k in [k for k in cache if k[0] == prefix]:
+                cache.pop(k, None)
+
+def options(headers: dict[str, str]) -> dict[str, str]:
+    """Task options from parsed headers: everything except cwd/lane, with pri canonicalized to priority."""
+    out = {k: v for k, v in (headers or {}).items() if k not in ("cwd", "lane")}
+    if "pri" in out:
+        out["priority"] = out.pop("pri")
+    return out
+
+
+def parse(text: str) -> Brief:
+    """Parse `text` into a `Brief` (header order preserved)."""
+    headers, body = parse_headers(text)
+    return Brief(headers=headers, body=body, raw=text if text is not None else "")
+
+def render(brief: Brief) -> str:
+    """Rebuild the brief text from a `Brief`; inverse of `parse` for well-formed input."""
+    head = "\n".join(f"{k}: {v}" for k, v in brief.headers.items())
+    return head + "\n" + brief.body if head else brief.body
+
+def _privacy_hit(text):
+    try:
+        return bool(PRIVACY_HIT(text or "")) if PRIVACY_HIT else False
+    except Exception:
+        return False
+
+def _key(line: str) -> str:
+    """What a wrong header line said instead of cwd:/lane:, e.g. 'tier:'."""
+    s = (line or "").strip()
+    if _privacy_hit(s):
+        return "<private line>"
+    if s == "---":
+        return "--- frontmatter"
+    if ":" in line:
+        return line.split(":", 1)[0].strip() + ":"
+    return repr(s[:40])
+
+def first_line(line: str) -> str:
+    if _privacy_hit((line or "").strip()):
+        return f"{FIRST_LINE}:, got <private line> (first two lines are cwd: then lane:)"
+    return f"{FIRST_LINE}:, got {_key(line)} (first two lines are cwd: then lane:)"
+
+def second_line(line: str) -> str:
+    if _privacy_hit((line or "").strip()):
+        return f"{SECOND_LINE}:, got <private line> (first two lines are cwd: then lane:)"
+    return f"{SECOND_LINE}:, got {_key(line)} (first two lines are cwd: then lane:)"
+
+def session_reason(sess: str) -> str:
+    return "" if SESSION_RE.fullmatch(sess or "") else f"{BAD_SESSION}: {sess!r} must match [a-z0-9][a-z0-9-]* (a crss session name)"
+
+def findings(text: str, *, check_cwd: bool = True) -> list[tuple[int, str, str]]:
+    """[(line number, exact line, named reason)] a runner's take() would refuse, in order."""
+    lines = (text or "").split("\n")
+    if len(lines) < 3:
+        n = max(1, len([ln for ln in lines if ln.strip()]))
+        return [(n, lines[n - 1] if n <= len(lines) else "", FEWER_LINES)]
+    out: list[tuple[int, str, str]] = []
+    if not lines[0].startswith("cwd:"):
+        out.append((1, lines[0], first_line(lines[0])))
+    if not lines[1].startswith("lane:"):
+        out.append((2, lines[1], second_line(lines[1])))
+    if out:
+        return out
+    cwd = lines[0].split(":", 1)[1].strip()
+    if not cwd:
+        out.append((1, lines[0], NO_CWD))
+    elif check_cwd and not os.path.isdir(cwd):
+        why = f"{CWD_NOT_DIR}: {cwd}"
+        out.append((1, lines[0], f"{CWD_NOT_DIR}: <private path>" if _privacy_hit(cwd) else why))
+    if not "\n".join(lines[2:]).strip():
+        out.append((3, lines[2] if len(lines) > 2 else "", EMPTY_TASK))
+    return out
+
+def header_reason(text: str) -> str:
+    """The first named reason take() would park this brief for, or '' when its header is usable."""
+    found = findings(text)
+    return found[0][2] if found else ""
+
+def named(why):
+    """A bad-brief reason is never empty: keep the detail, name the old generic parser messages."""
+    t = re.sub(r"\s+", " ", str(why or "")).strip()
+    for old, new in _LEGACY:
+        if old in t:
+            return new if t == old else f"{new}: {t}"
+    return t or "unparsed brief: no reason from the parser"
+
+def cause(reason):
+    """Cause class for a named reason, '' when the text names none (the caller may still use old loose hints)."""
+    r = (reason or "").strip().lower()
+    for name, c in CAUSES:
+        if r.startswith(name.lower()):
+            return c
+    return ""
+
+def fix(reason):
+    """The exact fix for a named reason, '' when it names none."""
+    r = (reason or "").strip().lower()
+    for name, text in FIXES.items():
+        if r.startswith(name.lower()):
+            return text
+    return ""
+
+def problems(text: str, *, check_cwd: bool = True) -> list[str]:
+    """Why this brief would not run as written ([] when it is fine).
+
+    Reproduces `swarm.problems` for the checks that need no config or queue:
+    header shape, cwd, priv_reports, the option values and the task text. Checks
+    that need the routing config, the queue or a job id (lane membership, frame,
+    `after:`, rv repo/commit, id) are the caller's."""
+    headers, _body = parse_headers(text)
+    err = [why for _ln, _line, why in findings(text, check_cwd=check_cwd)]
+    nbytes = len((text or "").encode())
+    if nbytes > MAX_BRIEF:
+        err.append(f"brief is {nbytes} bytes, cap {MAX_BRIEF}: split it into atomic briefs")
+    cwd = pathlib.Path(headers.get("cwd", "").strip())
+    for m in PRIV_REPORT_REL.finditer(text or ""):
+        rel = m.group(0).rstrip(".,;:()[]{}")
+        err.append(f"{rel} is relative; write the report to {PRIV_REPORT / rel.split('/', 1)[1]}")
+    if not cwd.is_absolute():
+        err.append(f"cwd {headers.get('cwd')!r} is not an absolute path")
+    elif check_cwd and not cwd.is_dir() and not any(x.startswith(CWD_NOT_DIR) for x in err):
+        err.append(f"cwd {headers.get('cwd')!r} is not a directory")
+    if "by" in headers and not re.fullmatch(r"[\w.:-]+", headers["by"]):
+        err.append(f"by {headers['by']!r} must match [A-Za-z0-9_.:-]+")
+    if headers.get("where") not in (None, "host", "sandbox", "sandbox-or-local"):
+        err.append("where must be host, sandbox or sandbox-or-local")
+    if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") != "devin":
+        err.append("where needs run: CMD (any lane) or lane: devin")
+    if headers.get("parallel") not in (None, "yes", "no"):
+        err.append("parallel must be yes or no")
+    if headers.get("review") not in (None, "none"):
+        err.append("review must be none")
+    if (w := headers.get("worktree")) and (w in (".", "..") or not re.fullmatch(r"[\w.-]+", w)):
+        err.append(f"worktree {w!r} must be a simple name")
+    if (br := headers.get("branch")) and _bad_branch(br):
+        err.append(f"branch {br!r} is not a git branch name")
+    if headers.get("check") is not None and not headers["check"].strip():
+        err.append("check: needs a command")
+    if headers.get("output") is not None and not headers["output"].strip():
+        err.append("output: needs a path")
+    if headers.get("session") and (why := session_reason(headers["session"])):
+        err.append(why)
+    b = _body.strip()
+    if len(b) < 20 or b.startswith("-") or re.fullmatch(r"(--?\w+\s*)+", b):
+        err.append(f"task text {b[:30]!r} is not a task (flag-like or empty)")
+    return err
+
+def _bad_branch(br: str) -> bool:
+    if br.startswith("-") or br == "HEAD":
+        return True
+    try:
+        r = subprocess.run(["git", "check-ref-format", f"refs/heads/{br}"],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode != 0
+
+def repair(text: str) -> tuple[str, list[str]]:
+    """Apply the mechanical fixes a brief may need; returns (text, notes).
+
+    Normalizes BOM and line endings, puts `cwd:` first and `lane:` second, makes
+    a relative cwd absolute when that directory exists, and adds `lane: any` when
+    a cwd is present but the lane line is missing. Notes name each change."""
+    notes: list[str] = []
+    t = text if text is not None else ""
+    changed = False
+    if t.startswith("\ufeff"):
+        t = t[1:]
+        notes.append("stripped BOM")
+        changed = True
+    norm = t.replace("\r\n", "\n").replace("\r", "\n")
+    if norm != t:
+        t = norm
+        notes.append("normalized line endings")
+        changed = True
+    headers, body = parse_headers(t)
+    cwd = headers.get("cwd", "").strip()
+    if cwd and not os.path.isabs(os.path.expanduser(cwd)):
+        expanded = os.path.abspath(os.path.expanduser(cwd))
+        if os.path.isdir(expanded):
+            headers["cwd"] = expanded
+            notes.append(f"made cwd absolute: {expanded}")
+            changed = True
+    order = ["cwd", "lane", *[k for k in headers if k not in ("cwd", "lane")]]
+    ordered = {k: headers[k] for k in order if k in headers}
+    if list(ordered) != list(headers):
+        headers = ordered
+        notes.append("reordered headers: cwd then lane")
+        changed = True
+    if "cwd" in headers and "lane" not in headers:
+        items = list(headers.items())
+        items.insert(1, ("lane", "any"))
+        headers = dict(items)
+        notes.append("added lane: any")
+        changed = True
+    if not changed:
+        return text, notes
+    return render(Brief(headers=headers, body=body)), notes
+
+def _git_text(repo, *args):
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+    except (OSError, Exception):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+def _repo_candidates(conf, cwd):
+    """Known git checkouts near the missing cwd or named by the routing config (existing repos only)."""
+    out = []
+    def add(p):
+        if not p: return
+        p = os.path.realpath(os.path.expanduser(str(p)))
+        if (os.path.isdir(os.path.join(p, ".git")) or os.path.isfile(os.path.join(p, ".git"))) and p not in out:
+            out.append(p)
+    if conf is None and CONF_LOADER is not None:
+        try: conf = CONF_LOADER()
+        except Exception: conf = {}
+    conf = conf or {}
+    if REPO_CANDIDATES is not None:
+        try:
+            for p in REPO_CANDIDATES(conf): add(p)
+        except Exception: pass
+    R = conf.get("repos") or {}
+    roots = [os.path.expanduser(str(R.get("workspace") or "")), os.path.expanduser("~"), *map(os.path.expanduser, _config.site("workspace_roots"))]
+    for root in dict.fromkeys(x for x in roots if x):
+        try: kids = os.listdir(root)
+        except OSError: continue
+        for k in kids: add(os.path.join(root, k))
+    cur = os.path.dirname(os.path.abspath(cwd).rstrip("/"))
+    for _ in range(4):
+        if not cur or cur == "/": break
+        if os.path.isdir(cur):
+            add(cur)
+            try:
+                for k in os.listdir(cur): add(os.path.join(cur, k))
+            except OSError: pass
+        cur = os.path.dirname(cur)
+    return out
+
+def _has_branch(repo, branch):
+    g = os.path.join(repo, ".git")
+    if os.path.isdir(g):
+        if any(os.path.isfile(os.path.join(g, "refs", d, branch)) for d in ("heads", "archive")): return True
+        try:
+            packed = open(os.path.join(g, "packed-refs")).read()
+            if any(f"refs/{d}/{branch}\n" in packed for d in ("heads", "archive")): return True
+        except OSError: pass
+        return False
+    return any(_git_text(repo, "rev-parse", "--verify", "-q", f"refs/{d}/{branch}") for d in ("heads", "archive"))
+
+def worktree_repo(cwd, tid="", text="", conf=None):
+    """Owning repo of a removed worktree path when git evidence (worktree admin, branch ref or Repo name) names one, else ''."""
+    rp = os.path.realpath(os.path.expanduser(str(cwd or "")))
+    if not rp or rp == "/": return ""
+    cands = _repo_candidates(conf, rp)
+    for repo in cands:
+        try: names = os.listdir(os.path.join(repo, ".git", "worktrees"))
+        except OSError: continue
+        for n in names:
+            try: gd = open(os.path.join(repo, ".git", "worktrees", n, "gitdir")).read().strip()
+            except OSError: continue
+            if not os.path.isabs(gd): gd = os.path.normpath(os.path.join(repo, gd))
+            if os.path.realpath(os.path.dirname(gd)) == rp: return repo
+    base = os.path.basename(rp.rstrip("/"))
+    branches = [m[1] for m in re.finditer(r"(?m)^branch:[ \t]*(\S+)", text or "")]
+    branches += re.findall(r"\blane/[A-Za-z0-9._-]+-swarm\b", text or "")
+    for seed in (tid, re.sub(r"-(?:cont|retry|rq|again)+$", "", tid or "")):
+        if seed: branches.append(f"lane/{seed}-swarm")
+    branches = list(dict.fromkeys(branches))
+    names = set()
+    if m := re.search(r"(?mi)^[ \t]*Repo:?[ \t]+([A-Za-z0-9._-]+)", text or ""): names.add(m[1])
+    if base.startswith("train-"): names.add(base[6:])
+    by_branch, by_name = [], []
+    for repo in cands:
+        rb = os.path.basename(repo)
+        if rb and (rb in names or base == rb or base.endswith("-" + rb) or base.startswith(rb + "-")): by_name.append(repo)
+        if any(_has_branch(repo, br) for br in branches): by_branch.append(repo)
+    if len(by_branch) == 1: return by_branch[0]
+    both = [r for r in by_branch if r in by_name]
+    if len(both) == 1: return both[0]
+    if len(by_name) == 1: return by_name[0]
+    return ""
+
+def repair_cwd(text, tid="", conf=None):
+    """Rewrite a missing cwd: that is a removed worktree to the repo it came from when known; unchanged otherwise."""
+    lines = (text or "").split("\n")
+    if not lines or not lines[0].startswith("cwd:"): return text
+    raw = lines[0].split(":", 1)[1].strip()
+    if not raw or os.path.isdir(os.path.expanduser(raw)): return text
+    repo = worktree_repo(raw, tid, text, conf)
+    if not repo: return text
+    lines[0] = f"cwd: {repo}"
+    return "\n".join(lines)

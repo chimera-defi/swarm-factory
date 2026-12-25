@@ -1,0 +1,226 @@
+"""core.privacy and adapters.probe: the privacy markers/redaction and the quota/meter readings moved out of routing.py.
+Each module is exercised through its own public surface; the injected callbacks are wired by the test, exactly as
+routing wires them, so neither module needs a flat root import."""
+import calendar
+import contextlib
+import io
+import pathlib
+import sys
+import time
+import urllib.error
+
+import pytest
+
+SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from swarm.core import privacy as P          # noqa: E402
+from swarm.core import quota as Q            # noqa: E402
+from swarm.core import secrets as S          # noqa: E402
+from swarm.adapters import probe as PR       # noqa: E402
+
+
+def _iso(t):
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+
+
+# ---------------------------------------------------------------- privacy
+
+def test_privacy_configure_wires_the_config_loader_and_path(tmp_path):
+    cfg = {"repos": {"private": ["privrepo", "/srv/extrapriv/"], "extra_private": ["~/work/secret-repo"]}}
+    rp = tmp_path / "routing.json"
+    rp.write_text("{}")
+    P.configure(load=lambda: cfg, path=lambda: rp)
+    assert P.private_repo_names() == {"privrepo", "extrapriv", "secret-repo"}
+    rx = P.private_repo_marker()
+    assert rx is not None and rx.search("workspace/privrepo/x.py")
+    assert rx.search("privrepo-notes/README.md") is None   # a longer word that merely starts with the name is not private
+
+
+def test_privacy_scan_flags_markers_and_private_repos_without_values():
+    conf = {"repos": {"private": ["privrepo"]}}
+    hits = P.privacy_scan("cwd: /tmp\nlane: any\nmail bob@example.com\nsee privrepo/x.py\n", conf)
+    assert (3, "email") in hits and (4, "private-repo") in hits
+    assert all(isinstance(ln, int) and isinstance(name, str) for ln, name in hits)
+
+
+def test_privacy_unsafe_and_redact_only_touch_literal_keys():
+    conf = {"privacy": {"redact": ["key-token"]}}
+    unsafe = P.privacy_unsafe("api_key = sk-live-abcdefgh12345678\n")
+    assert (1, "key-assign") in unsafe and (1, "key-token") in unsafe and all(n in P.PRIVACY_UNSAFE for _, n in unsafe)
+    out = P.redact("use sk-live-abcdefgh12345678 now\n", conf)
+    assert "sk-live-abcdefgh12345678" not in out and "[redacted:key-token]" in out
+    # a marker that is not in the redact set is left alone (marked private, never redacted)
+    assert P.redact("mail bob@example.com now\n", conf) == "mail bob@example.com now\n"
+    assert P.redact(None) == "" and P.redact("") == ""
+
+
+def test_privacy_redact_markers_default_and_empty():
+    assert P.privacy_redact_markers() == P.PRIVACY_UNSAFE
+    assert P.privacy_redact_markers({"privacy": {"redact": []}}) == set()
+    assert P.privacy_redact_markers({"privacy": {"redact": ["jwt", 7]}}) == {"jwt"}
+
+
+def test_public_only_line_and_mark_private():
+    assert P.public_only_line(True) == P.PUBLIC_ONLY_LINE
+    assert P.public_only_line(False) == ""
+    marked = P.mark_private("cwd: /tmp\nlane: any\nDo it.\n")
+    assert "privacy: private" in marked
+    assert P.mark_private(marked) == marked   # idempotent
+    assert P.mark_private("not a brief\n") == "not a brief\n"
+
+
+def test_secret_value_delegates_to_core_secrets():
+    assert P.secret_value("sk-raw-token==") == S.file_value("sk-raw-token==")
+    assert P.secret_value("NAME=value") == "value"
+
+
+# ---------------------------------------------------------------- probe
+
+def _configure_probe(cfg):
+    PR.configure(quota=Q, load=lambda: cfg, lane_held=lambda *a, **k: False, providers=None, db="telemetry.db")
+
+
+def test_probe_meter_state_round_trip(tmp_path):
+    _configure_probe({})
+    assert PR.read_meter_state(tmp_path) == {}
+    PR.write_meter_state(tmp_path, {"x": {"source": "operator", "used_pct": 10.0}})
+    assert PR.read_meter_state(tmp_path)["x"]["used_pct"] == 10.0
+    PR.save_lane_reading(tmp_path, "y", {"source": "reset", "used_pct": 0.0})
+    assert set(PR.read_meter_state(tmp_path)) == {"x", "y"}
+
+
+def test_probe_parse_pct_and_lane_aliases():
+    assert PR._parse_pct("40%") == 40.0 and PR._parse_pct(0.4) == 0.4
+    assert PR._parse_pct("x") is None and PR._parse_pct("") is None
+    cfg = {"lanes": {"commandcode": {"gateway": "cc"}, "godeepseek": {"gateway": "go"}}}
+    alias = PR._lane_aliases(cfg)
+    assert alias["cc"] == "commandcode" and alias["command code"] == "commandcode" and alias["go"] == "godeepseek"
+
+
+def test_probe_lane_quota_reads_meters_md(tmp_path):
+    cfg = {"lanes": {"commandcode": {"model": "commandcode/m", "gateway": "cc", "reset": "daily", "budget_jobs": 100}}}
+    _configure_probe(cfg)
+    now = time.time()
+    (tmp_path / "METERS.md").write_text(f"commandcode 5h=40% at={_iso(now)}\n")
+    q = PR.lane_quota(cfg, "commandcode", tmp_path, now)
+    assert abs(q["used_pct"] - 40.0) < 0.01 and q["binding"] == ("5h", 40.0)
+    assert abs(PR.quota_used_pct(cfg, "commandcode", tmp_path, now) - 40.0) < 0.01
+
+
+def test_probe_quota_readings_skips_report_when_no_providers(tmp_path):
+    cfg = {"lanes": {"omp": {"model": "omp/m", "gateway": "omp", "reset": "rolling:18000", "budget_jobs": 100}}}
+    _configure_probe(cfg)
+    now = time.time()
+    (tmp_path / "METERS.md").write_text(f"omp 5h=4% weekly=90% at={_iso(now)}\n")
+    reads = PR.quota_readings(tmp_path, cfg, now)
+    assert {w["kind"]: w["pct"] for w in reads["omp"]["windows"]} == {"5h": 4.0, "weekly": 90.0}
+
+
+def test_probe_boost_line_and_no_api_lanes(tmp_path):
+    _configure_probe({})
+    assert PR.boost_line({"boost": {"model": "m", "until": time.time() + 3600}}).startswith("Ultra Fast until ")
+    assert PR.boost_line({"boost": {"model": "m", "until": time.time() - 1}}) is None
+    assert PR.boost_line({}) is None
+    lanes = PR.no_api_lanes(tmp_path)   # no NO_API.md: the built-in list
+    assert any(lane == "devin" for lane, _url, _note in lanes)
+
+
+def test_probe_due_fireworks_uses_pool_usage(tmp_path):
+    now = time.time()
+    cfg = {"lanes": {"fireworks": {"model": "fireworks/auto", "gateway": "fireworks",
+                                   "boost": {"model": "ultra", "until": now + 3600}}}}
+    _configure_probe(cfg)
+    assert PR.due("fireworks", tmp_path, cfg, now)[0] is True   # no row
+    (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(now - 3600)}\tfireworks\t0\tmonthly=0.10 session=0.05\n")
+    assert PR.due("fireworks", tmp_path, cfg, now)[0] is False  # fresh under Ultra Fast
+    (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(now - 8 * 3600)}\tfireworks\t0\tmonthly=0.10 session=0.05\n")
+    assert PR.due("fireworks", tmp_path, cfg, now)[0] is True   # stale row
+
+
+def test_probe_due_far_reset_does_not_freeze_a_reading(tmp_path):
+    now = time.time()
+    _configure_probe({})
+    PR.configure(quota=Q)
+    far = Q.iso_ts(now + 5 * 86400)
+    (tmp_path / "METERS.md").write_text(f"omp weekly=100 reset_weekly={far} at={_iso(now - 3600)}\n")
+    assert PR.probe_due(tmp_path, "omp", {}, now) is False
+    (tmp_path / "METERS.md").write_text(f"omp weekly=100 reset_weekly={far} at={_iso(now - 6 * 3600)}\n")
+    assert PR.probe_due(tmp_path, "omp", {}, now) is True
+
+
+def test_probe_offpeak_backlog_uses_injected_lane_held(tmp_path):
+    cfg = {"lanes": {"pa": {"gateway": "gA", "backlog_offpeak": True,
+                            "windows": [{"days": "all", "utc": "00:00-06:00", "price_mult": 0.5}]},
+                     "pb": {"gateway": "gB", "backlog_offpeak": True,
+                            "windows": [{"days": "all", "utc": "00:00-06:00", "price_mult": 0.5}]}}}
+    PR.configure(quota=Q, load=lambda: cfg, lane_held=lambda holds, lane, L, now: lane == "pb", providers=None)
+    tue_2 = calendar.timegm((2026, 12, 22, 2, 0, 0))   # Tuesday 02:00Z, inside the cheap window
+    assert PR.offpeak_backlog(cfg, {}, tue_2) == ["pa"]        # pb is held, pa is not
+    assert PR.offpeak_backlog(cfg, {}, calendar.timegm((2026, 12, 22, 9, 0, 0))) == []   # peak: no top-up
+
+
+def test_fw_meter_parse_handle_and_main(tmp_path):
+    from swarm.adapters import probe
+    assert probe.parse_reply('blah {"monthly":43.53,"session":21.66,"monthly_reset_ms":1,"session_reset_ms":2}')["monthly"] == 43.53
+    assert probe.parse_reply('{"monthly":"41.7%","session":"0%"}')["monthly"] == 41.7
+    assert probe.parse_reply('{"monthly":41.7,"session":null}')["session"] == 0
+    bad = probe.parse_reply('{"monthly":-1,"session":"oops"}')
+    assert bad["error"] == "bad numbers: monthly=-1 session='oops'", bad
+    assert "error" in probe.parse_reply('{"monthly":50,"session":NaN}')
+    assert "error" in probe.parse_reply('{"monthly":50,"session":-1}')
+    assert "error" in probe.parse_reply('{"session":50}')
+    rc = probe.handle_reply('done {"monthly":43.53,"session":21.66,"monthly_reset_ms":1,"session_reset_ms":2}', root=tmp_path, now=1700000000)
+    assert rc == 0, rc
+    rows = (tmp_path / "POOL_USAGE.tsv").read_text().splitlines()
+    assert rows == ["1700000000\tfireworks\t0\tmonthly=0.4353 session=0.2166"], rows
+    rc2 = probe.handle_reply('{"error":"login required"}', root=tmp_path, now=1700000060)
+    assert rc2 == 1, rc2
+    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows, "error reply must append nothing"
+    assert probe.parse_reply('{"error":"login required"}') == {"error": "signed out"}
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc4 = probe.handle_reply("no planUsage: every connected browser is signed out", root=tmp_path, now=1700000090)
+    assert rc4 == 1 and buf.getvalue().strip() == "fw_meter: signed out", (rc4, buf.getvalue())
+    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows
+    assert probe.handle_reply("no json here", root=tmp_path, now=1700000120) == 1
+    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows
+
+    class R:
+        stdout = '{"monthly":10,"session":5,"monthly_reset_ms":1,"session_reset_ms":2}'
+
+    rc3 = probe.fw_meter(argv=["--root", str(tmp_path)], run=lambda: R())
+    assert rc3 == 0
+    assert len((tmp_path / "POOL_USAGE.tsv").read_text().splitlines()) == 2
+
+
+def test_redact_removes_a_whole_pem_block_even_when_truncated():
+    begin = "-----%s RSA PRIVATE KEY-----" % "BEGIN"
+    end = "-----%s RSA PRIVATE KEY-----" % "END"
+    for text in (f"{begin}\nYWJjZGVm\n{end}\n", f"{begin}\nYWJjZGVm\n"):
+        assert "YWJjZGVm" not in P.redact(text)
+
+
+def test_probe_makes_no_further_provider_call_after_a_429(tmp_path):
+    key = tmp_path / "k.key"
+    key.write_text("test-key\n")
+    cfg = {"lanes": {name: {"key": str(key)} for name in PR.PROBE_LANES}}
+    calls = []
+
+    def opener(req, timeout=None):
+        calls.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 429, "slow down", {}, io.BytesIO(b""))
+
+    out = PR.probe_all(tmp_path, cfg, opener=opener, sleep=lambda s: None)
+    assert len(calls) == 1 and "stopped on" in out
+
+
+def test_operator_meter_records_reading_and_reset_clears_devin_block(tmp_path):
+    cfg = {"lanes": {"devin": {"model": "devin/m", "gateway": "devin", "reset": "daily", "budget_jobs": 10}}}
+    _configure_probe(cfg)
+    (tmp_path / "devin_quota.json").write_text('{"at": 1700000000}')
+    out_set = PR.operator_meter(tmp_path, cfg, "devin", "used=42")
+    assert "daily=42" in out_set and "42" in (tmp_path / "METERS.md").read_text()
+    out_rst = PR.operator_meter(tmp_path, cfg, "devin", "reset")
+    assert "block cleared" in out_rst and not (tmp_path / "devin_quota.json").exists()

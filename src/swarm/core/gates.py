@@ -1,0 +1,334 @@
+"""Is the output good enough: the ok gate, the check runner and the no-work decisions.
+
+accept() asks here whether an ok job met its output/check contract, and the runner asks whether a finished job
+really changed nothing; run.py reaches it through configure(). Landed and review checks come from core.reviews."""
+from __future__ import annotations
+
+import os, pathlib, re, shutil, subprocess, tempfile
+
+from swarm.core import history as _history
+from swarm.core import reviews as _reviews
+
+_run = None   # the runner module, injected by run.py: this module may not import a flat module
+RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
+
+
+def configure(run_module=None):
+    """Wire the runner module and its config; called once by run.py at import."""
+    global _run, RULINGS
+    if run_module is not None:
+        _run = run_module
+        RULINGS = run_module.routing.RULINGS
+
+
+def report_only_diff(path, base, head="HEAD"):
+    """True when base..head changes only report/notes files (merge_train.REPORT_FILE): no review needed."""
+    files = [f for f in (_run.git(path, "diff", "--no-renames", "--name-only", f"{base}..{head}") or "").splitlines() if f]
+    return bool(files) and all(_run.merge_train.REPORT_FILE.search(f) for f in files)
+
+
+def reviewable_diff(path, base, head="HEAD"):
+    """True when base..head changes anything beyond whitespace/blank-line-only content (renames, mode changes and empty-file create/delete included)."""
+    if report_only_diff(path, base, head): return False
+    ns = _run.git(path, "diff", "-w", "--ignore-blank-lines", "--numstat", f"{base}..{head}") or ""
+    for line in ns.splitlines():
+        c = line.split("\t")
+        if len(c) >= 2 and (c[0] == "-" or c[1] == "-" or c[0] not in ("0", "") or c[1] not in ("0", "")):
+            return True
+    return bool(_run.git(path, "diff", "-w", "--ignore-blank-lines", "--summary", f"{base}..{head}"))
+
+
+def named_report_file(task):
+    """A report/output file the brief's REPORT: line or output: option names, else None."""
+    return _run.telemetry.report_name(task.get("brief", "") or "") or (task.get("opts") or {}).get("output") or None
+
+
+def named_output(task):
+    """True when the brief demands a concrete output that exists: paths:/collect: headers, or a report:/output:/artifact: file written since the job started in the worktree/cwd/sandbox."""
+    o = task.get("opts", {})
+    if o.get("paths") or o.get("collect"): return True
+    where = (task["tree"][1] if task.get("tree") else task.get("cwd", ""))
+    if (out := o.get("output")):
+        p = pathlib.Path(os.path.expanduser(out)); p = p if p.is_absolute() else pathlib.Path(where) / p
+        try:
+            if not p.exists(): return False
+            start = task.get("t_start")
+            return not start or p.stat().st_mtime > start
+        except OSError:
+            return False
+    if not named_report_file(task): return False
+    return _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where or None)
+
+
+UNREADABLE_REVIEW = re.compile(r"""(?is)review blocked:|could not (?:be )?read[^\n]{0,80}\bdiff|\bdiff\b[^\n]{0,80}(?:could not (?:be )?read|cannot run|could not run|not readable)|not in this worktree|no [`'"]?(?:main|master)[`'"]? ref|shallow (?:fetch|clone|checkout)|fatal: (?:bad revision|unknown revision|ambiguous argument|Needed a single revision|no merge base)""")
+
+
+def review_unreadable(text, batched=False):
+    """True when a review says it could not read its git diff; a verdict in its last message stands unless that message says so."""
+    final = _run.land_ready.final_message(text)
+    if _run.land_ready.review_outcome(final)[0]: return not batched and bool(UNREADABLE_REVIEW.search(final))
+    return bool(UNREADABLE_REVIEW.search(text or ""))
+
+
+BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)")
+MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|NO HOST DATA")
+
+
+def blocked_report(text, tree, head):
+    """("all", line) or ("part", line) when a box run reports a blocked/missing path it committed nothing about, else ("", "")."""
+    final = (text or "").rsplit("\x1b[0m", 1)[-1].strip()
+    if BLOCKED_LINE.match(final) and all(f.endswith(".md") for f in (_run.git(tree[1], "diff", "--name-only", head) or "").splitlines()):
+        return "all", " ".join(final.splitlines()[0].split())
+    for line in final.splitlines():
+        if BLOCKED_LINE.match(line) and MISSING.search(line) and any(os.path.exists(p.rstrip(".")) for p in re.findall(r"(?<![\w.~/])/\w[\w./+-]+", line)):
+            return "part", " ".join(line.split())
+    return "", ""
+
+
+def report_review(task, log):
+    """Write reports/<id>.md (last VERDICT: line + log tail) for a finished rv job and return the verdict, else None.
+    A review that could not read its diff has no verdict, never a 'fix first' against the branch."""
+    try: text = (_run.OUT / log).read_text(errors="replace")
+    except OSError: return None
+    line = _run.land_ready.review_outcome(text)[1]   # the parser the train uses: a bare "fix first" counts, code output does not
+    vs = [line] if line else []
+    if vs and review_unreadable(text, task["id"].startswith(("rvb-", "rbb-"))): return None
+    if vs: (_run.ROOT / "reports").mkdir(exist_ok=True); (_run.ROOT / "reports" / f"{task['id']}.md").write_text(vs[0] + "\n\n" + "\n".join(text.splitlines()[-20:]) + "\n")
+    return re.sub(r"(?i)^.*?\bVERDICT:\s*", "", vs[0])[:200] if vs else None
+
+
+def frame_context(cwd, tree):
+    """The brief line that tells the job where it writes: its own branch/worktree, or the live directory (item 6: live vs branch)."""
+    if not tree: return f"\nYou are editing the live directory {cwd} in place: no git branch, changes apply to the live files."
+    line = f"\nYou are in a fresh git worktree of {tree[0]} on branch {tree[2]}; work and commit here. Do not merge or push unless the brief says so."
+    tid = tree[2].removeprefix("lane/").removesuffix("-swarm")
+    if not tid.startswith(("rv", "rb-", "rbb-", "res-", "resb-")) and tid == _run.base(tid):   # reviews, resolvers and follow-ups start from existing work
+        line += " Check git log and lane/* for an existing fix first and report its sha instead of redoing it; if a problem does not reproduce, say so and change nothing."
+    return line
+
+
+def report_commit_line(tree, brief=""):
+    """The brief line that pins a read-only audit/report brief's commit to the job's own worktree, never the brief's cwd or another checkout; a private report is not committed at all."""
+    if "priv_reports" in brief:
+        return "\nA report under priv_reports is private: write it only to that full path, with no copy and no commit in this worktree. Commit any other report with `git add -f`."
+    if tree:
+        return f"\nA read-only audit/report brief must commit its report with `git add -f` inside this worktree only: {tree[1]}; never commit in the brief's cwd or any other checkout."
+    return "\nA read-only audit/report brief must commit its report with `git add -f` so tidy can remove the worktree."
+
+
+def search_hygiene():
+    """The brief line against filesystem-wide searches, naming site.usual_places when set."""
+    places = ", ".join(_run.routing.site("usual_places"))
+    return ("\nNever search the whole filesystem or all of the home directory: search the checkout, use `command -v NAME` for tools"
+            + (f", and look in the usual places for what jobs hunt: {places}" if places else "") + ".")
+
+CHECK_ENV_PREFIXES = ("SWARM_", "CRSS_", "AGENT37_", "OPENCODE_")
+CHECK_ENV_EXACT = {"AGENT", "DEVIN_DELEGATE_TIMEOUT", "NOTIFY_SOCKET"}
+CHECK_ANSI = re.compile(r"\x1b\[[0-9;]*m")   # also read by run.stray_marker through the flat forward
+CHECK_FAILURE = re.compile(r"(?i)\b(?:fail(?:ed|ing|ure|ures)?|errors?|exceptions?|traceback|panic|fatal|assertionerror|segmentation fault|core dumped|killed|terminated|aborted|not ok|not found|\w*error|\w*exception)\b|✕|✗")
+CHECK_DURATION = re.compile(r"\b\d+(?:\.\d+)?\s*(?:seconds?|secs?|minutes?|mins?|ms|us|µs|ns|s)\b")
+CHECK_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+CHECK_ADDR = re.compile(r"0x[0-9a-fA-F]+")
+
+
+def check_env():
+    """Environment for a brief's check: host variables without the swarm-only ones."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(CHECK_ENV_PREFIXES) and k not in CHECK_ENV_EXACT}
+
+
+def run_check(cmd, where, env):
+    """(exit code, output) for one `check:` command run in `where` with `env`; the code is None when it could not run."""
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=where, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)[:160]
+    return r.returncode, r.stdout + r.stderr
+
+
+def check_failures(text, where):
+    """Normalized failure lines in a check's output: a job is excused only when the base shows every one of them."""
+    out = set()
+    for line in (text or "").splitlines():
+        s = CHECK_ANSI.sub("", line).strip()
+        if not s or not CHECK_FAILURE.search(s): continue
+        s = CHECK_ADDR.sub("<addr>", CHECK_DURATION.sub("<t>", CHECK_UUID.sub("<uuid>", s.replace(str(where), "<wt>"))))
+        out.add(" ".join(re.sub(r"\d+", "#", s).split()))
+    return out
+
+
+def link_check_deps(src, dst):
+    """Link the job worktree's ignored and untracked dependency directories into the base worktree for its check."""
+    src, dst = pathlib.Path(src), pathlib.Path(dst)
+    names = {l.rstrip("/").split("/", 1)[0] for extra in (("--ignored",), ())
+             for l in (_run.git(src, "ls-files", "--others", *extra, "--exclude-standard", "--directory") or "").splitlines()}
+    for name in sorted(names):
+        s, d = src / name, dst / name
+        if name and s.is_dir() and not d.exists():
+            try: d.symlink_to(s, target_is_directory=True)
+            except OSError: pass
+
+
+def check_fails_on_base(tree, cmd, env, rc, text):
+    """True when the base commit fails the check the same way, run in a throwaway worktree: the base must not excuse a job that broke more."""
+    top, base = tree[0], tree[3]
+    if not base: return False
+    tmp = tempfile.mkdtemp(prefix="sw-check-base-"); wt = pathlib.Path(tmp) / "tree"
+    try:
+        if _run.git(top, "worktree", "add", "--detach", str(wt), base) is None: return False
+        link_check_deps(tree[1], wt)
+        brc, btext = run_check(cmd, str(wt), env)
+        return brc is not None and brc == rc and check_failures(text, tree[1]) <= check_failures(btext, str(wt))
+    finally:
+        _run.git(top, "worktree", "remove", "--force", str(wt)); shutil.rmtree(tmp, ignore_errors=True); _run.git(top, "worktree", "prune")
+
+
+def output_gate(task, state):
+    """Why an ok job's contract is unmet (missing `output:` file or failing `check:` command), else None. The check runs in the worktree."""
+    if state != "ok": return None
+    o, tree = task.get("opts", {}), task.get("tree")
+    where = tree[1] if tree else task["cwd"]
+    if (out := o.get("output")):
+        p = pathlib.Path(os.path.expanduser(out)); p = p if p.is_absolute() else pathlib.Path(where) / p
+        if not p.exists(): return "fail missing_output"
+        if (start := task.get("t_start")) and p.stat().st_mtime <= start: return "fail stale_output"
+    elif named_report_file(task):
+        if not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where): return "fail missing_output"
+    if (cmd := o.get("check")):
+        env = check_env(); rc, text = run_check(cmd, where, env)
+        if rc != 0:
+            task["check_tail"] = text.strip()[-160:]
+            if rc is not None and tree and check_fails_on_base(tree, cmd, env, rc, text): return None
+            return "fail check_failed"
+    return None
+
+
+def accept(lane, task, state):
+    """Gate an ok job; only a job that passes moves the host lane/* branches its box parked. Returns the gate's failure or None."""
+    why = output_gate(task, state)
+    if state == "ok" and not why and task.get("box_moves"):
+        try: moved, left = _run.sandbox.promote_refs(task["tree"][0], task["id"], task["box_moves"], task["tree"][2], lambda b: _run.rebase.running(_run.ROOT, b, own=task["id"]))
+        except Exception as e: moved, left = [], [f"{n} ({type(e).__name__})" for n in task["box_moves"]]   # a raise here would kill the lane thread
+        if moved: _run.note(lane, task["id"], "box branches brought back", ", ".join(moved))
+        if left: _run.note(lane, task["id"], "box branches left parked", ", ".join(left))
+    return why
+
+
+REQUEUE_TARGET_PREFIX = re.compile(r"^(?:rv\d*|resb?|rbb?)-")
+REQUEUE_ROUNDS = re.compile(r"(?:-again\d*|-cont|-retry|-rq)+$")
+
+
+def requeue_target(tid):
+    """The build id whose branch a retry/continuation of tid carries: the reviewed/resolved target of an rv-/rb-/res- job,
+    else tid itself with its -cont/-again/-retry/-rq rounds stripped."""
+    return REQUEUE_ROUNDS.sub("", REQUEUE_TARGET_PREFIX.sub("", tid or "").removesuffix("-nodiff"))
+
+
+def target_landed_or_dropped(task, root=None):
+    """Why requeuing this task would redo finished work, else "": its target branch already landed or was dropped."""
+    tgt = requeue_target(task.get("id") or "")
+    if not tgt: return ""
+    root, cwd = pathlib.Path(root or _run.ROOT), task.get("cwd") or ""
+    repo = _reviews.repo_root(cwd) if cwd else ""
+    try:
+        if repo and os.path.isdir(repo) and (_reviews.branch_landed(tgt, repo) or _run.lp.landed_proof(repo, f"lane/{tgt}-swarm", _run.rebase.default_branch(repo), status_file=_history.status_file(root))[0]):
+            return f"target {tgt} already landed"
+    except Exception:
+        pass
+    if f"lane/{tgt}-swarm" in _run.land_ready.dropped_branches(root):
+        return f"target {tgt} already dropped"
+    if any(c.status == "dropped" and not REQUEUE_TARGET_PREFIX.match(c.job_id or "") and REQUEUE_ROUNDS.sub("", (c.job_id or "").removesuffix("-nodiff")) == tgt for c in _history.rows(_history.status_file(root))):
+        return f"target {tgt} already dropped"
+    return ""
+
+
+def requeue_once(task, why, lane_hint="any", root=None, on_stuck=None):
+    """Write one <round>-retry.md with `why`; at 3+ fail/noop/stopped rows park it with stuck(). A landed/dropped target is skipped, returning True."""
+    root = pathlib.Path(root or _run.ROOT); b = _run.round_of(task["id"])
+    try: text = task["file"].read_text()
+    except (OSError, KeyError): text = ""
+    if (done := target_landed_or_dropped(task, root)):
+        _run.note("-", task["id"], "requeue skipped", done); return True
+    idle = "made no changes"
+    twice_idle = idle in why and idle in text   # second no-change ending: park it, never a third try (12-22)
+    if twice_idle or sum(_run.round_of(c.job_id) == b and (c.status.startswith("fail") or c.status in ("noop", "no_work", "stopped", "timeout")) for c in _history.rows(_history.status_file(root))) >= 3:
+        if not (root / "STUCK.md").exists() or f"`{task['id']}`" not in (root / "STUCK.md").read_text():
+            (on_stuck or (lambda t, l, w: _run.stuck(t, l, w, t.get("log") or "-")))(task, lane_hint, why)
+        return False
+    if not (text.startswith("cwd:") and re.search(r"(?m)^lane:", text)):
+        text = f"cwd: {task.get('cwd', '')}\nlane: any\n{task.get('brief', '')}"
+    text = _run.sr.with_by(_run.brief_reason.repair_cwd(text, b), f"run:{_run.spawn_owner(task)}")
+    _run.queue_brief(root / "queue" / f"{b}-retry.md", re.sub(r"(?m)^lane: .*$", f"lane: {lane_hint}", text, count=1).rstrip("\n") + f"\n{why}\n")
+    return True
+
+
+def gate_requeue(task, why):
+    """One retry with the same brief; a missing output or failing check costs one requeue, not a lane loop."""
+    try: text = task["file"].read_text()
+    except (OSError, KeyError): text = task.get("brief", "")
+    if "Previous attempt ended ok but" in text: return False   # already retried once: the STATUS "requeued" rows are not counted by the attempt cap
+    return requeue_once(task, f"Previous attempt ended ok but {why.removeprefix('fail ')}; satisfy it before ok.")
+
+
+NO_CHANGE = (r"nothing (?:was |has been )?changed|no changes?(?: (?:were |was )?(?:made|needed))?|made no changes|"
+             r"nothing (?:to|needed to) change|nothing need(?:s|ed) changing|(?:branch|work) (?:is )?obsolete|(?:does not|doesn't|did not|didn't) reproduce|(?:main|master) already (?:has|contains|carries)|"
+             r"already (?:integrated|merged|carry|carri\w*)|nothing (?:was |has been |has |had been |had )?landed|"
+             r"(?:no|zero) (?:branches? )?(?:was |were )?landed|landed(?:\s*[:=]\s*|\s+)(?:none|nothing|0)\b|"
+             r"left wait(?:s|ing)")
+NOT_FOUND = r"could\s*not find|couldn't find|cannot find|can't find|unable to find"
+NOOP_REPORT = re.compile(rf"(?i)\b({NO_CHANGE}|{NOT_FOUND})\b")
+
+
+def report_noop(log_name, pat=NOOP_REPORT):
+    """True when the job's REPORT (or last few output lines) says nothing changed / could not find."""
+    try: text = (_run.OUT / log_name).read_text(errors="replace")
+    except OSError: return False
+    lines = [l for l in text[-6000:].splitlines() if l.strip() and not l.startswith("box-")]   # not the box's own closing speed and token lines
+    report = [l for l in lines if re.search(r"(?i)\breport\s*:", l)]
+    return bool(re.search(pat, "\n".join(report if report else lines[-10:])))
+
+
+def noop_task(task):
+    """A brief that asked for edits, files or a report and left nothing (not a review, resolved conflict, satisfied output or read-only sweep)."""
+    if task["id"].startswith(("rv", "split-")) or _run.noop_expected(_run.base(task["id"])) or _run.NO_DIFF_OK.match(_run.base_all(task["id"])) or named_output(task): return False
+    if _run.routing.report_only(_run.base_all(task["id"]), task.get("brief", "")): return False   # report-only/read-only brief: no-change is its answer
+    if _run.NOCHANGE_OK.search(task.get("brief", "")): return False
+    if named_report_file(task): return True   # named report file absent: a silent ok no-change, even on a scan/plan brief
+    return _run.telemetry.brief_type(task["id"], task["brief"]) == "build"
+
+
+def rulings_done(task, log_name):
+    """True when a residue-*/rnl-* brief returned a ruling for every branch it names (the rule lives in routing.rulings_done)."""
+    try: log_text = (_run.OUT / log_name).read_text(errors="replace")
+    except OSError: log_text = ""
+    return _run.routing.rulings_done(_run.base_all(task["id"]), task.get("brief", ""), log_text, RULINGS)
+
+
+CODE_FILE = re.compile(r"(?i)(?<![\w./-])[\w./-]+\.(?:py|[cm]?js|jsx|tsx?|go|rs|rb|java|c|h|cc|cpp|cs|php|sh|sql|json|ya?ml|toml|html?|s?css|vue|svelte|swift|kt|lua|tf|proto)\b")
+REPORT_DOC_ASK = re.compile(r"(?i)\b(?:write|create|produce|generate|draft|save|publish|summari[sz]e|document|update|edit|change)\b[^\n]{0,60}\b(?:reports?|docs?|documentation|readme|markdown|notes?)\b|\b(?:reports?|docs?|documentation)(?:[- ]only\b|\s*:)|\w\.md\b")
+
+
+def committed_only_md(task):
+    """True when the job's commits since its start touch only markdown files."""
+    tree = task.get("tree"); path, start = (tree[1], task.get("start") or tree[3]) if tree else (task.get("cwd"), task.get("start"))
+    names = (_run.git(path, "diff", "--name-only", f"{start}..HEAD") or "").splitlines() if path and start else []
+    return bool(names) and all(n.lower().endswith((".md", ".markdown")) for n in names)
+
+
+def build_noop(task, got, log):
+    """True when a build job really changed nothing: a committed result is work, unless a brief that names code files got only markdown."""
+    if task.get("reported_nochange") or task.get("box_refs") or not noop_task(task) or rulings_done(task, log): return False   # an accepted no-change report or a full set of rulings is the answer; moved branches are work
+    try: log_text = (_run.OUT / log).read_text(errors="replace")
+    except (OSError, TypeError): log_text = ""
+    if _run.routing.no_change_answer(log_text): return False   # work already present (main/existing PR/worktree) is the answer, not a lane no-op
+    if re.search(r"\bcommits=[1-9]\d*", got or ""):
+        brief = f"{task.get('brief') or ''}\n{(task.get('opts') or {}).get('paths') or ''}"
+        return bool(CODE_FILE.search(brief)) and not REPORT_DOC_ASK.search(brief) and not named_report_file(task) and committed_only_md(task)
+    return (got or "").startswith(("no-change", "commits=0")) or report_noop(log)
+
+
+def no_work_brief(task, got):
+    """True when the job finished with commits=0 on a code brief: not a doc pass, not a read-only audit/report brief."""
+    if not (got or "").startswith(("no-change", "commits=0")): return False
+    if task["id"].startswith(("doc", "docs")): return False
+    if named_output(task) or _run.NO_DIFF_OK.match(_run.base_all(task["id"])): return False
+    return True

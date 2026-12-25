@@ -1,0 +1,179 @@
+"""The merge train never puts main back to an older state (a rewritten branch did, 12-23: 104 files)."""
+import json, os, pathlib, subprocess, sys
+
+import pytest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import merge_train as M
+from swarm.core import execute
+from swarm.core.landing import restack as rebase
+
+LANES = {"l": {"trailer": "T <t@t>"}}
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t").items(): monkeypatch.setenv(k, v)
+    monkeypatch.setattr(M, "_sandbox_enabled", lambda: False)
+    for d in ("work", "out", "queue", "done"): (tmp_path / d).mkdir()
+    r = tmp_path / "repo"; r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    commit(r, "base", a="a", x="x", **{f"n{i}": "old" for i in range(4)})
+    return r
+
+
+def git(r, *a, ok=True):
+    p = subprocess.run(["git", "-C", str(r), *a], capture_output=True, text=True)
+    assert not ok or p.returncode == 0, p.stderr
+    return p.stdout.strip()
+
+
+def commit(r, msg, **files):
+    for f, text in files.items(): (r / f).write_text(text + "\n")
+    git(r, "add", "-A"); git(r, "commit", "-qm", msg)
+
+
+def side_merged(r, name):
+    """A lane branch that merged another branch and resolved a conflict in it; main has moved in between."""
+    git(r, "checkout", "-qb", "side"); commit(r, "side", x="side")
+    git(r, "checkout", "-q", "main"); commit(r, "landed work", x="mainx", **{f"n{i}": "new" for i in range(4)})
+    git(r, "checkout", "-qb", f"lane/{name}-swarm"); git(r, "merge", "-q", "side", ok=False); commit(r, "merge side, resolved", x="both")
+
+
+def train(tmp_path, repo, name):
+    git(repo, "checkout", "-q", "main")
+    (tmp_path / "out" / f"rv-{name}.ok.log").write_text("VERDICT: land\n")
+    git(repo, "worktree", "add", "-q", str(tmp_path / "work" / name), f"lane/{name}-swarm")
+    return M.run_tick(root=tmp_path, cfg={"auto": [str(repo)], "tests": {"repo": "true"}})
+
+
+def test_trailer_rewrite_changes_no_file(repo):
+    side_merged(repo, "job")
+    before = git(repo, "diff", "--name-only", "main", "HEAD")
+    assert execute.rewrite_trailers(str(repo), "main", "T <t@t>", LANES)
+    assert git(repo, "diff", "--name-only", "main", "HEAD") == before == "x"
+    old_parents = [p for c in git(repo, "rev-list", "--parents", "main..HEAD").splitlines() for p in c.split()[1:]]
+    assert git(repo, "merge-base", "main", "side") in old_parents, "the side commit keeps its own old parent"
+
+
+@pytest.mark.parametrize("main_moves", [False, True])
+def test_a_branch_with_merges_lands_with_its_resolution(tmp_path, repo, main_moves):
+    side_merged(repo, "job")
+    if main_moves: git(repo, "checkout", "-q", "main"); commit(repo, "more", m="m")
+    out = train(tmp_path, repo, "job")
+    assert "merged" in out, out
+    show = lambda f: git(repo, "show", f"main:{f}")
+    assert show("x") == "both" and show("n1") == "new" and (not main_moves or show("m") == "m")
+
+
+def test_restack_leaves_a_branch_with_merges_alone(repo):
+    side_merged(repo, "job"); tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main"); commit(repo, "more", m="m")
+    assert rebase.rebase_branch(str(repo), "lane/job-swarm", "main") == ("skip", tip)
+
+
+def test_a_branch_that_undoes_main_is_refused_with_its_files(tmp_path, repo):
+    old = git(repo, "rev-parse", "HEAD^{tree}")
+    commit(repo, "landed work", **{f"n{i}": "new" for i in range(4)})
+    bad = git(repo, "commit-tree", old, "-p", "main", "-m", "job on the wrong parent")
+    git(repo, "branch", "lane/bad-swarm", bad)
+    out = train(tmp_path, repo, "bad")
+    assert "refused undoes landed work on main in 4 files: n0, n1, n2, n3" in out, out
+    assert git(repo, "show", "main:n1") == "new"
+    assert "parked" in M.run_tick(root=tmp_path, cfg={"auto": [str(repo)], "tests": {"repo": "true"}})
+
+
+def test_a_git_revert_is_no_roll_back(repo):
+    commit(repo, "landed work", **{f"n{i}": "new" for i in range(4)})
+    git(repo, "checkout", "-qb", "lane/undo-swarm"); git(repo, "revert", "--no-edit", "HEAD")
+    assert M._tree_gate(str(repo), "main", "lane/undo-swarm", "lane/undo-swarm") == ""
+    git(repo, "commit", "-q", "--amend", "--allow-empty", "-m", "undo"); git(repo, "commit", "-q", "--allow-empty", "-m", "This reverts commit abc")
+    assert "undoes landed work" in M._tree_gate(str(repo), "main", "lane/undo-swarm", "lane/undo-swarm"), "the words alone excuse no file"
+
+
+def test_a_refused_resolver_output_is_not_bought_again(tmp_path, repo):
+    old = git(repo, "rev-parse", "HEAD^{tree}")
+    git(repo, "checkout", "-qb", "lane/k-swarm"); commit(repo, "job", x="job")
+    git(repo, "checkout", "-q", "main"); commit(repo, "landed work", x="mainx", **{f"n{i}": "new" for i in range(4)})
+    assert "resolving res-k" in train(tmp_path, repo, "k")
+    git(repo, "branch", "lane/res-k-swarm", git(repo, "commit-tree", old, "-p", "main", "-m", "resolved on an old tree"))
+    (tmp_path / "queue" / "res-k.md").rename(tmp_path / "done" / "res-k.md"); (tmp_path / "out" / "res-k.ok.log").write_text("ok\n")
+    again = lambda: M.run_tick(root=tmp_path, cfg={"auto": [str(repo)], "tests": {"repo": "true"}})
+    assert "refused undoes landed work on main" in again()
+    for _ in range(2): assert "parked on the same" in again()
+    assert not list((tmp_path / "queue").glob("*.md")) and git(repo, "show", "main:n1") == "new"
+
+
+def test_a_train_tree_that_is_not_the_plain_merge_is_refused(repo):
+    git(repo, "checkout", "-qb", "lane/w-swarm"); commit(repo, "work", w="w")
+    git(repo, "checkout", "-q", "main"); commit(repo, "more", m="m")
+    git(repo, "checkout", "-qb", "good", "lane/w-swarm"); git(repo, "rebase", "-q", "main")
+    assert M._tree_gate(str(repo), "main", "lane/w-swarm", "good") == ""
+    commit(repo, "lost", m="gone")
+    assert M._tree_gate(str(repo), "main", "lane/w-swarm", "good") == "train tree differs from a plain merge in: m"
+
+
+def test_trailer_rewrite_keeps_fork_point_when_main_moves(repo):
+    fork = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "job")
+    commit(repo, "work", work="work")
+    git(repo, "checkout", "-q", "main")
+    commit(repo, "landed_later", landed_later="landed_later")
+    moved = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "job")
+    assert execute.rewrite_trailers(str(repo), moved, "M <m@x>", {})
+    assert git(repo, "rev-parse", "HEAD^") == fork
+    assert git(repo, "diff", "--name-only", "HEAD^", "HEAD") == "work"
+
+
+def test_box_fail_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, monkeypatch):
+    """A host timeout after a box failure still reports a timeout so _batch_green stops instead of bisecting."""
+    import time
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "1 failed in box"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (False, "timeout 900 s"))
+    ok, tail = testrun._run_tests("pytest", repo)
+    assert ok is False
+    assert tail.startswith("timeout 900 s (host)")
+    assert "box: 1 failed in box" in tail
+    with monkeypatch.context() as m:   # the swarm's own suite never ends in a box: straight to the host
+        m.setattr(testrun, "ROOT", repo)
+        git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "train-wt"))
+        assert "box" not in testrun._run_tests("pytest", tmp_path / "train-wt")[1]
+
+    ready = []
+    for name in ("b1", "b2"):
+        git(repo, "checkout", "-qb", f"lane/{name}-swarm", "main")
+        commit(repo, name, **{f"{name}.txt": name})
+        ready.append((f"lane/{name}-swarm", name, "", ""))
+    git(repo, "checkout", "-q", "main")
+    wt = tmp_path / "batch-wt"
+    calls = []
+
+    def fake_run_tests(cmd, worktree):
+        calls.append(cmd)
+        return ok, tail
+
+    monkeypatch.setattr(testrun, "_run_tests", fake_run_tests)
+    st = {"branches": {}, "stack_max": {"repo": 4}}
+    branches, trees = testrun._batch_green(
+        tmp_path, str(repo), wt, "main", st, ready, 4, {"repo": "true"}, "repo", time.monotonic() + 60,
+    )
+    assert branches == []
+    assert trees == set()
+    assert len(calls) == 1
+    assert st["stack_max"]["repo"] == 2
+
+
+def test_trailer_rewrite_keeps_both_parents_of_a_merge(repo):
+    git(repo, "checkout", "-qb", "side")
+    commit(repo, "side", side="side")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "job")
+    commit(repo, "work", work="work")
+    base = git(repo, "rev-parse", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "join", "side")
+    assert execute.rewrite_trailers(str(repo), base, "M <m@x>", {})
+    assert len(git(repo, "rev-list", "--parents", "-1", "HEAD").split()) == 3

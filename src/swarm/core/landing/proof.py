@@ -1,0 +1,693 @@
+"""Proof that a swarm branch really landed.
+landed_proof(repo, branch, main) -> (ok, how): the tip must be an ancestor of main AND have independent evidence (a merge
+second parent, an ok status row with commits>0, or commits past its reflog creation base). `landed.txt` is never evidence."""
+import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time
+
+from swarm.core import history
+from swarm.core.landing import state as landing_state
+from swarm.core.paths import CODE, ROOT   # noqa: F401  (CODE kept for parity with the old flat import)
+
+
+_status_file = history.status_file
+STATUS_F = _status_file(ROOT)
+
+
+def _run(repo, *a):
+    return landing_state.git_output(repo, *a, timeout=60, errors="replace")
+
+
+@functools.lru_cache(maxsize=1024)
+def _commit(repo, sha):
+    """A full sha that names a commit here; one that does not raises, so it is not cached (it may arrive later)."""
+    rc, out = _run(repo, "rev-parse", "--verify", "-q", sha + "^{commit}")
+    if rc or out != sha: raise LookupError(sha)
+    return out
+
+
+def _rev(repo, ref):
+    got = _pass_rev(repo, ref)
+    if got is not _NO_PASS and got is not None:
+        return got
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        try: return _commit(str(repo), ref)
+        except LookupError: pass
+    for x in ((ref,) if ref.startswith("refs/") else (ref, "refs/heads/" + ref)):
+        rc, out = _run(repo, "rev-parse", "--verify", "-q", x + "^{commit}")
+        if rc == 0 and re.fullmatch(r"[0-9a-f]{40,64}", out):
+            return out
+    return ""
+
+
+@functools.lru_cache(maxsize=128)
+def _merge_second_parents(repo, main_sha):
+    """Second-parent tips of merge commits reachable from one immutable main commit."""
+    rc, out = _run(repo, "log", "--merges", "--format=%H %P", main_sha)
+    if rc != 0:
+        return frozenset()
+    return frozenset(parts[2] for line in out.splitlines() if len(parts := line.split()) >= 3)
+
+
+def revs(repo, names):
+    """{name: full commit sha} for the names that resolve to a commit, in one git call."""
+    names = list(dict.fromkeys(n for n in names if re.fullmatch(r"[\w./-]+", n or "")))
+    if not names: return {}
+    r = landing_state.run_git(repo, "cat-file", "--batch-check=%(objectname) %(objecttype)", input="".join(n + "^{commit}\n" for n in names),
+                              timeout=120, errors="replace")
+    if r is None: return {}
+    got = [l for l in r.stdout.splitlines() if re.search(r" (?:commit|missing|ambiguous)$", l)]   # an ambiguous name also lists its candidates
+    return {n: l.split()[0] for n, l in zip(names, got) if l.endswith(" commit")} if len(got) == len(names) else {n: s for n in names if (s := _rev(repo, n))}
+
+
+@functools.lru_cache(maxsize=256)
+def _tree(repo, sha):
+    return _run(repo, "rev-parse", "--verify", "-q", sha + "^{tree}")[1]
+
+
+def matches_tree(repo, main, tip, tree):
+    """True when merging tip into main gives exactly tree."""
+    rc, out = landing_state.merge_tree(repo, main, tip)
+    return rc == 0 and bool(out) and out == tree
+
+
+def same_tree(repo, main, tip):
+    """True when merging tip into main would change nothing: main holds the content, whatever its commits are called."""
+    return matches_tree(repo, main, tip, _tree(str(repo), _rev(repo, main)))
+
+
+@functools.lru_cache(maxsize=512)
+def _commits_on(repo, main_sha):
+    """Every commit in one immutable main commit's history: one git call for all archived lanes of a repo."""
+    return frozenset(_run(repo, "rev-list", main_sha)[1].split())
+
+
+@functools.lru_cache(maxsize=256)
+def first_parents(repo, main_sha):
+    """The commits main itself has been at: a lane archived on one shows its base, or a fast-forward, not a merged tip."""
+    return frozenset(_run(repo, "rev-list", "--first-parent", main_sha)[1].split())
+
+
+_REVERTS = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\b")
+
+
+def reverted(newest_first):
+    """The commits a later revert took back out, from (sha, message) pairs; a revert that was itself reverted takes nothing out."""
+    out = set()
+    for sha, msg in newest_first:
+        if sha not in out: out.update(_REVERTS.findall(msg))
+    return out
+
+
+def _numstats(repo, *revs):
+    """Each non-merge commit's (lines added, removed, path) table; None when git cannot answer."""
+    rc, out = _run(repo, "log", "--no-merges", "--no-renames", "--numstat", "--format=%x00", *revs)
+    return None if rc else [b.strip() for b in out.split("\0") if b.strip()]
+
+
+_READING = {}   # (repo, main sha): lock; threads that ask together wait for one whole-history read
+
+
+def _main_numstats(repo, main_sha):
+    with _READING.setdefault((repo, main_sha), threading.Lock()): return _read_main_numstats(repo, main_sha)
+
+
+def _digests(rows):
+    return {hashlib.sha256(b.encode() if isinstance(b, str) else b).hexdigest() for b in rows}
+
+
+def _stats_file(repo):
+    return ROOT / "numstats" / (hashlib.sha256(repo_key(repo).encode()).hexdigest()[:32] + ".json")
+
+
+def _save_stats(path, main_sha, digests):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        landing_state.json_write(path, {"main": main_sha, "digests": sorted(digests)})
+    except OSError: pass
+
+
+@functools.lru_cache(maxsize=256)
+def _read_main_numstats(repo, main_sha):
+    """Digests, not the tables: one drops run holds some 40 mains. A clash only costs the cherry-mark check below."""
+    path = _stats_file(repo)
+    saved = landing_state.json_read(path, {})
+    old, seen = (saved.get("main"), saved.get("digests")) if isinstance(saved, dict) else (None, None)
+    if (isinstance(old, str) and re.fullmatch(r"[0-9a-f]{40,64}", old) and isinstance(seen, list)
+            and all(isinstance(x, str) for x in seen) and _run(repo, "merge-base", "--is-ancestor", old, main_sha)[0] == 0):
+        got = _numstats(repo, f"{old}..{main_sha}")
+        if got is not None:
+            got = set(seen) | _digests(got)
+            _save_stats(path, main_sha, got)
+            return frozenset(got)
+    got = _numstats(repo, main_sha)
+    if got is None: return None
+    got = _digests(got)
+    _save_stats(path, main_sha, got)
+    return frozenset(got)
+
+
+@functools.lru_cache(maxsize=1024)
+def copied(repo, tip, main_sha):
+    """Main's newest commit that copies one of tip's when it has a copy of every one (rebased, landed by hand), else ''. Later edits on main do not undo it."""
+    if tip in _commits_on(repo, main_sha): return ""   # main holds the tip itself: nothing was copied
+    # A copy touches the same files by the same line counts, so one tip commit without such a twin settles it; cherry-mark took seconds per lane.
+    mine, theirs = _numstats(repo, f"{main_sha}..{tip}"), _main_numstats(repo, main_sha)
+    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)): return ""
+    rc, out = _run(repo, "rev-list", "--cherry-mark", "--left-right", "--no-merges", f"{main_sha}...{tip}")
+    if rc or not out or any(l.startswith(">") for l in out.splitlines()): return ""
+    return next((l[1:] for l in out.splitlines() if l.startswith("=") and _on(repo, l[1:], main_sha)), "")
+
+
+def cherry_lines(repo, upstream, head, limit=None):
+    """git cherry -v lines comparing head's commits with upstream; [] when git cannot answer."""
+    rc, out = _run(repo, "cherry", upstream, head, *([limit] if limit else []))
+    return out.splitlines() if rc == 0 else []
+
+
+def holds(repo, tip, old, main):
+    return _holds(str(repo), tip, old, _rev(repo, main))
+
+
+@functools.lru_cache(maxsize=4096)
+def _holds(repo, tip, old, main_sha):
+    """True when tip is a later state of old's branch: it holds old, a rebased old (author time and subject survive conflicts), or copies of its commits.
+    A newer date alone is no proof: the name may have been used again for other work."""
+    if _run(repo, "merge-base", "--is-ancestor", old, tip)[0] == 0: return True
+    rc, mine = _run(repo, "log", "-1", "--format=%at %s", old)
+    if not rc and mine and tip not in first_parents(repo, main_sha) and mine in _run(repo, "log", "--format=%at %s", f"{old}..{tip}")[1].splitlines(): return True
+    lines = cherry_lines(repo, tip, old)
+    return bool(lines) and all(l.startswith("-") for l in lines)
+
+
+def lane_name(ref):
+    """The branch name behind a head or an archive ref."""
+    b = str(ref).removeprefix("refs/heads/")
+    return _SUFFIX.sub("", b.removeprefix(ARCHIVE_REF)) if b.startswith(ARCHIVE_REF) else b
+
+
+def _tid(branch):
+    b = lane_name(branch)
+    if b.startswith("lane/") and b.endswith("-swarm"):
+        return b[len("lane/"):-len("-swarm")]
+    if b.startswith("lane/") and b.endswith("-train"):
+        return b[len("lane/"):-len("-train")]
+    return ""
+
+
+@functools.lru_cache(maxsize=32)
+def _status_scan(path, mtime_ns, size):
+    """(tids with an ok commits>0 row, {job: its ok row's sha}) for one immutable status ledger version."""
+    tids, shas = set(), {}
+    for r in history.rows(path):
+        if r.status != "ok": continue
+        if any((m := re.search(r"\bcommits=(\d+)\b", cell)) and int(m[1]) > 0 for cell in r.cells[4:]): tids.add(r.job_id)
+        if len(r.cells) > 4 and (m := re.search(r"\bsha=([0-9a-f]{6,})", r.cells[4])): shas[r.job_id] = m[1]
+    return frozenset(tids), shas
+
+
+def _status_proves(status_file, tid):
+    if not tid or not status_file: return False
+    try: st = pathlib.Path(status_file).stat()
+    except OSError: return False
+    return tid in _status_scan(str(status_file), st.st_mtime_ns, st.st_size)[0]
+
+
+def status_shas(status_file):
+    """{job: the head its newest ok status row reported}."""
+    try: st = pathlib.Path(status_file).stat()
+    except OSError: return {}
+    return _status_scan(str(status_file), st.st_mtime_ns, st.st_size)[1]
+
+
+def _creation_base(repo, branch_ref):
+    rc, out = _run(repo, "reflog", "show", "--format=%H", branch_ref)
+    return out.splitlines()[-1].strip() if rc == 0 and out.splitlines() else ""
+
+
+# ---- archived lanes (archive_land.py): a landed branch moves from refs/heads/lane/X to refs/archive/lane/X
+ARCHIVE_REF = "refs/archive/"
+LEDGER = "ARCHIVE.tsv"   # ts, repo git dir, branch, sha, archive ref, evidence, landing commit on main ('' = finished, nothing landed), job
+_SUFFIX = re.compile(r"-[0-9a-f]{12}$")   # a name already archived at another sha keeps both
+
+
+def archived(repo, pattern="refs/archive/lane/"):
+    """{branch name: (full ref, sha)} of archived lanes; of two under one name the newer commit wins."""
+    got = _pass_archived(repo, pattern)
+    if got is not None:
+        return got
+    rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)", *([pattern] if isinstance(pattern, str) else pattern))
+    rows = [l.split("\t") for l in out.splitlines() if "\t" in l] if rc == 0 else []
+    return {lane_name(r): (r, s) for r, s in rows}
+
+
+_NO_PASS = object()
+_PASS_REFS = contextvars.ContextVar("swarm_landing_pass_refs", default=None)
+
+
+class RefPass:
+    """Refs read once per repo (one for-each-ref each) for the life of one landing pass only."""
+    def __init__(self):
+        self._refs, self._arch, self._arch_rows = {}, {}, {}
+
+    def _load(self, repo):
+        repo = str(repo)
+        if repo in self._refs:
+            return self._refs[repo]
+        rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)%09%(objecttype)")
+        if rc != 0:
+            self._refs[repo] = None
+            return None
+        refs, arch = {}, []
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            name, sha, typ = parts[0], parts[1], parts[2]
+            refs[name] = (sha, typ)
+            if name.startswith(ARCHIVE_REF + "lane/"):
+                arch.append((name, sha))
+        self._refs[repo] = refs
+        self._arch_rows[repo] = arch
+        self._arch[repo] = {lane_name(r): (r, s) for r, s in arch}
+        return refs
+
+    def rev(self, repo, ref):
+        name = str(ref or "").strip()
+        if not name or name.startswith("-"):
+            return ""
+        if re.fullmatch(r"[0-9a-fA-F]{4,64}", name) or any(c in name for c in "^~:@{}"):
+            return None
+        if name in ("HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9._/-]+", name):
+            return None
+        refs = self._load(repo)
+        if refs is None:
+            return None
+        cands = [name] if name.startswith("refs/") else (
+            name, "refs/" + name, "refs/tags/" + name, "refs/heads/" + name, "refs/remotes/" + name, "refs/remotes/" + name + "/HEAD")
+        for c in cands:
+            got = refs.get(c)
+            if not got:
+                continue
+            sha, typ = got
+            return sha if typ == "commit" else None
+        return ""
+
+    def archived(self, repo, pattern):
+        if self._load(repo) is None:
+            return None
+        repo = str(repo)
+        if pattern == "refs/archive/lane/":
+            return dict(self._arch.get(repo, {}))
+        pats = [pattern] if isinstance(pattern, str) else list(pattern)
+        def match(ref, p):
+            return fnmatch.fnmatchcase(ref, p) if any(c in p for c in "*?[") else ref.startswith(p)
+        return {lane_name(r): (r, s) for r, s in self._arch_rows.get(repo, ()) if any(match(r, p) for p in pats)}
+
+
+def _pass_rev(repo, ref):
+    view = _PASS_REFS.get()
+    return _NO_PASS if view is None else view.rev(repo, ref)
+
+
+def _pass_archived(repo, pattern):
+    view = _PASS_REFS.get()
+    return None if view is None else view.archived(repo, pattern)
+
+
+def pass_active():
+    return _PASS_REFS.get() is not None
+
+
+@contextlib.contextmanager
+def ref_pass():
+    """Read refs once per repo for one pass; the cache is dropped when the outermost pass ends."""
+    view = _PASS_REFS.get()
+    if view is not None:
+        yield view
+        return
+    token = _PASS_REFS.set(RefPass())
+    try:
+        yield _PASS_REFS.get()
+    finally:
+        _PASS_REFS.reset(token)
+
+
+def lane_tips(repo):
+    """{branch name: (full ref, sha)} for every lane, a head first, else its archive ref."""
+    rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/lane/")
+    heads = dict(l.split("\t") for l in out.splitlines() if "\t" in l) if rc == 0 else {}
+    return {**archived(repo), **{r.removeprefix("refs/heads/"): (r, s) for r, s in heads.items()}}
+
+
+def lane_ref(repo, branch):
+    """The one branch resolver: the full ref of the head, else of the archive ref, else ''."""
+    name = str(branch).removeprefix("refs/heads/")
+    if not name or name.startswith("refs/"):
+        return name if name and _rev(repo, name) else ""
+    if _rev(repo, "refs/heads/" + name):
+        return "refs/heads/" + name
+    if not name.startswith("lane/"):
+        return ""
+    got = archived(repo, (ARCHIVE_REF + name, ARCHIVE_REF + name + "-*")).get(name)
+    return got[0] if got else ""
+
+
+def repo_key(repo):
+    """One name for a repo however it was reached (checkout, worktree, subdirectory)."""
+    rc, out = _run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return os.path.realpath(out) if rc == 0 and out else os.path.realpath(str(repo))
+
+
+def snapshot(repo, main):
+    """(main, main sha, {ref short: sha} heads plus archived lanes, merged head names) for one repo; None without a main."""
+    msha = _rev(repo, main) if main else ""
+    if not msha: return None
+    def refs(*a):
+        rc, out = _run(repo, "for-each-ref", *a)
+        return out.splitlines() if rc == 0 else []
+    tips = dict(l.split("\t", 1) for l in refs("--format=%(refname:short)%09%(objectname)", "refs/heads") if "\t" in l)
+    tips |= {ARCHIVE_REF + n: s for n, (_ref, s) in archived(repo).items()}
+    merged = {l for l in refs("--format=%(refname:short)", "--merged", msha, "refs/heads") if l}
+    return main, msha, tips, merged
+
+
+@functools.lru_cache(maxsize=16)
+def _ledger_at(path, mtime_ns, size):
+    try:
+        lines = pathlib.Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return ()
+    return tuple(c[:8] for c in (l.split("\t") for l in lines) if len(c) >= 8)
+
+
+@functools.lru_cache(maxsize=16)
+def _train_at(path, mtime_ns, size):
+    """{the lane's own tip: [(merge, repo)]} of the merged train rows, also when a resolver's branch carried the work."""
+    try:
+        rows = landing_state.train_rows(pathlib.Path(path).parent)
+        out = collections.defaultdict(list)
+        for v in rows.values():
+            if v.get("state") != "merged": continue
+            m = re.match(r"resolver output (\S+) landed", str(v.get("note", "")))
+            by = rows.get(m[1], {}) if m else v   # the resolver's own row holds the merge
+            if not str(by.get("note", "")).startswith("merged") or not by.get("sha"): continue   # only a merge the train made records its commit in sha
+            for src in {v.get("src"), *(v.get("res_pair") or [])[:1]} - {None, ""}:
+                out[str(src)].append((str(by["sha"]), str(by.get("repo") or v.get("repo") or "")))
+        return dict(out)
+    except AttributeError:
+        return {}
+
+
+def _cached(fn, path, empty):
+    try:
+        st = pathlib.Path(path).stat()
+    except OSError:
+        return empty
+    return fn(str(path), st.st_mtime_ns, st.st_size)
+
+
+def ledger(root):
+    return _cached(_ledger_at, pathlib.Path(root) / LEDGER, ())
+
+
+@functools.lru_cache(maxsize=512)
+def _short_on(repo, main_sha):
+    """The first 7 digits of every commit on main: STATUS names commits by short sha, and most are not there."""
+    return frozenset(c[:7] for c in _commits_on(repo, main_sha))
+
+
+def _on(repo, sha, main):
+    if re.fullmatch(r"[0-9a-f]{40}", main) and (have := _commits_on(str(repo), main)):
+        if re.fullmatch(r"[0-9a-f]{40}", sha): return sha in have
+        if re.fullmatch(r"[0-9a-f]{7,39}", sha) and sha[:7] not in _short_on(str(repo), main): return False
+    return bool(sha) and _run(repo, "merge-base", "--is-ancestor", sha, main)[0] == 0
+
+
+def landing(root, repo, branch, tip, main):
+    """(commit on main, evidence) when the archive ledger or a merged train row whose src is exactly tip says tip landed, else ('', '').
+    A rebased landing leaves tip off main: the row is what ties the two together."""
+    if not tip:
+        return "", ""
+    main = _rev(repo, main)
+    name = lane_name(branch)
+    rows = [r for r in ledger(root) if r[2] == name and r[3] == tip and r[6] and r[1] == repo_key(repo) and _on(repo, r[6], main)]
+    if rows:
+        return rows[-1][6], rows[-1][5]
+    for sha, where in _cached(_train_at, pathlib.Path(root) / "train.json", {}).get(tip, []):
+        if (not where or repo_key(where) == repo_key(repo)) and _on(repo, sha, main):
+            return _rev(repo, sha), "train-row"
+    return "", ""
+
+
+def archived_proof(root, repo, name, tip, full, main):
+    """(tip, commit on main, evidence) when an archived tip of this lane proves it landed, else ("", "", why).
+    full: the commit STATUS names, '' when it names none. A name can be used again: a tip that does not hold full proves nothing.
+    Without a record a tip on main counts, unless it is one of main's own commits: then it may be only the base the lane started from."""
+    mine = [r[3] for r in ledger(root) if r[2] == name and r[6] and r[3] != tip and r[1] == repo_key(repo)]   # archived again since: every landing still counts
+    for t in dict.fromkeys(x for x in (tip, *reversed(mine), full) if x):
+        got, how = landing(root, repo, name, t, main)
+        if not got and _on(repo, t, _rev(repo, main)) and (full and t != full or t == full == tip or t not in first_parents(str(repo), _rev(repo, main))): got, how = t, "archived"   # holds() has the last word when STATUS names the commit
+        if not got and (c := copied(str(repo), t, _rev(repo, main))): got, how = c, "copied"
+        if got and (not full or t == full or holds(repo, t, full, main)): return t, got, how   # asked last: it costs the most git calls
+    return "", "", "archived, not proven"
+
+
+def archived_job(repo, name, tip, main_sha, status_file):
+    """landed_proof of an archived lane whose tip and main are known: archived_proof against the commit STATUS names."""
+    sha = status_shas(status_file).get(_tid(name), "")
+    full = tip if sha and tip.startswith(sha) else _rev(repo, sha) if sha else ""
+    got, _on_main, how = archived_proof(pathlib.Path(status_file).parent, repo, name, tip, full, main_sha)
+    return bool(got), how
+
+
+def archived_landed(root):
+    """Branch names the ledger says were archived after landing. A name since reused, its head at another commit, is not one."""
+    shas = collections.defaultdict(set)
+    for r in ledger(root):
+        if r[6]: shas[r[1], r[2]].add(r[3])
+    heads = {}
+    for repo in {k[0] for k in shas}:
+        rc, out = _run(repo, "for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads/")
+        heads[repo] = dict(l.split("\t") for l in out.splitlines() if "\t" in l) if rc == 0 else None
+    bad = {n for (repo, n), s in shas.items() if heads[repo] is None or (n in heads[repo] and heads[repo][n] not in s)}
+    return {n for _repo, n in shas} - bad
+
+
+def landed_file(root):
+    """The one landed ledger path: every reader/writer asks here instead of building the name itself."""
+    return pathlib.Path(root) / "landed.txt"
+
+
+def landed_set(root):
+    """Branch names recorded in the landed ledger, whitespace-split; a missing file is the empty set."""
+    try:
+        return set(landed_file(root).read_text().split())
+    except OSError:
+        return set()
+
+
+def landed_add(root, branch, repo=None, main="main", *, tip=None, status_file=None, missing="no repo/main", early=True):
+    """Append branch to the landed ledger only after landed_proof (and tip on main when given); log a refused write."""
+    if repo is not None and tip and not landing_state.is_ancestor(repo, tip, main):
+        return False
+    f = landed_file(root)
+    if early:
+        with landed_lock(root):
+            if branch in (f.read_text(errors="replace") if f.exists() else "").split(): return True
+    if not repo or not main:
+        log_no_landed(root, branch, missing); return False
+    token = _PASS_REFS.set(None)   # a landed.txt name is permanent: judge the branch tip as it is now, never a pass snapshot
+    try:
+        ok, how = landed_proof(repo, branch, main, status_file=status_file)
+    finally:
+        _PASS_REFS.reset(token)
+    if not ok:
+        log_no_landed(root, branch, how); return False
+    with landed_lock(root):
+        old = f.read_text(errors="replace") if f.exists() else ""
+        if branch in old.split(): return True
+        with open(f, "a") as fh:
+            if old and not old.endswith("\n"): fh.write("\n")
+            fh.write(branch + "\n")
+    return True
+
+
+@contextlib.contextmanager
+def landed_lock(root):
+    """Exclusive lock serializing every landed.txt rewrite/append (stable .landed.lock inode, never replaced)."""
+    p = pathlib.Path(root) / ".landed.lock"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def log_no_landed(root, branch, how):
+    """Audit line for a landed.txt write refused for lack of proof (once per branch+reason)."""
+    p, needle = pathlib.Path(root) / "LANDED_PROOF.log", f"\t{branch}\tno-change, not landed\t{how}\n"
+    try:
+        if needle in p.read_text(errors="replace"): return
+    except OSError: pass
+    try:
+        with open(p, "a") as f: f.write(f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())}" + needle)
+    except OSError: pass
+
+
+# ---- done = merged, tested, live where deployed, branch and worktree gone. Counted and reported, never a hold.
+DONE_CHECKS = ("merge", "test", "live", "branch", "worktree")
+DEPLOYED = ("claude-remote-session-skill",)   # plus the swarm's own checkout and any repo with a refs/swarm-live/ ref
+NOT_CODE = re.compile(r"(?:^|/)(?:docs/|test_[^/]*\.py$|[^/]*\.(?:md|tsv)$)")
+TESTED = re.compile(r"(?mi)^Tested:[ \t]*\S.*\bpass[ \t.]*$")
+NOT_PASSED = re.compile(r"(?i)\b[1-9]\d* (?:tests? )?(?:failed|failing|failures?|errors?)\b|(?<![\w./=-])(?<!\b0 )(?<!\b0 test )(?<!\b0 tests )failed(?![\w/=-]|\.\w)|(?:\bnot|\bnever|n't)\s+pass")   # a result, not a command's "-k 'not slow'"
+
+
+def tested(message):
+    return any(not NOT_PASSED.search(m[0]) for m in TESTED.finditer(message))
+
+
+def done_facts(repo, main, root):
+    """What done_gaps needs, read once per repo; None when main cannot be read (no gaps are better than false ones)."""
+    def out(*a): return _run(repo, *a)[1]
+    refs = [(ref, sha) for sha, _, ref in (l.partition(" ") for l in out("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/", "refs/swarm-live/").splitlines())]
+    live = [sha for ref, sha in refs if ref.startswith("refs/swarm-live/")]
+    train = landing_state.train_rows(root)
+    # one read of main: each commit -> the commit on main's first-parent line that brought it in, and that commit's message
+    parents, message = {}, {}
+    rc, log = _run(repo, "log", "--format=%H%x00%P%x00%B%x00", main)
+    if rc: return None
+    fields = log.split("\0")
+    for sha, ps, msg in zip(fields[::3], fields[1::3], fields[2::3]):
+        sha = sha.strip(); parents[sha] = ps.split(); message[sha] = msg
+    line, c = [], _rev(repo, main)
+    while c in parents: line.append(c); c = (parents[c] or [""])[0]
+    land = {}
+    for on_main in reversed(line):
+        todo = [on_main]
+        while todo:
+            if (c := todo.pop()) in parents and c not in land: land[c] = on_main; todo += parents[c]
+    return {"repo": str(repo), "main": line[0] if line else main, "root": pathlib.Path(root), "train": train, "live": live[0] if live else "",
+            "archived": archived(repo), "parents": parents, "live_has": _reach(repo, parents, live[0]) if live else frozenset(), "code": {},
+            "deployed": bool(live) or os.path.basename(repo) in DEPLOYED or os.path.realpath(repo) == os.path.realpath(root),
+            "land": land, "message": message, "reverted": reverted(message.items()),
+            "heads": {ref for ref, _ in refs if ref.startswith("refs/heads/")},
+            "checked_out": {l[7:] for l in out("worktree", "list", "--porcelain").splitlines() if l.startswith("branch ")}}
+
+
+def _reach(repo, parents, sha):
+    """Every commit reachable from sha, from main's own history when it is there."""
+    if sha not in parents: return frozenset(_run(repo, "rev-list", sha)[1].split())
+    seen, todo = set(), [sha]
+    while todo:
+        c = todo.pop()
+        if c not in seen: seen.add(c); todo += parents.get(c, ())
+    return frozenset(seen)
+
+
+def _brings_code(f, land):
+    """True when what this landing brought in (all that is not live yet, when no merge commit bounds it) holds code."""
+    if land not in f["code"]:
+        merge = len(f["parents"][land]) > 1
+        # a fast-forward or direct landing has no merge commit: everything not yet live counts, and with no live ref nothing bounds it
+        f["code"][land] = not merge and not f["live"] or any(not NOT_CODE.search(x) for x in _run(
+            f["repo"], "diff", "--name-only", *([f"{land}^1", land] if merge else [f"{f['live']}...{land}"]))[1].splitlines())
+    return f["code"][land]
+
+
+def done_gaps(f, jobs, tip, branches=(), landed=False):
+    """The DONE_CHECKS this work fails. tip is its commit (or the sha it landed as); unmerged work fails only "merge".
+    branches: refs to check besides the jobs' lane branches; landed: the caller proved main holds the content."""
+    repo = f["repo"]
+    jobs = [j for j in jobs if j]
+    names = {f"lane/{j}-swarm" for j in jobs} | {b.removeprefix("refs/heads/") for b in branches if b}
+    refs = {"refs/heads/" + n for n in names}
+    rows = [f["train"].get(n, {}) for n in sorted(names)]
+    full = tip if tip in f["parents"] else (_rev(repo, tip) or _rev(repo, lane_ref(repo, tip) or tip)) if tip else ""
+    land, how = f["land"].get(full), ""
+    for n in sorted(names) if full and not land else ():   # a rebased landing: tip is the lane's own commit, main has the train's
+        got, how = landing(f["root"], repo, n, full, f["main"])
+        if land := f["land"].get(got): break
+    for n in () if land or refs & f["heads"] else sorted(names & f["archived"].keys()):   # no live head: what was archived may be this work, rebased
+        old, got, how = archived_proof(f["root"], repo, n, f["archived"][n][1], full, f["main"])
+        if land := f["land"].get(got): full = old; break
+    if not landed and (not land or land in f["reverted"] or full in f["reverted"]):
+        return ["merge"]
+    gaps = []
+    if not (land and (tested(f["message"][land]) or how == "train-row"   # the train only merges what it tested
+            # merges from before the trailer: the train only merged what it had tested; "already in main" proves no test
+            or any(r.get("state") == "merged" and r.get("src") == full and str(r.get("note", "")).startswith(("merged", "resolver output")) for r in rows))
+            or any(full and r.get("tested") == full for r in rows)):
+        gaps.append("test")
+    if f["deployed"] and land not in f["live_has"] and (not land or _brings_code(f, land)): gaps.append("live")
+    if refs & f["heads"]: gaps.append("branch")
+    if refs & f["checked_out"] or any((f["root"] / "work" / j).exists() for j in jobs): gaps.append("worktree")
+    return gaps
+
+
+def done_line(all_gaps, unreadable=0):
+    """'done X/Y; failing: merge a, ...' for one gap list per finished job."""
+    n = collections.Counter(g for gaps in all_gaps for g in gaps)
+    return (f"done {sum(not g for g in all_gaps)}/{len(all_gaps)}; failing: " + ", ".join(f"{k} {n[k]}" for k in DONE_CHECKS)
+            + (f"; unreadable {unreadable}" if unreadable else ""))
+
+
+def landed_proof(repo, branch, main, status_file=None):
+    """Git/STATUS proof, then the landing records (archive ledger, merged train row) when the tip is not on main.
+    branch may name an archived lane: the head is used first, else refs/archive."""
+    repo, branch, main = str(repo or ""), str(branch or ""), str(main or "")
+    if not repo or not branch or not main: return False, "missing input"
+    ref = branch if branch.startswith("refs/") else (lane_ref(repo, branch) or branch)
+    if ref.startswith(ARCHIVE_REF):
+        main_sha, tip = _rev(repo, main), _rev(repo, ref)
+        if not (main_sha and tip): return False, "no-branch" if main_sha else "no-main"
+        return archived_job(repo, lane_name(ref), tip, main_sha, status_file or STATUS_F)
+    main_sha = _rev(repo, main)
+    if not main_sha: return False, "no-main"
+    branch_ref = ref if ref.startswith("refs/") else "refs/heads/" + ref
+    tip = _rev(repo, branch_ref)
+    if not tip: return False, "no-branch"
+    if not _on(repo, tip, main_sha): ok, how = False, "not-ancestor"
+    else:
+        creation = _creation_base(repo, branch_ref)
+        if creation and creation == tip: return False, "empty"   # hard rule: a branch that never advanced past creation never landed
+        if tip in _merge_second_parents(repo, main_sha): return True, "merge-parent"
+        if _status_proves(status_file or STATUS_F, _tid(branch)): return True, "status-commits"
+        if creation:
+            rc, out = _run(repo, "rev-list", "--count", f"{creation}..{tip}")
+            if rc == 0 and out.isdigit() and int(out) > 0: return True, "own-commits"
+        ok, how = False, "empty"
+    if not (how == "empty" and _creation_base(repo, branch_ref) == tip):
+        got, why = landing(pathlib.Path(status_file or STATUS_F).parent, repo, branch, tip, main_sha)
+        if got: return True, why
+    return ok, how
+
+
+_CLAIM_SHA = r"[0-9a-f]{7,40}"
+# a "merged/landed" claim in a job's reply or report: "merged <sha>", "merged as <sha>", "merged <branch> as <sha>", "landed:<sha>"
+_CLAIM = re.compile(
+    r"\b(?:merged|landed)(?:\s+[^\s]+)?\s+(?:as|at|in)\s+(" + _CLAIM_SHA + r")\b"
+    r"|\b(?:merged|landed)\s+(" + _CLAIM_SHA + r")\b"
+    r"|\b(?:merged|landed):\s*(" + _CLAIM_SHA + r")\b", re.I)
+_CLAIM_NEG = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)\b|n['’]t)(?:\s+\w+){0,3}\s+$")
+
+
+def claim(text):
+    """The sha a reply/report says the work merged as; "" when it names none or every claim is negated ("not yet merged at <sha>")."""
+    for m in _CLAIM.finditer(text or ""):
+        sha = next((g for g in m.groups() if g), "")
+        if sha and not _CLAIM_NEG.search(text[:m.start()]):
+            return sha.lower()
+    return ""
+
+
+def claim_landed(repo, target, text):
+    """("landed", sha) when text's merge claim names a commit on the target branch here, ("unverified", sha) when it names
+    one this host does not have on target, ("", "") when it names none. A claim is never proof on its own."""
+    sha = claim(text)
+    if not sha:
+        return "", ""
+    full = _rev(repo, sha)
+    return ("landed", full) if full and _on(repo, full, target) else ("unverified", sha)

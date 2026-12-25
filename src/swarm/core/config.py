@@ -1,0 +1,525 @@
+"""Read, validate and atomically save the one routing config file, plus its hold, cache and brief helpers.
+The config is plain JSON data. Validation returns human-readable error strings instead of raising; callers decide whether to stop."""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+from swarm.core.paths import CODE
+
+def _env_path():
+    return pathlib.Path(os.environ.get("SWARM_ROUTING") or pathlib.Path(os.environ.get("CRSS_HOME") or "~/.config/crss").expanduser() / "routing.json")
+
+PATH = _INIT_PATH = _env_path()
+LANE_KEYS = {"tool", "model", "gateway", "privacy", "cap", "time_limit_s", "cost"}
+# Brief header keys: one list. The swarm CLI (KEYS/OPTIONAL), the runner (OPT_LINE/HEADER_KEYS) and core.history (OPTION_RE) build theirs from it.
+HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier priority pri session keep variant speed parallel frame consumes scratch check output review worktree branch campaign timeout after repo commit privacy media".split())
+OPTIONAL_KEYS = HEADER_KEYS - {"cwd", "lane"}   # header lines that may follow the cwd:/lane: pair
+# Scheduler/tool tuning knobs live in routing.json "tuning" (or the matching schedule/limits/tick key); these are only fallbacks for older configs.
+TUNING_DEFAULTS = {
+    "max_attempts": 4, "rate_attempts": 4, "go_max_age_s": 5 * 3600, "meter_retry_s": 300,
+    "mem_reserve_kb": 1_000_000, "heavy_bytes": 10_000_000, "hamster_max": 26000,
+    "default_priority": 5, "provider_retry_s": 60, "after_grace_s": 120, "stream_quiet_s": 20,
+    "stall_work_s": 300, "stall_review_s": 900, "stall_devin_s": 1800,
+}
+
+GIT_CACHE = {}   # (tag, repo, args) -> (ts, (rc, value)): read-only git repeats within one process, cleared before any mutating call
+_FILE_CACHE = {}   # (path, mtime_ns, size) -> text: a file's bytes are cached while its stat is unchanged
+_GIT_WRITE_CMDS = frozenset("checkout switch merge rebase cherry-pick cherry commit push fetch pull update-ref tag stash clean restore apply am gc prune worktree symbolic-ref mv rm reset revert replace notes filter-branch bisect bundle".split())
+_BRANCH_WRITE_FLAGS = ("-d", "-D", "-f", "-m", "-M", "--force", "--delete", "--move", "--set-upstream", "--set-upstream-to", "--edit-description", "--unset-upstream")
+
+BUILD_RETRY_STRONG = ("fireworks", "godeepseek", "commandcode")
+NOOP_RETRY_LINE = ("A previous attempt on {lane} made no changes; if you still find nothing to change, "
+                   "say exactly why with file:line evidence.")
+NOOP_EXPECTED_KINDS = ("rv", "res-", "resb-", "rb-", "rbb-", "ul-", "bundle-", "prep-land", "surge-", "probe-", "split-", "supply-", "land-", "tri-")
+REPORT_ONLY_TEXT = re.compile(r"(?i)(?:\breport only\b[^\n]{0,40}\bno (?:code|files?|repo) (?:change|edit)|\bno code change\b|\bno (?:files?|repo) changes?\b(?! (?:outside|other than|except|beyond|besides|to|in)\b)|\bchange no (?:code|files?)\b|\bcommit nothing\b|\bno files? (?:written|changed)\b|\bread[- ]only\b[^\n]{0,30}\b(?:task|scan|audit|analysis|review|triage|report|sweep|reconciliation|brief)\b|\b(?:task|scan|audit)\s*[:(-]\s*read[- ]only\b|\b(?:analysis|review|triage|brief)\b[^\n]{0,10}\bread[- ]only\b|\bread only\b[,;:]?[^\n]{0,20}\b(?:one )?report\b|\bif (?:the )?(?:finding|point|problem|issue|gain)\b[^\n]{0,60}\b(?:does not reproduce|not reproduce|negligible)\b)")
+CONFLICT_OR_REBASE = re.compile(r"(?i)\b(?:resolve (?:the )?conflicts?|rebase\b[^\n]*\bonto (?:the )?(?:current )?main)\b")
+_REQUIRED_HOLD_KEYS = ("repo", "owner", "until", "why")
+
+# Everything about one installation (session names, the bus, its own paths) is the routing file's "site" block; these are the neutral values.
+SITE_NEUTRAL = {
+    "launcher": "launcher", "coordinator": "coordinator", "status": "swarm-status", "fallback": "swarm-status",
+    "org": "", "bus": "",   # path of the message-bus CLI; empty posts nothing
+    "owners": {}, "desks": {}, "base_owners": [],
+    "priv_reports": "~/.swarm/priv_reports", "rulings": "~/.swarm/rulings", "workspace_roots": [],
+    "opencode_key": "~/secrets/opencode_api.key", "token_usage": "", "private_paths": [], "routing_docs": [],
+    "hamster_instance": "", "hamster_org": "",
+    "retired": {},   # seat that is gone -> the successor that reads its mail
+    "own_sessions": [],   # name prefixes of the sessions restarted last
+    "repeats": "", "dup_lint": "", "weekly_limit": "",   # paths; empty skips the reader
+    "supply_only": {},   # repo name -> regex of the only paths supply passes may read
+    "supply_words": [],   # path regexes supply passes skip, on top of the generic ones
+    "first_repos": [], "first_jobs": [],   # tier 0: words on a brief's first line, job id prefixes
+    "usual_places": [], "project_prefixes": [],
+}
+_ROLE_WARNED = set()
+
+
+def role(key):
+    """Configured session name for a swarm role (launcher, coordinator, swarm desk = site.desks.swarm else fallback) or site key (org); empty, with one log line naming the missing key, when unset. Retired seats map to their successor."""
+    desks = site("desks") or {} if key == "swarm" else {}
+    value, label = (desks.get("swarm") or site("fallback"), "desks.swarm" if desks.get("swarm") else "fallback") if key == "swarm" else (site(key), key)
+    value = str(value or "").strip()
+    if not value or value == SITE_NEUTRAL.get(label):
+        if label not in _ROLE_WARNED:
+            _ROLE_WARNED.add(label); print(f"config: site.{label} is missing", file=sys.stderr)
+        return ""
+    return site("retired").get(value, value)
+
+
+def site(key):
+    """One installation setting: the config's site block, else neutral."""
+    try:
+        cfg = json.loads(read_cached(_env_path() if PATH == _INIT_PATH else PATH, "{}"))
+    except ValueError:
+        cfg = {}
+    block = cfg.get("site") if isinstance(cfg, dict) else None
+    return block.get(key, SITE_NEUTRAL[key]) if isinstance(block, dict) else SITE_NEUTRAL[key]
+
+
+def site_path(key):
+    """A site setting that is a path, ~ expanded; None when unset."""
+    value = site(key)
+    return pathlib.Path(os.path.expanduser(value)) if value else None
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _valid_key_ref(value):
+    if not isinstance(value, str):
+        return False
+    kind, sep, name = value.partition(":")
+    return bool(sep and kind in ("env", "file") and name.strip())
+
+
+def _str_list(value):
+    return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+
+def _walk_key_refs(node, path, errors):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            child = f"{path}.{key}" if path else str(key)
+            if key not in ("key_ref", "key_refs"):
+                _walk_key_refs(value, child, errors); continue
+            if key == "key_ref" or not isinstance(value, (dict, list)):
+                pairs = [(child, value)]
+            elif isinstance(value, dict):
+                pairs = [(f"{child}.{k}", v) for k, v in value.items()]
+            else:
+                pairs = [(f"{child}[{i}]", v) for i, v in enumerate(value)]
+            errors.extend(f"{where}: key_ref must start with env: or file: (got {ref!r})" for where, ref in pairs if not _valid_key_ref(ref))
+    elif isinstance(node, list):
+        for i, item in enumerate(node):
+            _walk_key_refs(item, f"{path}[{i}]" if path else f"[{i}]", errors)
+
+
+def _validate_holds(holds, label, errors):
+    if holds is None:
+        return
+    if isinstance(holds, dict):
+        items = [("", holds)] if any(k in holds for k in _REQUIRED_HOLD_KEYS) else list(holds.items())
+    elif isinstance(holds, list):
+        items = list(enumerate(holds))
+    else:
+        errors.append(f"{label}: must be a list or object of holds")
+        return
+    for name, hold in items:
+        where = f"{label}[{name}]" if name != "" else label
+        if not isinstance(hold, dict):
+            errors.append(f"{where}: hold must be an object with repo, owner, until, why (got {type(hold).__name__})")
+            continue
+        errors.extend(f"{where}: hold is missing {key!r}" for key in _REQUIRED_HOLD_KEYS if key not in hold)
+        errors.extend(f"{where}.{key}: hold field must not be empty" for key in _REQUIRED_HOLD_KEYS
+                      if key in hold and (hold[key] is None or str(hold[key]).strip() == ""))
+
+
+def _number_problem(value, label, lo, hi, required=False):
+    if value is None: return f"{label}: required" if required else None
+    if not _is_number(value): return f"{label}: must be a number (got {value!r})"
+    if hi is not None and value > hi: return f"{label} must be <= {hi} (got {value})"
+    if lo is not None and value < lo: return f"{label} must be >= {lo} (got {value})"
+    return None
+
+
+def _local_url(value):
+    if not isinstance(value, str):
+        return True   # the string rule already names this problem
+    try:
+        u = urlsplit(value); host, port = u.hostname, u.port
+    except ValueError:
+        u, host, port = None, None, None
+    return bool(u and u.scheme in ("http", "https") and host in ("127.0.0.1", "localhost")
+                and "\\" not in u.netloc and (port is None or 0 < port < 65536))
+
+
+_TYPE_RULES = {
+    "number": _is_number,
+    "number?": lambda v: v is None or _is_number(v),
+    "strlist": _str_list,
+    "local-url": _local_url,
+    "model-map": lambda v: not isinstance(v, dict) or all(isinstance(k, str) and _str_list(x) for k, x in v.items()),
+}
+
+
+def _type_ok(value, kind):
+    if kind is int: return isinstance(value, int) and not isinstance(value, bool)
+    return _TYPE_RULES[kind](value) if isinstance(kind, str) else isinstance(value, kind)
+
+
+# Validation data: (key, type, extra rule, error). A rule runs only after the type matches.
+SECTION_RULES = {
+    "fill": (
+        ("skip", "strlist", None, "fill.skip must be a list of kind names"),
+        ("surge", "strlist", None, "fill.surge must be a list of kind names"),
+        ("surge_max", int, lambda v: v >= 0, "fill.surge_max must be a non-negative integer"),
+    ),
+    "frames": (
+        ("enabled", bool, None, "frames.enabled must be true or false"),
+        ("ab", "number?", lambda v: v is None or 0 <= v <= 1, "frames.ab must be a number 0..1"),
+        ("off_lanes", list, None, "frames.off_lanes must be a list of lanes"),
+    ),
+    "privacy": (
+        ("redact", "strlist", None, "privacy.redact must be a list of marker names"),
+    ),
+    "gateway": (
+        ("url", str, None, "gateway.url must be a URL"),
+        ("url", "local-url", None, "gateway.url must be local (127.0.0.1 or localhost only)"),
+        ("key_file", str, None, "gateway.key_file"),
+    ),
+}
+
+
+def _violations(bag, rules):
+    return [message for key, kind, rule, message in rules
+            if key in bag and not (_type_ok(bag[key], kind) and (rule is None or rule(bag[key])))]
+
+
+def _validate_sections(cfg, errors):
+    for section, rules in SECTION_RULES.items():
+        if section in cfg:
+            bag = cfg[section]
+            if isinstance(bag, dict): errors.extend(_violations(bag, rules))
+            else: errors.append(f"{section} must be an object")
+
+
+def _validate_lane(name, l, errors):
+    err = errors.append
+    if not LANE_KEYS <= set(l): err(f"lane {name} lacks {sorted(LANE_KEYS - set(l))}")
+    if l.get("privacy") not in ("public", "safe", "any"): err(f"lane {name} privacy")
+    if l.get("tool") not in ("grok", "subq") and not l.get("model"): err(f"lane {name} needs a model")
+    if "pool" in l and str(l.get("reset", "")).partition(":")[0] not in ("rolling", "daily", "weekly", "monthly"): err(f"lane {name} pool needs reset")
+    if "key" in l and "base_url" not in l: err(f"lane {name} key needs base_url")
+    if (max_cap := l.get("max_cap")) is not None:
+        if msg := _number_problem(max_cap, f"lanes.{name}.max_cap", 0, 8): err(msg)
+        cap = l.get("cap")
+        if _is_number(max_cap) and _is_number(cap) and cap > max_cap:
+            err(f"lanes.{name}.cap must be <= max_cap (got {cap} > {max_cap})")
+    gw = l.get("gateway")
+    if gw is True:   # route this lane through the local gateway; pause key becomes gw-<lane>
+        if all(l.get(k) for k in ("pool", "model", "base_url", "key")): l["via_gateway"], l["gateway"] = True, f"gw-{name}"
+        else: err(f"lane {name} gateway: true needs pool, model, base_url and key")
+    elif "gateway" in l and not (isinstance(gw, str) and gw): err(f"lane {name} gateway must be a pause key string or true")
+
+
+def _validate_routing(cfg):
+    errors = []
+    errors.extend(f"{k}: required section must be an object" for k in ("lanes", "kinds", "repos", "quota", "schedule") if not isinstance(cfg.get(k), dict))
+    if isinstance(cfg.get("schedule"), dict) and (msg := _number_problem(cfg["schedule"].get("total"), "schedule.total", 0, 30, required=True)):
+        errors.append(msg)
+    lanes = cfg["lanes"] if isinstance(cfg.get("lanes"), dict) else {}
+    for name, l in lanes.items():
+        if isinstance(l, dict): _validate_lane(name, l, errors)
+        else: errors.append(f"lane {name}: must be an object")
+    for kind, order in (cfg.get("kinds") if isinstance(cfg.get("kinds"), dict) else {}).items():
+        if not isinstance(order, (list, tuple, set)) or not set(order) <= set(lanes):
+            errors.append(f"kind {kind} names an unknown lane")
+    repos = cfg.get("repos") if isinstance(cfg.get("repos"), dict) else {}
+    errors.extend(f"repos.{k}" for k in ("workspace", "public", "safe", "private", "shared_dirs") if k not in repos)
+    if "parallel" in repos and not (isinstance(repos["parallel"], bool) or _str_list(repos["parallel"])):
+        errors.append("repos.parallel must be true or a list of repo dirs")
+    _validate_sections(cfg, errors)
+    for k, v in (cfg.get("frames") or {}).items() if isinstance(cfg.get("frames"), dict) else ():
+        if isinstance(v, dict) and not set(v) <= {"head", "tail", "name"}: errors.append(f"frames.{k} keys")
+    if "tuning" in cfg:
+        t = cfg.get("tuning")
+        if not isinstance(t, dict): errors.append("tuning must be an object")
+        else: errors.extend(f"tuning.{k} must be a non-negative number" for k, v in t.items() if not (_is_number(v) and v >= 0))
+    landing = cfg.get("landing")
+    _validate_holds(landing.get("hold") if isinstance(landing, dict) else None, "landing.hold", errors)
+    _walk_key_refs(cfg, "", errors)
+    return errors
+
+
+def validate(cfg):
+    """Return every config problem; an empty list means the config is valid."""
+    if not isinstance(cfg, dict):
+        return ["config must be a JSON object"]
+    return _validate_routing(cfg)
+
+
+def _read(path):
+    try:
+        r = json.loads(pathlib.Path(path).read_text())
+    except Exception as e:
+        raise SystemExit(f"routing file {path} is bad: {type(e).__name__}: {e}")
+    errors = validate(r)
+    if errors:
+        raise SystemExit(f"routing file {path} is bad: " + "; ".join(errors))
+    return r
+
+
+def load(path=None, strict=None):
+    """The checked routing file: a bad live file falls back to its newest good backup (on stderr); strict or any other path raises."""
+    base_path = _env_path() if PATH == _INIT_PATH else PATH
+    target = base_path if path is None else path
+    try:
+        return _read(target)
+    except (SystemExit, ValueError) as bad:
+        if strict or pathlib.Path(target) != base_path:
+            raise
+        for b in sorted(base_path.parent.glob(base_path.stem + ".bak-*"), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                r = _read(b)
+            except (SystemExit, ValueError):
+                continue
+            print(f"{bad}; using {b.name}", file=sys.stderr)
+            return r
+        raise
+
+
+def save_routing(mut, path=None):
+    """Edit routing.json atomically (with a backup beside it), validating with load; the running service reloads within 10 s."""
+    p = pathlib.Path(path) if path else _env_path()
+    with open(p.with_suffix(".lock"), "w") as lock:   # the tuner, the tick and `swarm caps` all write this file
+        fcntl.flock(lock, fcntl.LOCK_EX); r = json.loads(p.read_text()); mut(r)
+        for k, v in (r.get("lanes") or {}).items():
+            b = (r.get("bounds") or {}).get(k)
+            if b and v.get("cap") and isinstance(v["cap"], int): v["cap"] = max(int(b[0]), min(int(b[1]), v["cap"]))
+        tmp = _tmp_write(p, json.dumps(r, indent=2))
+        try:
+            if errs := _validate_routing(json.loads(tmp.read_text())): raise SystemExit(f"{tmp}: invalid routing ({'; '.join(errs)})")
+            p.with_suffix(f".bak-{time.strftime('%m%d%H%M%S')}").write_text(p.read_text()); os.replace(tmp, p)
+        except BaseException:
+            _unlink(tmp); raise
+        for old in sorted(p.parent.glob(p.stem + ".bak-*"), key=lambda b: b.stat().st_mtime)[:-10]: old.unlink()
+
+
+def _unlink(p):
+    try: p.unlink()
+    except OSError: pass
+
+
+def _tmp_write(target, text):
+    target = pathlib.Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text); fh.flush(); os.fsync(fh.fileno())
+    except BaseException:
+        try: os.unlink(tmp_name)
+        except OSError: pass
+        raise
+    return pathlib.Path(tmp_name)
+
+
+def save(path, cfg):
+    """Validate then atomically write cfg beside path (temp file in the same dir + rename)."""
+    errors = validate(cfg)
+    if errors: raise ValueError("invalid config: " + "; ".join(errors))
+    target = pathlib.Path(path); tmp = _tmp_write(target, json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+    try: os.replace(tmp, target)
+    except BaseException:
+        _unlink(tmp); raise
+
+
+def tuning(R, key):
+    """A tuning knob: routing.json tuning.<key>, else schedule/limits/tick.<key>, else TUNING_DEFAULTS[key]."""
+    for bag in (R.get("tuning"), R.get("schedule"), R.get("limits"), R.get("tick")):
+        if isinstance(bag, dict) and key in bag:
+            return bag[key]
+    return TUNING_DEFAULTS[key]
+
+
+def hold_until(holds, lane, L=None, now=None):
+    """Latest hold epoch for a lane: its own lane hold or its provider/gateway hold."""
+    gw = (L or {}).get("gateway")
+    return max(holds.get(lane, 0) or 0, holds.get(gw, 0) or 0 if gw and gw != lane else 0)
+
+
+def lane_held(holds, lane, L=None, now=None):
+    """True when a lane or its provider is held until after now."""
+    return hold_until(holds, lane, L) > (time.time() if now is None else now)
+
+
+def git_writes(args):
+    """True when this git argv mutates refs or worktrees: the subcommand after git and its options, branch flags included."""
+    toks = [str(x) for x in args]
+    if toks and toks[0] == "git": toks = toks[1:]
+    it, cmd = iter(toks), ""
+    for x in it:
+        if x in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"): next(it, None); continue
+        if not x.startswith("-"): cmd = x; break
+    return cmd in _GIT_WRITE_CMDS or (cmd == "branch" and any(f in args for f in _BRANCH_WRITE_FLAGS))
+
+
+def git_clear_if_write(args):
+    """A mutating git call anywhere in this process empties the shared read cache before it runs."""
+    if git_writes(args):
+        GIT_CACHE.clear()
+
+
+def read_cached(p, default=""):
+    """File bytes cached by stat: a rewritten or appended file (new mtime or size) re-reads, an unchanged one is free."""
+    try: st = os.stat(p)
+    except OSError: return default
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    if (hit := _FILE_CACHE.get(key)) is not None: return hit
+    try: text = pathlib.Path(p).read_text(errors="replace")
+    except OSError: return default
+    _FILE_CACHE[key] = text
+    if len(_FILE_CACHE) > 4096: _FILE_CACHE.clear()
+    return text
+
+
+RULINGS = site_path("rulings")
+
+
+def git_cached(tag, repo, args, call, ttl=30.0):
+    """Run one git call once per process: identical read-only repeats reuse the first result within ttl seconds. A mutating
+    call clears the whole cache before it runs, so later reads never see a pre-mutation result; timeouts and exceptions are not cached."""
+    if git_writes(args):
+        GIT_CACHE.clear()
+        return call()
+    key = (tag, str(repo), tuple(args))
+    if (hit := GIT_CACHE.get(key)) is not None and time.time() - hit[0] <= ttl: return hit[1]
+    try: rc, value = call()
+    except Exception:
+        GIT_CACHE.pop(key, None)
+        raise
+    if rc != 124: GIT_CACHE[key] = (time.time(), (rc, value))
+    return rc, value
+
+
+def tail_bytes(path, limit=2048):
+    """Read only the last limit bytes of a log (2 KB by default), without loading the whole file."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END); fh.seek(max(0, fh.tell() - limit))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def reexec_uv(script):
+    """Run script in its own environment: a release's own .venv (never through `current`), else `uv run`; stay on python3 without uv or in a venv."""
+    resolved = pathlib.Path(script).resolve(); root, env = resolved.parent, {**os.environ, "SWARM_UV_RUN": "1"}
+    py = root / ".venv" / "bin" / "python"
+    try:
+        if (root / "STATE_ROOT").exists() and py.exists():
+            if sys.prefix != str(root / ".venv"): os.execve(py, [str(py), str(resolved), *sys.argv[1:]], env)
+            return
+        if os.environ.get("SWARM_UV_RUN") or sys.prefix != sys.base_prefix or not shutil.which("uv"): return
+        os.execvpe("uv", ["uv", "run", "--project", str(root), "--frozen", "--no-dev", "python", str(resolved), *sys.argv[1:]], env)
+    except OSError: pass
+
+
+def noop_expected(jid):
+    """True for resolver/merge/maintenance/landing briefs whose no-diff ending is their answer, never a lane no-op."""
+    return bool(jid) and jid.startswith(NOOP_EXPECTED_KINDS)
+
+
+def report_only(jid="", text=""):
+    """True for landing/read-only/report-only and conflict/rebase briefs whose no-change ending is the requested answer, never a lane no-op."""
+    return bool((jid and jid.startswith("land-")) or (text and (REPORT_ONLY_TEXT.search(text) or CONFLICT_OR_REBASE.search(text) or re.search(r"(?m)^run:", text))))
+
+
+ALREADY_DONE_TEXT = re.compile(
+    r"(?i)(?:\balready (?:on|in) (?:the )?(?:main|master|origin/main|head)\b"
+    r"|\balready (?:exists?|present|matches?|implemented|applied|fixed|done|there)\b"
+    r"|\b(?:existing|open) pr\b[^\n]{0,80}\b(?:already|matches?|has|carries|nothing new)\b"
+    r"|\bnothing new (?:opened|created|needed|to (?:do|change|add|open|merge))\b"
+    r"|\balready (?:integrated|merged|carry|carries)\b)")
+NOT_FOUND_TEXT = re.compile(r"(?i)\b(?:could\s*not find|couldn't find|cannot find|can't find|unable to find|blocked|no host data)\b")
+
+
+def no_change_answer(log_text):
+    """True when the job's REPORT or final lines say the requested work is already present (already on main, exists,
+    matches an existing PR) and nothing was missing: that no-change ending is the answer, not a lane no-op."""
+    lines = [l for l in (log_text or "")[-6000:].splitlines() if l.strip() and not l.startswith("box-")]
+    report = [l for l in lines if re.search(r"(?i)\breport\s*:", l)]
+    probe = "\n".join(report if report else lines[-10:])
+    return bool(ALREADY_DONE_TEXT.search(probe)) and not NOT_FOUND_TEXT.search(probe)
+
+
+def rulings_done(jid, brief, log_text="", rulings_dir=None):
+    """True when a residue-*/rnl-* brief returned a ruling row for every branch it names, in its RULINGS file or log TSV block."""
+    brief = brief or ""
+    m = re.search(r"one row per branch, all (\d+)", brief)
+    want = int(m[1]) if m else len(re.findall(r"^- \S+ [0-9a-f]{7,40}\b", brief, re.M))
+    if not jid or not jid.startswith(("residue-", "rnl-")) or not want: return False
+    named = re.search(r"/rulings/([\w.-]+\.tsv)", brief)   # the file name can differ from the id (case, a redo of an earlier batch)
+    key = 2 if "repo<TAB>branch" in brief else 1   # the columns that name the branch
+    p = (pathlib.Path(rulings_dir) if rulings_dir else RULINGS) / (named[1] if named else re.sub(r"(?:-r\d+|-cont|-retry|-rq)+$", "", jid) + ".tsv")
+    try: file_text = p.read_text(errors="replace")
+    except OSError: file_text = ""
+    blocks = re.findall(r"^TSV-BEGIN[ \t]*\r?\n(.*?)^TSV-END[ \t]*\r?$", log_text or "", re.M | re.S)
+    rows = "\n".join([file_text, *blocks]).splitlines()
+    return len({tuple(l.split("\t")[:key]) for l in rows if l.count("\t") >= 2 and not l.lower().startswith(("branch\t", "repo\t"))}) >= want
+
+
+def retry_lane(conf, lane, tried=()):
+    """A different build lane for a one-time -rq retry: a stronger lane in the build order first
+    (fireworks, godeepseek, commandcode), else the next lane in build order; skips lane and tried."""
+    lanes = conf.get("lanes", {})
+    order = [x for x in (conf.get("kinds", {}).get("build") or list(lanes)) if x in lanes]
+    cands = [x for x in order if x not in {lane, *tried}]
+    if strong := next((x for x in BUILD_RETRY_STRONG if x in cands), None): return strong
+    if lane in order:
+        i = order.index(lane)
+        if nxt := next((x for x in order[i + 1:] + order[:i] if x in cands), None): return nxt
+    return cands[0] if cands else None
+
+
+def retry_brief(text, new_lane, prev_lane):
+    """Brief text for a -rq retry: lane header pinned to new_lane, one evidence line added."""
+    out = re.sub(r"(?m)^lane:.*$", f"lane: {new_lane}", text, count=1)
+    line = NOOP_RETRY_LINE.format(lane=prev_lane)
+    if line not in out:
+        out = out.rstrip("\n") + "\n" + line + "\n"
+    return out
+
+
+def _section(cfg, key, name):
+    section = cfg.get(key) if isinstance(cfg, dict) else None
+    return section.get(name) if isinstance(section, dict) else None
+
+
+def lane(cfg, lane_id):
+    """The config object for one lane, or None when absent."""
+    return _section(cfg, "lanes", lane_id)
+
+
+def unowned(cfg=None):
+    """Names in repos.unowned: code with no live owner, which nothing builds, tests, lands or counts. No cfg: the live file, or none when it cannot be read."""
+    if cfg is None:
+        try: cfg = load()
+        except (Exception, SystemExit): return set()
+    return set((cfg.get("repos") or {}).get("unowned") or [])
+
+
+def repo(cfg, repo_name):
+    """The config entry for one repo, or None when absent."""
+    return _section(cfg, "repos", repo_name)

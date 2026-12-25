@@ -1,0 +1,314 @@
+"""Hamster (tryhamster / Chief) MCP client and delivery-sandbox handling. Functions that talk to the service take ``call`` in,"""
+from __future__ import annotations
+
+import hashlib, json, os, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
+
+from swarm.core import config as _config
+from .base import BoxInfo, BoxSpec, http, no_call
+
+SEC = pathlib.Path.home() / "secrets" / "tryhamster"
+URL, ACCOUNT = "https://workbench.tryhamster.com/mcp", "https://tryhamster.com/mcp"
+INSTANCE = _config.site("hamster_instance")   # Micro: Chief is hosted, the instance size does not limit a job
+COLD_S = 360   # an ask with no step done after this long is stuck on a cold workspace (three sat 20 min, 12-18)
+ORG, FLOOR = _config.site("hamster_org"), 0.001   # run credit down to 0.1 cent; no card, never top up
+
+
+def call(tool, args, url=URL, key="instance.json"):
+    """One MCP tool call, returned as parsed JSON. HTTP errors (401 expired token, 429) raise; no retry."""
+    token = json.loads((SEC / key).read_text())["access_token"]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+    status, raw = http("POST", url, json.dumps(body).encode(), {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}", "User-Agent": "generic-client/1"}, 120)
+    if status >= 400: raise SystemExit(f"hamster: HTTP {status} on {tool}: {raw.decode(errors='replace')[:300]}")
+    out = json.loads(raw)
+    res = out.get("result") or {}
+    text = "".join(c.get("text", "") for c in res.get("content", []))
+    if "error" in out or res.get("isError"): raise SystemExit(f"hamster: {tool} failed: {(out.get('error') or text)}"[:600])
+    try: return json.JSONDecoder().raw_decode(text)[0]   # JSON, sometimes followed by prose
+    except ValueError: return {"text": text}
+
+
+def balance(call):
+    return float(call("get_billing", {"organizationId": ORG}, ACCOUNT, "token.json")["available"])
+
+
+MESSAGE_MAX = 32000   # provider limit: "Enter a message of at most 32,000 bytes"
+MAX_FILES, MAX_BRIEF = 24000, 6000   # bytes: a "small" build or fix brief, and the files it names (prompt stays under MESSAGE_MAX)
+REPO_PATH = "source/our-git/repositories?key=swarm-{key}"
+DISCOVERY_PATH = "discovery?key=swarm-{key}"
+SOURCE_READ = "source"
+THREAD_READ = "threads/{tid}"
+SANDBOX_NOTE = """Work in the repository already attached to this delivery sandbox. Read the brief, make the change on the given branch, run the relevant tests, commit, and push the branch back. Do not publish anything or start other threads.
+BRIEF:
+"""
+URL_KEYS = ("pushurl", "push_url", "remote", "remoteurl", "cloneurl", "clone_url", "repositoryurl", "repo_url", "url", "html_url")
+BRANCH_KEYS = ("branch", "headref", "head_ref", "branch_name", "branchname")
+STATE_KEYS = ("status", "state")
+EDIT = """You have no repo access and cannot run anything: the files the brief names follow in full. Make the change it asks for (someone else tests and commits it).
+Reply with edit blocks only, one per change, in exactly this form:
+@@FILE path
+@@FIND
+exact existing lines, enough to be unique
+@@WITH
+replacement lines
+@@END
+For a new file leave the FIND part empty. After the last block write DONE on its own line. If nothing should change, write NOCHANGE and the reason."""
+BLOCK = re.compile(r"^@@FILE (.+?)\n@@FIND\n(.*?)^@@WITH\n(.*?)^@@END[ \t]*$", re.S | re.M)
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def files(brief, cwd):
+    """Tracked files the brief names (path, or a unique file name), if together they fit the prompt. [] = n."""
+    if len(brief.encode()) > MAX_BRIEF: return []
+    tracked = git(cwd, "ls-files").splitlines()
+    found = []
+    for word in re.findall(r"[\w./-]+\.\w+", brief):
+        word = word.removeprefix(f"{cwd}/").removeprefix("./")
+        hit = [word] if word in tracked else [t for t in tracked if t.endswith("/" + word)]
+        if len(hit) == 1 and hit[0] not in found: found.append(hit[0])
+    budget = min(MAX_FILES, MESSAGE_MAX - len(EDIT.encode()) - len(brief.encode()) - 400)   # room for ask()'s suffix
+    if budget <= 0: return []
+    try: total = sum(len(f"\n\n===== {f} =====\n".encode()) + len((pathlib.Path(cwd) / f).read_text().encode()) for f in found)
+    except (OSError, UnicodeDecodeError): return []
+    return found if total <= budget else []
+
+
+def apply(answer, cwd, allowed, subject):
+    """Write and commit the edit blocks; all of them or none. Returns (exit code, note)."""
+    blocks = BLOCK.findall(answer)
+    if not blocks: return (0, "no change") if "NOCHANGE" in answer else (1, "no edit blocks in the answer")
+    root, new = pathlib.Path(cwd).resolve(), {}
+    for name, find, put in blocks:
+        name = name.strip()
+        path = (root / name).resolve()
+        if not path.is_relative_to(root) or ".git" in path.parts or (path.exists() and name not in allowed): return 1, f"edit outside the named files: {name}"
+        text = new.get(path, path.read_text() if path.exists() else "")
+        if not find:
+            if text: return 1, f"empty FIND on an existing file: {name}"
+            new[path] = put
+        elif text.count(find) == 1: new[path] = text.replace(find, put)
+        else: return 1, f"FIND matched {text.count(find)} times in {name}"
+    for path, text in new.items():
+        try:
+            if path.suffix == ".py": compile(text, str(path), "exec")
+            if path.suffix == ".sh" and subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True).returncode: raise SyntaxError("bash -n failed")
+        except SyntaxError as e: return 1, f"syntax error in {path.name}: {e}"
+    for path, text in new.items():
+        path.parent.mkdir(parents=True, exist_ok=True); path.write_text(text)
+    names = [str(p.relative_to(root)) for p in new]
+    git(cwd, "add", "--", *names)
+    if subprocess.run(["git", "-C", cwd, "commit", "-qm", f"hamster: {subject[:60]}"], capture_output=True).returncode:
+        return (0, "no change") if not git(cwd, "status", "--porcelain") else (1, "git commit failed")
+    return 0, "committed " + ", ".join(names)
+
+
+def _retryable_read_503(e):
+    s = str(e)
+    return bool(re.search(r"hamster: HTTP 503 on read\b", s) or (re.search(r'"status"\s*:\s*503\b', s) and re.search(r'"retryable"\s*:\s*true\b', s)))
+
+
+def _read(call, path, tries=3):
+    """call('read') with up to 3 retries on a retryable 503, sleeping 10-20 s between attempts."""
+    for attempt in range(tries + 1):
+        try: return call("read", {"path": path})
+        except SystemExit as e:
+            if attempt >= tries or not _retryable_read_503(e): raise
+            time.sleep(min(20, 10 + 5 * attempt))
+
+
+def ask(call, brief, limit=1140, pause=10, edit=False):
+    """(exit code, answer). A retry of the same brief reuses its key, so it is charged once."""
+    brief += "\n\nDo not publish anything or start threads." if edit else "\n\nAnswer in plain text, without backticks or markdown links (such an answer has arrived cut off). Do not publish anything or start threads."
+    if len(brief.encode()) > MESSAGE_MAX: raise SystemExit(f"hamster: message {len(brief.encode())} bytes is over the {MESSAGE_MAX}-byte limit")
+    path = "discovery?key=swarm-" + hashlib.sha256(brief.encode()).hexdigest()[:32]
+    try: d = call("create", {"path": path, "body": brief})
+    except SystemExit as e:   # first ask after a quiet spell: Chief's workspace is starting; the same key applies once
+        if not any(s in str(e) for s in ('"unavailable"', "'unavailable'", "model_call_unavailable")): raise
+        time.sleep(30); d = call("create", {"path": path, "body": brief})
+    iid, end, t0, resent, recovered = d.get("invocationId"), time.time() + limit, time.time(), 0, False
+    msg = lambda suffix, body: call("message", {"path": f"discovery/{iid}?key={path[-32:]}-{suffix}", "body": body})
+    while iid and time.time() < end:
+        state, err = d.get("status"), d.get("error") or {}
+        failure = (err.get("failure") or {}) if isinstance(err, dict) else {}
+        if state == "failed" and failure.get("code") == "model_call_unavailable" and failure.get("retryable") is True and not recovered and end - time.time() > 15:
+            recovered = True; time.sleep(15)
+            if time.time() >= end: break
+            d = msg("model1", "Continue the original request and give the full answer.")
+        elif state == "failed" and failure.get("code") == "model_reply_empty" and resent < 3:
+            resent += 1; d = msg(f"empty{resent}", "Your last reply was empty. Continue and give the full answer.")
+        elif state == "working":
+            time.sleep(min(pause, max(0, end - time.time())))
+            d = _read(call, f"discovery/{iid}")
+            if time.time() - t0 > COLD_S and "workspace is starting" in json.dumps((d.get("progress") or {}).get("stalled") or ""): break
+        else: break
+    state = d.get("status")
+    if state == "completed":
+        answer = text_of(d)
+        if edit and iid and "NOCHANGE" not in answer and not re.search(r"^DONE\s*$", answer, re.M):   # cut off; one follow-up recovers
+            d = msg("again", "Your answer arrived cut off. Send every edit block again, then DONE.")
+            while d.get("status") == "working" and time.time() < end:
+                time.sleep(pause); d = _read(call, f"discovery/{iid}")
+            answer = text_of(d)
+        return 0, answer
+    if state in ("working", "input_required") and iid:   # nobody answers a swarm question: stop the ask so it stops spending
+        call("update", {"path": f"discovery/{iid}/cancellation"})
+    return (124 if state == "working" else 1), f"hamster: ask {iid} ended {state}: {json.dumps(d.get('error') or d.get('inputRequests') or d)[:800]}"
+
+
+def text_of(d):
+    res = d.get("result")
+    return (res.get("text") if isinstance(res, dict) else res) or ""
+
+
+def field(obj, keys):
+    """First non-empty string value for the most preferred key, depth-first through dicts/lists."""
+    if isinstance(obj, dict):
+        for want in keys:
+            for k, v in obj.items():
+                if k.lower() == want and isinstance(v, str) and v.strip(): return v.strip()
+        vals = obj.values()
+    elif isinstance(obj, list): vals = obj
+    else: return None
+    return next((r for v in vals if (r := field(v, keys))), None)
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+
+
+def git_run(cwd, *args, check=True):
+    r = _git(cwd, *args)
+    if check and r.returncode: raise SystemExit(f"hamster: git {' '.join(args[:2])} failed: {(r.stderr or r.stdout).strip()[:400]}")
+    return r.stdout.strip()
+
+
+def clone_of(call, d, name):
+    """Clone URL of the created Our Git repo: from the create result, else matched in read source."""
+    repo = d.get("repository") if isinstance(d, dict) else None
+    if isinstance(repo, dict):
+        if u := field(repo, URL_KEYS): return u, repo.get("fullName") or name
+    src = call("read", {"path": SOURCE_READ})
+    for r in (src.get("repositories") or []) if isinstance(src, dict) else []:
+        fn = str(r.get("fullName") or "") if isinstance(r, dict) else ""
+        if fn == name or fn.endswith("/" + name) or (d.get("repositoryId") and r.get("repositoryId") == d.get("repositoryId")):
+            if u := field(r, URL_KEYS): return u, r.get("fullName") or name
+    raise SystemExit(f"hamster: created repository {name} not found in read source")
+
+
+def sandbox(call, brief, limit=1140, pause=10, cwd=None):
+    """Push the current branch to a throwaway Our Git repo, run Chief's delivery sandbox on it and fetch th."""
+    cwd = cwd or os.getcwd()
+    if git_run(cwd, "rev-parse", "--is-inside-work-tree", check=False) != "true": return 1, f"hamster: --sandbox needs a git worktree: {cwd}"
+    if git_run(cwd, "status", "--porcelain", check=False): return 1, "hamster: --sandbox needs a clean worktree (commit first)"
+    branch = git_run(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+    if branch in ("HEAD", ""): return 1, "hamster: --sandbox needs a named branch (not detached HEAD)"
+    base, t0 = git_run(cwd, "rev-parse", "HEAD"), time.time()
+    k = hashlib.sha256((brief + base).encode()).hexdigest()[:24]; name = f"swarm-{k[:16]}"
+    try: d = call("create", {"path": REPO_PATH.format(key=k), "body": name}); url, repo_name = clone_of(call, d, name)
+    except SystemExit as e: return 1, str(e)
+    push = _git(cwd, "push", url, f"{branch}:refs/heads/{branch}")
+    if push.returncode: return 1, f"hamster: sandbox push failed: {(push.stderr or push.stdout).strip()[:400]}"
+    setup_s, agent0, end = time.time() - t0, time.time(), time.time() + limit
+    prompt = SANDBOX_NOTE + brief + f"\n\nRepository: {repo_name} ({url})\nBranch: {branch}\nBase commit: {base}\n"
+    try:
+        d = call("create", {"path": DISCOVERY_PATH.format(key=k + "d"), "body": prompt}); iid = d.get("invocationId")
+        while iid and time.time() < end and d.get("status") == "working":
+            time.sleep(min(pause, max(0, end - time.time()))); d = _read(call, f"discovery/{iid}")
+    except SystemExit as e: return 1, str(e)
+    state = d.get("status")
+    if state in ("working", "input_required") and iid:
+        try: call("update", {"path": f"discovery/{iid}/cancellation"})
+        except SystemExit: pass
+    if state != "completed": return (124 if state == "working" else 1), f"hamster: sandbox ask {iid} ended {state}: {json.dumps(d.get('error') or d.get('inputRequests') or d)[:800]}"
+    tid = field(d.get("startedThreads") or [], ("threadid", "thread_id", "id"))
+    if not tid: return 1, f"hamster: sandbox ask started no thread: {json.dumps(d)[:400]}"
+    th = {"threadId": tid}
+    while time.time() < end:
+        if (state := th.get("status") or th.get("state") or field(th, STATE_KEYS)) in ("completed", "done", "succeeded", "failed", "error", "closed", "cancelled") or state not in (None, "working", "queued", "running", "pending", "starting"): break
+        time.sleep(min(pause, max(0, end - time.time())))
+        try: th = _read(call, THREAD_READ.format(tid=tid))
+        except SystemExit as e: return 1, str(e)
+    state = th.get("status") or th.get("state") or field(th, STATE_KEYS)
+    if state not in ("completed", "done", "succeeded"):
+        if state not in ("failed", "error", "closed", "cancelled"):
+            try: call("update", {"path": f"threads/{tid}/cancellation"})
+            except SystemExit: pass
+        return (124 if time.time() >= end else 1), f"hamster: sandbox delivery ended {state}: {json.dumps(th)[:800]}"
+    agent_s = time.time() - agent0
+    out_branch = next((b.strip() for obj in (th.get("sourceChange"), *(x for x in (*(th.get("sourceChanges") or ()), *(th.get("deliveries") or ())) if isinstance(x, dict)), th)
+                       if isinstance(obj, dict) and (b := obj.get("branch") or field(obj, BRANCH_KEYS))), None)
+    ref = f"refs/hamster/{k}"
+    for out_branch in dict.fromkeys((out_branch or branch, branch)):
+        fetched = _git(cwd, "fetch", url, f"refs/heads/{out_branch}:{ref}")
+        if not fetched.returncode: break
+    if fetched.returncode: return 1, f"hamster: sandbox fetch failed: {(fetched.stderr or fetched.stdout).strip()[:400]}"
+    head = git_run(cwd, "rev-parse", ref)
+    if head == base: return 1, "hamster: sandbox delivery completed with no new commits"
+    if _git(cwd, "merge-base", "--is-ancestor", base, ref).returncode == 0: git_run(cwd, "merge", "--ff-only", ref)
+    else:
+        cp = _git(cwd, "cherry-pick", f"{base}..{ref}")
+        if cp.returncode:
+            _git(cwd, "cherry-pick", "--abort")
+            return 1, f"hamster: sandbox branch did not fast-forward and cherry-pick failed: {(cp.stderr or cp.stdout).strip()[:400]}"
+    answer = text_of(th) or text_of(d) or ""
+    note = f"hamster: sandbox merged {out_branch} @ {git_run(cwd, 'rev-parse', '--short', 'HEAD')} setup={setup_s:.0f}s agent={agent_s:.0f}s"
+    return 0, (answer + "\n" + note).strip()
+
+
+def main(argv):
+    """`swarm hamster [--limit S] [--edit | --sandbox] BRIEF`: the runner's hamster lane, also usable by hand."""
+    limit, edit, use_sandbox = 1140, False, False
+    if argv[:1] == ["--limit"]: limit, argv = int(argv[1]), argv[2:]
+    if argv[:1] == ["--edit"]: edit, argv = True, argv[1:]
+    if argv[:1] == ["--sandbox"]: use_sandbox, argv = True, argv[1:]
+    before = balance(call)
+    if before <= FLOOR:   # the instance bills while it sits idle: stop it too (resume_instance brings it back)
+        try: call("suspend_instance", {"instanceId": INSTANCE}, ACCOUNT, "token.json")
+        except SystemExit as e: print(e)
+        raise SystemExit(f"hamster: refused: balance is empty (${before:.2f} <= ${FLOOR} floor)")
+    t0 = time.time(); prompt = argv[0]
+    if edit and use_sandbox: raise SystemExit("hamster: use either --edit or --sandbox, not both")
+    if use_sandbox:
+        rc, text = sandbox(call, prompt, limit=limit)
+    else:
+        if edit:
+            cwd = os.getcwd(); names = files(prompt, cwd)
+            prompt = EDIT + "\n\nBRIEF:\n" + prompt + "".join(f"\n\n===== {n} =====\n{(pathlib.Path(cwd) / n).read_text()}" for n in names)
+        rc, text = ask(call, prompt, limit=limit, edit=edit)
+    print(text)
+    if edit and rc == 0:
+        rc, note = apply(text, cwd, names, argv[0].strip().splitlines()[0])
+        print(f"hamster: {note}")
+    after = balance(call)
+    print(f"hamster: wall={time.time() - t0:.0f}s spent=${before - after:.4f} balance=${after:.4f} model=particle-ai/particle-1")
+    return rc
+
+
+class HamsterBoxProvider:
+    """Seven-call provider interface over the Hamster service: create, list and cost; upload/exec/fetch/del."""
+    name = "hamster"
+    upload = no_call("has no file upload; push the branch with git instead")
+    exec = no_call("runs no command; Chief runs the work in its own sandbox")
+    fetch = no_call("has no fetch; fetch the branch with git instead")
+    delete = no_call("has no box delete")
+
+    def __init__(self, call, *, org=ORG, account=ACCOUNT):
+        self._call = call
+        self.org = org
+        self.account = account
+
+    def create(self, spec: BoxSpec) -> BoxInfo:
+        key = hashlib.sha256(f"{spec.project}/{spec.image}/{spec.size}".encode()).hexdigest()[:16]
+        name = f"swarm-{key}"; self._call("create", {"path": REPO_PATH.format(key=key), "body": name})
+        return BoxInfo(box_id=name, provider=self.name, project=spec.project, size=spec.size, created_at=time.time())
+
+    def list(self) -> list[BoxInfo]:
+        src = self._call("read", {"path": SOURCE_READ})
+        repos = src.get("repositories") or [] if isinstance(src, dict) else []
+        return [BoxInfo(box_id=str(fn), provider=self.name, project="", size="", created_at=0.0) for r in repos if isinstance(r, dict) and (fn := r.get("fullName"))]
+
+    def cost(self, box_id: str) -> float:
+        return float(self._call("get_billing", {"organizationId": self.org}, self.account, "token.json")["available"])

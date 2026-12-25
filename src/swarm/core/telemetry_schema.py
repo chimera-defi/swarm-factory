@@ -1,0 +1,375 @@
+"""Telemetry database schema, view SQL and versioned migrations; migrations reach flat row-fill helpers through the `T` mapping."""
+import datetime as dt, os, pathlib, sqlite3
+
+from swarm.core.config import NOOP_EXPECTED_KINDS
+from swarm.core.telemetry_views import success_sql
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, provider TEXT, model TEXT, kind TEXT, repo TEXT, brief_type TEXT,
+  queued TEXT, started TEXT, ended TEXT, dur_s REAL, wait_s REAL, ok INTEGER, fail_cause TEXT, success INTEGER, tokens_in INTEGER, tokens_out INTEGER,
+  tps REAL, cost_usd REAL, landed INTEGER DEFAULT 0, cost_source TEXT);
+CREATE INDEX IF NOT EXISTS jobs_lane_ended ON jobs(lane, ended);
+CREATE TABLE IF NOT EXISTS meter (ts TEXT, lane TEXT, window TEXT, used_frac REAL, remaining REAL, spend REAL, PRIMARY KEY (ts, lane, window));
+CREATE TABLE IF NOT EXISTS tune (ts TEXT, lane TEXT, old INTEGER, new INTEGER, reason TEXT, PRIMARY KEY (ts, lane));
+CREATE TABLE IF NOT EXISTS lane_obs (ts TEXT, lane TEXT, running INTEGER, cap INTEGER, queued_for_lane INTEGER, max_parallel_seen INTEGER,
+  n_429 INTEGER, n_quota_hold INTEGER, n_timeout INTEGER, n_provider_err INTEGER, ok INTEGER, done INTEGER, PRIMARY KEY (ts, lane));
+CREATE TABLE IF NOT EXISTS account_flag (ts TEXT, lane TEXT, flag TEXT, value TEXT, PRIMARY KEY (ts, lane, flag));
+CREATE TABLE IF NOT EXISTS plan (lane TEXT, plan_usd REAL, period TEXT, source TEXT, ts TEXT, PRIMARY KEY (lane, plan_usd, period));
+CREATE TABLE IF NOT EXISTS speed (ts TEXT, provider TEXT, model TEXT, n INTEGER, med_tps REAL, p90_tps REAL, tokens INTEGER, cost REAL, PRIMARY KEY (ts, provider, model));
+CREATE TABLE IF NOT EXISTS job_settings (id TEXT PRIMARY KEY, job TEXT, lane TEXT, started TEXT, model_eff TEXT, boost INTEGER, variant TEXT,
+  speed TEXT, cap INTEGER, running INTEGER, price_mult REAL, load REAL, where_run TEXT, model_pin TEXT, frame TEXT, surge INTEGER);
+CREATE TABLE IF NOT EXISTS claude_usage (day TEXT, model TEXT, messages INTEGER, tokens_in INTEGER, tokens_out INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL, PRIMARY KEY (day, model));
+CREATE TABLE IF NOT EXISTS swarm_day (day TEXT, lane TEXT, model TEXT, sessions INTEGER, tokens_in INTEGER, tokens_out INTEGER, tokens_reasoning INTEGER,
+  tokens_cache_read INTEGER, tokens_cache_write INTEGER, tokens_total INTEGER, cost_usd REAL, commits_landed INTEGER, code_added INTEGER, jobs_landed INTEGER,
+  PRIMARY KEY (day, lane, model));
+CREATE TABLE IF NOT EXISTS claude_usage_proj (day TEXT, project TEXT, model TEXT, messages INTEGER, tokens_in INTEGER, tokens_out INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL, PRIMARY KEY (day, project, model));
+CREATE TABLE IF NOT EXISTS claude_usage_proj_sess (day TEXT, project TEXT, sessions INTEGER, PRIMARY KEY (day, project));
+"""
+FAIL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS failures (job TEXT, lane TEXT, model TEXT, ts TEXT, cause TEXT, detail TEXT, brief_id TEXT,
+  submitter TEXT, repo TEXT, brief_bytes INTEGER, brief_type TEXT, kind TEXT, has_lane_pin INTEGER, attempt INTEGER,
+  parent TEXT, blame TEXT, brief_head TEXT, sub_cause TEXT, log_tail TEXT, PRIMARY KEY (job, lane, ts));
+CREATE INDEX IF NOT EXISTS failures_ts ON failures(ts);
+CREATE TABLE IF NOT EXISTS job_submitters (id TEXT PRIMARY KEY, submitter TEXT, brief_id TEXT);
+CREATE TABLE IF NOT EXISTS failures_dedup (id INTEGER PRIMARY KEY);
+"""
+CAUSES = ("rate_limit", "quota", "timeout", "provider_error", "key_in_diff", "priv_report_in_diff", "noop", "tool_error", "bad_format", "other")
+
+def nochange_sql(a="jobs"):
+    """SQL expression for a build 'ok no-change' row (fail_cause=noop or ok with success=0, never a success); maintenance kinds are excluded."""
+    ex = " OR ".join(f"{a}.job LIKE '{k}%'" for k in NOOP_EXPECTED_KINDS)
+    return f"CASE WHEN {a}.brief_type='build' AND NOT ({ex}) AND ({a}.fail_cause='noop' OR ({a}.ok=1 AND {a}.success=0)) THEN 1 ELSE 0 END"
+
+def agg(where="1", day="substr(ended,1,10)"):   # the lane_day aggregate; where narrows (the rolling 24 h row), day names the bucket
+    c = ",".join(f"coalesce(sum(fail_cause='{k}'),0) {k}" for k in CAUSES)
+    t = ",".join(f"coalesce(sum(brief_type='{k}'),0) {k}" for k in ("build", "review", "scan", "plan"))
+    sx, nc = success_sql(), nochange_sql()
+    base = "max(1,count(*)-coalesce(sum(fail_cause='restart'),0))"
+    return (f"SELECT {day} day, lane, count(*) jobs, coalesce(sum(ok),0) ok, round(100.0*sum(ok)/{base},1) ok_pct, "
+            f"coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0) success, round(100.0*coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0)/{base},1) success_pct, "
+            f"coalesce(sum({nc}),0) nochange, round(100.0*coalesce(sum({nc}),0)/{base},1) nochange_pct, {c}, "
+            f"sum(tokens_in) tokens_in, sum(tokens_out) tokens_out, round(sum(cost_usd),4) cost_usd, {t}, "
+            f"round(100.0*coalesce(sum(landed),0)/count(*),1) land_pct, round(avg(wait_s)) avg_wait_s FROM jobs WHERE {where} GROUP BY 1, 2")
+VIEW = "CREATE VIEW IF NOT EXISTS lane_day AS " + agg()
+
+# lane_conc: ok_parallel = highest parallel count with >=95% ok (3+ jobs); onset_parallel = fewest running when a 429 came in 24 h.
+# swarm_study: the token-usage study's daily series (tokens_excl_cache = input + output + reasoning; per landed commit = tokens_total/commits).
+STUDY_VIEWS = """
+CREATE VIEW IF NOT EXISTS swarm_study AS SELECT day, coalesce(sum(tokens_total),0) tokens_total, coalesce(sum(tokens_in+tokens_out+tokens_reasoning),0) tokens_excl_cache,
+  coalesce(sum(commits_landed),0) commits_landed, coalesce(sum(jobs_landed),0) jobs_landed, coalesce(sum(code_added),0) code_added,
+  CASE WHEN sum(commits_landed)>0 THEN round(1.0*sum(tokens_total)/sum(commits_landed)) END tokens_per_landed_commit FROM swarm_day GROUP BY day;
+CREATE VIEW IF NOT EXISTS swarm_study_lane AS SELECT day, lane, coalesce(sum(tokens_total),0) tokens_total, coalesce(sum(tokens_in+tokens_out+tokens_reasoning),0) tokens_excl_cache,
+  coalesce(sum(commits_landed),0) commits_landed, coalesce(sum(jobs_landed),0) jobs_landed, coalesce(sum(code_added),0) code_added,
+  CASE WHEN sum(commits_landed)>0 THEN round(1.0*sum(tokens_total)/sum(commits_landed)) END tokens_per_landed_commit FROM swarm_day GROUP BY day, lane;
+"""
+LANDED_VIEWS = """
+CREATE VIEW IF NOT EXISTS v_landed_cost AS
+  SELECT l.brief_id, l.job_row_id, j.lane, coalesce(j.model_key, j.model_res, j.model) model, j.provider_key, j.billing,
+    j.cost_source, coalesce(j.cost_usd, 0) cost_usd, j.list_usd,
+    coalesce(j.tok_in_fresh, 0) + coalesce(j.tok_cache_read, 0) + coalesce(j.tok_cache_write, 0) + coalesce(j.tok_output, 0) tokens
+  FROM lands l JOIN jobs j ON j.id = l.job_row_id;
+CREATE VIEW IF NOT EXISTS v_landed_model AS
+  SELECT model, count(*) landed_jobs, round(sum(cost_usd), 6) cost_usd, round(sum(list_usd), 6) list_usd, sum(tokens) tokens,
+    round(sum(cost_usd) / max(1, count(*)), 6) cost_per_landed, round(sum(cost_usd) / nullif(sum(tokens), 0), 9) usd_per_token
+  FROM v_landed_cost GROUP BY model;
+"""
+VIEWS = """
+CREATE VIEW IF NOT EXISTS lane_par AS SELECT lane, max_parallel_seen p, sum(done) done, sum(ok) ok, 100.0*sum(ok)/sum(done) ok_pct FROM lane_obs WHERE done>0 GROUP BY lane, p;
+CREATE VIEW IF NOT EXISTS lane_conc AS SELECT l.lane,
+  (SELECT max(p) FROM lane_par q WHERE q.lane=l.lane AND done>=3 AND ok_pct>=95) ok_parallel,
+  (SELECT min(running) FROM lane_obs o WHERE o.lane=l.lane AND n_429>0 AND running>0 AND ts>=strftime('%Y-%m-%dT%H:%MZ', (SELECT max(ts) FROM lane_obs), '-24 hours')) onset_parallel
+  FROM (SELECT DISTINCT lane FROM lane_obs) l;
+CREATE VIEW IF NOT EXISTS failure_by_cause AS
+  SELECT '24h' AS window, cause, blame, sub_cause, count(*) AS count, group_concat(DISTINCT lane) AS lanes FROM failures
+    WHERE ts >= strftime('%Y-%m-%dT%H:%MZ', 'now', '-24 hours') GROUP BY cause, blame, sub_cause
+  UNION ALL
+  SELECT '7d' AS window, cause, blame, sub_cause, count(*), group_concat(DISTINCT lane) FROM failures
+    WHERE ts >= strftime('%Y-%m-%dT%H:%MZ', 'now', '-7 days') GROUP BY cause, blame, sub_cause;
+CREATE VIEW IF NOT EXISTS failure_by_submitter AS
+  SELECT o.submitter, count(DISTINCT o.brief_id) AS briefs,
+    (SELECT count(*) FROM failures f WHERE f.submitter=o.submitter) AS failures,
+    round(100.0 * (SELECT count(DISTINCT f.brief_id) FROM failures f WHERE f.submitter=o.submitter AND f.blame!='restart') / max(1, count(DISTINCT o.brief_id)), 1) AS fail_pct,
+    (SELECT cause FROM failures f WHERE f.submitter=o.submitter GROUP BY cause ORDER BY count(*) DESC, cause LIMIT 1) AS top_cause,
+    (SELECT brief_id FROM failures f WHERE f.submitter=o.submitter ORDER BY ts DESC, job LIMIT 1) AS example_brief_id
+  FROM job_submitters o GROUP BY o.submitter;
+"""
+
+# settings_summary: lane x configured model x lever x value for 24 h and 7 d, over job_settings levers boost/speed/variant/model_pin/frame/surge.
+# Grouped by jobs.model (stable across levers) so on vs off is one query; `models` lists each row's effective models.
+SETTINGS_VIEW = """
+CREATE VIEW IF NOT EXISTS settings_summary AS
+WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge'),
+x AS (
+  SELECT j.lane, j.model, j.ended, j.ok, j.fail_cause, j.tps, j.cost_usd, coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0) tokens, s.model_eff, l.lever,
+    CASE l.lever WHEN 'boost' THEN CASE WHEN s.boost=1 THEN 'on' ELSE 'off' END
+                 WHEN 'speed' THEN coalesce(nullif(s.speed,''),'off')
+                 WHEN 'variant' THEN coalesce(nullif(s.variant,''),'off')
+                 WHEN 'frame' THEN coalesce(nullif(s.frame,''),'off')
+                 WHEN 'surge' THEN CASE WHEN s.surge=1 THEN 'on' ELSE 'off' END
+                 ELSE coalesce(nullif(s.model_pin,''),'off') END value
+  FROM job_settings s JOIN jobs j ON j.id=s.id CROSS JOIN lever l
+  WHERE j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days'))
+SELECT '24h' win, lane, lever, value, model, group_concat(DISTINCT model_eff) models, count(*) jobs,
+  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum(fail_cause='restart'),0)),1) ok_pct,
+  round(median(tps),2) med_tps, round(sum(cost_usd)/max(1,sum(ok)),4) cost_per_ok, round(avg(tokens)) tokens_per_job
+  FROM x WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') GROUP BY lane, model, lever, value
+UNION ALL
+SELECT '7d', lane, lever, value, model, group_concat(DISTINCT model_eff), count(*),
+  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum(fail_cause='restart'),0)),1),
+  round(median(tps),2), round(sum(cost_usd)/max(1,sum(ok)),4), round(avg(tokens))
+  FROM x GROUP BY lane, model, lever, value
+ORDER BY win, lane, lever, value, model;
+"""
+
+class _Median:   # SQLite has no median(); the settings_summary view and `swarm sql` need one
+    def __init__(self): self.v = []
+    def step(self, x):
+        if x is not None: self.v.append(x)
+    def finalize(self):
+        v = sorted(self.v); n = len(v)
+        return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else None
+
+NO_USAGE_TOOLS = ("devin", "claude", "subq", "hamster", "grok")
+
+# ---- views: plain SQL (window-function medians), so sqlite3 alone can read them
+_AGO = "strftime('%Y-%m-%dT%H:%MZ','now','-{}')"
+_WIN = f"(SELECT '24h' win, {_AGO.format('24 hours')} cut UNION ALL SELECT '48h', {_AGO.format('48 hours')} cut UNION ALL SELECT '7d', {_AGO.format('7 days')})"
+COVER = ("provider_key", "model_res", "effort", "tok_in_fresh", "tok_cache_read", "tok_output", "gen_s", "cost_usd", "success", "wait_s", "head_sha")
+_USAGE = ("model_res", "tok_in_fresh", "tok_cache_read", "tok_output", "gen_s")
+GAP_COVER = ("model", "thinking", "fast", "billing")
+
+def _grouped(name, keys, aggs, med=(), p90=()):
+    """CREATE VIEW over v_attempts grouped by keys ('col alias' pairs); med/p90 name columns to rank ('col alias' renames the output)."""
+    part = ", ".join(k.split()[0] for k in keys); pairs = [(m.split()[0], m.split()[-1]) for m in med]
+    ranks = "".join(f", row_number() OVER (PARTITION BY {part} ORDER BY {c} IS NULL, {c}) rn_{m}, count({c}) OVER (PARTITION BY {part}) n_{m}" for c, m in pairs)
+    cols = list(aggs)
+    for c, m in pairs:
+        cols.append(f"round(avg(CASE WHEN rn_{m} IN ((n_{m}+1)/2, (n_{m}+2)/2) THEN {c} END),2) med_{m}")
+        if m in p90: cols.append(f"round(max(CASE WHEN rn_{m}=(9*n_{m}+9)/10 THEN {c} END),2) p90_{m}")
+    return f"CREATE VIEW {name} AS SELECT {', '.join(keys)}, {', '.join(cols)} FROM (SELECT *{ranks} FROM v_attempts) GROUP BY {part}"
+
+def _pct(x, alias): return f"round(100.0*sum({x})/nullif(count({x}),0),1) {alias}"
+
+# v_attempts_all is the one row-per-attempt projection the views and export share (plain SQL over jobs, usable as a CTE on a read-only db).
+V_ATTEMPTS_ALL = """SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan,
+      coalesce(j.model_key,'unknown') model, coalesce(j.brief_type,'') brief_type, j.brief_id, j.attempt_no, j.effort, j.fast, j.boost, j.where_run, j.speed_basis,
+      j.ended, j.fail_cause, j.landed, j.cost_usd, j.cost_source, j.list_usd, j.prov, j.tokens_in, j.tokens_out, j.wait_s, j.provider_key, j.model_res, j.billing,
+      j.tok_in_fresh, j.tok_cache_read, j.tok_output, j.gen_s, j.success, j.head_sha, CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END sx,
+      CASE WHEN j.gen_s>0 THEN j.gen_tokens/j.gen_s END tok_s, CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s, CASE WHEN j.dur_s>0 THEN j.tokens_out/j.dur_s END wall_tok_s,
+      CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN j.dur_s END run_s,
+      CASE WHEN coalesce(j.success,j.ok)=1 AND row_number() OVER (PARTITION BY coalesce(j.brief_id,j.id) ORDER BY coalesce(j.success,j.ok)=1 DESC, j.ended DESC, j.rowid DESC)=1
+        THEN strftime('%s',j.ended)-strftime('%s',(SELECT min(q.queued) FROM jobs q WHERE q.brief_id=j.brief_id)) END brief_s,
+      CASE WHEN json_extract(j.prov,'$.provider_key')='inferred' THEN CASE WHEN j.where_run='box' THEN 'row predates capture (box db destroyed)' ELSE 'row predates capture' END END old_why,
+      (SELECT tool FROM lane_hist h WHERE h.lane=j.lane ORDER BY h.ts DESC LIMIT 1) tool
+      FROM jobs j"""
+
+def _views():
+    yield f"CREATE VIEW v_attempts_all AS {V_ATTEMPTS_ALL}"
+    yield f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut"
+    yield _grouped("v_provider", ("win", "provider", "plan", "model", "lane", "brief_type"), (
+        "count(*) attempts", "count(sx) n", "count(DISTINCT brief_id) briefs", _pct("sx", "success_pct"),
+        "count(CASE WHEN attempt_no=1 THEN sx END) n_first_try", _pct("CASE WHEN attempt_no=1 THEN sx END", "first_try_success_pct"),
+        "CASE WHEN brief_type='build' THEN sum(landed) END lands",
+        "CASE WHEN brief_type='build' THEN round(100.0*sum(landed)/nullif(count(DISTINCT brief_id),0),1) END land_pct",
+        "count(net_tok_s) n_tok_s", "CASE WHEN count(sx)<10 THEN 'n<10' WHEN count(net_tok_s)=0 THEN 'no speed data' END note"),
+        med=("net_tok_s tok_s", "run_s", "wait_s", "brief_s"), p90=("run_s",))
+    yield _grouped("v_speed", ("win", "provider", "model", "brief_type", "effort", "fast", "boost", "where_run", "speed_basis"),
+        ("count(tok_s) n", "count(*) attempts", _pct("sx", "success_pct")), med=("tok_s", "wall_tok_s"), p90=("tok_s",))
+    toks = "CASE WHEN count(tokens_in)+count(tokens_out)>0 THEN sum(coalesce(tokens_in,0)+coalesce(tokens_out,0)) END"
+    yield _grouped("v_cost", ("win", "provider", "plan", "brief_type"), (
+        "count(*) attempts", "sum(CASE WHEN cost_source='reported' THEN cost_usd END) cash_reported_usd",
+        "sum(CASE WHEN cost_source='estimated' THEN cost_usd END) cash_estimated_usd",
+        "group_concat(DISTINCT json_extract(prov,'$.cost_usd')) estimate_bound", "sum(list_usd) list_usd",
+        "round(100.0*sum(cost_usd IS NULL)/count(*),1) pct_cost_null", "count(tokens_out) n_tokens",
+        f"round(1.0*{toks}/nullif(sum(sx),0)) tokens_per_success", f"round(1.0*{toks}/nullif(sum(landed),0)) tokens_per_land"))
+    mine = "j.provider_key=p.provider_key AND j.plan_name=p.plan"
+    lanes = "(SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan')"
+    used = lambda ws: f"(SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN {lanes} AND m.window IN ({ws}) ORDER BY m.ts DESC LIMIT 1)"
+    d7, d1 = f"j.ended>={_AGO.format('7 days')}", f"j.ended>={_AGO.format('24 hours')}"
+    fee = "p.plan_usd*7.0/CASE p.plan_period WHEN 'day' THEN 1 WHEN 'week' THEN 7 WHEN 'year' THEN 365 ELSE 30 END"
+    cnt = lambda what, where: f"(SELECT {what} FROM jobs j WHERE {mine} AND {where})"
+    ok = "coalesce(j.success,j.ok)=1"
+    yield f"""CREATE VIEW v_plan_use AS WITH p AS (SELECT DISTINCT provider_key, plan_usd, plan_period,
+        provider_key||' $'||printf('%g',plan_usd)||'/'||coalesce(plan_period,'month') plan FROM lane_hist h
+        WHERE billing='plan' AND plan_usd>0 AND ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane))
+      SELECT p.provider_key provider, p.plan, p.plan_usd, {cnt('count(DISTINCT brief_id)', d1)} briefs_24h, {cnt('count(DISTINCT brief_id)', d7)} briefs_7d,
+        round(100.0*{cnt('count(DISTINCT brief_id)', d7)}/nullif((SELECT count(DISTINCT brief_id) FROM jobs j WHERE {d7}),0),1) brief_share_pct_7d,
+        round({fee},2) fee_prorated_usd_7d, round({fee}/nullif({cnt('count(*)', d7 + ' AND ' + ok)},0),4) fee_per_success_usd,
+        round({fee}/nullif({cnt('sum(landed)', d7)},0),4) fee_per_land_usd,
+        {used("'monthly','pass'")} used_month_pct, {used("'weekly7d'")} used_week_pct, {used("'window5h','rolling5h','session'")} used_short_pct,
+        (SELECT max(ts) FROM meter m WHERE m.lane IN {lanes}) meter_read_at,
+        CASE WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN {lanes}) IS NULL THEN 'no meter'
+             WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN {lanes})<{_AGO.format('24 hours')} THEN 'stale >24h' END meter_note,
+        (SELECT max(ts) FROM failures f WHERE f.lane IN {lanes} AND f.cause IN ('quota','rate_limit')) last_quota_fail_at,
+        (SELECT round(100.0*sum(sx)/nullif(count(sx),0),1) FROM v_attempts a WHERE a.win='7d' AND a.provider=p.provider_key AND a.plan=p.plan) success_pct_7d,
+        (SELECT round(avg(net_tok_s),2) FROM (SELECT a.net_tok_s, a.provider, a.plan, row_number() OVER (PARTITION BY a.provider, a.plan ORDER BY a.net_tok_s) rn, count(*) OVER (PARTITION BY a.provider, a.plan) n
+           FROM v_attempts a WHERE a.win='7d' AND a.net_tok_s IS NOT NULL) m2 WHERE m2.provider=p.provider_key AND m2.plan=p.plan AND rn IN ((n+1)/2, (n+2)/2)) med_tok_s_7d,
+        {cnt('sum(landed)', d7)} lands_7d,
+        'fee per success mostly shows how full the plan is'||CASE WHEN p.provider_key='fireworks' THEN '; overage cash not recorded' ELSE '' END note
+      FROM p ORDER BY p.plan_usd"""
+    yield """CREATE VIEW v_failures AS SELECT win, provider, model, brief_type, fail_cause cause, blame, count(*) n, max(attempts) attempts,
+      round(100.0*count(*)/max(attempts),1) pct FROM (SELECT a.*, count(*) OVER (PARTITION BY win, provider, model, brief_type) attempts,
+        (SELECT f.blame FROM failures f WHERE f.job=a.job AND f.lane=a.lane AND abs(strftime('%s',f.ts)-strftime('%s',a.ended))<=180 LIMIT 1) blame FROM v_attempts a)
+      WHERE fail_cause IS NOT NULL GROUP BY win, provider, model, brief_type, fail_cause, blame"""
+    gap = {
+        "model": ("a.model IS NULL OR a.model IN ('','unknown','alias:auto')",
+                  "coalesce(a.old_why, CASE WHEN a.model='alias:auto' THEN 'provider alias only; model not reported' ELSE 'model not captured' END)"),
+        "thinking": ("a.effort IS NULL OR a.effort IN ('','default')",
+                     "coalesce(a.old_why, CASE WHEN a.effort='default' THEN 'old default placeholder; level not recorded' ELSE 'thinking level not captured' END)"),
+        "fast": ("a.fast IS NULL", "coalesce(a.old_why, 'fast lever not captured')"),
+        "billing": ("a.billing IS NULL OR a.billing=''", "coalesce(a.old_why, 'billing class not captured')"),
+    }
+    cols = []
+    for c in COVER:
+        why = "a.old_why"
+        if c in _USAGE: why = f"coalesce(a.old_why, CASE WHEN a.tool IN {NO_USAGE_TOOLS} THEN 'tool reports no usage' WHEN a.sx=0 THEN 'failed attempt, no usage' END)"
+        if c == "head_sha": why = "coalesce(a.old_why, CASE WHEN a.sx=0 THEN 'failed attempt, no receipt' END)"
+        cols.append((c, f"a.id IS NOT NULL AND a.{c} IS NULL", why, " AND a.brief_type='build'" if c == "head_sha" else ""))
+    cols += [(c, f"a.id IS NOT NULL AND ({m})", w, "") for c, (m, w) in gap.items()]
+    parts = [f"""SELECT l.win, l.lane, '{c}' column_name, count(a.id) n, CASE WHEN count(a.id)>0 THEN sum({miss}) END nulls,
+          round(100.0*sum({miss})/nullif(count(a.id),0),1) null_pct, sum({miss} AND {why} IS NULL) unexplained, group_concat(DISTINCT CASE WHEN {miss} THEN {why} END) reason
+          FROM (SELECT w.win, x.lane FROM {_WIN} w, (SELECT lane FROM lane_hist UNION SELECT lane FROM jobs) x) l
+          LEFT JOIN v_attempts a ON a.win=l.win AND a.lane=l.lane{extra} GROUP BY l.win, l.lane"""
+             for c, miss, why, extra in cols]
+    yield "CREATE VIEW v_coverage AS " + " UNION ALL ".join(parts)
+
+# ---- migration: PRAGMA user_version; every later schema or view change appends an entry here
+NEW_JOB_COLS = dict(brief_id="TEXT", attempt_no="INTEGER", provider_key="TEXT", route="TEXT", billing="TEXT", plan_name="TEXT", plan_usd="REAL",
+    model_req="TEXT", model_res="TEXT", model_key="TEXT", effort="TEXT", fast="INTEGER", boost="INTEGER", where_run="TEXT",
+    tok_in_fresh="INTEGER", tok_cache_read="INTEGER", tok_cache_write="INTEGER", tok_output="INTEGER", tok_reasoning="INTEGER", tok_cache_combined="INTEGER",
+    gen_s="REAL", gen_tokens="INTEGER", speed_basis="TEXT", base_sha="TEXT", head_sha="TEXT", session_ids="TEXT", prov="TEXT",
+    mem_peak_kb="INTEGER", cpu_s="REAL", box_mem_peak_kb="INTEGER", box_cpu_s="REAL")
+TABLES_2 = """
+CREATE TABLE IF NOT EXISTS lane_hist (lane TEXT, ts TEXT, provider_key TEXT, route TEXT, billing TEXT, model TEXT, plan_usd REAL, plan_period TEXT,
+  tool TEXT, active INTEGER, source TEXT, PRIMARY KEY (lane, ts));
+CREATE TABLE IF NOT EXISTS lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, basis TEXT, ts TEXT);
+CREATE INDEX IF NOT EXISTS jobs_brief ON jobs(brief_id);
+"""
+
+def _stmts(script): return [s.rstrip().rstrip(";") for s in script.split(";\n") if s.strip()]
+
+def _exec(con, script):
+    for s in _stmts(script): con.execute(s)
+
+def _add_cols(con, table, cols):
+    have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+    for c, typ in cols.items():
+        if c not in have: con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {typ}")
+    return set(cols) - have
+
+def _drop_views(con):
+    for v, in con.execute("SELECT name FROM sqlite_master WHERE type='view'").fetchall(): con.execute(f"DROP VIEW {v}")
+
+def _create_views(con, scripts):
+    for script in scripts: _exec(con, script)
+    for s in _views(): con.execute(s)
+
+def _m1(con, T=None):
+    _exec(con, SCHEMA + FAIL_SCHEMA)
+    _drop_views(con)
+    _add_cols(con, "failures", dict(sub_cause="TEXT", log_tail="TEXT"))
+    _add_cols(con, "job_settings", dict(model_pin="TEXT", frame="TEXT", surge="TEXT"))
+    if "success" in _add_cols(con, "jobs", dict(cost_source="TEXT", list_usd="REAL", success="INTEGER")): T["_backfill_success"](con)
+    _add_cols(con, "jobs", NEW_JOB_COLS)
+    _exec(con, TABLES_2)
+    _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS))
+    if con.execute("SELECT 1 FROM failures_dedup").fetchone() is None:
+        T["_dedupe_failures"](con); con.execute("INSERT OR IGNORE INTO failures_dedup (id) VALUES (1)")
+    now, lanes = dt.datetime.now(dt.timezone.utc), T["_cfg_lanes"]()   # the cheap fill: no opencode.db
+    T["_seed_plan_hist"](con, lanes, now)
+    if con.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():   # a new db has nothing to fill; ingest seeds lane_hist from its own lanes
+        T["sync_lanes"](con, lanes, now); T["fill"](con, lanes); T["number_attempts"](con); T["_legacy_lands"](con, now)
+
+def _m2(con, T=None):
+    _exec(con, LANDED_VIEWS)
+
+def _m3(con, T=None):
+    """Repair legacy token columns: old box lines carry one combined cache, old box rows stored fresh+cache in tokens_in."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    if {"tok_cache_read", "tok_cache_combined"} <= have:
+        con.execute("UPDATE jobs SET tok_cache_read=tok_cache_combined WHERE tok_cache_read IS NULL AND tok_cache_combined IS NOT NULL")
+    if "tok_in_fresh" in have and "tokens_in" in have:
+        con.execute("""UPDATE jobs SET tok_in_fresh=CASE
+            WHEN tokens_in IS NULL THEN NULL
+            WHEN (where_run IN ('box','agent37') OR coalesce(prov,'') LIKE '%box log backfill%')
+                 AND coalesce(tok_cache_read,tok_cache_combined,0)>0
+                 AND tokens_in>=coalesce(tok_cache_read,tok_cache_combined,0)
+              THEN tokens_in-coalesce(tok_cache_read,tok_cache_combined,0)
+            ELSE tokens_in END
+            WHERE tok_in_fresh IS NULL""")
+    if "tok_output" in have and "tokens_out" in have:
+        con.execute("UPDATE jobs SET tok_output=max(0,tokens_out-coalesce(tok_reasoning,0)) WHERE tok_output IS NULL AND tokens_out IS NOT NULL")
+    _fill_callers(con, T)
+
+def _m4(con, T=None):
+    """Add job_settings.host_reason."""
+    _add_cols(con, "job_settings", dict(host_reason="TEXT"))
+
+def _m5(con, T=None):
+    """Rebuild lane_day."""
+    con.execute("DROP VIEW IF EXISTS lane_day"); con.execute(VIEW)
+
+def _m6(con, T=None):
+    """Views v2 with 48 h windows and gap coverage."""
+    _drop_views(con); _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS, LANDED_VIEWS))
+
+def _m7(con, T=None):
+    """Rebuild lane_conc."""
+    con.execute("DROP VIEW IF EXISTS lane_conc"); con.execute(next(s for s in _stmts(VIEWS) if "VIEW IF NOT EXISTS lane_conc" in s))
+
+def _fill_callers(con, T):
+    _add_cols(con, "jobs", dict(caller="TEXT"))
+    for rid, job in con.execute("SELECT id, job FROM jobs WHERE caller IS NULL").fetchall():
+        if caller := T["caller_of"](T["brief_text_at"](T["ROOT"], job) or T["brief_text_at"](T["ROOT"], T["_base"](job))):
+            con.execute("UPDATE jobs SET caller=? WHERE id=?", (caller, rid))
+
+def _m8(con, T=None):
+    """Fill jobs.caller for dbs migrated before the column existed."""
+    _fill_callers(con, T)
+
+def _m9(con, T=None):
+    """Add per-job resources columns (peak RSS and CPU seconds, host and box)."""
+    _add_cols(con, "jobs", dict(mem_peak_kb="INTEGER", cpu_s="REAL", box_mem_peak_kb="INTEGER", box_cpu_s="REAL"))
+
+def _m10(con, T=None):
+    """Time every maintenance step (table step, view v_step), and give jobs taken within two minutes the wait of 0 they lost to rounding."""
+    con.execute("CREATE TABLE IF NOT EXISTS step (ts TEXT, step TEXT, wall_s REAL, cpu_s REAL)")
+    con.execute("CREATE INDEX IF NOT EXISTS step_ts ON step(ts)")
+    con.execute("DROP VIEW IF EXISTS lane_day"); con.execute(VIEW)   # its no-change column now leaves triage jobs out
+    con.execute("DROP VIEW IF EXISTS v_step")
+    con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
+                f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
+    con.execute("UPDATE jobs SET wait_s=0 WHERE wait_s IS NULL AND strftime('%s',queued)-strftime('%s',started) BETWEEN 0 AND 120")
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10]
+
+def _init_task_schema(con):
+    """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""
+    try:
+        from swarm.core import task
+        task.init_schema(con); con.commit()
+    except Exception: pass
+
+def migrate(con, path=None, T=None):
+    """Bring the db to the newest user_version; False when the write lock cannot be had. path is backed up first."""
+    version = lambda: con.execute("PRAGMA user_version").fetchone()[0]
+    if version() >= len(MIGRATIONS): _init_task_schema(con); return True
+    if path and con.execute("SELECT 1 FROM sqlite_master WHERE name='jobs'").fetchone():
+        path = pathlib.Path(path); final = path.with_name(f"{path.name}.v{len(MIGRATIONS)}.bak"); tmp = final.with_name(f"{final.name}.{os.getpid()}.tmp")
+        src, dst = sqlite3.connect(f"file:{path}?mode=ro", uri=True), sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+            try: os.link(tmp, final)   # never overwrites: a late second migrator keeps the pre-migration copy
+            except FileExistsError: pass
+        finally: src.close(); dst.close(); tmp.unlink(missing_ok=True)
+    old, con.isolation_level = con.isolation_level, None
+    try:
+        try: con.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError: return False
+        try:
+            for i in range(version(), len(MIGRATIONS)): MIGRATIONS[i](con, T); con.execute(f"PRAGMA user_version={i + 1}")
+            con.execute("COMMIT")
+        except BaseException: con.execute("ROLLBACK"); raise
+    finally: con.isolation_level = old
+    _init_task_schema(con)
+    return True

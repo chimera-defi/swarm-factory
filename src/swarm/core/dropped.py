@@ -1,0 +1,452 @@
+"""Class every dropped.tsv row (landed, replaced, waiting, LOST, operator, closed): the table of `swarm drops` and the redo briefs for LOST work."""
+
+import concurrent.futures, datetime as dt, functools, os, pathlib, re, time
+from swarm.core.requeue import (  # noqa: F401 (the audit and its hooks are one surface to callers)
+    PLACES, _HOOKS, _branch_name, _status, action_lines, base, branch_names, by_base, git_text, known_ids, lp, normalize_header_order, read_briefs, repair_legacy, repo_candidates, requeue_needs, scan, source_record, status_events, successor_job)
+
+CLASSES = ("landed", "replaced-landed", "replaced-waiting", "LOST", "operator", "closed")
+CLASSIFY_DAYS = 30
+_REVIEW = re.compile(r"(?:hamster-)?rv(?:\d+|b)?-")
+_VERDICT = re.compile(r"(?i)rejected\b.*\bverdict\b")
+_NO_VALUE = re.compile(
+    r"(?i)\bpure regression\b|\bno behaviou?r change|\bchanges? no behaviou?r|\bempty (?:rebases?|branch|range|diff|commits?)\b|\bduplicates? (?:of|the same)\b|\b(?:is|are) (?:an? )?duplicates?\b"
+)
+_GENERATED = re.compile(
+    r"(?i)rejected\b.*(?:\bprobe (?:output|file|log)\b|\bsandbox artifacts\b|\bonly adds a generated\b|\bscratch (?:out/)?REPORT\.md|\brebase batch report\b)"
+)
+_CHAINX = re.compile(r"(?:-cont|-retry|-rq|-again\d*)+$")
+_PREFX = re.compile(r"^(?:rv\d*|resb?|rbb?)-")
+_SNIP = re.compile(r"(?:-(?:swarm|train|rs))+$")
+_HEX = re.compile(r"(?=[0-9a-f]*\d)[0-9a-f]{7,40}")
+_MERGED = re.compile(r"\b(?:merged|landed)(?: as| at| in)? (" + _HEX.pattern + r")\b")
+_NEGATED = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)|n['’]t)(?:\s+\w+){0,2}\s+$")
+
+
+def _brief_id(n):
+    x = _branch_name(n)
+    parts = x.split("/")
+    if len(parts) > 1 and parts[0] in ("lane", "duet", "land", "train"):
+        x = "/".join(parts[1:])
+    return _SNIP.sub("", x)
+
+
+def _canon_brief(n):
+    t = _brief_id(n)
+    while (x := _PREFX.sub("", _CHAINX.sub("", t))) != t:
+        t = x
+    return t
+
+
+def _is_succ(c, o):
+    cr, oraw = _brief_id(c), _brief_id(o)
+    cc, oc = _canon_brief(c), _canon_brief(o)
+    if not (cc == oc or cc.endswith("-" + oc) or oc.endswith("-" + cc) or successor_job(cc, oc)):
+        return False
+    return (
+        (cr != oraw and bool(_CHAINX.search(cr)))
+        or cr.startswith(("res-", "resb-", "rb-", "rbb-"))
+        or (cr.startswith(("rv-", "rv2-")) and oraw.startswith(("rv-", "rv2-")))
+        or (oraw.startswith(("rv-", "rv2-")) and cr == oc)
+        or (successor_job(oc, cc) and cc != oc)
+    )
+
+
+def _pooled(fn, items):
+    """fn over items, several at once: the time goes into git processes, and one after another `swarm drops` took minutes."""
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        return list(ex.map(fn, items))
+
+
+def _checkout(cwd):
+    """The repo a brief's cwd sits in, a worktree read as its main checkout; "" when gone. Read from disk: thousands of briefs name a cwd, and a git call each took minutes."""
+    p = pathlib.Path(os.path.realpath(cwd))
+    if not p.is_dir():
+        return ""
+    for d in (p, *p.parents):
+        dot = d / ".git"
+        if dot.is_dir():
+            return str(d)
+        if dot.is_file():
+            gitdir = pathlib.Path(os.path.join(d, dot.read_text(errors="replace").removeprefix("gitdir:").strip()))
+            if not gitdir.is_dir():
+                return ""
+            main = gitdir.parent.parent
+            return str(main.parent) if gitdir.parent.name == "worktrees" and main.name == ".git" else str(d)
+    return ""
+
+
+def _snaps(conf, briefs):
+    seen, out = set(), []
+    for p in [*repo_candidates(conf or {}), *sorted({_checkout(c) for c in {r["header"].get("cwd", "") for r in briefs.values()} if c})]:
+        if not p:
+            continue
+        p = os.path.realpath(os.path.expanduser(str(p)))
+        if p in seen or not os.path.isdir(p):
+            continue
+        seen.add(p)
+        g = git_text(p, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        if g and (g == p or g not in seen):
+            seen.add(g)
+            out.append(os.path.dirname(g) if os.path.basename(g) == ".git" else p)
+    return {rp: got for rp, got in zip(out, _pooled(lambda rp: _HOOKS["lp"].snapshot(rp, _HOOKS["rebase"].default_branch(rp)), out)) if got}
+
+
+def _exists(br, snaps, root):
+    """True for a live branch, and for an archived one that still holds the commit STATUS names: archiving never makes work look gone."""
+    lp = _HOOKS["lp"]
+    if any(br in s[2] for s in snaps.values()):
+        return True
+    old = [(rp, s[1], s[2][lp.ARCHIVE_REF + br]) for rp, s in snaps.items() if lp.ARCHIVE_REF + br in s[2]]
+    sha = lp.status_shas(_status(root)).get(lp._tid(br), "") if old else ""
+    return any(not sha or tip.startswith(sha) or (full := lp._rev(rp, sha)) and lp.holds(rp, tip, full, msha) for rp, msha, tip in old)
+
+
+def _folded(root):
+    return {c[1]: c[0] for c in _HOOKS["lstate"].tsv_rows(pathlib.Path(root) / "queue-merged" / "INDEX.tsv") if len(c) >= 2}
+
+
+def _landed(br, snaps, cache, root):
+    lp, br, status = _HOOKS["lp"], _branch_name(br), _status(root)
+    for rp, (main, msha, tips, merged) in snaps.items():
+        name = br if br in tips else lp.ARCHIVE_REF + br.removeprefix(lp.ARCHIVE_REF)
+        tip = tips.get(name)
+        live = not name.startswith(lp.ARCHIVE_REF)
+        if not tip or live and br not in merged and not lp.landing(root, rp, br, tip, msha)[0]:
+            continue
+        k = f"{rp}\0{name}\0{tip}\0{msha}" + (f"\0{lp.status_shas(status).get(lp._tid(br), '')}" if not live else "")
+        if cache is not None and k in cache:
+            if cache[k]:
+                return True
+            continue
+        ok = (lp.landed_proof(rp, br, main, status_file=status) if live else lp.archived_job(rp, lp.lane_name(name), tip, msha, status))[0]
+        if cache is not None:
+            cache[k] = bool(ok)
+        if ok:
+            return True
+    return False
+
+
+def _open_work(br, raw, snaps, cache=None):
+    """True when the row's own branch still holds something main lacks; cached per tip and main, as every tick asks."""
+    lp = _HOOKS["lp"]
+    for rp, (_main, msha, tips, merged) in snaps.items():
+        for b in dict.fromkeys((_branch_name(br), f"lane/{raw}-swarm", f"held/{raw}-swarm", f"held/{raw}")):
+            name = b if b in tips else lp.ARCHIVE_REF + b
+            if name not in tips or b in merged or name != b and lp._on(rp, tips[name], msha):
+                continue
+            k = f"{rp}\0{name}\0{tips[name]}\0{msha}\0same"
+            same = cache[k] if cache is not None and k in cache else lp.same_tree(rp, msha, tips[name])
+            if cache is not None:
+                cache[k] = same
+            if not same:
+                return True
+    return False
+
+
+def _sha_landed(sha, snaps):
+    return any(_HOOKS["lp"]._on(rp, sha, s[1]) for rp, s in snaps.items())
+
+
+def _merged_sha(reason):
+    """The sha a reason says the work merged as; "" for "not yet merged at", "has not been landed in", "to be merged as"."""
+    return next((m[1] for m in _MERGED.finditer(reason) if not _NEGATED.search(reason[: m.start()])), "")
+
+
+def _ready(root):
+    return {_branch_name(x) for x in _HOOKS["lstate"].ready_branches(root)}
+
+
+def _report_only(bid, text):
+    if re.match(r"^(?:research|report|study|docs2?|readonly|doc)-", (bid or "").lower()):
+        return True
+    t = (text or "").lower()
+    return bool(
+        re.search(r"\b(?:read[- ]only|doc[- ]only|docs[- ]only|no code|research|report only|report-only|write a report|study)\b", t)
+        and not re.search(r"\b(?:fix|implement|commit|edit|patch)\b", t)
+    )
+
+
+def _succs(reason, succ):
+    return list(dict.fromkeys(x.strip() for x in (succ, _HOOKS["dr"].successor_id(reason)) if (x or "").strip() not in ("", "-")))
+
+
+def _index(ids):
+    can, suf = {}, {}
+    for i in ids:
+        c = _canon_brief(i)
+        can.setdefault(c, set()).add(i)
+        p = c.split("-")
+        for k in range(1, len(p) + 1):
+            suf.setdefault("-".join(p[k - 1 :]), set()).add(i)
+    return can, suf
+
+
+def _family(idx, x):
+    can, suf = idx
+    c = _canon_brief(x)
+    p = c.split("-")
+    out = set(can.get(c, ())) | set(suf.get(c, ()))
+    for k in range(1, len(p)):
+        out |= can.get("-".join(p[k:]), set())
+    return out
+
+
+def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
+    root = pathlib.Path(root or _HOOKS["ROOT"])
+    now = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
+    days = CLASSIFY_DAYS if days is None else int(days)
+    lp, dr = _HOOKS["lp"], _HOOKS["dr"]
+    events, _ = status_events(root, days, dt.datetime.fromtimestamp(now, dt.timezone.utc))
+    events.sort(key=lambda e: e["ordinal"])
+    briefs = read_briefs(root)
+    bmap = by_base(briefs)
+    if conf is None:
+        try:
+            conf = _HOOKS["routing"].load()
+        except (Exception, SystemExit):
+            conf = {}
+    snaps, folded, ready = _snaps(conf, briefs), _folded(root), _ready(root)
+    last, oks = {}, set()
+    for e in events:
+        r = e["row"]
+        if len(r) > 3 and r[2] != "-":
+            last[r[2]] = (r[3], "\t".join(r[4:]), e["time"])
+            if r[3].startswith("ok"):
+                oks.add(r[2])
+    parsed, byraw = [], {}
+    try:
+        lines = (root / "dropped.tsv").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        br, reason, succ = (x.strip() for x in (line.split("\t") + ["", "", ""])[:3])
+        raw = _brief_id(br) if br and br != "-" else ""
+        rec = dict(branch=br, reason=reason, successor=succ, brief=raw)
+        parsed.append(rec)
+        if raw:
+            byraw[raw] = rec
+    newest = {r["branch"]: r for r in parsed}   # a later record of a job's own branch corrects the earlier ones; its -train and -fix rows are also written for the base job
+    parsed = [r for r in parsed if not r["branch"].endswith("-swarm") or newest[r["branch"]] is r]
+    recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
+    drop_ev = {e["row"][2]: ("\t".join(e["row"][4:]), e["time"]) for e in events if len(e["row"]) > 3 and e["row"][3] == "dropped"}
+    cache = {} if cache is None else cache
+    _pooled(lambda b: _landed(b, snaps, cache, root), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
+    all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
+    exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
+
+    def brs_for(node, mrecs):
+        raw = _brief_id(node)
+        tid = _PREFX.sub("", raw) if raw.startswith(("rv-", "rv2-", "res-", "resb-", "rb-", "rbb-")) else raw
+        out = [f"lane/{x}-{s}" for x in (raw, tid) for s in ("swarm", "train", "rs")]
+        for rec in mrecs:
+            out += ([_branch_name(b)] if (b := rec["header"].get("branch")) else []) + [
+                _branch_name(b) for b in branch_names(rec) if _branch_name(b).startswith("lane/")
+            ]
+        return list(dict.fromkeys(out))
+
+    def evaluate(node, origin, seen, no_code):
+        """judge's answer; a LOST one is checked against the successor's own rows, and a successor the queue never had is "outside"."""
+        got, raw = judge(node, origin, seen, no_code), _brief_id(node)
+        if (
+            got[0] != "LOST"
+            or raw in seen
+            or "/" in raw
+            or "@" in node
+            or _HEX.fullmatch(raw)
+            or not (
+                raw in briefs
+                or raw in last
+                or raw in byraw
+                or raw in folded
+                or any(f"{p}lane/{raw}-{s}" in all_tips for p in ("", lp.ARCHIVE_REF) for s in ("swarm", "train", "rs"))
+            )
+        ):
+            return (
+                ("outside", f"successor {raw} is not a queue job")
+                if got[0] == "LOST"
+                and raw not in seen
+                and "/" not in raw
+                and "@" not in node
+                and not _HEX.fullmatch(raw)
+                and not (
+                    raw in briefs
+                    or raw in last
+                    or raw in byraw
+                    or raw in folded
+                    or any(f"{p}lane/{raw}-{s}" in all_tips for p in ("", lp.ARCHIVE_REF) for s in ("swarm", "train", "rs"))
+                )
+                else got
+            )
+        chain = [j for j in last if j != raw and j.startswith(raw) and _CHAINX.fullmatch(j[len(raw) :])]
+        for j in [raw, *sorted(chain, key=lambda j: last[j][2], reverse=True)[:1]]:
+            state, detail, _tm = last.get(j, ("", "", 0))
+            if (state.startswith("ok") or j in oks) and (no_code or exists(f"lane/{j}-swarm")):
+                return "replaced-waiting", f"successor {j} ran ok"
+            if state == "dropped" and dr.parse_why(detail)[0] in ("operator", "void"):
+                return "operator", f"successor {j} closed ({detail.split(chr(9))[0]})"
+            subs = [s for s in _succs(detail, "") if _brief_id(s) != raw] if state in ("dropped", "skipped") else []
+            if subs and (r := best([evaluate(s, origin, seen | {raw}, no_code) for s in subs]))[0] != "LOST":
+                return r
+        return evaluate(folded[raw], origin, seen | {raw}, no_code) if raw in folded else got
+
+    def judge(node, origin, seen, no_code):
+        ref, _, sha = node.partition("@")
+        if sha or ("/" in ref and not ref.startswith(("lane/", "held/", "refs/"))):
+            if sha and _sha_landed(sha, snaps):
+                return "replaced-landed", f"{sha} on main"
+            if _landed(ref, snaps, cache, root):
+                return "replaced-landed", f"{ref} landed"
+            return ("replaced-waiting", f"successor branch {ref} exists") if exists(ref) else ("LOST", f"successor branch {node} missing")
+        raw = _brief_id(node)
+        if _HEX.fullmatch(raw) and _sha_landed(raw, snaps):
+            return "replaced-landed", f"{raw} on main"
+        if raw in seen:
+            return "LOST", "successor cycle"
+        seen = seen | {raw}
+        mrecs = [briefs[i] for i in _family(recidx, raw) if i != origin]
+        brs = brs_for(raw, mrecs)
+        if any(_landed(b, snaps, cache, root) for b in brs):
+            return "replaced-landed", f"successor {raw} landed"
+        if drow := byraw.get(raw):
+            kind, target = dr.parse_why(drow["reason"])
+            if kind == "landed" and target and _sha_landed(target, snaps):
+                return "replaced-landed", f"{target} landed"
+            if kind in ("operator", "void") or drow["reason"].strip().lower() == "void":
+                return "operator", f"successor {raw} closed ({drow['reason']})"
+            return (
+                best([evaluate(s, origin, seen, no_code) for s in _succs(drow["reason"], drow["successor"])])
+                if _succs(drow["reason"], drow["successor"])
+                else ("LOST", f"successor {raw} dropped ({drow['reason']})")
+            )
+        if live := [r for r in mrecs if r["place"] in ("queue", "taken", "queue-parked")]:
+            return "replaced-waiting", f"successor {live[0]['id']} {live[0]['place']}"
+        if any(b in ready for b in brs):
+            return "replaced-waiting", "successor tested READY"
+        sids = [j for j in _family(sidx, raw) if j != origin]
+        state, detail, _tm = max((last[j] for j in sids if j in last), key=lambda x: x[2], default=("", "", 0))
+        if state:
+            if state.startswith("ok") or state in ("landed", "land-ready"):
+                if any(exists(b) for b in brs) or no_code or any(_report_only(r["id"], r["text"]) for r in mrecs):
+                    return "replaced-waiting", f"successor ok {state}"
+                return "LOST", f"successor {state} but has no branch"
+            if state.startswith(("start", "claimed", "offloaded")):
+                return "replaced-waiting", f"successor live {state}"
+            if state.startswith(("fail", "stopped", "dropped", "noop", "no_work", "skipped", "bad brief", "oom", "quota", "outage", "killed")):
+                return "LOST", f"successor {state} {detail}".strip()
+        if have := [b for b in brs if exists(b)]:
+            return "replaced-waiting", f"successor branch {have[0]} exists"
+        if mrecs:
+            return "LOST", f"successor {raw} has no branch"
+        if any(j != origin and j in oks for j in _family(sidx, raw)):
+            return ("replaced-waiting", "successor ran ok (no code)") if no_code else ("LOST", "successor ran ok but has no branch")
+        return (
+            ("operator", f"closed by hand: {raw} is a note, not a job id")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,80}", raw)
+            else ("LOST", f"successor {raw} missing")
+        )
+
+    for rec in parsed:
+        br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
+        kind, target = dr.parse_why(reason)
+        orig = [briefs[i] for i in _family(recidx, raw)] if raw else []
+        src = source_record(raw, raw, bmap.get(base(raw), [])) or (orig[0] if orig else None)
+        rep = _report_only(raw, src["text"] if src else "")
+        times = [
+            drop_ev[j][1]
+            for j in _family(dropidx, raw)
+            if j in drop_ev and (not reason or reason in drop_ev[j][0] or (drop_ev[j][0] and drop_ev[j][0] in reason))
+        ]
+        rec["time"] = max(times) if times else (src["mtime"] if src and src["place"] in ("done", "queue-parked", "queue-rejected") else 0)
+        rec["report_only"] = rep
+        if br and br != "-" and _landed(br, snaps, cache, root):
+            cls, detail = "landed", "branch on main"
+        elif kind == "landed" and target and _sha_landed(target, snaps):
+            cls, detail = "landed", f"{target} on main"
+        elif kind in ("operator", "void") or reason.strip().lower() == "void":
+            cls, detail = "operator", "explicit do-not-build"
+        elif (sha := _merged_sha(reason)) and _sha_landed(sha, snaps):
+            cls, detail = "replaced-landed", f"{sha} on main"
+        else:
+            subs = _succs(reason, succ) or sorted(i for i in _family(allidx, raw) if i != raw and _is_succ(i, raw))
+            cls, detail = (
+                best([evaluate(s, raw, set(), rep or bool(_REVIEW.match(raw))) for s in subs])
+                if subs
+                else (
+                    "LOST",
+                    f"landed:{target} not on main"
+                    if kind == "landed"
+                    else "rejected with no redo"
+                    if re.search(r"(?i)reject|declin|not land", reason)
+                    else "no successor",
+                )
+            )
+        if cls == "outside" or cls == "LOST" and _GENERATED.match(reason):
+            cls, rec["report"] = "LOST", True
+        if cls == "LOST" and _REVIEW.match(raw):
+            cls, detail = "closed", "review job: its product is a verdict"
+        elif cls == "LOST" and not rec.get("report") and _VERDICT.match(reason) and (_NO_VALUE.search(reason) or not _open_work(br, raw, snaps, cache)):
+            cls, detail = "closed", "nothing left to land: " + reason
+        rec["class"], rec["detail"] = cls, detail
+    valid = {f"{rp}\0{br}\0{tip}\0{msha}" for rp, (_main, msha, tips, _in) in snaps.items() for br, tip in tips.items()}
+    for k in list(cache):
+        if "\0".join(k.split("\0")[:4]) not in valid:
+            cache.pop(k, None)
+    cutoff = now - days * 86400
+    return [r for r in parsed if not r.get("time") or r["time"] >= cutoff]
+
+
+def best(results):
+    for c in ("replaced-landed", "replaced-waiting", "operator", "outside"):
+        if any(g == c for g, _ in results):
+            return next((g, d) for g, d in results if g == c)
+    return results[0] if results else ("LOST", "missing")
+
+
+def dropped_counts(rows):
+    return {k: sum(1 for r in rows if r["class"] == k) for k in CLASSES}
+
+
+def render_dropped(rows, all_rows=False, actions=None):
+    c = dropped_counts(rows)
+    out = ["counts: " + ", ".join(f"{k} {c.get(k, 0)}" for k in CLASSES), ""]
+    lost = [r for r in rows if r["class"] == "LOST"]
+    if lost:
+        out.append("LOST:")
+        out += [f"{r['branch']}\t{r['reason']}\t{r['successor']}\t{r['detail']}{' (report only)' if r.get('report') else ''}" for r in lost]
+    if all_rows:
+        others = [r for r in rows if r["class"] != "LOST"]
+        if others:
+            out += ["", "all:"] + [f"{r['class']}\t{r['branch']}\t{r['reason']}\t{r['successor']}\t{r['detail']}" for r in others]
+    if actions:
+        out += ["", "## Requeue actions", ""] + [f"- {a}" for a in actions]
+    return "\n".join(out) + "\n"
+
+
+def row_record(row, briefs):
+    bid = row.get("brief") or _brief_id(row.get("branch", ""))
+    return briefs[bid] if bid in briefs else source_record(bid, bid, by_base(briefs).get(base(bid), []))
+
+
+def _redo_base(n):
+    t = _brief_id(n)
+    while (x := _CHAINX.sub("", t)) != t:
+        t = x
+    return t
+
+
+def build_redo(row, rec, taken_ids):
+    base_id = _redo_base(row.get("brief") or row.get("branch", "")) or "redo"
+    tid, n = base_id + "-again", 2
+    while tid in taken_ids:
+        tid = f"{base_id}-again{n}"
+        n += 1
+    reason, detail = re.sub(r"\s+", " ", row.get("reason", ""))[:300], re.sub(r"\s+", " ", row.get("detail", ""))[:160]
+    note = (
+        f"Redo after drop (LOST): branch {row.get('branch', '-')} was dropped ({reason})"
+        + (f"; successor {detail}" if detail else "")
+        + ". Quote the reject reason and redo the task."
+    )
+    text = re.sub(r"(?m)^(?:Drop audit|Redo after drop).*\n?", "", normalize_header_order(repair_legacy(rec["text"])))
+    return tid, text.rstrip("\n") + "\n" + note + "\n"

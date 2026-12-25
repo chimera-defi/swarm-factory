@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Land one swarm branch only through the merge train.
+
+    swarm-land <repo> <branch> [--test CMD] [--root DIR] [--dry]
+
+Retests the branch merged onto main in a throwaway worktree (merge_train helpers), then hands it to
+merge_train.run_tick: the train rebases, tests and merges READY branches --no-ff into main itself.
+No push, no PR, no direct merge here: one lander, merge_train.py.
+"""
+import argparse, pathlib, subprocess, sys, tempfile
+
+from swarm_paths import CODE, ROOT
+sys.path.insert(0, str(CODE))
+import merge_train as mt
+from swarm.core import config
+
+
+def resolve_repo(name):
+    p = pathlib.Path(name).expanduser()
+    return p.resolve() if p.is_dir() else (pathlib.Path(config.load()["repos"]["workspace"]).expanduser() / name).resolve()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("repo")
+    ap.add_argument("branch")
+    ap.add_argument("--test", default=None, help="test command run in the merged worktree")
+    ap.add_argument("--root", default=str(ROOT))
+    ap.add_argument("--dry", action="store_true", help="retest only, print what the train would do")
+    a = ap.parse_args(argv)
+    repo = resolve_repo(a.repo)
+    if not (repo / ".git").exists():
+        raise SystemExit(f"not a git repo: {repo}")
+    if subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
+        raise SystemExit(f"refused: {repo.name} working tree is dirty")
+    mt._g(repo, "fetch", "-q", "origin", a.branch)
+    if mt._g(repo, "rev-parse", "--verify", "-q", a.branch + "^{commit}")[0]:
+        raise SystemExit(f"refused: branch {a.branch} not found in {repo.name}")
+    main = mt._main_ref(repo)
+    if not main:
+        raise SystemExit(f"refused: {repo.name} has no main branch")
+    root = pathlib.Path(a.root)
+    work = root / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    wt = pathlib.Path(tempfile.mkdtemp(prefix="land-", dir=str(work)))
+    wt.rmdir()
+    rc, o = mt._g(repo, "worktree", "add", "-q", "--detach", str(wt), main)
+    if rc:
+        raise SystemExit(f"worktree add failed: {o[-200:]}")
+    try:
+        rc, o = mt._g(wt, "-c", "user.name=swarm-land", "-c", "user.email=swarm@localhost", "merge", "--no-ff", "--no-edit", a.branch)
+        if rc:
+            mt._g(wt, "merge", "--abort")
+            raise SystemExit(f"FAILED: conflict merging {a.branch} onto {main}: {o[-200:]}")
+        tcmd = a.test
+        if not tcmd:
+            import routing
+            tests = (routing.load().get("landing") or {}).get("tests") or {}
+            tcmd = mt._tests_for(repo, wt, main, "HEAD", tests, repo.name)
+        tail = "skipped (no test)"
+        if tcmd:
+            ok, tail = mt._run_tests(tcmd, wt)
+            if not ok:
+                raise SystemExit(f"FAILED: test `{tcmd}` rc!=0: {tail}")
+            tail = "ok"
+        if a.dry:
+            print(f"RECEIPT: retested ok {repo.name} {a.branch} test={tail}; train would land it (--dry, nothing merged)")
+            return 0
+        res = mt.run_tick(root=root, only_repo=repo, only_branch=a.branch, wait=660)
+        parts = res.split("; ")
+        merged = any(p.startswith(f"{repo.name} {a.branch}: merged ") for p in parts) or mt._g(repo, "merge-base", "--is-ancestor", a.branch, main)[0] == 0
+        owner = any(p.startswith(f"{repo.name} {a.branch}: tested, ready for owner PR") for p in parts)
+        if merged:
+            print(f"RECEIPT: retested ok {repo.name} {a.branch} test={tail}; landed through the merge train: {res}")
+            return 0
+        if owner:
+            print(f"RECEIPT: retested ok {repo.name} {a.branch} test={tail}; tested by the merge train, ready for owner PR: {res}")
+            return 0
+        print(f"RECEIPT: retested ok {repo.name} {a.branch} test={tail}; NOT landed by the merge train: {res}")
+        return 1
+    finally:
+        subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)], capture_output=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,898 @@
+"""Operator-host duties and operator ledgers for one swarm host.
+
+The module is deliberately free of legacy flat-module imports. Paths, modules
+and side-effectful helpers arrive through the injected ``env`` object (ops_loop
+supplies a live view of its compatibility globals), which keeps the duties
+testable and keeps ownership of state in the composition layer.
+"""
+from __future__ import annotations
+
+import datetime, fnmatch, hashlib, importlib, json, os, pathlib, re, sys, tempfile, time, urllib.request
+
+from swarm.boxes import hamster
+from swarm.core import config, secrets
+
+# ---- 6 upgrades (daily, quiet hours)
+def restartable(sessions, version, protect, todo, used_chrome, idle_s):
+    """Idle, stale, unprotected sessions; owners of this loop last."""
+    ok = [s for s in sessions if s["status"] == "idle" and s["version"] and s["version"] != version and not re.search(protect, s["name"])
+          and s["name"] not in todo and not used_chrome(s) and idle_s(s) > 1800]
+    return sorted(ok, key=lambda s: s["name"].startswith(tuple(config.site("own_sessions"))))
+
+
+def transcript(s, *, env):
+    return next(env.HOME.glob(f".claude/projects/*/{s['sid']}.jsonl"), None)
+
+
+def apt_security(*, env):
+    """Apply security updates, one log line per package for rollback; docker/containerd restarts wait for a person."""
+    env.run("sudo", "-n", "apt-get", "update", "-qq")
+    sec = [(l.split("/")[0], l.split()[1]) for l in env.run("apt", "list", "--upgradable")[1].splitlines() if "-security" in l]
+    pkgs = [n for n, _ in sec if not re.match(r"docker|containerd", n)]
+    held = [n for n, _ in sec if n not in pkgs]
+    if not pkgs or env.DRY: return f"apt security {len(pkgs)} to apply" + (f", held {' '.join(held)}" if held else "")
+    for n, v in sec: env.log_line("apt", f"{n} {env.git_free_version(n)} -> {v}")
+    rc, out = env.run("sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=l", "apt-get", "install", "--only-upgrade", "-y", *pkgs, timeout=1200)
+    return f"apt security applied {len(pkgs)} rc={rc}" + (f", held {' '.join(held)}" if held else "") + ("" if not rc else f" {out[-200:]}")
+
+
+def git_free_version(pkg, *, env):
+    return env.run("dpkg-query", "-W", "-f=${Version}", pkg)[1]
+
+
+def reboot(st, sessions, now=None, *, env):
+    """Reboot only for a new kernel, announced on the bus a day ahead, in quiet hours, with no busy session and no
+    running job. `touch swarm/NO_REBOOT` vetoes."""
+    now = now or time.time()
+    if not pathlib.Path("/var/run/reboot-required").exists() or "linux-image" not in env.read("/var/run/reboot-required.pkgs"):
+        st.pop("reboot_announced", None); st.pop("reboot_log_only", None); return ""
+    if (env.ROOT / "NO_REBOOT").exists(): return "; reboot pending, vetoed by NO_REBOOT"
+    try: ops = env.sw.load().get("ops") or {}
+    except SystemExit: ops = {}
+    if ops.get("apt_reboot") is not True:   # default off: an unattended kernel reboot is opt-in, never automatic
+        if not st.get("reboot_log_only"):
+            st["reboot_log_only"] = True
+            env.log_line("reboot", "new kernel installed; reboot held (routing ops.apt_reboot is not true)")
+        return "; reboot pending, log-only"
+    st.pop("reboot_log_only", None)
+    if "reboot_announced" not in st:
+        if not env.DRY:
+            if not (to := config.role("launcher")): return "; reboot pending, site.launcher missing"
+            st["reboot_announced"] = now; env.post(st, to, f"ops-loop: new kernel installed. Host reboots in the first idle 01-05Z window after 24 h (no busy session, no swarm job). Veto: touch {env.ROOT}/NO_REBOOT")
+        return "; reboot pending, announced"
+    busy = [s["name"] for s in sessions if s["status"] == "busy"]
+    if now - st["reboot_announced"] < 86400 or not 1 <= time.gmtime(now).tm_hour < 5 or busy or any((env.ROOT / "taken").glob("*.md")):
+        return f"; reboot pending ({'busy: ' + ', '.join(busy) if busy else 'waiting for an idle window'})"
+    env.log_line("reboot", "idle window: rebooting for the new kernel")
+    if not env.DRY:
+        st.pop("reboot_announced"); env.put("ops_state.json", json.dumps(st)); env.run("sudo", "-n", "systemctl", "reboot")
+    return "; rebooting"
+
+
+def upgrades(st, *, env):
+    day, hour = time.strftime("%F", time.gmtime()), time.gmtime().tm_hour
+    rc, js = env.run(env.CRSS, "ls", "--json")
+    error = ""
+    try:
+        if rc: raise ValueError(js)
+        sessions = json.loads(js or "[]")
+    except ValueError:
+        sessions = []
+        error = "crss ls --json unreadable; restarted nothing"
+    pending = env.reboot(st, sessions)
+    daily_wait = (st.get("daily") == day or not 1 <= hour < 5) and not env.DRY
+    if env.paused():
+        prefix = error + "; " if error else ""
+        if daily_wait: return prefix + "paused (NO_NUDGE): no Claude session restarts or upgrades; daily part waits for 01-05Z" + pending
+        sec = env.apt_security()
+        st["daily"] = day
+        return prefix + f"paused (NO_NUDGE): no Claude session restarts or upgrades; {sec}{pending}"
+    if error: return error + pending
+    if daily_wait: return "daily part waits for 01-05Z" + pending
+    version = env.run("claude", "--version")[1].split(" ")[0]
+    m = re.search(r"CRSS_PROTECT_NAMES=(.+)", env.read(env.HOME / ".config/crss/config.sh"))
+    if not m or not re.fullmatch(r"\d+\.\d+\.\d+", version): return f"crss ls / protect list / claude version unreadable; restarted nothing"
+    todo = "\n".join(l for l in env.read(env.LEDGER / "OPERATOR_TODO.md").splitlines() if l.startswith("- [ ]"))
+    def chrome(s):
+        t = env.transcript(s)
+        return t is None or '"name":"mcp__claude-in-chrome__' in env.read(t)
+    stale = env.restartable(sessions, version, m[1].strip(), todo, chrome, lambda s: time.time() - env.transcript(s).stat().st_mtime)
+    done = [s["name"] for s in stale[:3] if env.DRY or env.run(env.CRSS, "restart", s["name"], "--wait-idle", timeout=600)[0] == 0]
+    sec = env.apt_security()
+    dep = env.deps_brief(st)
+    st["daily"] = day
+    return f"claude {version}: {'would restart' if env.DRY else 'restarted'} {', '.join(done) or 'none'} of {len(stale)} eligible; {sec}; deps {dep}{pending}"
+
+
+def deps_brief(st, *, env):
+    """At most one deps brief a day, only for a repo whose default-branch CI is green, each repo once a week."""
+    R = env.sw.load()["repos"]
+    for name in dict.fromkeys(R["public"] + R["private"]):
+        repo = env.WS / name
+        lock = next((l for l in ("uv.lock", "package-lock.json") if (repo / l).exists()), None)
+        if not lock or time.time() - st.setdefault("deps", {}).get(name, 0) < 7 * 86400: continue
+        head = env.git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/") or "main"
+        rc, out = env.run("gh", "run", "list", "-b", head, "-L", "1", "--json", "conclusion", cwd=repo)
+        if rc or '"success"' not in out: continue
+        cmd = "uv lock --upgrade, then uv run pytest -n 2" if lock == "uv.lock" else "npm update (lock file only, no new majors), then npm test"
+        bid = f"deps-{name}-{time.strftime('%m%d')}"
+        if env.add_brief(bid, f"cwd: {repo}\nlane: any\nDependency refresh: {cmd}. Commit the lock file only, and only if tests pass as on the base commit.\nLast line: REPORT: sha, packages changed, test result.\n"):
+            st["deps"][name] = time.time(); return bid
+    return "none due"
+
+
+LOCKS = {"uv.lock", "package-lock.json"}
+
+
+def deps_merge(st, *, env):
+    """A deps branch that touches only lock files is pushed as a PR and merged once its checks pass."""
+    run = env.run
+    out = []
+    for name, seen_at in list(st.get("deps", {}).items()):
+        repo, branch = env.WS / name, f"lane/deps-{name}-{time.strftime('%m%d', time.localtime(seen_at))}-swarm"
+        files = set(env.git(repo, "diff", "--name-only", f"origin/HEAD...{branch}").split())
+        if not files or not files <= env.LOCKS or env.DRY: continue
+        state = run("gh", "pr", "view", branch, "--json", "state", "-q", ".state", cwd=repo)[1]
+        if state == "MERGED" or state == "CLOSED": continue
+        if state != "OPEN":
+            if not (org := config.role("org")): out.append(f"{name} PR skipped: site.org missing"); continue
+            env.git(repo, "push", "-q", "-u", "origin", branch)
+            body = (f"Dependency lock refresh by the swarm; merged only when checks pass.\n\n— Written by ops_loop (swarm automation), on behalf of {org}\n\n"
+                    "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
+            rc, text = run("gh", "pr", "create", "--head", branch, "--title", f"deps: refresh {name} lock", "--body", body, cwd=repo)
+            out.append(f"{name} PR {'opened' if not rc else 'failed: ' + text[-80:]}")
+        elif run("gh", "pr", "checks", branch, cwd=repo)[0] == 0:
+            rc, text = run("gh", "pr", "merge", branch, "--merge", "--body", "Tested: gh pr checks pass", cwd=repo)
+            out.append(f"{name} deps {'merged' if not rc else 'merge failed: ' + text[-80:]}")
+    return ", ".join(out)
+
+
+# ---- self-improve (one checks table, wake on red)
+def repeats(*, env):
+    """(rule number, rule, status, check) rows of the operator-repeats ledger."""
+    path = config.site_path("repeats")
+    for line in env.read(path).splitlines() if path else ():
+        c = [x.strip() for x in line.split("|")]
+        if len(c) >= 12 and c[1].isdigit(): yield c[1], c[2], c[9], c[8]
+
+
+def self_improve(st, *, env):
+    """Count rules that recurred after their fix, and queue one brief that turns one of them into a DUE.tsv check."""
+    return env.model_loop(st, "self_improve", lambda: env._self_improve(st)) or ""
+
+
+def _auto_brief_off(kind, *, env):
+    """Config/env off switch for auto-generated swarm briefs (selfcheck, fixf) per SWARM_NEON_INBOX_1223."""
+    off = (os.environ.get("SWARM_AUTO_BRIEFS_OFF") or "").strip().lower()
+    if off in ("1", "true", "all") or kind in {x.strip() for x in off.split(",") if x.strip()}:
+        return True
+    try:
+        val = (env.routing.load().get("tick") or {}).get("auto_briefs_off")
+    except Exception:
+        val = None
+    if val is True or val == "all":
+        return True
+    if isinstance(val, (list, tuple, set)):
+        return "all" in val or kind in val
+    return False
+
+
+def _self_improve(st, *, env):
+    ROOT = env.ROOT
+    if env._auto_brief_off("selfcheck"):
+        return "selfcheck auto-briefs off"
+    day = time.strftime("%F", time.gmtime())
+    rows = list(env.repeats())
+    recurred = [r for r in rows if r[2].startswith("RECURRED")]
+    hist = st.setdefault("manual", {}); hist[day] = len(recurred)
+    for d in sorted(hist)[:-60]: hist.pop(d)
+    week = hist[sorted(hist)[-8:][0]]
+    out = f"recurred rules {len(recurred)} (was {week} up to 7 d ago)"
+    for b in (l for l in env.read(env.landed_file(ROOT)).split() if l.startswith("lane/selfcheck-")):
+        st.setdefault("tried", {})[b.split("-")[1]] = "landed"
+    ready = [r.split("\t")[1] for r in env.read(env.land_ready_file(ROOT)).splitlines() if "lane/selfcheck-" in r and "\tREADY" in r]; coord = config.role("coordinator")
+    if ready and coord: env.post(st, coord, f"ops-loop: new check ready, review the one DUE.tsv line and merge: {', '.join(ready)}")
+    pick = next((r for r in sorted(recurred, key=lambda r: r[3] not in ("-", "")) if r[0] not in st.get("tried", {})), None)
+    if ready or not pick or not coord or any(any((ROOT / d).glob("selfcheck-*.md")) for d in ("queue", "taken")):
+        return out + (f"; waiting on merge of {ready[0]}" if ready else "; no new check queued") + ("" if coord else "; coordinator missing (site.coordinator)")
+    name = f"selfcheck-{pick[0]}-{time.strftime('%m%d')}"
+    text = (f"cwd: {ROOT}\nlane: any\nThe operator keeps having to repeat this rule: {pick[1][:500]}\nAdd exactly one row to DUE.tsv (tab separated: *, "
+            f"{coord}, rule-{pick[0]}, shell check) whose check prints one line only while the rule is visibly broken on this host and nothing "
+            "otherwise (read-only, under 30 s). Run it, show its output, change nothing else. If no honest check exists, commit nothing and say why.\n" + env.QUALITY)
+    if env.add_brief(name, text):
+        st.setdefault("tried", {})[pick[0]] = day; out += f"; queued {name}"
+    return out
+
+
+# ---- 7 remember to do
+def todo(key, text=None, *, env):
+    """Add one unchecked ONE SITTING line naming key, or (text None) remove it because its check passes again."""
+    f = env.LEDGER / "OPERATOR_TODO.md"
+    lines = env.read(f).splitlines(keepends=True)
+    mine = [l for l in lines if l.startswith("- [ ]") and key.lower() in l.lower()]
+    if text is None:
+        if not mine: return ""
+        new = [l for l in lines if l not in mine]; what = "removed from OPERATOR_TODO"
+    else:
+        if mine: return "already on OPERATOR_TODO"
+        at = next((i for i, l in enumerate(lines) if l.startswith("#") and "ONE SITTING" in l), None)
+        if at is None: return "no ONE SITTING heading"
+        new = lines[:at + 1] + [f"- [ ] {text}\n"] + lines[at + 1:]; what = "added to OPERATOR_TODO"
+    if not env.DRY: f.write_text("".join(new))
+    return what
+
+
+def credit_todo_clear(st=None, now=None, *, env):
+    """Drop the top-up row of a paid lane once its credit hold has lifted; '' while any such hold stands."""
+    now = time.time() if now is None else now
+    pz = env.jload(env.ROOT / "pauses.json", {})
+    holds = pz.get("holds", {})
+    gone = []
+    for lane, v in (env.sw.load() or {}).get("lanes", {}).items():   # a hold stands under the lane or, when its whole provider is out, the gateway
+        if env.routing.lane_held(holds, lane, v, now): continue   # the cause entry leaves pauses.json with the expired hold, so a resumed lane is judged by holds alone
+        if env.routing.lane_is_paid(v, lane) and v.get("gateway") and env.todo(f"{v['gateway']} credit"): gone.append(v["gateway"])
+    return f"removed credit rows: {', '.join(sorted(set(gone)))}" if gone else ""
+
+
+# A DUE.tsv row may only run a registered duty. Self-improvement writes new rule rows; they stay inert until a
+# person reviews the command and adds its key here, so a bad draft cannot run arbitrary shell as the agent user.
+DUE_DUTIES = frozenset({"passes-1219", "backlog-1220", "go-reset-1221", "claude-login", "hamster-empty",
+                        "rule-1", "rule-2", "rule-3", "rule-4", "rule-5", "rule-60", "lane-parity-1221", "go-plan-1227"})
+
+
+def _append_ask(f, body, text):
+    rid = max((int(n) for n in re.findall(r"^\| *(\d+)", body, re.M)), default=0) + 1
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as fh:
+        fh.write(("" if body.endswith("\n") else "\n") + f"| {rid} | {time.strftime('%m-%d %H:%MZ', time.gmtime())} | {text} | {config.role('coordinator') or '-'} | us | OPEN: see swarm/OPS_LOOP.log | | |\n")
+
+
+def _due_ask(st, key, *, env):
+    """One ASKS row a day for a DUE.tsv key outside DUE_DUTIES (the check is skipped, never run)."""
+    day = time.strftime("%F", time.gmtime())
+    seen = st.setdefault("due_skipped", {})
+    if seen.get(key) == day or env.DRY: return
+    seen[key] = day
+    env.log_line("due", f"{key}: skipped, not a registered duty")
+    f = env.LEDGER / "ASKS.md"
+    _append_ask(f, env.read(f), f"DUE.tsv row {key} is not in the duty allowlist; review its command and register it or remove the row")
+
+
+def due(st, now=None, *, env):
+    """DUE.tsv: when (ISO UTC, fires once; * = checked every run) / who / key / shell check.
+    Output means act; silence with rc 0 means fine (an operator line is then removed); rc != 0 is a broken check.
+    Only keys in DUE_DUTIES run; anything else is logged, skipped and opens one ASKS row a day."""
+    now = now or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    fired, asked, needs, out = st.setdefault("due", {}), st.setdefault("asked", {}), [], []
+    for line in env.read(env.ROOT / "DUE.tsv").splitlines():
+        if not line.strip() or line.startswith("#"): continue
+        when, who, key, cmd = line.split("\t", 3)
+        if env.DRY or (when != "*" and (now < when or fired.get(key) == when)): continue
+        if key not in env.DUE_DUTIES:
+            env._due_ask(st, key); continue
+        rc, text = env.run("bash", "-c", cmd, cwd=env.ROOT)
+        if rc: env.flag(st, f"DUE {key}: check failed rc={rc} {text[-120:]}"); continue
+        if when != "*": fired[key] = when
+        if who == "operator":
+            if not text:
+                asked.pop(key, None)
+                if done := env.todo(key): out.append(f"{key}: {done}")
+                continue
+            needs.append(text)
+            if key not in asked:   # once per episode: a ticked line is not re-added until the check has passed again
+                asked[key] = now; out.append(f"{key}: {env.todo(key, text)}: {text}")
+        elif text and fired.get(key) != (now[:10] if when == "*" else None):
+            if when == "*": fired[key] = now[:10]
+            if who != "-": env.post(st, who, f"ops-loop due {key}: {text}")
+            out.append(f"{key}: {text[:200]}")
+    st["needs"] = needs
+    return "; ".join(out) or f"nothing new; {len(needs)} waiting on operator"
+
+
+def loop_line(st, *, env):
+    """Digest line: model/sweep loops by step, plus which find reset which loop."""
+    loops = st.get("loops") or {}
+    if not loops: return ""
+    by, finds = {}, []
+    for key, rec in loops.items():
+        step = env.LOOP_STEPS_H[min(max(int(rec.get("step", env.LOOP_START)), 0), len(env.LOOP_STEPS_H) - 1)]
+        label = key.removeprefix("model:").removeprefix("sweep:")
+        by.setdefault(step, []).append(label)
+        if rec.get("outcome") == "find" and rec.get("reset_by"):
+            finds.append(f"{label}<-{rec['reset_by']}")
+    bits = [f"{h}h {len(by[h])}:{','.join(by[h][:3])}{'+' if len(by[h]) > 3 else ''}" for h in env.LOOP_STEPS_H if h in by]
+    return "loops " + "; ".join(bits) + ("; reset " + ", ".join(finds[:6]) if finds else "")
+
+
+def atomic_put(name, text, *, env):
+    """Write ROOT/name atomically (a menu reader never sees half a file); --dry writes nothing."""
+    if env.DRY: return
+    p = env.ROOT / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, p)
+
+
+def pulse_summary(d, *, env):
+    """One sentence of queue, capacity and 24h success from pulse.collect's data."""
+    rows = [r for x in (d.get("lane_table") or {}).values() if (r := x.get("h24"))]
+    jobs, ok = sum(r.get("jobs") or 0 for r in rows), sum(r.get("ok_n") or 0 for r in rows)
+    success = f"{100.0 * ok / jobs:.0f}%" if jobs else "-"
+    return (f"queue {sum(d.get('queue', {}).values())}; run/cap {sum(d.get('run', {}).values())}/{sum(d.get('cap', {}).values())}; "
+            f"24h {jobs} jobs, {success} success")
+
+
+def pulse_artifact(now=None, *, env):
+    """(collect data, raw pulse, Markdown artifact). The artifact is the menu pulse: data only, zero model tokens."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    if env.DRY:
+        d = {"now": now.strftime("%Y-%m-%d %H:%MZ"), "queue": {}, "run": {}, "cap": {}, "lane_table": {}}
+        body = "(dry: pulse not collected)"
+    else:
+        d = env.pulse.collect(root=env.ROOT, cfg=env.sw.load(), now=now, dry=env.DRY)
+        body = env.pulse.render(d)
+    text = f"# Swarm pulse {d['now']}\nAnswer: {env.pulse_summary(d)}. Refreshed by the swarm tick; zero model tokens.\n\n```text\n{body}\n```\n"
+    return d, body, text
+
+
+def write_pulse(now=None, st=None, *, env):
+    """Refresh PULSE.md and return its text. st, the tick state, keeps the done-not-landed answer between git reads."""
+    d, _body, text = env.pulse_artifact(now)
+    if st is not None and d.get("done_unlanded"): st["done_unlanded"] = d["done_unlanded"]
+    env.atomic_put("PULSE.md", text)
+    return text
+
+
+def timer_drift(max_lines=80, *, env):
+    """Live timers.py check text for the digest: rc 1 is drift, not a tool error."""
+    rc, out = env.run(sys.executable, str(env.LEDGER / "timers.py"), "check", timeout=60)
+    lines = out.splitlines()
+    if len(lines) > max_lines: lines = lines[:max_lines] + [f"... {len(lines) - max_lines} more"]
+    text = "\n".join(lines) or "(no output)"
+    if rc == 0: return text
+    if rc == 1: return "drift:\n" + text
+    return f"timers check unavailable (rc {rc}):\n{text}"
+
+
+def daily_digest_text(now, cost, drift, d, body, loops="", *, env):
+    """The dated operator-facing digest. Cost and drift are data sections here, never separate Telegram noise."""
+    cost = cost or "cost unavailable"
+    return (f"# Swarm daily digest {now:%Y-%m-%d}\n"
+            f"Answer: {env.pulse_summary(d)}. Cost and timer drift are below; zero model tokens.\n\n"
+            f"Generated {d['now']} from {env.digest_sources} and `timers.py check`.\n\n"
+            f"## Cost\n{cost}\n\n## Land rate\n{env.land_rate_line()}\n\n## Timer drift\n{drift}\n\n"
+            + (f"## Loops\n{loops}\n\n" if loops else "")
+            + f"## Swarm pulse\n```text\n{body}\n```\n")
+
+
+def write_daily_digest(now=None, loops="", *, env):
+    """Write DIGEST.md, its dated copy and a fresh PULSE.md; return the digest. No Telegram and no model tokens."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    d, body, pulse_text = env.pulse_artifact(now)
+    env.atomic_put("PULSE.md", pulse_text)
+    drift = "(dry: timers check skipped)" if env.DRY else env.timer_drift()
+    text = env.daily_digest_text(now, env.cost_line(now.strftime("%Y-%m-%d")), drift, d, body, loops)
+    env.atomic_put("DIGEST.md", text)
+    env.atomic_put(f"reports/DIGEST_{now:%Y-%m-%d}.md", text)
+    return text
+
+
+def pulse_snapshot(st, *, env):
+    """Keep the menu's pulse artifact current on every tick; healthy refreshes stay out of OPS_LOOP.log.
+    Also refresh the daily scorecard TSV from telemetry state (same tick, no model tokens)."""
+    env.write_pulse(st=st)
+    if not env.DRY:
+        try:
+            env.reports.save_daily(root=env.ROOT)
+        except Exception:
+            pass
+    return "dry: would refresh PULSE.md" if env.DRY else ""
+
+
+def digest(st, now=None, *, env):
+    """Keep DIGEST.md current; at 07:00 CET (06Z) Telegram only items that need a human, never cost/stat lines."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    day = f"{now:%F}"
+    missing = not (env.ROOT / "DIGEST.md").exists()
+    file_due = missing or (now.hour >= 6 and st.get("digest_file") != day)
+    alert_due = now.hour == 6 and st.get("digest") != day
+    if not file_due and not alert_due: return "not due"
+    loops = env.loop_line(st)
+    if loops: env.write_daily_digest(now, loops=loops)
+    else: env.write_daily_digest(now)
+    needs = st.get("needs") or []
+    sent = 0
+    if needs and alert_due:
+        msg = f"Needs you ({len(needs)}): " + " | ".join(needs)[:600] + " (OPERATOR_TODO, ONE SITTING) — Claude"
+        rc = 0 if env.DRY else env.run(str(env.HOME / ".local/bin/notify-op"), msg)[0]
+        if rc: env.flag(st, "daily digest: notify-op failed"); return "digest written; send failed"
+        sent = len(needs)
+        st["digest"] = day
+    if file_due: st["digest_file"] = day
+    return "wrote digest" + (f"; sent {sent} operator alert(s)" if sent else "; no operator alert")
+
+
+def _ask_repeat(f, duty, detail, *, env):
+    """Update in place the one open ASKS row for the same duty failure with the same message filed within 6h; True when done."""
+    now = time.time()
+    hit = ""
+    for line in env.read(f).splitlines():
+        c = line.split("|")
+        if len(c) < 9 or not c[6].strip().startswith("OPEN"): continue
+        m = re.match(r"\s*ops_loop duty failed: (\S+) (\S+): (.*?)\s*$", c[3] or "")
+        if not m or m[1] != duty or (m[3] or "").strip() != detail: continue
+        ep = env.sr.ts_epoch(c[2].strip())
+        if ep is None or ep > now + 60 or now - ep > 6 * 3600: continue
+        hit = c[1].strip(); break
+    if not hit: return False
+    def bump(l):
+        c = l.split("|")
+        if len(c) < 9: return l
+        c[2] = f" {time.strftime('%m-%d %H:%MZ', time.gmtime())} "
+        c[6] = c[6].rstrip() + " repeat"
+        return "|".join(c)
+    return env.edit_ledger("ASKS.md", hit, bump)
+
+
+def ask_row(st, duty, err, *, env):
+    """Self-heal: one ASKS row per failure key (duty + error type) per day, owned by the coordinator; guard_duty decides the day.
+    A second failure of the same duty with the same message within 6h updates the existing FEEDBACK/ASKS row instead of adding one."""
+    if env.DRY: return
+    key = f"{time.strftime('%F')} {duty} {type(err).__name__}".replace("|", "/").replace("\n", " ")
+    f = env.LEDGER / "ASKS.md"
+    detail = str(err)[:120].replace("|", "/").replace("\n", " ")
+    failed = st.setdefault("failed", [])
+    if key in failed:
+        env._ask_repeat(f, duty, detail)
+        return
+    if not env._ask_repeat(f, duty, detail):
+        _append_ask(f, env.read(f), f"ops_loop duty failed: {key[11:]}: {detail}")
+    env.fb.fb_file(f"ops_loop duty {duty} failed: {str(err)[:200]}", "bug", "swarm-ops", root=env.ROOT)
+    st["failed"] = (failed + [key])[-100:]
+
+
+def reload_touched(e, *, env):
+    """importlib.reload of the modules a race failure touched: a merge or restart that landed between the import and the
+    call left names on disk that the running modules do not have yet, so one reload picks them up before one retry."""
+    ops_module_name = getattr(env, "ops_module_name", "ops_loop")
+    names = set(re.findall(r"from '([^']+)'", str(e))) | set(re.findall(r"No module named '([^']+)'", str(e)))
+    names |= set(re.findall(r"module '([^']+)' has no attribute", str(e)))
+    tb = e.__traceback__
+    files = set()
+    while tb:
+        files.add(os.path.realpath(tb.tb_frame.f_code.co_filename)); tb = tb.tb_next
+    for n, m in list(sys.modules.items()):
+        f = getattr(m, "__file__", None)
+        if f and os.path.realpath(f) in files: names.add(n)
+    skip = {"__main__", __name__, ops_module_name, "pytest", "_pytest"}
+    skip |= {n for n in list(sys.modules) if n.split(".")[0].startswith("test_")}
+    skip |= set(sys.stdlib_module_names)
+    for n in sorted(names):
+        m = sys.modules.get(n)
+        if m is None or n in skip or n.split(".")[0] in skip or getattr(m, "__spec__", None) is None: continue
+        try: importlib.reload(m)
+        except BaseException: pass
+
+
+def _mtimes(files, *, env):
+    out = {}
+    for f in files:
+        try: out[str(f)] = os.stat(f).st_mtime
+        except OSError: out[str(f)] = 0
+    return out
+
+
+NEVER_QUARANTINE = {"paid_guard"}   # the money stop keeps trying, whatever fails
+
+
+def guard_duty(st, duty, day=None, *, env):
+    """Run one duty. The same failure (duty, type, last traceback frame) opens one ASKS row a day; the third failing run
+    in a row quarantines the duty until a swarm file in its traceback changes or another release is deployed (logged once). A success clears the streak.
+    ImportError/AttributeError/FileNotFoundError get one retry after importlib.reload of the touched modules."""
+    day = day or time.strftime("%F", time.gmtime())
+    name, src = duty.__name__, pathlib.Path(duty.__code__.co_filename)
+    quar, errs = st.setdefault("quarantine", {}), st.setdefault("errkeys", {})
+    if name in quar:
+        was = quar[name]
+        if (str(src) in was and env._mtimes(was) == was if isinstance(was, dict) else env._mtimes([src]) == {str(src): was}): return None
+        quar.pop(name)
+    err = None
+    try: line = duty(st)
+    except (ImportError, AttributeError, FileNotFoundError) as e:
+        env.reload_touched(e)
+        try: line = duty(st)
+        except (Exception, SystemExit) as e2: err = e2
+    except (Exception, SystemExit) as e2: err = e2   # routing.load reports a bad file as SystemExit
+    if err is None:
+        for k, r in errs.items():
+            if k.split(" ", 1)[0] == name: r["streak"] = 0
+        return line
+    e = err
+    tb = e.__traceback__
+    while tb.tb_next: tb = tb.tb_next
+    key = f"{name} {type(e).__name__} {pathlib.Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
+    rec = errs.setdefault(key, {"date": "", "streak": 0}); rec["streak"] += 1
+    if rec["date"] != day:
+        rec["date"] = day
+        try: env.ask_row(st, name, e)
+        except Exception as e2: env.flag(st, f"could not open an ASKS row: {e2}")
+    env.flag(st, f"{name} failed: ERROR {type(e).__name__}: {e}")
+    if rec["streak"] >= 3 and name not in env.NEVER_QUARANTINE:
+        files, tb = {str(src)}, err.__traceback__   # the fix may land in a module the duty calls, not in this file
+        swarm_pkg = pathlib.Path(__file__).resolve().parents[1]
+        while tb:
+            f = pathlib.Path(tb.tb_frame.f_code.co_filename)
+            if tb.tb_frame.f_code.co_name != "guard_duty" and (f.parent == src.parent or swarm_pkg in f.parents): files.add(str(f))
+            tb = tb.tb_next
+        quar[name] = env._mtimes(files)
+        env.log_line(name, f"quarantined {name}")
+    return f"ERROR {type(e).__name__}: {e}"
+
+
+# ---- 9a drops audit: once a day, post only when terminal work still needs a requeue
+def drops_duty(st, now=None, *, env):
+    """Daily 7-day drops audit. Silent on the bus when clean; a nonzero needs-requeue count retries until posted."""
+    now = time.time() if now is None else now
+    if now - st.get("drops_audit_at", 0) < 24 * 3600: return ""
+    rows = env.drops_audit.scan(env.ROOT, 7)
+    needs = [r for r in rows if r["disposition"] == "needs-requeue"]
+    if not needs:
+        if not env.DRY: st["drops_audit_at"] = now
+        return "drops audit clean"
+    counts = {}
+    for r in needs: counts[r["class"]] = counts.get(r["class"], 0) + 1
+    detail = ", ".join(f"{k} {counts[k]}" for k in sorted(counts))
+    ids = ", ".join(r["brief"] for r in needs[:12]) + ("..." if len(needs) > 12 else "")
+    text = f"swarm drops audit: {len(needs)} needs-requeue ({detail}): {ids}. Run `swarm drops` for the table."
+    if env.DRY: return f"dry: would post drops audit: {text[:200]}"
+    key = "drops-audit-" + time.strftime("%Y-%m-%d", time.gmtime(now)); to = config.role("launcher")
+    if not to or not env.post(st, to, text, key=key): return "drops audit: site.launcher missing" if not to else "drops audit post failed, will retry"
+    st["drops_audit_at"] = now
+    return f"posted drops audit ({len(needs)} needs-requeue)"
+
+def drops_neverland(st, now=None, *, env):
+    """Every tick: class dropped.tsv rows; requeue up to 3 recent LOST branches once (quote the reason). Rows no redo can help
+    (report-only, replaced outside the queue, generated output, a redo the queue refused twice) go to their asker in one post per asker."""
+    now = time.time() if now is None else now
+    rows = env.drops_audit.classify_dropped(env.ROOT, now=now, cache=st.setdefault("drops_landed", {}))
+    counts = env.drops_audit.dropped_counts(rows)
+    done, reported, acts = st.setdefault("drops_lost_done", {}), st.setdefault("drops_lost_reported", {}), []
+    failed, tell = st.setdefault("drops_add_failed", {}), {}
+    briefs, taken, queued = env.drops_audit.read_briefs(env.ROOT), env.drops_audit.known_ids(env.ROOT), 0
+    seen = set()   # dropped.tsv may hold a branch twice
+    for r in sorted((x for x in rows if x["class"] == "LOST" and x["time"] and x["time"] > now - 14 * 86400), key=lambda x: (-x["time"], x["branch"])):
+        key = r["branch"] if r["branch"] != "-" else (r["brief"] or r["reason"])
+        if key in done or key in reported or key in seen: continue
+        seen.add(key); rec = env.drops_audit.row_record(r, briefs)
+        why = "research/doc-only" if r.get("report_only") else r["detail"] if r["detail"].startswith("successor") else r["reason"]
+        tries, err, _at = failed.get(key, (0, "", 0))
+        if tries >= 2: why = f"redo refused twice: {err}"
+        if r.get("report_only") or r.get("report") or tries >= 2:
+            tell.setdefault(env.recipient.resolve(None, rec["text"] if rec else "", config.role("swarm")), []).append((key, why)); continue
+        if not rec: acts.append(f"skip {key}: no brief"); done[key] = now; continue
+        if queued >= 3: continue
+        tid, rtext = env.drops_audit.build_redo(r, rec, taken)
+        if env.DRY: acts.append(f"would queue {tid}"); queued += 1; continue
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / f"{tid}.md"; f.write_text(rtext)
+            rc, out = env.swarm("add", str(f), "--id", tid)
+        queued += 1   # a refused add counts too: three tries a tick
+        if rc == 0: taken.add(tid); done[key] = now; acts.append(f"queued {tid}")
+        else:
+            err = next((l.strip() for l in reversed(out.splitlines()) if l.strip()), f"rc={rc}")
+            if "already exists" in out: done[key] = now
+            else: failed[key] = [tries + 1, err[:300], now]
+            acts.append(f"queue failed {tid}: {err}")
+    for to, items in ((t, i) for t, i in tell.items() if t):
+        by_why = {}
+        for key, why in items: by_why.setdefault(re.sub(r"\s+", " ", why)[:200], []).append(key)
+        text, sent = "swarm drops: not requeued, redo yourself if still wanted.", []
+        for why, keys in by_why.items():
+            for i, key in enumerate(keys):
+                add = (", " if i else f" [{why}] ") + key.removeprefix("lane/").removesuffix("-swarm")
+                if len(text) + len(add) > 3900: break   # the rest goes out next tick
+                text += add; sent.append(key)
+        if env.DRY: acts.append(f"would report {len(sent)} to {to}"); continue
+        if sent and env.post(st, to, text, key="drops-lost-report-" + hashlib.sha1("\n".join([to, *sorted(sent)]).encode()).hexdigest()[:16], limit=4000):
+            reported.update(dict.fromkeys(sent, now)); acts.append(f"reported {len(sent)} to {to}")
+    for d in (done, reported, failed):
+        for k, ts in list(d.items()):
+            if d is failed: ts = ts[2]
+            if not isinstance(ts, (int, float)) or ts < now - 30 * 86400: d.pop(k, None)
+    return "drops " + ", ".join(f"{k} {counts.get(k, 0)}" for k in env.drops_audit.CLASSES) + "; " + ("; ".join(acts) if acts else "nothing requeued")
+# ---- review fixes: a "fix first" review gets one fix brief; without it the branch just sits
+FIX_SINCE = 1797811200   # 2026-12-21T00:00Z, when verdicts started being lost
+FIX_PER_RUN = 6
+
+def on_base(repo, base, branch, *, env):
+    """The branch's change is already on base (merged, or landed by another route)."""
+    merged = env.land_ready.git(repo, "merge-tree", "--write-tree", base, branch)
+    return bool(merged) and merged.split()[0] == env.land_ready.git(repo, "rev-parse", f"{base}^{{tree}}")
+
+def landed_branch(repo, branch, *, env):
+    """The branch is on any base ref: the train lands on local main, repos with a remote track origin/main, and either may be the one that is current."""
+    bases = [b for b in ("origin/main", "origin/master", "main", "master") if env.land_ready.git(repo, "rev-parse", "--verify", "-q", b)]
+    return any(env.on_base(repo, b, branch) for b in bases)
+
+def review_fixes(st, now=None, *, env):
+    """Queue fx-<job> for each unlanded swarm branch whose latest review asks for a fix."""
+    logs, latest = [], {}
+    for p in (env.ROOT / "out").glob("rv*.log"):
+        m = re.match(r"rv2?-(.+?)(?:-cont|-retry|-rq)*\.[\w-]+\.log$", p.name)   # the lane name may carry digits (hy4free)
+        if not m or p.name.endswith(".box.log"): continue
+        t = p.stat().st_mtime
+        if t >= env.FIX_SINCE: logs.append((t, m[1], p))
+    for t, tid, p in sorted(logs, key=lambda x: x[0], reverse=True):   # newest first: a job's older logs are never read once one has an outcome
+        if tid in latest: continue
+        text = p.read_text(errors="replace")
+        if env.land_ready.review_outcome(text)[0]: latest[tid] = (t, p, text)
+    dropped, out = env.land_ready.dropped_branches(env.ROOT), []
+    for tid, (t, log, text) in sorted(latest.items(), key=lambda kv: kv[1][0]):
+        if len(out) >= env.FIX_PER_RUN: break
+        branch = f"lane/{tid}-swarm"
+        if tid.startswith(("fx-", "res-")) or branch in dropped or not env.land_ready.wants_fix(text): continue
+        # one fix per job: an fx- brief, a hand-made <job>2 rebuild or a queued resolver already covers it
+        stem = re.sub(r"-\d{4}$", "", tid)   # a rebuild keeps the date suffix last: <job>-fix-MMDD
+        globs = (f"{tid}[0-9].md", f"{tid}-fix*.md", f"{stem}-fix*.md", f"{stem}-slim*.md")   # all but fx- begin with stem
+        if any(f"fx-{tid}.md" in names or any(fnmatch.fnmatchcase(n, g) for n in env.land_ready.starting(names, stem) for g in globs)
+               for names in (env.land_ready.listing(env.ROOT / d) for d in ("queue", "taken", "done", "queue-merged", "queue-parked"))) \
+           or any((env.ROOT / d / f"{p}-{tid}.md").exists() for d in ("queue", "taken", "queue-merged") for p in ("res", "resb")): continue
+        brief = next((env.ROOT / "done" / n for n in (f"{log.name.split('.')[0]}.md", f"{tid}.md") if (env.ROOT / "done" / n).exists()), None)
+        if not brief: continue
+        head = dict(re.findall(r"(?m)^(cwd|repo):\s*(\S+)", brief.read_text(errors="replace")))
+        repo = next((top for d in (head.get("repo"), head.get("cwd")) if d and pathlib.Path(d).is_dir()
+                     and (top := env.land_ready.git(d, "rev-parse", "--git-common-dir"))), "")
+        if not repo: continue
+        repo = os.path.dirname(os.path.realpath(os.path.join(head.get("repo") if head.get("repo") and pathlib.Path(head["repo"]).is_dir() else head["cwd"], repo)))
+        base = env.land_ready.base_of(repo)
+        if not env.land_ready.git(repo, "rev-parse", "--verify", "-q", branch): continue
+        if env.landed_branch(repo, branch): continue
+        rv = f"lane/{log.name.split('.')[0]}-swarm"
+        also = f" and `git merge {rv}` (the reviewer may have fixed some findings there)" if env.land_ready.git(repo, "rev-parse", "--verify", "-q", rv) else ""
+        tail = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", text).rstrip().splitlines()[-30:])[-3500:]
+        if env.DRY: out.append(f"dry: would queue fx-{tid}"); continue
+        if env.add_brief(f"fx-{tid}", f"cwd: {repo}\nlane: any\npri: 7\nby: review-fix\n"
+                     f"A review said fix first for {branch}. In your worktree `git merge {branch}`{also}, merge {base} and resolve conflicts, "
+                     f"then fix the findings that still hold, each with the smallest change and its test. Run the touched tests. Commit.\n"
+                     f"Review output (end of {log.name}):\n{tail}\n"):
+            out.append(f"queued fx-{tid}")
+            for rvn in (f"rv-{tid}", f"rv2-{tid}"):   # the fix supersedes a still-queued review of this branch's older commit
+                if (env.ROOT / "queue" / f"{rvn}.md").exists() and env.swarm("drop", rvn, "--why", f"superseded-by:fx-{tid}")[0] == 0:
+                    out.append(f"dropped {rvn} (superseded-by:fx-{tid})")
+    return "; ".join(out)   # unreviewed built branches are groom_unreviewed's job now
+
+# ---- 10 paid guard: the day's billed cost_usd over tick.daily_usd (default 10) stops paid lanes until the total is at or under the ceiling or the UTC day ends
+def day_spend(con, day, lanes=None, *, env):
+    """{lane: cost_usd} for the UTC day from the telemetry store jobs; unknown-cost jobs on a payg lane are estimated at that lane's average known cost/job (today's, else its last 50 priced jobs). Plan, promo and free lanes never extrapolate list-price spend."""
+    if lanes is None:
+        try: lanes = env.sw.load().get("lanes", {})
+        except Exception: lanes = None
+    src = "cost_source" if "cost_source" in {r[1] for r in con.execute("PRAGMA table_info(jobs)")} else "NULL"
+    rows = con.execute(f"SELECT lane, cost_usd, {src} FROM jobs WHERE substr(ended,1,10)=?", (day,)).fetchall()
+    out, known, unk = {}, {}, {}
+    for lane, c, s in rows:
+        if c is None or s == "unknown":
+            unk[lane] = unk.get(lane, 0) + 1
+        else:
+            out[lane] = out.get(lane, 0) + (c or 0); known[lane] = known.get(lane, 0) + 1
+    for lane, n in unk.items():
+        if lanes is not None and not env.is_paid(lane, lanes.get(lane) or {}, out): continue
+        if known.get(lane): each = out[lane] / known[lane]
+        elif lanes is not None and src != "NULL":   # nothing priced yet today: the lane's own recent average, not zero
+            each = con.execute("SELECT avg(cost_usd) FROM (SELECT cost_usd FROM jobs WHERE lane=? AND cost_usd IS NOT NULL "
+                               "AND cost_source NOT IN ('unknown','plan') ORDER BY ended DESC LIMIT 50)", (lane,)).fetchone()[0]
+        else: each = None
+        if each: out[lane] = out.get(lane, 0) + each * n
+    return out
+
+def is_paid(lane, L, spent=None, *, env):
+    """Pay-as-you-go lanes only: with "billing" set, only "payg" bills against tick.daily_usd (plan, promo, free stay out); without it, only the routing config "paid": true counts."""
+    if L.get("billing") is not None: return str(L["billing"]).lower() == "payg"
+    return L.get("paid") is True
+
+def is_promo(lane, L, *, env):
+    """Promo lanes ("billing": "promo", the api* lanes) use prepaid credit against tick.promo_usd, never tick.daily_usd."""
+    return str(L.get("billing") or "").lower() == "promo"
+
+def cost_line(day, *, env):
+    """One-line daily spend summary from the telemetry store (paid lanes against tick.daily_usd, plus estimated share)."""
+    if not env.telemetry_file(env.ROOT).exists(): return ""
+    conf = env.sw.load(); lanes = conf.get("lanes", {})
+    con = env.tele().connect(ro=True)
+    try:
+        spent = env.day_spend(con, day, lanes)
+        cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+        est = con.execute("SELECT coalesce(sum(cost_usd),0) FROM jobs WHERE substr(ended,1,10)=? AND cost_source='estimated'", (day,)).fetchone()[0] if "cost_source" in cols else 0
+    finally: con.close()
+    limit = float(conf.get("tick", {}).get("daily_usd", 10))
+    paid = sorted(l for l in lanes if env.is_paid(l, lanes[l], spent))
+    total = sum(spent.get(l, 0) for l in paid)
+    return f"cost {day}: paid ${total:.2f}/${limit:g} ({','.join(paid) or 'none'}), estimated ${est:.2f}, all ${sum(spent.values()):.2f}"
+
+def balance_usd(root, gateway, now=None, max_age_s=24 * 3600, *, env):
+    """Latest balance_usd for a gateway from provider_costs.tsv (ts, provider, metric, value, source), at most max_age_s old; None when no feed."""
+    try: rows = (root / "provider_costs.tsv").read_text(errors="replace").splitlines()
+    except OSError: return None
+    now = time.time() if now is None else now
+    vals = []
+    for r in rows:
+        p = r.split("\t")
+        if len(p) < 4 or p[1] != gateway or p[2] != "balance_usd": continue
+        try: ts = datetime.datetime.fromisoformat(p[0].replace("Z", "+00:00"))
+        except ValueError: continue
+        if ts.tzinfo is None: ts = ts.replace(tzinfo=datetime.timezone.utc)
+        if now - ts.timestamp() > max_age_s: continue
+        vals.append(p[3])
+    try: v = float(vals[-1]) if vals else None
+    except ValueError: return None
+    if v is None or v != v or abs(v) == float("inf"): return None
+    return v
+
+def _usd(v, default, *, env):
+    try: return float(v)
+    except (TypeError, ValueError): return default
+
+def under_floor(L, lane, root, *, env):
+    """True when the lane's balance is at or under its floor_usd, False when above, None when no floor or no fresh balance
+    decides it. An old balance at the floor still counts: money does not come back without a new reading."""
+    fl = env._usd(L.get("floor_usd"), None)
+    if fl is None: return None
+    gw = L.get("gateway") or lane
+    bal = env.balance_usd(root, gw)
+    if bal is not None: return bal <= fl
+    old = env.balance_usd(root, gw, max_age_s=float("inf"))
+    return True if old is not None and old <= fl else None
+
+def paid_stops(lanes, spent, tick, root, *, env):
+    """{lane: (spend, limit)} for paid lanes stopped now: at or under floor_usd whatever the day's spend; without a floor
+    or a fresh balance, when the lane's day spend passes lane.daily_usd (else tick.daily_usd)."""
+    out = {}
+    for lane in sorted(lanes):
+        L = lanes[lane]
+        if not env.is_paid(lane, L, spent): continue
+        d = L.get("daily_usd")
+        if d is None: d = tick.get("daily_usd")
+        s, lim = spent.get(lane, 0), env._usd(d, 10)
+        low = env.under_floor(L, lane, root)
+        if low or (low is None and s > lim): out[lane] = (s, lim)
+    return out
+
+def paid_guard(st, now=None, *, env):
+    """Write PAID_STOP.json (a day limit holds for its UTC day, a floor until this duty clears it) listing the payg lanes stopped by their daily_usd or floor_usd and the promo lanes while the promo total passes tick.promo_usd; delete it when none are stopped. Plan and free lanes are never named."""
+    now = time.time() if now is None else now
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    conf = env.sw.load(); lanes = conf["lanes"]; tick = conf.get("tick", {})
+    promo_limit = tick.get("promo_usd")
+    if not env.telemetry_file(env.ROOT).exists(): return ""
+    con = env.tele().connect(ro=True)
+    try: spent = env.day_spend(con, day, lanes)
+    finally: con.close()
+    stops = env.paid_stops(lanes, spent, tick, env.ROOT)
+    promo = sorted(l for l in lanes if env.is_promo(l, lanes[l]))
+    ptotal = sum(spent.get(l, 0) for l in promo)
+    promo_stopped = promo if promo_limit is not None and ptotal > float(promo_limit) else []
+    stopped = sorted(set(stops) | set(promo_stopped))
+    f = env.ROOT / "PAID_STOP.json"
+    old = env.jload(f, {}); before = old.get("lanes") if old.get("day") == day else None   # it runs every few minutes: a stop is logged when the set or the day changes
+    if stopped:
+        total = sum(s for s, _ in stops.values())
+        if not total:
+            total = sum(spent.get(l, 0) for l in lanes if env.is_paid(l, lanes[l], spent))
+        names = ",".join(stopped)
+        floor = {l: float(lanes[l]["floor_usd"]) for l in stops if env.under_floor(lanes[l], l, env.ROOT)}
+        if not env.DRY:
+            rec = {"day": day, "lanes": stopped,
+                   "spend": {l: round(s, 4) for l, (s, _) in stops.items()},
+                   "limit": {l: lim for l, (_, lim) in stops.items()},
+                   "floor": floor,
+                   "total": round(total, 4),
+                   "promo_limit": float(promo_limit) if promo_limit is not None else None,
+                   "promo_total": round(ptotal, 4), "promo_lanes": promo}
+            env.put(f.name, json.dumps(rec))
+        if stops:
+            what = "at or under their floor_usd" if floor else "over their daily_usd"
+            env.flag(st, f"paid lanes stopped: {','.join(stops)} {what} {day}")
+        if promo_stopped:
+            env.flag(st, f"promo lanes stopped: over tick.promo_usd ${float(promo_limit):g} {day}")
+        if stopped == before: return ""
+        if promo_stopped and not stops:
+            return f"STOPPED promo lanes {names}: ${ptotal:.2f} > ${float(promo_limit):g}"
+        return f"STOPPED paid lanes {names}: ${total:.2f}"
+    if f.exists() and not env.DRY: f.unlink()
+    return ""
+
+# ---- provider spend and balances -> provider_costs.tsv (swarm costbench); runway warnings for ops_loop
+PRIME_WALLET = "https://api.primeintellect.ai/api/v1/billing/wallet?limit=1"
+PRIME_KEY = "~/secrets/prime_api.key"
+RUNWAY_DAYS = 3   # a prepaid balance under this many days at its 7-day burn raises an EXCEPTION line
+
+
+def _when(ts):
+    """A provider_costs stamp as an aware datetime."""
+    t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def _prov_rows(text, provider, metric="balance_usd"):
+    return [(p[0], p[3]) for p in (l.split("\t") for l in text.splitlines()) if len(p) == 5 and p[1:3] == [provider, metric]]
+
+
+def usage_rows(days, now):
+    """(date, usd) per provider day -> today / 7 UTC days / 30 UTC days, and days_observed_7d: UTC days from the first
+    day the provider reports through today, at most 7 (a short history divides by what there is, not by 7)."""
+    since = lambda n: round(sum(u for d, u in days if d > (now.date() - datetime.timedelta(days=n)).isoformat()), 6)
+    first = min((datetime.date.fromisoformat(d) for d, _ in days), default=None)
+    return {"spend_today_usd": since(1), "spend_7d_usd": since(7), "spend_30d_usd": since(30), "days_observed_7d": min(7, (now.date() - first).days + 1) if first else 0}
+
+
+def go_rows(usage):
+    """Go meter per window (rolling, weekly, monthly): used percent and resetsAt, as provider_costs rows."""
+    return {**{f"go_{k}_used_pct": v["percent"] for k, v in usage.items()}, **{f"go_{k}_resets_at": v["resetsAt"] for k, v in usage.items()}}
+
+
+def latest(text, provider, metric, now):
+    """Newest value of one provider metric if read within 3 h, else None."""
+    rows = _prov_rows(text, provider, metric)
+    try: return float(rows[-1][1]) if rows and now - _when(rows[-1][0]) <= datetime.timedelta(hours=3) else None
+    except ValueError: return None   # a non-numeric cost cell is no reading
+
+
+def runway_warnings(text, now):
+    """Prepaid balances (agent37, hamster) under RUNWAY_DAYS at their burn: 7-day spend / days observed per day.
+    Zero burn or no fresh data is no warning. Zen has no balance API (see README), so it is not checked here."""
+    out = []
+    for prov in ("agent37", "hamster"):
+        bal, burn, days = (latest(text, prov, m, now) for m in ("balance_usd", "spend_7d_usd", "days_observed_7d"))
+        if None in (bal, burn, days) or days <= 0 or burn <= 0: continue
+        if bal / (pd := burn / days) < RUNWAY_DAYS:
+            out.append(f"{prov} {bal / pd:.1f} days left: ${bal:.2f} at ${pd:.4f}/day ({days:.0f} observed days, 7-day spend ${burn:.2f})")
+    return out
+
+
+def prime_key_path():
+    """The key file the routing config names for lanes.primepaid, else ~/secrets/prime_api.key; read only when the wallet is."""
+    try: k = (config.load() or {}).get("lanes", {}).get("primepaid", {}).get("key")
+    except (Exception, SystemExit): k = None
+    return pathlib.Path(os.path.expanduser(k or PRIME_KEY))
+
+
+def costbench(root, summary):
+    """Hourly (costbench.timer): provider usage and balances -> provider_costs.tsv, opencode tokens/s -> SPEED.tsv, runway warnings."""
+    now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"
+    read_providers(now.isoformat(), out)
+    print(summary())
+    if warn := runway_warnings(out.read_text() if out.exists() else "", now):
+        print("costbench EXCEPTION runway: " + "; ".join(warn), file=sys.stderr)   # exit 0 (the service must not fail)
+
+def read_providers(ts, out):
+    """Read-only usage and billing API calls, 1.5 s apart, appended to provider_costs.tsv. Keys are never printed."""
+    def get(url, key):
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key, "User-Agent": "swarm-meter"})
+        return json.load(urllib.request.urlopen(req, timeout=30))
+    go, a37, use = "https://opencode.ai/inference/go/v1/usage", "https://api.agent37.com/v1/billing", "https://api.agent37.com/v1/usage"
+    def ham(tool): return hamster.call(tool, {"organizationId": hamster.ORG}, url=hamster.ACCOUNT, key="token.json")
+    now = _when(ts)
+    a37_get = lambda u: get(u, (pathlib.Path.home() / "secrets/agent37_api.key").read_text().strip())
+    a37_days = {}
+    def a37_usage():
+        if "days" not in a37_days: a37_days["days"] = [(d["date"], d["total_micros"] / 1e6) for d in a37_get(use)["days"]]
+        return a37_days["days"]
+    def ham_bill():
+        b = ham("get_billing")
+        return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
+    for name, url, read in (
+            ("opencode", go, lambda: go_rows(get(go, secrets.file_value(pathlib.Path("~/secrets/opencode_api.key").expanduser().read_text()))["usage"])),
+            ("agent37", a37, lambda: {"balance_usd": a37_get(a37)["balance_usd"]}),
+            ("agent37", use, lambda: usage_rows(a37_usage(), now)),
+            ("agent37_day", use, lambda: {day: round(usd, 6) for day, usd in a37_usage()}),
+            ("prime", PRIME_WALLET, lambda: {"balance_usd": get(PRIME_WALLET, prime_key_path().read_text().strip())["balance_usd"]}),
+            ("hamster", hamster.ACCOUNT, ham_bill),
+            ("hamster", hamster.ACCOUNT, lambda: usage_rows([(d["day"], float(d["amount"])) for d in ham("get_usage")["daily"]], now))):
+        try:
+            got = read()
+            with out.open("a") as f:
+                f.writelines(f"{ts}\t{name}\t{k}\t{v}\t{url}\n" for k, v in got.items())
+        except (SystemExit, Exception) as e:
+            print(f"costbench: {name} not read: {type(e).__name__}", file=sys.stderr)
+        time.sleep(1.5)

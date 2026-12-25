@@ -1,0 +1,278 @@
+"""Shared hermetic fixtures for the end-to-end safety tests.
+
+Adapted from the old routing fixture (routing config), the old merge train tests (git repo/worktree helpers)
+and test_reliability_1220.py (fresh module import against a temporary routing file). No live
+state or real crss/bus/systemctl/notify calls.
+"""
+import atexit
+import json
+import os
+import pathlib
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+for p in (REPO / "src", REPO):
+    if str(p) not in sys.path: sys.path.insert(0, str(p))
+
+if "SWARM_ROUTING" not in os.environ:   # never the machine's own config; a copy, since a test may write it
+    _cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
+    shutil.copy(REPO / "examples/routing.example.json", _cfg)
+    os.environ["SWARM_ROUTING"] = str(_cfg)
+    atexit.register(shutil.rmtree, _cfg.parent, True)
+for _k, _v in (("NAME", "t"), ("EMAIL", "t@t")):   # a clean machine has no git identity
+    os.environ.setdefault("GIT_AUTHOR_" + _k, _v); os.environ.setdefault("GIT_COMMITTER_" + _k, _v)
+
+SCHEDULE = {"total": 8, "step_s": 60, "spacing_s": 0, "limit_s": 3600, "hard_limit_s": 5400,
+            "subq_max_bytes": 200_000, "progress_window_s": 300, "poll_s": 5,
+            "load_stop": 1e9, "load_resume": 1e9, "host_jobs": 99}
+
+TUNING = {"max_attempts": 4, "rate_attempts": 4, "go_max_age_s": 5 * 3600, "meter_retry_s": 300,
+          "mem_reserve_kb": 1_000_000, "heavy_bytes": 10_000_000, "hamster_max": 26000,
+          "default_priority": 5, "provider_retry_s": 60, "after_grace_s": 120, "stream_quiet_s": 20,
+          "stall_work_s": 300, "stall_review_s": 900, "stall_devin_s": 1800}
+
+
+def lane(tool="opencode", model="test/model", gateway="test", cap=1, privacy="any", **kw):
+    return {"tool": tool, "model": model, "gateway": gateway, "privacy": privacy,
+            "cap": cap, "time_limit_s": 3600, "cost": "test", **kw}
+
+
+def write_routing(path, lanes, schedule=None, kinds=None, fill=None, repos=None, tuning=None, **extra):
+    path = pathlib.Path(path)
+    r = {
+        "lanes": lanes,
+        "kinds": kinds or {"build": list(lanes)},
+        "repos": {"workspace": "/tmp", "public": [], "safe": [], "private": [], "shared_dirs": []},
+        "quota": {"go_stop_percent": {}},
+        "schedule": {**SCHEDULE, **(schedule or {})},
+        "tuning": {**TUNING, **(tuning or {})},
+        "tick": {"offload_load": 1e9, "offload_jobs": 99, "daily_usd": 10},
+        "limits": {"job_mem_max": "4G"},
+        "agent37": {"pool_max": 0},
+        "site": {"launcher": "claude-launcher", "coordinator": "coordinator-a", "fallback": "status-desk",
+                 "first_repos": ["repo-a", "repo-b"], "first_jobs": ["desk-a", "desk-b"]},
+    }
+    if fill is not None:
+        r["fill"] = fill
+    if repos is not None:
+        r["repos"].update(repos)
+    r.update(extra)
+    path.write_text(json.dumps(r))
+    return path
+
+
+def isolate(lanes, **kw):
+    """Write a temporary routing.json, point SWARM_ROUTING at it, and return its directory."""
+    fix = pathlib.Path(tempfile.mkdtemp())
+    p = write_routing(fix / "routing.json", lanes, **kw)
+    os.environ["SWARM_ROUTING"] = str(p)
+    return fix
+
+
+def git(cwd, *args, env=None, check=True, input=None):
+    e = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    if env:
+        e.update(env)
+    return subprocess.run(["git", "-C", str(cwd), *args], check=check, capture_output=True,
+                          text=True, input=input, env=e).stdout
+
+
+def mkrepo(path):
+    path = pathlib.Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main")
+    git(path, "config", "user.name", "t")
+    git(path, "config", "user.email", "t@t")
+    (path / "a.txt").write_text("base\n")
+    git(path, "add", "-A")
+    git(path, "commit", "-qm", "base")
+    return path
+
+
+def commit(path, name, when, env=None):
+    e = {"GIT_AUTHOR_DATE": f"@{int(when)} +0000", "GIT_COMMITTER_DATE": f"@{int(when)} +0000"}
+    if env:
+        e.update(env)
+    (pathlib.Path(path) / "a.txt").write_text(name)
+    git(path, "add", "a.txt")
+    git(path, "commit", "-qm", name, env=e)
+    return git(path, "rev-parse", "HEAD").strip()
+
+
+def age_tree(root, when):
+    for dp, ds, fs in os.walk(root):
+        for x in ds + fs:
+            try:
+                os.utime(os.path.join(dp, x), (when, when), follow_symlinks=False)
+            except OSError:
+                pass
+    os.utime(root, (when, when))
+
+
+@pytest.fixture(autouse=True)
+def _roots_restored():
+    """point_root sets SWARM_ROOT and module globals by hand; put them back so no test leaks a temp dir into the next."""
+    old = os.environ.get("SWARM_ROOT")
+    yield
+    while _UNDO: setattr(*_UNDO.pop())
+    from swarm.core import paths as _paths, telemetry_parse as _tp
+    _tp.ROOT = _paths.ROOT   # a fresh telemetry module loaded mid-test points the shared owner at its temp ROOT
+    if old is None: os.environ.pop("SWARM_ROOT", None)
+    else: os.environ["SWARM_ROOT"] = old
+
+
+_UNDO = []
+
+
+def _set(mod, attr, val):
+    _UNDO.append((mod, attr, getattr(mod, attr)))
+    setattr(mod, attr, val)
+
+
+def point_root(root, *mods):
+    """Point every module's ROOT (and standard state attributes) at the temp dir; SWARM_ROOT too."""
+    root = pathlib.Path(root)
+    os.environ["SWARM_ROOT"] = str(root)
+    for m in mods:
+        if hasattr(m, "ROOT"):
+            _set(m, "ROOT", root)
+        for attr, sub in (("QUEUE", "queue"), ("TAKEN", "taken"), ("DONE", "done"),
+                          ("OUT", "out"), ("WORK", "work"), ("LIVE", "live")):
+            if hasattr(m, attr):
+                _set(m, attr, root / sub)
+        if hasattr(m, "sw") and hasattr(m.sw, "ROOT"):
+            _set(m.sw, "ROOT", root)
+    return root
+
+
+def healthy_host(monkeypatch, *mods):
+    """Pin host capacity probes to a healthy host: load/memory reads must not decide a test.
+
+    host_busy() reads /proc/meminfo and the load average, host_mem_ok() reads mem_avail(); on a small
+    or busy CI box both would hold every start and the lane would never run. This is environment setup,
+    not the behaviour under test (the same assignment the older tests make directly)."""
+    for m in mods:
+        monkeypatch.setattr(m, "host_busy", lambda: False, raising=False)
+        monkeypatch.setattr(m, "mem_avail", lambda: 8_000_000, raising=False)
+
+
+class Stack:
+    def __init__(self, root, routing, cfg_dir, tmp):
+        self.root = root
+        self.routing = routing
+        self.cfg_dir = cfg_dir
+        self.tmp = tmp
+
+    def write_routing(self, lanes, **kw):
+        return write_routing(self.routing, lanes, **kw)
+
+    def load(self, name):
+        import importlib
+        return importlib.import_module(name)
+
+
+def _drop_runner_state():
+    """Drop the package modules that hold runner state (pools, reviews, gates) and their attributes on the package, so a
+    re-imported run.py reloads the test routing into them and re-points each module's configure() at the fresh runner."""
+    for mod in ("core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
+                "core.telemetry", "core.telemetry_boxes", "core.telemetry_export", "core.telemetry_ingest",
+                "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload"):
+        pkg, name = mod.split(".")
+        sys.modules.pop(f"swarm.{mod}", None)
+        parent = sys.modules.get(f"swarm.{pkg}")
+        if parent is not None and name in vars(parent):
+            delattr(parent, name)
+
+
+@pytest.fixture
+def swarm_stack(tmp_path, monkeypatch):
+    """Factory: make(lanes, **routing_kw) -> Stack with fresh project modules when imported."""
+    made = []
+    before = dict(sys.modules)
+
+    def make(lanes, dirs=("queue", "taken", "done", "out", "work", "live"), **kw):
+        n = len(made)
+        root = tmp_path / f"root{n}"
+        for d in dirs:
+            (root / d).mkdir(parents=True)
+        (root / "STATUS.tsv").write_text("")
+        cfg_dir = tmp_path / f"cfg{n}"
+        cfg_dir.mkdir(parents=True)
+        routing = write_routing(cfg_dir / "routing.json", lanes, **kw)
+        monkeypatch.setenv("SWARM_ROUTING", str(routing))
+        monkeypatch.setenv("SWARM_ROOT", str(root))
+        for name, mod in list(sys.modules.items()):
+            f = getattr(mod, "__file__", None)
+            if not f:
+                continue
+            try:
+                p = pathlib.Path(f).resolve()
+            except OSError:
+                continue
+            if p.parent == REPO or name == "run":   # `run` is the wired runner, whose file is in the package
+                del sys.modules[name]
+        _drop_runner_state()
+        st = Stack(root, routing, cfg_dir, tmp_path)
+        monkeypatch.setattr(st.load("swarm.boxes.agent37"), "available", lambda: False)   # no key read, no lookup: every brief runs on the host
+        monkeypatch.setattr(st.load("swarm.core.notify"), "completion_push", lambda *a, **k: None)   # its thread would outlive the test and read the live config
+        made.append(st)
+        return st
+
+    yield make
+    for name in [n for n, m in sys.modules.items() if before.get(n) is not m and (n == "run" or pathlib.Path(getattr(m, "__file__", None) or "/").parent == REPO)]: del sys.modules[name]
+    _drop_runner_state()
+    sys.modules.update({n: m for n, m in before.items() if n not in sys.modules})   # other files keep the modules they imported
+
+
+class FakeBin:
+    """Temporary executables first on PATH; every invocation appends its argv to calls.log."""
+
+    def __init__(self, directory, monkeypatch):
+        self.dir = pathlib.Path(directory)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.log = self.dir / "calls.log"
+        self.log.write_text("")
+        monkeypatch.setenv("PATH", f"{self.dir}:{os.environ.get('PATH', '')}")
+
+    def add(self, name, body=""):
+        p = self.dir / name
+        p.write_text("#!/bin/sh\n"
+                     f"printf '%s %s\\n' {shlex.quote(name)} \"$*\" >> {shlex.quote(str(self.log))}\n"
+                     + body + "\n")
+        p.chmod(0o755)
+        return p
+
+    def calls(self):
+        return self.log.read_text()
+
+    def add_runner_fakes(self, opencode_body=""):
+        self.add("systemctl", "exit 0")
+        self.add("systemd-run",
+                 'while [ $# -gt 0 ]; do\n'
+                 '  case "$1" in\n'
+                 '    --user|--scope|-q|--quiet) shift;;\n'
+                 '    --unit|-p) shift 2;;\n'
+                 '    --) shift; break;;\n'
+                 '    -*) shift;;\n'
+                 '    *) break;;\n'
+                 '  esac\n'
+                 'done\n'
+                 'while [ "$(basename "$1")" = nice ] || [ "$(basename "$1")" = ionice ]; do\n'
+                 '  shift; while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do [ "$1" = "-n" ] && shift 2 || shift; done\n'
+                 'done\n'
+                 'exec "$@"')
+        self.add("ionice", 'exec "$@"')
+        self.add("opencode", opencode_body or 'echo ok')
+
+
+@pytest.fixture
+def fake_bin(tmp_path, monkeypatch):
+    return FakeBin(tmp_path / "bin", monkeypatch)
