@@ -9,9 +9,8 @@ from swarm.core.landing import proof as lp
 from swarm.core.landing import restack
 from swarm.core.landing import state as lstate
 from swarm.core.landing.batch import (  # noqa: F401 (tests reach the bundling helpers through this module)
-    CARRY, FILL_KINDS, _add, _dup_add, _fold, _fold_text, _group_key, _index, _index_add, _index_put, _is_owner, _merged_text, _mtime,
-    _owner_full, _owner_value, _prio, _publish, _restore, _rewrite, _small_chunks, chunks, ready_names, rbb_text, record_dropped_rb,
-    rv_chunks, unmerge)
+    CARRY, FILL_KINDS, _add, _dup_add, _fold, _group_key, _is_owner, _merged_text, _mtime, _owner_full, _owner_value, _prio,
+    _publish, _restore, _rewrite, _small_chunks, chunks, ready_names, rbb_text, record_dropped_rb, rv_chunks, unmerge)
 
 _HOOKS = {}   # {swarm, run, fill, telemetry, reap}: the old modules this package may not import, wired by ops_loop
 
@@ -115,7 +114,7 @@ def _dead_state(cwd, branch, main, root=None, rejected=()):
     if lstate.git_output(cwd, "rev-parse", "--git-dir", timeout=30)[0] != 0:
         return None, ""
     if tip := _branch_tip(cwd, branch):
-        return ("landed", tip) if lp.landed_proof(cwd, branch, main, status_file=lp._status_file(root or ROOT))[0] else (None, "")
+        return ("landed", tip) if lp.landed_proof(cwd, branch, main, status_file=history.status_file(root or ROOT))[0] else (None, "")
     succ = _successor_branch(cwd, branch)
     return ("superseded", succ) if succ else ("missing", "")
 
@@ -126,8 +125,6 @@ def _dead_why(state, detail):
 
 def _rbb_branches(text):
     return [(m[1], m[2]) for l in text.splitlines() if (m := RBB_LINE.match(l))]
-
-
 
 
 def _source_text(root, merged_dir, stem):
@@ -143,48 +140,11 @@ def _rb_owner(root, merged_dir, stem, branch):
     return owner if owner != "unknown" else history.brief_owner(stem, text)
 
 
-
-
 def _text(p):
     try:
         return p.read_text(errors="replace")
     except OSError:
         return None
-
-
-
-
-
-
-
-
-
-
-def _fill_parts():
-    fill = _HOOKS["fill"]()
-    return fill.KIND, fill.TAIL
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _rbb_replaced(text, items):
@@ -204,16 +164,6 @@ def _auto(conf, name, extra=()):
     return isinstance(a, (list, tuple, set)) and bool(set(map(str, a)) & {name, "all", *extra})
 
 
-def _repo_id(cwd):
-    return lp.repo_key(cwd)
-
-
-
-
-
-
-
-
 def _median_dur(root, ids):
     vals = []
     if (db := _HOOKS["telemetry"].db_path(root)).exists():
@@ -227,7 +177,7 @@ def _median_dur(root, ids):
             pass
     if not vals:
         try:
-            for r in history.rows(lp._status_file(root)):
+            for r in history.rows(history.status_file(root)):
                 if r.job_id in ids:
                     vals += [float(m[1]) for c in r.cells[3:] if (m := re.fullmatch(r"(\d+(?:\.\d+)?)s", c))][:1]
         except OSError:
@@ -259,7 +209,7 @@ def _stuck_cleanup(root, dry, status):
         text = _source_text(root, root / "queue-merged", tid)
         cwd = text.split("cwd:", 1)[1].splitlines()[0].strip() if "cwd:" in text else ""
         base = CHAIN.sub("", tid)
-        landed = bool(cwd) and lp.landed_proof(cwd, f"lane/{base}-swarm", restack.default_branch(cwd), status_file=lp._status_file(root))[0]
+        landed = bool(cwd) and lp.landed_proof(cwd, f"lane/{base}-swarm", restack.default_branch(cwd), status_file=history.status_file(root))[0]
         stuck_at = max((i for i, c in enumerate(status) if len(c) > 3 and c[2] == tid and c[3] == "stuck"), default=-1)
         redone = any(
             i > stuck_at
@@ -344,10 +294,10 @@ class _Groom:
                 p.rename(dst)
             except OSError:
                 return
-            history.append(lp._status_file(self.root), _stamp(self.now), p.stem, "-", "dropped", why)
+            history.append(history.status_file(self.root), _stamp(self.now), p.stem, "-", "dropped", why)
             if p.stem.startswith(("rb-", "rbb-")) and kind in ("landed", "superseded-by"):
                 tips = {br: _branch_tip(cwd, br) or _branch_tip(cwd, "refs/swarm-rebased/" + _succ_tid(br)) or (target if kind == "landed" else "") for br in brs}
-                record_dropped_rb(self.root, _repo_id(cwd), tips)
+                record_dropped_rb(self.root, lp.repo_key(cwd), tips)
             reasons = reasons or {}
             for br in sorted(brs):
                 history.append_dropped(self.root, [br], reasons.get(br, why))
@@ -356,12 +306,8 @@ class _Groom:
         self.row("drop", p.stem, why + history.ahead_note(history.ahead_counts(cwd, sorted(brs))))
 
     def tid_landed_why(self, cwd, tid):
-        if not (main := restack.default_branch(cwd)):
-            return ""
-        br = f"lane/{tid}-swarm"
-        if not lp.landed_proof(cwd, br, main, status_file=lp._status_file(self.root))[0]:
-            return ""
-        return f"landed:{tip}" if (tip := _branch_tip(cwd, br)) else ""
+        state, detail = _dead_state(cwd, f"lane/{tid}-swarm", restack.default_branch(cwd), root=self.root)
+        return _dead_why(state, detail) if state == "landed" else ""
 
     def continuation_successor(self, tid):
         rx = re.compile(re.escape(tid) + r"(?:-cont|-retry|-rq)+$")
@@ -408,7 +354,7 @@ class _Groom:
                     if len(alive) != len(brs) and not self.dry and _rewrite(p, _rbb_replaced(text, alive)):
                         self.touched.add(p.name)
             why = _skip_reason(self.root, self.rm, tid, cwd, body)
-            if why == "branch already landed":
+            if why and why.startswith("branch already landed"):
                 if structured := self.tid_landed_why(cwd, tid):
                     self.drop_brief(p, structured)
             elif why and why.startswith("superseded by") and (succ := self.continuation_successor(tid)):
@@ -600,6 +546,12 @@ class _Groom:
             for it in sorted(reps.values(), key=lambda x: x[1]):
                 split.setdefault((_prio(it[0], s.rm), _rb_owner(root, merged, it[0].stem, it[1])), []).append(it)
             batches += [(cwd, pri, group) for (pri, _), group in sorted(split.items())]
+        def batch_review(items):
+            for f, _b, _m in items:
+                try: h, _ = _cbrief.parse_headers(f.read_text(errors="replace"))
+                except OSError: continue
+                if h.get("review", "").strip().lower() == "owner": return "owner"
+            return "none"
         for cwd, pri, items in batches:
             if len(items) < 2:
                 continue
@@ -613,7 +565,7 @@ class _Groom:
             while n >= 2:
                 cs = chunks(items, n, bool(med))
                 if cs and all(
-                    (not min_bm or len(rbb_text(cwd, [(b, m) for _, b, m in c], [f.stem for f, _, _ in c]).encode()) <= min_bm)
+                    (not min_bm or len(rbb_text(cwd, [(b, m) for _, b, m in c], [f.stem for f, _, _ in c], batch_review(c)).encode()) <= min_bm)
                     and not (med and med * len(c) >= limit_s)
                     for c in cs
                 ):
@@ -634,6 +586,7 @@ class _Groom:
                     s.removed += len(c)
                     s.row("rb-batch", bid, f"{len(c)} branches from {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
                     continue
+                review = batch_review(c)
                 moved = []
                 for f, b, m in c:
                     try:
@@ -650,7 +603,7 @@ class _Groom:
                     _restore(root, [x for x, _, _ in moved], merged)
                     continue
                 body = history.with_by(
-                    rbb_text(cwd, brs, [x for x, _, _ in moved]), f"consolidate:{_owner_value([_rb_owner(root, merged, x, b) for x, b, _ in moved])}"
+                    rbb_text(cwd, brs, [x for x, _, _ in moved], review), f"consolidate:{_owner_value([_rb_owner(root, merged, x, b) for x, b, _ in moved])}"
                 )
                 body = body.replace("lane: any\n", f"lane: any\npri: {pri}\n", 1)
                 if not _publish(root, merged, bid, body, [x for x, _, _ in moved], s.sw):
@@ -677,7 +630,7 @@ class _Groom:
         return f"{prefix}-{pathlib.Path(cwd).name}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}"
 
     def fill(self):
-        kind, _ = _fill_parts()
+        kind = _HOOKS["fill"]().KIND
         fby = {}
         for p in sorted(self.q.glob("*.md")):
             k = p.stem.partition("-")[0]
@@ -770,16 +723,7 @@ class _Groom:
             if self.dry:
                 self.row("pri", p.stem, "pri 7 (READY)")
                 continue
-            lines = text.splitlines()
-            done_pri = False
-            for i, l in enumerate(lines):
-                if i >= 2 and re.match(r"pri(ority)?:\s*", l):
-                    lines[i] = "pri: 7"
-                    done_pri = True
-                    break
-            if not done_pri:
-                lines.insert(2, "pri: 7")
-            if not _rewrite(p, "\n".join(lines) + "\n"):
+            if not _rewrite(p, history.with_priority(text, 7)):
                 continue
             self.touched.add(p.name)
             self.row("pri", p.stem, "pri 7 (READY)")
@@ -788,7 +732,7 @@ class _Groom:
         self.dead()
         self.dedupe()
         self.small()
-        status = [r.cells for r in history.rows(lp._status_file(self.root))]
+        status = [r.cells for r in history.rows(history.status_file(self.root))]
         self.rbb()
         self.fill()
         self.rvland()
@@ -803,7 +747,7 @@ class _Groom:
         if not self.dry:
             if self.before != after + self.dropped + self.removed - self.made:
                 self.row("reconcile", "drift", f"before={self.before} after={after} dropped={self.dropped} merged={self.removed} made={self.made}")
-            history.append(lp._status_file(self.root), _stamp(self.now), "groom", "-", "groomed", detail)
+            history.append(history.status_file(self.root), _stamp(self.now), "groom", "-", "groomed", detail)
         try:
             out = self.root / "out"
             out.mkdir(exist_ok=True)

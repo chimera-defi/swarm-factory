@@ -1,17 +1,19 @@
 """Run a box job: snapshot/bundle a worktree, run the job, and bring branches, patch and files back."""
 from __future__ import annotations
 
-import base64, copy, fcntl, hashlib, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
+import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 from swarm.core import secrets
 from swarm.core.landing import restack as rebase
 from . import devin
 from .agent37 import repo_key
+from .shared import stage_shared_inputs, _project_top, _restore_shared_cmd
 
 
 _BRANCH = re.compile(r"(?:(?<=\.\.)|(?<![A-Za-z0-9_./-]))lane/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*")
 EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache'"
 SNAP_CACHE, SNAP_LOCKS = pathlib.Path("/var/tmp/swarm-snap-cache"), pathlib.Path("/var/tmp")
+TMP = "/tmp"
 BOX_SAMPLER = """import os, sys, time
 pid, t0 = int(sys.argv[1]), int(sys.argv[2])
 hz, page = os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE") // 1024
@@ -66,6 +68,12 @@ def cleanup_snaps(tmp=None):
 SNAP_LOAD_WAIT_S = 60
 
 
+def _lock_file(path):
+    """Open a shared lock file for flock; another user's 0644 file is opened read-only (flock needs no write)."""
+    try: return open(path, "a")
+    except PermissionError: return open(path, "r")
+
+
 def _snap_slot(load_stop, other_running):
     """One of two snapshot slots; a loaded host delays a snapshot by at most SNAP_LOAD_WAIT_S (a box run takes load off)."""
     start = time.monotonic(); deadline = start + 600
@@ -74,7 +82,7 @@ def _snap_slot(load_stop, other_running):
             if time.monotonic() >= start + SNAP_LOAD_WAIT_S: break
             time.sleep(1)
         for n in range(2):
-            f = open(SNAP_LOCKS / f".swarm-snap-{n}.lock", "a")
+            f = _lock_file(SNAP_LOCKS / f".swarm-snap-{n}.lock")
             try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError: f.close(); continue
             return f
@@ -88,31 +96,36 @@ def _listed(path):
     return {ref: sha for sha, ref in (line.split() for line in out.splitlines())}
 
 
-def _bundles(tree, snap, branches):
-    g = lambda *a: _git(tree, *a, text=True, check=True).stdout.strip()
-    main_ref = next((r for r in ("refs/heads/main", "refs/heads/master") if _has(tree, r)), None)
-    if not main_ref: raise RuntimeError("no main branch")
-    main = g("rev-parse", main_ref); common = g("rev-parse", "--path-format=absolute", "--git-common-dir")
-    key = hashlib.sha1(common.encode()).hexdigest()[:16]
-    SNAP_CACHE.mkdir(parents=True, exist_ok=True)
-    want = [r for r in ("refs/heads/main", "refs/heads/master") if _has(tree, r)]
-    cached = SNAP_CACHE / f"{key}-{'-'.join(g('rev-parse', r) for r in want)}.bundle"
-    if cached.exists() and _git(tree, "bundle", "verify", str(cached)).returncode: cached.unlink()
-    if not cached.exists():
-        tmp = SNAP_CACHE / f".{key}-{os.getpid()}-{time.time_ns()}.tmp"
-        try:
+def _base(tree, key, want, base):
+    """Link the repo's cached bundle to base; returns the cached file and the main refs in it (ref -> sha). One bundle per repo, kept while main still holds its tips: packing a big repo takes half a minute of CPU."""
+    tips = [_git(tree, "rev-parse", r, text=True, check=True).stdout.strip() for r in want]
+    def usable(p): return not _git(tree, "bundle", "verify", str(p)).returncode and set(old := _listed(p)) == set(want) and not any(_git(tree, "merge-base", "--is-ancestor", s, r).returncode for r, s in old.items())
+    with _lock_file(SNAP_CACHE / f"{key}.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)   # two jobs of one repo build it once
+        cached = next((p for p in SNAP_CACHE.glob(f"{key}-*.bundle") if usable(p)), None)
+        if not cached:
+            cached, tmp = SNAP_CACHE / f"{key}-{'-'.join(tips)}.bundle", SNAP_CACHE / f".{key}.tmp"
             subprocess.run(["git", "-c", "pack.threads=2", "-C", str(tree), "bundle", "create", "-q", str(tmp), *want], capture_output=True, check=True)
             os.replace(tmp, cached)
-        finally: tmp.unlink(missing_ok=True)
-    base_refs = [r for r in want if r in _listed(cached)]
-    base = snap / "base.bundle"
-    try: os.link(cached, base)
-    except OSError: shutil.copyfile(cached, base)
-    cached.touch()
-    for p in sorted(SNAP_CACHE.glob(f"{key}-*.bundle"), key=lambda p: p.stat().st_mtime, reverse=True)[2:]: p.unlink(missing_ok=True)
-    refs = ["HEAD", *(f"refs/heads/{b}" for b in dict.fromkeys(branches) if b not in ("main", "master") and _has(tree, f"refs/heads/{b}"))]
+        cached.touch()
+        for p in SNAP_CACHE.iterdir():
+            if p.suffix in (".bundle", ".tmp") and p != cached and (p.name.startswith(f"{key}-") or time.time() - p.stat().st_mtime > 3 * 86400): p.unlink(missing_ok=True)
+        try: os.link(cached, base)
+        except OSError: shutil.copyfile(cached, base)
+    return cached, _listed(base)
+
+
+def _bundles(tree, snap, branches):
+    g = lambda *a: _git(tree, *a, text=True, check=True).stdout.strip()
+    want = [r for r in ("refs/heads/main", "refs/heads/master") if _has(tree, r)]
+    if not want: raise RuntimeError("no main branch")
+    main_ref = want[0]; main = g("rev-parse", main_ref); common = g("rev-parse", "--path-format=absolute", "--git-common-dir")
+    key = hashlib.sha1(common.encode()).hexdigest()[:16]
+    SNAP_CACHE.mkdir(parents=True, exist_ok=True)
+    base = snap / "base.bundle"; cached, old = _base(tree, key, want, base)
+    refs = ["HEAD", *(r for r in want if g("rev-parse", r) != old[r]), *(f"refs/heads/{b}" for b in dict.fromkeys(branches) if b not in ("main", "master") and _has(tree, f"refs/heads/{b}"))]
     def in_main(sha): return _git(tree, "merge-base", "--is-ancestor", sha, main).returncode == 0
-    merged = {r: s for r in refs[1:] if (s := g("rev-parse", r)) != main and in_main(s)}   # already merged: main's history carries it, a ref update is enough
+    merged = {r: s for r in refs[1:] if r not in want and (s := g("rev-parse", r)) != main and in_main(s)}   # already merged: main's history carries it, a ref update is enough
     refs = [r for r in refs if r not in merged]
     tmp = []
     try:
@@ -124,23 +137,25 @@ def _bundles(tree, snap, branches):
             if _git(tree, "update-ref", ref, sha).returncode == 0: tmp.append(ref); refs.append(ref)
         tips = {r: g("rev-parse", r) for r in refs}
         depth = 50
-        for sha in [*tips.values(), *merged.values()]:
+        edge = [l[1:] for l in g("rev-list", "--boundary", main, *(f"^{o}" for o in old.values())).splitlines() if l[0] == "-"]   # what main's newer commits build on
+        for sha in [*tips.values(), *merged.values(), *([g("merge-base", "--octopus", *edge)] if edge else [])]:
             if sha == main or _git(tree, "merge-base", "--is-ancestor", main, sha).returncode == 0: continue   # at or ahead of main: main's tip is enough
             base_sha = sha if in_main(sha) else _git(tree, "merge-base", main, sha, text=True).stdout.strip()
             if not base_sha: raise RuntimeError("branch shares no history with main")
-            depth = max(depth, int(g("rev-list", "--count", f"{base_sha}..main")) + 1)
-        delta = snap / "delta.bundle" if any(sha != main for sha in tips.values()) else None
+            depth = max(depth, int(g("rev-list", "--count", f"{base_sha}..{main}")) + 1)
+        delta = snap / "delta.bundle" if any(sha not in old.values() for sha in tips.values()) else None
         if delta:
-            made = _git(tree, "bundle", "create", "-q", str(delta), *refs, f"^{main}")
+            made = _git(tree, "bundle", "create", "-q", str(delta), *refs, *(f"^{o}" for o in old.values()))
             if made.returncode and b"empty bundle" in made.stderr: delta, delta_refs = None, []   # every ref sits at or below main
             else: made.check_returncode(); listed = _listed(delta); delta_refs = [r for r in refs if r in listed]
+            if delta and main not in old.values() and delta.stat().st_size > base.stat().st_size / 4: cached.unlink(missing_ok=True)   # the next job starts a fresh base
         else: delta_refs = []
         at_main = [r for r in refs if r not in delta_refs]
         for r in at_main:
             if tips[r] != main and not in_main(tips[r]): raise RuntimeError("named branch is neither in the delta nor at main")   # an old tip is in main's history
     finally:
         for r in tmp: _git(tree, "update-ref", "-d", r)
-    return dict(base=base, delta=delta, main_ref=main_ref, main_sha=main, base_refs=base_refs, delta_refs=[r for r in delta_refs if r != "HEAD"], head_in_delta="HEAD" in delta_refs, depth=depth, at_main={**{r: tips[r] for r in at_main if r != "HEAD"}, **merged}, review=bool(tmp or merged))   # review: an old tip needs full history
+    return dict(base=base, delta=delta, main_ref=main_ref, main_sha=main, base_refs=list(old), delta_refs=[r for r in delta_refs if r != "HEAD"], head_in_delta="HEAD" in delta_refs, depth=depth, at_main={**{r: tips[r] for r in at_main if r != "HEAD"}, **merged}, review=bool(tmp or merged))   # review: an old tip needs full history
 
 
 def named_branches(text):
@@ -167,7 +182,7 @@ def _heads(b64):
     return lines[0], {n: s for s, n in (l.split(" ", 1) for l in lines[2:]) if re.fullmatch("[0-9a-f]{40}", s)}, lines[1].strip()
 
 
-def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, heads=None):
+def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, heads=None, ignore=()):
     """Fill got with moved/new lane/* branches, bundle, excl, boot and from_job; returns (box HEAD ref, HEAD carries own work)."""
     has = lambda s: _git(tree_path, "cat-file", "-e", f"{s}^{{commit}}").returncode == 0
     if heads is not None: at, after, sha = heads
@@ -182,7 +197,7 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     own_head = at != mine and fresh(sha) and ((at == "-") or (at not in before and at in after))
     own_branch = None
     if not own and at == mine and after.get(mine) in {before.get(mine), head}:
-        cand = [(n, s) for n, s in after.items() if n != mine and n not in before and fresh(s)]
+        cand = [(n, s) for n, s in after.items() if n != mine and n not in before and n[11:] not in ignore and fresh(s)]
         if len(cand) == 1: own_branch = cand[0]
     own_tip = own or (sha if own_head else None) or (own_branch[1] if own_branch else None)
     moved = {n: (before.get(n), s) for n, s in after.items() if n.startswith("refs/heads/lane/") and s != before.get(n) and not (n == mine and at == mine) and not (n not in before and (s in before.values() or has(s)))}   # a new name on an old commit is no work
@@ -192,16 +207,21 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     tip, carries = after.get(at), False
     idle = at != mine and at not in before and bool(tip) and (tip in before.values() or has(tip))
     if not idle and at != mine and at not in before and at in after:
-        carries = b.drs(did, f"cd {w} && git merge-base --is-ancestor $(git rev-parse -q --verify {shlex.quote(mine)} || cat /tmp/{tid}.base) HEAD; echo '<<<'$?'>>>'", 60)[1].strip() == "0"
+        carries = b.drs(did, f"cd {w} && git merge-base --is-ancestor $(git rev-parse -q --verify {shlex.quote(mine)} || cat {TMP}/{tid}.base) HEAD; echo '<<<'$?'>>>'", 60)[1].strip() == "0"
         if carries: moved.pop(mine, None)
     from_job = bool(history and not own_head and at != mine and mine in after and not carries and (sha in before.values() or sha == after[mine] or sha in {v[1] for v in moved.values()} or has(sha)))
     if from_job: moved.pop(mine, None)
     got["moved"], got["from_job"] = {n[11:]: v for n, v in moved.items()}, from_job
-    if own_tip: got["own"] = {"tip": own_tip}
+    if own_tip:
+        got["own"] = {"tip": own_tip}
+        try:
+            raw = b.drs(did, f"cd {w} && echo '<<<'$(git log -1 --format=%B {shlex.quote(own_tip)} | base64 -w0)'>>>'", 60)[1].strip()
+            if raw: got["own"]["message"] = base64.b64decode(raw).decode(errors="replace").rstrip("\n")
+        except Exception: pass
     if not moved and not own_tip: return at, carries
     if before.get(mine, head) != head: got["boot"] = before[mine]
     got["excl"] = sorted({head, *(s for s in before.values() if has(s))})
-    f = f"/tmp/{tid}.bundle"
+    f = f"{TMP}/{tid}.bundle"
     extra = (["HEAD"] if at == "-" else [at]) if own_head else ([own_branch[0]] if own_branch else [])
     refs = list(dict.fromkeys([*moved, *([mine] if own else []), *extra]))
     size = devin.size_reply(b.drs, did, f"cd {w} && git bundle create -q {f} {shlex.join([*refs, *('^' + s for s in got['excl'])])} >/dev/null 2>&1; echo '<<<'$(cat {f} 2>/dev/null | wc -c)'>>>'", 300, f"bundle creation {f}")
@@ -249,26 +269,17 @@ def park_refs(repo, jid, got, secrets=()):
         for i, new in enumerate(vals): g("update-ref", f"refs/new/{i}", new, d=side)
         r = g("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(side), *(f"refs/new/{i}" for i in range(len(vals))))
         if r.returncode: return done, lost + ["fetch failed: " + r.stderr.decode(errors="replace").strip()[:120]], moves
-        if own_ok: g("update-ref", own_ref, own_tip)
+        if own_ok:
+            g("update-ref", own_ref, own_tip)
+            if not (got.get("own") or {}).get("message"):
+                got.setdefault("own", {})["tip"] = own_tip
+                got["own"]["message"] = out("log", "-1", "--format=%B", own_tip).rstrip("\n")
     for name, new in have.items():
         boot = got.get("boot") and g("merge-base", "--is-ancestor", got["boot"], new).returncode == 0
         if g("update-ref", _parked(jid, name), new).returncode: lost.append(f"{name} {new[:12]} could not be stored"); continue
         done.append(f"{name}@{new[:12]}" + (" (holds the box setup commit)" if boot else ""))
         if not boot: moves[name] = (moved[name][0], new)
     return done, lost, moves
-
-
-def own_worth(tree_path, got):
-    """True when the box's own-branch commits are more than one or include a merge: worth replaying as comm."""
-    tip = (got.get("own") or {}).get("tip")
-    if not tip: return False
-    g = lambda *a: _git(tree_path, *a, text=True)
-    head = g("rev-parse", "HEAD").stdout.strip()
-    if not head or _git(tree_path, "merge-base", "--is-ancestor", head, tip).returncode != 0: return False
-    try:
-        if int(g("rev-list", "--count", f"{head}..{tip}").stdout.strip() or 0) > 1: return True
-        return int(g("rev-list", "--merges", "--count", f"{head}..{tip}").stdout.strip() or 0) > 0
-    except ValueError: return False
 
 
 def adopt_own(tree_path, jid, got):
@@ -350,10 +361,10 @@ def _safe_diff(tid, only, ref="HEAD", tree=False, base_ref=None):
     """Patch from base to HEAD (or ref): merge-tree when the work does not descend from base instead of reverting newer main."""
     if tree:
         pick = f"git merge-base --is-ancestor {base_ref} {ref} 2>/dev/null && base={base_ref}; " if base_ref else ""
-        return (f"base=$(cat /tmp/{tid}.base); {pick}if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --binary \"$base\" {ref} {only} > /tmp/{tid}.patch; "
-                f"else box=$(git commit-tree \"$(git rev-parse {ref}^{{tree}})\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > /tmp/{tid}.patch; fi")
-    return (f"base=$(cat /tmp/{tid}.base); if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --cached --binary \"$base\" {only} > /tmp/{tid}.patch; "
-            f"else box=$(git commit-tree \"$(git write-tree)\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > /tmp/{tid}.patch; fi")
+        return (f"base=$(cat {TMP}/{tid}.base); {pick}if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --binary \"$base\" {ref} {only} > {TMP}/{tid}.patch; "
+                f"else box=$(git commit-tree \"$(git rev-parse {ref}^{{tree}})\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; fi")
+    return (f"base=$(cat {TMP}/{tid}.base); if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --cached --binary \"$base\" {only} > {TMP}/{tid}.patch; "
+            f"else box=$(git commit-tree \"$(git write-tree)\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; fi")
 
 
 def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat):
@@ -366,7 +377,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     base = ""
     if cache:
         cache = f"{cache}/{repo_key(tree_path)}"
-        base = drs(did, f'b=$(git -C {cache} rev-parse -q --verify refs/heads/cache 2>/dev/null); s=$(git -C {cache} rev-parse --is-shallow-repository 2>/dev/null); [ -n "$b" ] && [ "$s" = false ] && echo "<<<$b>>>" || echo "<<<>>>"', 60)[1].strip()
+        base = drs(did, f'b=$(git -C {shlex.quote(cache)} rev-parse -q --verify refs/heads/cache 2>/dev/null); s=$(git -C {shlex.quote(cache)} rev-parse --is-shallow-repository 2>/dev/null); [ -n "$b" ] && [ "$s" = false ] && echo "<<<$b>>>" || echo "<<<>>>"', 60)[1].strip()
         if not (re.fullmatch("[0-9a-f]{40}", base) and _git(tree_path, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0): base = ""
         if base and any(_has(tree_path, f"refs/heads/{n}") for n in branches): base = ""
         if base and s["kind"] == "archive": base = ""
@@ -385,38 +396,40 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
         keepf = [e.split("\t", 1)[1] for e in ls.split("\0") if "\t" in e and e.split("\t", 1)[0].split()[-1].isdigit() and int(e.split("\t", 1)[0].split()[-1]) <= lim]
         tar = subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", "HEAD", "--", *keepf], capture_output=True, check=True, env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"}).stdout
     if cap is not None and len(tar) > cap: raise RuntimeError(f"snapshot {len(tar)} bytes over {cap}")
-    w = f"/tmp/job-{tid}"
+    w = f"{TMP}/job-{tid}"
     step("snapshot")
     with snap:
-        if tar is not None and not put(did, f"/tmp/{tid}.tgz", tar): raise RuntimeError("upload size mismatch")
-        if delta is not None and not put(did, f"/tmp/{tid}.delta", delta): raise RuntimeError("upload size mismatch")
+        if tar is not None and not put(did, f"{TMP}/{tid}.tgz", tar): raise RuntimeError("upload size mismatch")
+        if delta is not None and not put(did, f"{TMP}/{tid}.delta", delta): raise RuntimeError("upload size mismatch")
     beat(did); step("upload")
     branch = _git(tree_path, "symbolic-ref", "-q", "--short", "HEAD", text=True).stdout.strip() or "swarm"
     setup = f"git checkout -qf -B {shlex.quote(branch)} refs/swarm/head" if history else "git init -q && git add -A -f && git -c user.email=s@s -c user.name=s commit -qm base"
-    unpack = f"tar xf /tmp/{tid}.tgz --no-same-owner -C {w} && rm /tmp/{tid}.tgz && cd {w}"
+    unpack = f"tar xf {TMP}/{tid}.tgz --no-same-owner -C {w} && rm {TMP}/{tid}.tgz && cd {w}"
     if base:
-        fetch = f"git fetch -q /tmp/{tid}.tgz HEAD:refs/swarm/head && rm /tmp/{tid}.tgz" if tar is not None else "git fetch -q . refs/heads/cache:refs/swarm/head"
-        unpack = f"cp -al {cache} {w}/.git && cd {w} && git config core.bare false && rm -f .git/FETCH_HEAD .git/index && {fetch}"
+        fetch = f"git fetch -q {TMP}/{tid}.tgz HEAD:refs/swarm/head && rm {TMP}/{tid}.tgz" if tar is not None else "git fetch -q . refs/heads/cache:refs/swarm/head"
+        unpack = f"cp -al {shlex.quote(cache)} {w}/.git && cd {w} && git config core.bare false && rm -f .git/FETCH_HEAD .git/index && {fetch}"
     elif s["kind"] == "bundles":
-        m = bs["main_ref"]
-        base_refs = " ".join(f"{r}:{r}" for r in bs["base_refs"]) or f"{m}:{m}"
+        m = shlex.quote(f"{bs['main_ref']}:refs/swarm/head")
+        base_refs = " ".join(shlex.quote(f"{r}:{r}") for r in bs["base_refs"]) or shlex.quote(f"{bs['main_ref']}:{bs['main_ref']}")
         depth = "" if bs.get("review") else f"--depth={bs.get('depth', 50)} "
-        unpack = f"cd {w} && git init -q -b swarm-snapshot . && git fetch -q {depth}/tmp/{tid}.tgz {base_refs} {m}:refs/swarm/head && rm /tmp/{tid}.tgz"
+        unpack = f"cd {w} && git init -q -b swarm-snapshot . && git fetch -q {depth}{TMP}/{tid}.tgz {base_refs} {m} && rm {TMP}/{tid}.tgz"
         if delta is not None:
-            refs = " ".join(f"{r}:{r}" for r in bs["delta_refs"]); head_fetch = "+HEAD:refs/swarm/head " if bs.get("head_in_delta") else ""
-            unpack += f" && git fetch -q /tmp/{tid}.delta {head_fetch}{refs} && rm /tmp/{tid}.delta"
-        if s["head"] != bs["main_sha"] and not bs.get("head_in_delta"):
-            unpack += f" && git update-ref refs/swarm/head {s['head']}"
-        if bs["at_main"]: unpack += " && " + " && ".join(f"git update-ref {r} {s}" for r, s in bs["at_main"].items())
-    clear = f"rm -rf {cache}; " if cache and not base else ""
-    keep_repo = f" && {{ rm -rf {cache} && mkdir -p {cache.rsplit('/', 1)[0]} && cp -al .git {cache} && git -C {cache} config core.bare true && git -C {cache} update-ref refs/heads/cache {head} && git -C {cache} for-each-ref --format='delete %(refname)' | grep -vx 'delete refs/heads/cache' | git -C {cache} update-ref --stdin || rm -rf {cache}; }}" if cache and (big or base) else ""
+            refs = " ".join(shlex.quote(f"{r}:{r}") for r in bs["delta_refs"]); head_fetch = "+HEAD:refs/swarm/head " if bs.get("head_in_delta") else ""
+            unpack += f" && git fetch -q {TMP}/{tid}.delta {head_fetch}{refs} && rm {TMP}/{tid}.delta"
+        if not bs.get("head_in_delta"):
+            unpack += f" && git update-ref refs/swarm/head {shlex.quote(str(s['head']))}"
+        if bs["at_main"]: unpack += " && " + " && ".join(f"git update-ref {shlex.quote(str(r))} {shlex.quote(str(s))}" for r, s in bs["at_main"].items())
+    clear = f"rm -rf {shlex.quote(cache)}; " if cache and not base else ""
+    qc, qh = shlex.quote(cache), shlex.quote(str(head))
+    keep_repo = f" && {{ rm -rf {qc} && mkdir -p {shlex.quote(cache.rsplit('/', 1)[0])} && cp -al .git {qc} && git -C {qc} config core.bare true && git -C {qc} update-ref refs/heads/cache {qh} && git -C {qc} for-each-ref --format='delete %(refname)' | grep -vx 'delete refs/heads/cache' | git -C {qc} update-ref --stdin || rm -rf {qc}; }}" if cache and (big or base) else ""
     mf = getattr(b, "manifest_boot", None)
     boots = [mf(w), *(b.BOOTS[k] for k in getattr(b, "kinds", lambda c: [])(cmd))] if mf else []
     _t0 = time.time()
-    rc, said = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > /tmp/{tid}.base && S=ok; }} 2>/tmp/{tid}.err; [ $S = ok ] || U=$(tail -c 300 /tmp/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
-        "if [ $S = ok ] && [ $U != none ]; then " + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > /tmp/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 /tmp/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
+    rc, said = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > {TMP}/{tid}.base && S=ok; }} 2>{TMP}/{tid}.err; [ $S = ok ] || U=$(tail -c 300 {TMP}/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
+        "if [ $S = ok ] && [ $U != none ]; then " + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > {TMP}/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 {TMP}/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
     got = said.strip().split("|")
-    if got[0] != "ok": raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or f'rc={rc} ' + ' '.join(said.split())[-200:]}")
+    if got[0] != "ok":
+        tail = ' '.join(said.split())[-200:]; none = f"no <<<>>> marker in box reply (rc={rc}, " + (f"box said: {tail})" if tail else "empty output)") if len(got) < 2 else f"box reported {got[0]!r} with no error text (rc={rc})" + (f": {tail}" if tail else ""); raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or none}")
     if got[1:2] in ([], [""], ["none"]): raise RuntimeError("uv bootstrap failed in sandbox")
     installed = base64.b64decode(got[2]).decode(errors="replace")
     try:
@@ -433,7 +446,7 @@ def _collect_transcript(b, did, tid, w):
     """The box's opencode session export for this job, or None when the box no longer has it."""
     py = ("import os,sqlite3,sys; c=sqlite3.connect('file:'+os.path.expanduser('~/.local/share/opencode/opencode.db')+'?mode=ro',uri=True); "
           "r=c.execute('SELECT id FROM session WHERE directory=? OR directory=? ORDER BY time_created DESC LIMIT 1',(sys.argv[1],sys.argv[2])).fetchone(); print(r[0] if r else '')")
-    path = f"/tmp/{tid}.session.json"
+    path = f"{TMP}/{tid}.session.json"
     cmd = (f"export PATH=$HOME/.opencode/bin:$HOME/.local/bin:$PATH; SID=$(python3 -c {shlex.quote(py)} {shlex.quote(w)} {shlex.quote('work/' + tid)} 2>/dev/null); "
            f"rm -f {path}; [ -n \"$SID\" ] && command -v opencode >/dev/null 2>&1 && opencode export \"$SID\" > {path} 2>/dev/null; "
            f"[ -s {path} ] && echo '<<<ok>>>' || echo '<<<>>>'")
@@ -457,27 +470,27 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     box_env = f"export PATH={w}/.venv/bin:$HOME/.local/bin:$PATH UV_CACHE_DIR=$HOME/.cache/uv-swarm UV_LINK_MODE=copy; "
     if routing_cfg is not None:
         cfg = base64.b64encode(routing_cfg).decode()
-        route = f"/tmp/{tid}.routing"
+        route = f"{TMP}/{tid}.routing"
         box_env += f"printf %s {shlex.quote(cfg)} | base64 -d > {route}; export SWARM_ROUTING={route}; "
-    tail = f"$( {{ cat /tmp/{tid}.log; cat /tmp/{tid}.res; }} 2>/dev/null | tail -c 20000 | base64 -w0)"
+    tail = f"$( {{ cat {TMP}/{tid}.log; cat {TMP}/{tid}.res; }} 2>/dev/null | tail -c 20000 | base64 -w0)"
     reset = ""
     if reset_base:
         reset = (f"git checkout -qf -B {shlex.quote(branch)} {shlex.quote(reset_base)} && git clean -fdxq -e .venv -e node_modules && "
-                 f"echo {shlex.quote(reset_base)} > /tmp/{tid}.base")
+                 f"echo {shlex.quote(reset_base)} > {TMP}/{tid}.base")
     reset = (reset + " || { echo \"<<<1||>>>\"; exit 0; }; ") if reset else ""
     own_cmd = ""
     if lane_refs is not None and history:
-        own_cmd = (f"cur=$(git symbolic-ref -q --short HEAD || true); if [ \"$cur\" = {shlex.quote(branch)} ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; base=$(cat /tmp/{tid}.base); "
-                   f"if [ \"$(git rev-parse HEAD)\" != {shlex.quote(head)} ] && [ \"$base\" != {shlex.quote(head)} ]; then git branch -f swarm-own-tmp HEAD >/dev/null 2>&1 && git rebase --rebase-merges --onto {shlex.quote(head)} \"$base\" swarm-own-tmp >/dev/null 2>&1 && git diff --name-only {shlex.quote(head)} \"$base\" > /tmp/{tid}.setup && ! git diff --name-only {shlex.quote(branch)} HEAD | grep -qvxFf /tmp/{tid}.setup && "
-                   f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > /tmp/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; fi; ")
+        own_cmd = (f"cur=$(git symbolic-ref -q --short HEAD || true); if [ \"$cur\" = {shlex.quote(branch)} ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; base=$(cat {TMP}/{tid}.base); "
+                   f"if [ \"$(git rev-parse HEAD)\" != {shlex.quote(head)} ] && [ \"$base\" != {shlex.quote(head)} ]; then git branch -f swarm-own-tmp HEAD >/dev/null 2>&1 && git rebase --rebase-merges --onto {shlex.quote(head)} \"$base\" swarm-own-tmp >/dev/null 2>&1 && git diff --name-only {shlex.quote(head)} \"$base\" > {TMP}/{tid}.setup && ! git diff --name-only {shlex.quote(branch)} HEAD | grep -qvxFf {TMP}/{tid}.setup && "
+                   f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > {TMP}/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; fi; ")
     sampler = base64.b64encode(BOX_SAMPLER.encode()).decode()
-    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > /tmp/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > /tmp/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
+    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > {TMP}/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > {TMP}/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
     if attach: out = b.bg_wait(did, attach["bg"], attach["end"])
     else:
         if before_run: before_run()
         beat(did); kw = {"env": env} if env else {}
         if on_start:
-            kw["bg"] = f"/tmp/bg{time.time_ns()}"
+            kw["bg"] = f"{TMP}/bg{time.time_ns()}"
             on_start(dict(bg=kw["bg"], end=time.time() + timeout, run=st))
         out = drs(did, run_cmd, timeout, **kw)
     rc, *more = out[1].strip().split("|")
@@ -490,10 +503,14 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     log = base64.b64decode(more[0] if more else drs(did, f"echo '<<<'{tail}'>>>'", 60)[1]).decode(errors="replace")
     try: heads = _heads(more[1])
     except Exception: pass
-    if lane_refs is not None:
+    reset_ran = True   # exit 0 can only follow the reset; any other exit has to prove it, or the tree is still the previous job's
+    if reset_base and rc != 0:
+        try: reset_ran = drs(did, f"test -f {TMP}/{tid}.base && echo '<<<ok>>>' || echo '<<<no>>>'", 60)[1].strip() == "ok"
+        except Exception: reset_ran = False
+    if lane_refs is not None and reset_ran:
         try:
             if before is None: raise RuntimeError("refs before the run unread")
-            at, carries = _bring_refs(b, did, w, tid, tree_path, branch, head, before, lane_refs, history, heads)
+            at, carries = _bring_refs(b, did, w, tid, tree_path, branch, head, before, lane_refs, history, heads, ignore=st.get("ignore", ()))
             if carries and not history: lane_refs["moved"].pop(at[11:], None)
             if not history and lane_refs.get("moved"): lane_refs.update(moved={}, error="snapshot without history, cannot bring back " + ", ".join(lane_refs["moved"]))
         except Exception as e:
@@ -501,7 +518,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
                 lane_refs["error"] = f"lane branches unread: {type(e).__name__}: {e}"[:200]
             else: lane_refs["warn"] = "box branches unread: any branch the brief did not name is lost"
     from_job = bool(lane_refs and lane_refs.get("from_job"))
-    if collect_patch:
+    if collect_patch and reset_ran:
         own_tip = ((lane_refs or {}).get("own") or {}).get("tip")
         own_only = bool(own_tip and own_tip != (heads[2] if heads else ""))
         boot = (lane_refs or {}).get("boot")
@@ -509,24 +526,24 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
         if from_job:
             ref = shlex.quote(f"refs/heads/{branch}")
             safe_ref_diff = _safe_diff(tid, EXCL, ref)
-            since = (f"git diff --cached --binary HEAD {EXCL} > /tmp/{tid}.wip && (export GIT_INDEX_FILE=/tmp/{tid}.idx; git read-tree {ref} || exit 1; if [ -s /tmp/{tid}.wip ] && ! git apply --cached --3way /tmp/{tid}.wip >/dev/null 2>&1; then git read-tree {ref}; {safe_ref_diff}; exit 1; fi; {safe_ref_diff})")
-        out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>/tmp/{tid}.err; st=$?; tar czf /tmp/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P=/tmp/{tid}.patch; F=/tmp/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else echo \"<<<$st>>>\"; fi", 500)[1]
+            since = (f"git diff --cached --binary HEAD {EXCL} > {TMP}/{tid}.wip && (export GIT_INDEX_FILE={TMP}/{tid}.idx; git read-tree {ref} || exit 1; if [ -s {TMP}/{tid}.wip ] && ! git apply --cached --3way {TMP}/{tid}.wip >/dev/null 2>&1; then git read-tree {ref}; {safe_ref_diff}; exit 1; fi; {safe_ref_diff})")
+        out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>{TMP}/{tid}.err; st=$?; tar czf {TMP}/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P={TMP}/{tid}.patch; F={TMP}/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else echo \"<<<$st>>>\"; fi", 500)[1]
         out, *inline = out.strip().split("|")
         if out != "0" and not from_job:
-            why = f"box work could not be read back (git exit {out[:20]}): " + " ".join(drs(did, f"echo \"<<<$(head -c 200 /tmp/{tid}.err)>>>\"", 60)[1].split())
+            why = f"box work could not be read back (git exit {out[:20]}): " + " ".join(drs(did, f"echo \"<<<$(head -c 200 {TMP}/{tid}.err)>>>\"", 60)[1].split())
             if rc != 124: raise RuntimeError(why)
             log, patch, files = f"{log}\n{why}\n", b"", b""   # out of time: the log is what is left of the run
         else:
             if from_job and out != "0": lane_refs.setdefault("error", "uncommitted box work did not apply to the job branch: not in the patch")
-            patch, files = map(base64.b64decode, inline) if inline else (get(did, f"/tmp/{tid}.patch"), get(did, f"/tmp/{tid}.files.tgz"))
+            patch, files = map(base64.b64decode, inline) if inline else (get(did, f"{TMP}/{tid}.patch"), get(did, f"{TMP}/{tid}.files.tgz"))
     else:
         patch, files = b"", b""
-    if transcript is not None:
+    if transcript is not None and reset_ran:
         try:
             raw = _collect_transcript(b, did, tid, w)
-            if raw: pathlib.Path(transcript).write_text(secrets.scrub(raw.decode(errors="replace")))
+            if raw: pathlib.Path(transcript).write_text(secrets.scrub(raw.decode(errors="replace"), values=secrets.env_secret_values(env)))
         except Exception: pass
-    if cleanup and not hasattr(b, "release"): drs(did, f"rm -rf {w} /tmp/{tid}.*; echo '<<<>>>'", 60)
+    if cleanup and not hasattr(b, "release"): drs(did, f"rm -rf {w} {TMP}/{tid}.*; echo '<<<>>>'", 60)
     step("fetch")
     refs = _refs_copy(lane_refs)
     return rc, (f"[setup] {installed.strip()}\n" if include_setup and installed.strip() else "") + log, patch, files, refs
@@ -562,31 +579,50 @@ def _merge_group_refs(dst, src, skip):
 
 
 def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None,
-              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None):
+              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False):
     """Run same-project job dicts in sequence after one snapshot/boot; each dict carries id, cmd, branch and optional collect/timeout.
-    Returns the first job's run_job tuple plus a per-job result list. Member branches are patch readbacks, not promoted refs."""
+    The primary (id == tid) runs last; every other result goes to on_result as its job ends. Returns the primary's run_job tuple plus
+    a per-job result list in jobs order. Member branches are patch readbacks, not promoted refs."""
     if not jobs: raise ValueError("run_group needs at least one job")
     b = backend or devin
     step = getattr(b, "step", lambda name: None)
     beat = getattr(b, "touch", None) or (lambda did: None)
     drs = b.drs
     beat(did)
+    shared = None
+    try:
+        top = _project_top(tree_path)
+        staged = stage_shared_inputs(b, did, top, public_only)
+    except Exception as e:
+        raise RuntimeError(f"shared inputs refused for this group: {e}") from None
+    if staged:
+        shared = staged
+        prefix = f"export SWARM_SHARED={shlex.quote(staged[1])}; "
+        jobs = [dict(x, cmd=prefix + str(x.get("cmd") or "")) for x in jobs]
     boot_cmd = "\n".join(str(x.get("cmd") or "") for x in jobs)
     st = _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, boot_cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
-    results, skip = [], {str(x.get("branch") or st["branch"]) for x in jobs}
+    ids = [str(x.get("id") or tid) for x in jobs]; main = ids.index(tid) if tid in ids else 0
+    order = sorted(range(len(jobs)), key=lambda n: ids[n] == tid)
+    done, err, skip = {}, None, {str(x.get("branch") or st["branch"]) for x in jobs}
     try:
-        for i, spec in enumerate(jobs):
-            one_refs = {} if lane_refs is not None else None
+        for i, n in enumerate(order):
+            spec, one_refs = jobs[n], {} if lane_refs is not None else None
             branch = str(spec.get("branch") or st["branch"])
-            run_st = dict(st, tid=f"{st['tid']}-{i}", branch=branch)
-            rc, log, patch, files, refs = _run_box_job(b, did, run_st, str(spec.get("id") or tid), tree_path, spec["cmd"], spec.get("collect", ""),
+            if shared:
+                rc0, said0 = drs(did, _restore_shared_cmd(shared[0]), 120)
+                if (said0 or "").strip() != "ok": raise RuntimeError(f"shared inputs did not restore before {ids[n]}: {(said0 or '')[:120]}")
+            run_st = dict(st, tid=f"{st['tid']}-{i}-{os.urandom(4).hex()}", branch=branch, ignore=skip)   # no job can guess the next one's reset marker
+            rc, log, patch, files, refs = _run_box_job(b, did, run_st, ids[n], tree_path, spec["cmd"], spec.get("collect", ""),
                                                         int(spec.get("timeout") or timeout), branches=branches, env=env, collect_patch=collect_patch,
                                                         lane_refs=one_refs, before_run=before_run if i == 0 else None,
                                                         include_setup=include_setup and i == 0, reset_base=st.get("base") or st["head"], cleanup=False,
-                                                        routing_cfg=routing_cfg, transcript=transcript if i == 0 else None)
+                                                        routing_cfg=routing_cfg, transcript=transcript if n == main else None)
             _merge_group_refs(lane_refs, refs, skip)
-            results.append({"id": str(spec.get("id") or tid), "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs})
+            done[n] = {"id": ids[n], "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs}
+            if on_result and n != main:
+                try: on_result(done[n])
+                except Exception as e: err = err or e   # the jobs after it still run
     finally:
-        if not hasattr(b, "release"): drs(did, f"rm -rf {st['w']} /tmp/{st['tid']}.* /tmp/{st['tid']}-*; echo '<<<>>>'", 60)
-    first = results[0]
-    return first["rc"], first["log"], first["patch"], first["files"], results
+        if not hasattr(b, "release"): drs(did, f"rm -rf {st['w']} {TMP}/{st['tid']}.* {TMP}/{st['tid']}-*; echo '<<<>>>'", 60)
+    if err: raise err
+    return *(done[main][k] for k in ("rc", "log", "patch", "files")), [done[n] for n in range(len(jobs))]

@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import pathlib
 import sqlite3
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -60,6 +61,13 @@ def test_share_one_host_uses_oc2_codemode_and_keeps_1x_settings(monkeypatch):
     assert "experimental" not in json.loads(box_env["OPENCODE_CONFIG_CONTENT"])
 
 
+def test_codemode_config_sets_exa_websearch_and_plain_config_does_not():
+    L = {"model": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"}
+    assert pools.pool_config(L, codemode=True)["websearch"] == {"provider": "exa"}
+    assert "websearch" not in pools.pool_config(L)
+    assert "websearch" not in pools.pool_config(L, codemode=False)
+
+
 def test_hash_is_stable_independent_and_host_only():
     L = lane(codemode={"share": 0.5, "bin": "/opt/oc2/opencode"})
     ids = [f"job-{i}" for i in range(200)]
@@ -110,5 +118,62 @@ def test_ingest_reads_oc2_log_tokens_and_arm(tmp_path, monkeypatch):
         assert row[:6] == (32016, 6254, 32016, 309830, 2822, 3432), row
         assert row[6] == "plan" and abs(row[7] - 0.0061536) < 1e-9
         assert con.execute("SELECT codemode FROM job_settings WHERE job='j'").fetchone() == (1,)
+    finally:
+        con.close()
+
+
+def test_smoke_local_stub_cwd_config_rules_tokens_tools(tmp_path, monkeypatch):
+    """Smoke the OpenCode 2 path with a local stub (no provider): cwd, config/rules, tokens and tool calls reach telemetry."""
+    work = tmp_path / "work" / "job"; work.mkdir(parents=True)
+    seen = tmp_path / "stub.json"
+    stub = tmp_path / "oc2stub"
+    stub.write_text(f"#!{sys.executable}\n" + '''import json, os, sys
+open(os.environ["STUB_OUT"], "w").write(json.dumps({"cwd": os.getcwd(), "argv": sys.argv[1:],
+    "cfg": json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]), "disable": os.environ.get("OPENCODE_DISABLE_CLAUDE_CODE")}))
+sid = "ses_stub"
+for ev in (
+    {"type": "step_start", "timestamp": 1, "sessionID": sid, "part": {"messageID": "m1", "type": "step-start"}},
+    {"type": "tool_use", "timestamp": 2, "sessionID": sid, "part": {"messageID": "m1", "type": "tool", "id": "call_1", "tool": "execute", "state": {"status": "completed", "input": {"code": "1"}, "output": "ok"}}},
+    {"type": "text", "timestamp": 3, "sessionID": sid, "part": {"messageID": "m1", "type": "text", "text": "done\\nVERDICT: ok"}},
+    {"type": "step_finish", "timestamp": 4, "sessionID": sid, "part": {"messageID": "m1", "tokens": {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 40, "write": 0}}, "cost": 0.01}},
+):
+    print(json.dumps(ev))
+''')
+    stub.chmod(0o755)
+    L = {"model": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex", "options": {"reasoningEffort": "low"}, "tool": "opencode",
+         "codemode": {"share": 1.0, "bin": str(stub)}}
+    task = {"id": "job-1", "opts": {}}
+    model, _, cmd, env = worker._opencode_attempt(L, None, {}, task, str(work), "do the thing\nRules: keep tests.")
+    assert task["codemode"] == 1 and model == L["model"]
+    p = subprocess.run(cmd, cwd=work, env={**env, "STUB_OUT": str(seen)}, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    r = json.loads(seen.read_text())
+    assert r["cwd"] == str(work)
+    assert r["disable"] == "1" and "do the thing" in r["argv"][-1] and BATCH in r["argv"][-1]
+    assert r["cfg"]["experimental"] == EXP and r["cfg"]["instructions"] == ["CLAUDE.md"]
+    assert r["cfg"]["permission"] == {"websearch": "allow"} and r["cfg"]["tool_output"] == {"max_bytes": 16000}
+    assert r["cfg"]["provider"]["fireworks"]["models"][L["model"].split("/", 1)[1]] == {"options": {"reasoningEffort": "low"}}
+    u = tp.oc2_usage(p.stdout)
+    assert (u["tool_calls"], u["steps"]) == (1, 1)
+    root = tmp_path / "state2"
+    for n in ("done", "out", "taken", "queue", "work"):
+        (root / n).mkdir(parents=True, exist_ok=True)
+    LANES = {"fw": {"model": "fireworks/x", "gateway": "fireworks", "cap": 3, "plan_usd": 30, "plan_period": "month", "billing": "plan"}}
+    (root / "routing.json").write_text(json.dumps({"lanes": LANES}))
+    (root / "done" / "job-1.md").write_text("cwd: /w\nlane: fw\nfix it\n")
+    (root / "out" / "job-1.fw.log").write_text(p.stdout)
+    (root / "STATUS.tsv").write_text("2026-12-20T11:40Z\tfw\tjob-1\tstart\n2026-12-20T11:50Z\tfw\tjob-1\tok\tcommits=1 sha=abc\t600s\tjob-1.fw.log\n")
+    st = dt.datetime(2026, 12, 20, 11, 40, tzinfo=dt.timezone.utc)
+    (root / "out" / "job-1.fw.json").write_text(json.dumps({"started": st.timestamp(), "model_eff": "fireworks/x", "boost": 0, "variant": None,
+        "speed": "", "cap": 3, "running": 1, "price_mult": 1.0, "load": 0.1, "where_run": "host", "model_pin": "", "frame": "", "surge": 0, "codemode": 1}))
+    NOW = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    assert T.ingest(NOW, LANES, db=root / "none.db") == 1
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        row = con.execute("SELECT tokens_in, tokens_out, tok_cache_read, tool_calls FROM jobs WHERE job='job-1'").fetchone()
+        assert row == (100, 25, 40, 1), row
+        assert con.execute("SELECT codemode FROM job_settings WHERE job='job-1'").fetchone() == (1,)
     finally:
         con.close()

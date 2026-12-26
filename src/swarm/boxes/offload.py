@@ -1,11 +1,14 @@
 """Host load, box choice and the box job path: when a brief goes to a box, which box slot it takes, and how its job, reports and result move. The runner module arrives through configure(); the box providers and job machinery are called directly."""
 import contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, threading, time, urllib.request
-from swarm.core import config as _config, history, pools
+from swarm.core import config as _config, history, pools, secrets as _secrets
+from swarm.core.execute import CommitError, codex_argv, devin_argv
 from swarm.core.brief import options, parse_headers
-from . import agent37, devin, job, mirror
-from .pins import box_brief, box_report, done_reports_named, host_file_brief, host_need, read_only_job, same_path_brief
+from . import agent37, devin, job, mirror, outputs
+from .outputs import _tar_has_secret
+from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, box_brief, box_report, done_reports_named, host_file_brief, host_need, live_file_named, read_only_job, same_path_brief, write_ok, write_targets
 _run = None
 HOST, BOX_LEFT, BOXED, BOX_FAILS = set(), {}, {}, {}
+BOX_WAIT, BOX_WAIT_S = {}, 3600   # job id -> when its hold for a box began; after this long it runs on the host
 SSH_DIDS = set()
 SBX_LOCK = threading.Lock()
 OWN = ("snapshot", "upload size", "bad paths", "uv bootstrap", "Expecting value", "pathspec", "JSONDecode")
@@ -13,10 +16,10 @@ def configure(run_module=None):
     global _run, A37_SLOTS
     if run_module is None: return
     _run = run_module
-    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); SSH_DIDS.clear()
+    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); SSH_DIDS.clear()
     A37_SLOTS = _A37Slots()
-def ssh_did(did):
-    return did in SSH_DIDS
+def ssh_did(did): return did in SSH_DIDS
+def _scrub_box_error(task, err): return outputs.scrub_box_error(task, err, _run.scrub)
 def host_reserved():
     n, most = 0, min(int(_run.S.get("host_reserve", 4)), _run.host_jobs_max() - 1)
     for f in _run.QUEUE.glob("*.md"):
@@ -24,15 +27,20 @@ def host_reserved():
         try: n += f.stem not in _run.unpinned and bool(re.search(r"(?m)^where:\s*host\s*$", f.read_text()[:600]))
         except OSError: pass
     return max(0, n)
-def host_slot(lane, tid, only=False):
-    if _run.host_hold(lane) and not _run.devin_floor(lane, own=1): return False
-    keep = 0 if only else host_reserved()
+def host_slot(lane, tid, only=False, floor=False):
+    held = _run.host_hold(lane) and not _run.devin_floor(lane, own=1)
+    if held and not floor: return False
+    keep = 0 if only or floor else host_reserved()
     with pools.lock:
-        if len(HOST) >= _run.host_jobs_max() - keep: return False
+        if len(HOST) >= _run.host_jobs_max() - keep or (held and not _run.host_floor()): return False
         HOST.add(tid); return True
-def host_wait(tid, opts, cwd="", body=""):
-    host_only = opts.get("session") or opts.get("where") == "host" or BOX_FAILS.get(tid, 0) >= 2 or host_file_brief({"id": tid, "cwd": cwd, "brief": body})
-    return bool(host_only) and (_run.busy[0] or _run.host_full())
+def host_only(tid, opts, cwd="", body=""):
+    """True when no box can run this brief: the claim, the start and the status counts all ask here."""
+    return bool(opts.get("session") or opts.get("where") == "host" or BOX_FAILS.get(tid, 0) >= 2 or not _run.repo_path(cwd, "--show-toplevel") or host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}))
+def host_wait(tid, opts, cwd="", body="", lane=None):
+    """Host-only work stays queued by the same limits its start checks: claimed and given back, it would sit out a growing cooldown while newer briefs pass it. An API lane's one prompt takes no host slot, so it never waits."""
+    if not opts.get("session") and (pools.R["lanes"].get(lane) or {}).get("tool") in _run.API_TOOLS: return False
+    return host_only(tid, opts, cwd, body) and ((_run.busy[0] and not _run.host_floor()) or _run.host_full() or not _run.host_mem_ok(pools.R.get("limits", {}).get("job_mem_max"), 1))
 def job_slice():
     pct = int(_run.S.get("host_cpu_pct", (os.cpu_count() or 1) * 50))
     r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", _run.JOB_SLICE, f"CPUQuota={pct}%"], capture_output=True, text=True)
@@ -67,15 +75,40 @@ def heavy(lane, task, tree):
         if any(len(c) > 5 and _run.base(c[2]) == tid and c[5].endswith("s") and c[5][:-1].isdigit() and int(c[5][:-1]) >= limit for c in _run.status_rows()):
             return "long brief"
     return ""
+def boxes_configured():
+    """True when some box backend is configured, even if it is unreachable right now."""
+    return bool(_run.sandbox_ssh.host()) or bool(agent37.key())
+def a37_only(task, tree):
+    """A brief the SSH box may not run: only Agent37 (when configured and available) can take it."""
+    if not task: return False
+    bp, opts = getattr(_run, "brief_private", None), task.get("opts") or {}
+    private = bp(task.get("brief", ""), opts, task.get("id", "")) if bp else opts.get("privacy") == "private"
+    ssh = getattr(_run, "sandbox_ssh", None)
+    return bool(private or (tree and tree[1] and ssh and not ssh.allowed(tree[1])))
+def heavy_host_hold(lane, task, tree):
+    """True when a heavy brief can go to a configured box but no slot is free: starting it inside the host job's memory cap gets it SIGKILLed and reads as oom. The wait ends after BOX_WAIT_S, so a box that stays full or unreachable never holds a brief for good."""
+    if task.get("opts", {}).get("where") == "host" or task.get("box_only") or task.get("box_id") or task.get("ssh_only"): return False
+    if (pools.R["lanes"].get(lane) or {}).get("tool") in _run.API_TOOLS: return False   # one prompt to a remote API: no local agent, no cgroup cap to hit
+    if BOX_FAILS.get(task["id"], 0) >= 2: return False   # two failed boxes fall back to the host, as documented
+    only = a37_only(task, tree)
+    if (only and (not agent37.available() or A37_SLOTS.free())) or (not only and box_slot_free(lane)) or not boxes_configured(): BOX_WAIT.pop(task["id"], None); return False   # a slot is free, or there is no box backend to wait for
+    if box_block_reason(lane): return False
+    if host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree)): return False   # this brief can never run on a box
+    return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < BOX_WAIT_S
+def ssh_open():
+    """The SSH box may take a new job. Not while a restart waits: only Agent37 jobs are adopted by the next runner, so an SSH job would hold the restart up."""
+    return _run.sandbox_ssh.available() and _run.draining() != "restart"
 def box_available():
     """An SSH box or Agent37 can take a job now (SSH host configured and reachable, or Agent37 ready)."""
-    return _run.sandbox_ssh.available() or agent37.available()
-def box_slot_free():
-    ssh = _run.sandbox_ssh
-    return (ssh.available() and ssh.slot_free()) or (agent37.available() and A37_SLOTS.free())
+    return ssh_open() or agent37.available()
+def box_slot_free(lane=None):
+    ssh_ok = ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
+    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37.available() and A37_SLOTS.free())
 def offload_why(lane, task=None, tree=None):
     if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
+    if task and a37_only(task, tree) and not agent37.available(): return ""   # the SSH slot cannot take it: run on host, never starve waiting for Agent37
     if task and (host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree))): return ""
+    if _run.draining() == "restart": return "" if task and (same_path_brief(task, tree) or (task.get("opts") or {}).get("ssh_only")) else "restart drain"   # no new host, SSH-box or grouped starts
     if pools.R["lanes"].get(lane, {}).get("boxes_only"): return "boxes-only lane"
     limit = pools.R.get("tick", {}).get("offload_load")
     if limit is None: limit = (os.cpu_count() or 1) * float(pools.R.get("tick", {}).get("offload_load_frac", 0.5))
@@ -84,13 +117,18 @@ def offload_why(lane, task=None, tree=None):
     return (heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "")) if task else ""
 class SshBusy(Exception): """A job sent to the box only for its free slot found it taken or unreachable: it stays on the host."""
 def ssh_first(lane, task, tree):
-    """The flat-cost SSH box has a free slot and this opencode job may run there."""
-    ssh, L = _run.sandbox_ssh, pools.R["lanes"].get(lane, {})
-    if L.get("tool") != "opencode" or ("key" in L and not _run.offload_key(lane)) or not (ssh.available() and ssh.slot_free()): return False
-    return bool(tree and tree[1] and ssh.allowed(tree[1])) and not _run.brief_private(task.get("brief", ""), task.get("opts") or {})
+    """The flat-cost SSH box has a free slot and this lane may run there."""
+    ssh = _run.sandbox_ssh
+    if lane not in pools.LANES or box_block_reason(lane) or pools.box_limited(lane, "ssh") or not (ssh.available() and ssh.slot_free()): return False
+    return bool(tree and tree[1] and ssh.allowed(tree[1])) and box_private_ok(lane, task)
+def box_private_ok(lane, task):
+    """A private brief may run on the SSH box only when its lane may read private code (the box is our own server)."""
+    return mirror.lane_may(lane) or not _run.brief_private(task.get("brief", ""), task.get("opts") or {}, task.get("id", ""))
 def box_guards(lane):
     L = pools.R["lanes"].get(lane, {})
-    return bool(not ("key" in L and not _run.offload_key(lane)) and pools.LANES[lane][0] and box_available() and box_slot_free())
+    if L.get("tool") in _run.sandbox_ssh.LOGIN_TOOLS:
+        return not box_block_reason(lane) and ssh_open() and _run.sandbox_ssh.slot_free()
+    return bool(not ("key" in L and not _run.offload_key(lane)) and pools.LANES[lane][0] and box_available() and box_slot_free(lane))
 def to_any(f):
     f.write_text(re.sub(r"(?m)^lane:.*$", "lane: any", _run._read_brief_cached(f)[0], count=1))
     _run._invalidate_brief_cache(f)
@@ -169,7 +207,7 @@ class _A37Slots:
                         self.held += 1; self._show(); return True
                     if not blocking: return False
                     if me is None:
-                        self.seq += 1; me = (0 if urgent else 1, self.seq); self.waiters.append(me)
+                        self.seq += 1; me = (0 if urgent else 1, self.seq); self.waiters.append(me); self.cv.notify_all()
                     self.cv.wait(1)
             finally:   # also when a bad pool_max raises: a dead entry would block everyone behind it
                 if me is not None: self.waiters.remove(me)
@@ -196,6 +234,8 @@ def ship_done_reports(did, task, brief=None, backend=None):
     def drs_ok(cmd, what, name):
         _, out = backend.drs(did, cmd, 60)
         if (out or "").strip() != "ok": raise RuntimeError(f"done report did not reach the box: {what}: {(out or '').strip()[:40]}: {name}")
+    for rel in (task.get("box_writes") or {}).values():
+        drs_ok(f"mkdir -p \"$HOME\"/{shlex.quote(os.path.dirname(rel))} 2>&1 && echo '<<<ok>>>' || echo \"<<<no $(id -un)>>>\"", "mkdir", rel)
     for hp in files:
         try: data = pathlib.Path(hp).read_bytes()
         except OSError as e: raise RuntimeError(f"done report unreadable: {hp}: {e}") from None
@@ -239,7 +279,8 @@ def reattach_boxes():
         if not f.exists(): _free_box(tid, rec["did"]); continue   # cancelled, finished or queued again meanwhile
         task = {"id": tid, "file": f, "t_start": rec["t_start"]}
         try:
-            headers, brief = parse_headers(f.read_text()); opts = options(headers); cwd = headers["cwd"]; pools.LANES[lane]
+            headers, brief = parse_headers(f.read_text()); opts = options(headers); cwd, brief = _run.rv_retarget(tid, headers["cwd"], brief, opts); pools.LANES[lane]
+            assert os.path.isdir(cwd), f"worktree gone: {cwd}"
             task.update(cwd=cwd, brief=brief, opts=opts, key=_run.repo_slot(cwd, tid.startswith("rv"), opts, tid)[1])
         except Exception as e:
             _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"]); _run.restart_row(lane, task, None); continue
@@ -270,15 +311,31 @@ def _reattach(lane, task, rec):
     end, got, log = _run._observe(lane, task); HOST.discard(tid)
     if pools.STOPPING[0]: return
     let_go(); _run._finish(lane, task, end, got, log, rec["t_start"])
-def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches=()):
+def land_writes(lane, task, files, writes):
+    return outputs.land_writes(lane, task, files, writes, write_ok, _run.note)
+def group_public_only(lane): return bool(pools.LANES[lane][2]) if lane in pools.LANES else True
+def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches=(), login=None):
     o = task["opts"]; att = task.pop("_attach", None); only = ["agent37"] if att else only or (["agent37"] if lane != "devin" else None)
+    delivered = task.setdefault("_delivered", set())   # grouped members whose result already landed
     if not task.pop("_tier_resume", False) and not att: _run.reset_tree(tree[1], task.get("start") or tree[3])
     paths = o.get("paths", "")
     carried = [p for p in (_run.git(tree[1], "diff", "--name-only", "-z", f"{tree[3]}..HEAD") or "").split("\0") if p] if paths else []
-    to_ssh = _run.sandbox_ssh.available() and _run.sandbox_ssh.allowed(tree[1]) and not _run.brief_private(task.get("brief", ""), o)   # BOX.md: what may run there
-    ssh_only = o.get("ssh_only")   # never spills onto a billed or cloud box
-    if att: order = ["agent37"]
-    elif ssh_only: order = ["ssh"] if to_ssh else []
+    to_ssh = (_run.sandbox_ssh.available() if o.get("ssh_only") else ssh_open()) and _run.sandbox_ssh.allowed(tree[1]) and not pools.box_limited(lane, "ssh") and box_private_ok(lane, task)   # BOX.md: what may run there
+    writes = task.get("box_writes") or {}; wrels = list(writes.values())
+    collect = (o.get("collect", "") + (f' -C "$HOME" {" ".join(shlex.quote(r) for r in wrels)}' if wrels else ""))
+    ssh_only = login or o.get("ssh_only")   # never spills onto a billed or cloud box
+    restart = _run.draining() == "restart"
+    if att:
+        order = ["agent37"]
+    elif ssh_only:
+        if restart: raise SshBusy("no sandbox provider: restart drain")   # no new SSH-box starts: the next runner cannot adopt it
+        if not to_ssh:
+            why = ("brief is private" if _run.brief_private(task.get("brief", ""), o, task.get("id", ""))
+                   else "repo denied on box" if not _run.sandbox_ssh.allowed(tree[1])
+                   else "ssh box limited" if pools.box_limited(lane, "ssh")
+                   else "ssh box unavailable")
+            raise SshBusy(f"no sandbox provider: {why}")
+        order = ["ssh"]   # the restart waits for it (unrecorded); it must not spill to a billed box
     else:
         base_order = list(only or pools.R.get("sandbox", {}).get("provider", []))
         cands = []
@@ -287,31 +344,46 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         order = []
         for p in dict.fromkeys(cands):
             if p == "ssh":
-                if to_ssh: order.append(p)
+                if to_ssh and not restart: order.append(p)   # an ssh job is not adopted by the next runner: never start one during a restart drain
             elif p == "agent37":
-                if agent37.available(): order.append(p)
-            elif devin_ok():
+                if agent37.available() and time.time() >= pools.paused.get("agent37", 0): order.append(p)
+            elif not restart and devin_ok():   # only Agent37 jobs are adopted by the next runner: never start a Devin sandbox during a restart drain
                 order.append(p)
         if not order:
             raise RuntimeError(f"no sandbox provider: devin at its stop, agent37 unavailable ({agent37.HALT[0] or 'no key or low balance'}), ssh unreachable or unset")
     task.pop("box_refs", None); task.pop("box_moves", None); rf = _config.active_path(); routing_cfg = rf.read_bytes() if rf.is_file() else None
     got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
     ran, started = False, [False]   # set once the job's command is about to run: after that no second provider runs it
+    env_keys = _secrets.env_secret_values(o.get("env"))
+    try: sec = env_keys + _run.key_forms([lane])
+    except Exception: sec = env_keys
+    def member_lands(res):
+        """One grouped member ended: refuse a result holding a key before anything is written or applied, else finish it at once."""
+        pb, fb = res.get("patch") or b"", res.get("files") or b""
+        said = str(((res.get("refs") or {}).get("own") or {}).get("message") or "").encode()   # becomes the host commit message
+        if any(s.encode() in x for s in sec for x in (pb, fb, said)) or _tar_has_secret(fb, sec): raise RuntimeError("key in box result")
+        specs = task.get("group") or []
+        primary = next((s for s in specs if str(s.get("id")) == task["id"]), None)
+        one = next((s for s in specs if str(s.get("id")) == str(res.get("id"))), None)
+        if primary is None or one is None or one is primary: return
+        _run.group_finish(lane, [primary, one], [res], p, did, skip=frozenset(delivered))
+        delivered.add(str(res.get("id")))
     def starting(put_key):
         def before_run():
             if put_key: put_key()
-            started[0] = True
+            started[0] = True; task["_box_started"] = True
         return before_run
     def run_box(backend, did, run_timeout, **kw):
         """run_job for one brief, or run_group for a same-project group; detached restart records stay single-brief."""
         kw = dict(kw); kw.pop("backend", None); kw.pop("branches", None)
         if task.get("group"):
-            kw.pop("on_start", None); kw.pop("attach", None)
+            kw.pop("on_start", None); kw.pop("attach", None); kw["on_result"] = member_lands
+            kw["public_only"] = group_public_only(lane)
             rc, text, patch, files, results = job.run_group(did, task["id"], tree[1], task["group"], run_timeout, paths, backend=backend, branches=branches,
                                                             extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
             task["group_results"] = results
             return rc, text, patch, files
-        return job.run_job(did, task["id"], tree[1], o["run"], o.get("collect", ""), run_timeout, paths, backend=backend, branches=branches,
+        return job.run_job(did, task["id"], tree[1], o["run"], collect, run_timeout, paths, backend=backend, branches=branches,
                            extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
     for i, p in enumerate(order):
         if got: got.clear()
@@ -322,9 +394,9 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         try:
             _run.write_settings(lane, task, task.get("model_eff"), task.get("variant_eff", (pools.R["lanes"].get(lane) or {}).get("variant")), "agent37" if p == "ssh" else p)
             backend = agent37 if p == "agent37" else _run.sandbox_ssh if p == "ssh" else devin
-            if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.S.get("load_stop", os.cpu_count()) if p in ("agent37", "ssh") else None, other_running=lambda: sum(pools.active.values()) > 1)
+            if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0] if p in ("agent37", "ssh") else None, other_running=lambda: sum(pools.active.values()) > 1)
             if p == "ssh":
-                did = _run.sandbox_ssh.create(task["id"], env=o.get("env"), mirror=mirror.lane_may(lane))
+                did = _run.sandbox_ssh.create(task["id"], env=o.get("env"), mirror=mirror.lane_may(lane), **({"login": login} if login else {}), stop=lambda: pools.STOPPING[0])
                 BOXED[task["id"]] = task["box_id"] = did; SSH_DIDS.add(did)
                 try:
                     ship_done_reports(did, task, backend=_run.sandbox_ssh)
@@ -339,7 +411,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                         did = devin.pick(_run.ROOT / "sandboxes.txt", pools.R["sandbox"]["host_repo"], fresh); kw = {"before_run": starting(None), "routing_cfg": routing_cfg, "transcript": log.with_suffix(".session.json")}
                     else:
                         btype = agent37.box_type(task["id"], task.get("brief", ""), o.get("run"), tree[1]); t0 = time.time(); reused = (not fresh) and bool(agent37.POOL)
-                        did = agent37.create(task["id"], fresh=fresh or bool(o.get("env")), env=o.get("env"), btype=btype, repo=agent37.repo_key(tree[1]), private=not _run.public_brief(tree[1], task.get("brief", ""), o), public_only=bool(pools.LANES[lane][2]), tree=tree[1]); reused = reused and agent37.USES.get(did, 1) > 1
+                        did = agent37.create(task["id"], fresh=fresh or bool(o.get("env")), env=o.get("env"), btype=btype, repo=agent37.repo_key(tree[1]), private=not _run.public_brief(tree[1], task.get("brief", ""), o, task.get("id", "")), public_only=bool(pools.LANES[lane][2]), tree=tree[1]); reused = reused and agent37.USES.get(did, 1) > 1
                         kw = dict(env=o.get("env"), routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), before_run=starting((lambda: _put_key(did)) if o.get("box_key") else None), on_start=lambda st: _save_box(lane, task, did, t0, st))
                     BOXED[task["id"]] = task["box_id"] = did; done = False
                     try:
@@ -360,17 +432,19 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             if prepared: prepared["snap"].cleanup()
             task.pop("box_id", None)
             if not pools.STOPPING[0]: BOXED.pop(task["id"], None)
+            if p == "ssh" and isinstance(e, _run.sandbox_ssh.BoxFull) and not box_urgent(task) and not started[0]: raise SshBusy(str(e)) from None
             if ssh_only and not started[0]: raise SshBusy(str(e)) from None
             if started[0] or i == len(order) - 1: raise
-            _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1]}", str(e)[:120])
+            _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1]}", _scrub_box_error(task, e)[:120])
         finally:
             if held: _run.sandbox_ssh.release_slot()
     if not ran: raise (SshBusy if ssh_only else RuntimeError)("no sandbox provider: no free slot")
     try:
-        text = _run.scrub(text)
-        secrets = [v for v in (o.get("env") or {}).values() if v] + _run.key_forms([lane]); pb = patch if isinstance(patch, bytes) else patch.encode()
+        env_keys = _secrets.env_secret_values(o.get("env"))
+        text = _secrets.scrub(_run.scrub(text), values=env_keys)
+        secrets = env_keys + _run.key_forms([lane]); pb = patch if isinstance(patch, bytes) else patch.encode()
         blobs = [(pb, files or b""), *[((r.get("patch") or b""), (r.get("files") or b"")) for r in task.get("group_results", ())]]
-        if any(s.encode() in a or s.encode() in b for a, b in blobs for s in secrets): raise RuntimeError("key in box result")
+        if any(s.encode() in a or s.encode() in b for a, b in blobs for s in secrets) or _tar_has_secret(files, secrets) or any(_tar_has_secret(r.get("files") or b"", secrets) for r in task.get("group_results", ())): raise RuntimeError("key in box result")
         kept, lost, moves = job.park_refs(tree[1], task["id"], got or {}, secrets)
         adopted = bool(got and (rc != 0 or got.get("own")) and job.adopt_own(tree[1], task["id"], got))
         if got: job.drop_own(tree[1], task["id"])
@@ -393,13 +467,20 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         if files:
             (_run.OUT / f"{task['id']}.files").mkdir(exist_ok=True)
             subprocess.run(["tar", "xzf", "-", "-C", str(_run.OUT / f"{task['id']}.files")], input=files, check=True, capture_output=True)
-        if _run.git(tree[1], "status", "--porcelain"): _run.commit_all(tree[1], task, f"sandbox result of {task['id']}")
+        if writes and files: land_writes(lane, task, files, writes)
+        if _run.git(tree[1], "status", "--porcelain"):
+            own_msg = ((got or {}).get("own") or {}).get("message") or ""
+            _run.commit_all(tree[1], task, own_msg or f"sandbox result of {task['id']}")
         _run.note(lane, task["id"], "sandbox", p, did, f"rc={rc}")
         state = f"fail rc={rc}" if rc != 0 else "fail box-branches" if lost else "ok"
         if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
         if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
+        free_ssh = p == "ssh" and rc != 0 and "free usage limit reached" in (text or "").lower()
+        if free_ssh: pools.limit_box(lane, "ssh")
         if rc != 0 and _run.model_tool_run(task, lane):
-            if _run.quota_check(task, lane, text, rc, task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")): state = "quota"
+            if free_ssh and not (task.get("ssh_only") or o.get("ssh_only")) and agent37.available() and time.time() >= pools.paused.get("agent37", 0) and A37_SLOTS.free():
+                state = "requeued"; task.pop("quota_line", None)
+            elif _run.quota_check(task, lane, text, rc, task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")): state = "quota"
         if task.get("keep") and (state != "ok" or (_run.git(tree[1], "rev-parse", "HEAD") == task.get("start") and not _run.git(tree[1], "status", "--porcelain"))):
             return state, "kept", log.name
         return state, _run.receipt(task, tree, lane, state), log.name
@@ -415,10 +496,18 @@ def sandbox_run(lane, task, tree, cwd):
     for fresh in (False, True):
         try:
             return sandbox_once(lane, task, tree, log, fresh, branches=_run.box_branches(task.get("brief", ""), tree[1] if tree else task.get("cwd"), strict=_run.base(task["id"]).startswith("rv")))
+        except CommitError as e:
+            msg = _run.scrub(str(e))[:300]
+            _run.note(lane, task["id"], "commit failed, work left in worktree", msg)
+            return "fail commit", msg, log.name
         except Exception as e:
             if _run.cancel_requested(task["id"]): return "cancelled", "-", log.name
             if pools.STOPPING[0]: return "stopped", "-", log.name
-            err = _run.scrub(str(e))[:300]
+            err = _secrets.scrub(_run.scrub(str(e)), values=_secrets.env_secret_values(o.get("env")))[:300]
+            if task.get("_box_started"):
+                _run.note(lane, task["id"], "sandbox job already started, not retried", err)
+                log.write_text(f"sandbox failed: {err}\n"); task["no_retry"] = True   # no other lane reruns it either
+                return "fail sandbox", "no-run", log.name
             if "already exists in working directory" in err:
                 _run.note(lane, task["id"], "sandbox FAILED (patch conflict, not retried)", err)
                 task["no_retry"] = True; return "fail sandbox", "no-run", log.name
@@ -426,13 +515,13 @@ def sandbox_run(lane, task, tree, cwd):
     if where == "sandbox-or-local": _run.note(lane, task["id"], "sandbox failed, running local (sandbox-or-local)", err); task["host_reason"] = "box fallback"; return None
     if any(k in err for k in OWN) and not task["id"].endswith("-retry"):
         hint = "own-code error: patch boxes/job.py or this brief (paths:/run:) before this retry runs"
-        keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "worktree", "branch", "campaign", "session", "privacy", "media") if o.get(k))
+        keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "worktree", "branch", "campaign", "campaign_from", "session", "privacy", "media") if o.get(k))
         extra = "".join(f"{k}: {o[k]}\n" for k in ("paths", "collect") if o.get(k))
-        _run.queue_brief(_run.QUEUE / f"{task['id']}-retry.md", f"cwd: {task['cwd']}\nlane: {lane}\n{_run.spawn_by_line(task)}{keep}where: sandbox\nrun: {o['run']}\n{extra}{task['brief']}\nPrevious attempt failed: {err}\nFix hint: {hint}\n")
+        _run.queue_brief(_run.QUEUE / f"{task['id']}-retry.md", f"cwd: {task['cwd']}\nlane: {lane}\n{_run.spawn_by_line(task)}{keep}where: sandbox\nrun: {o['run']}\n{extra}{task['brief']}\nPrevious attempt failed: {err}\nFix hint: {hint}\n", hold_running=False)
         _run.note(lane, task["id"], "sandbox own-code error: requeued as -retry", err)
     else:
         _run.note(lane, task["id"], "sandbox FAILED (no host run)", err)
-        _run.recipient.run_notice(["python3", _run.BUS, "post", "--idempotency-key", f"sbxfail-{task['id']}", "--sender", "swarm-ops-1216", "--recipient", _config.site("launcher"), "--kind", "report",
+        _run.recipient.run_notice(["python3", _run.BUS, "post", "--idempotency-key", f"sbxfail-{task['id']}", "--sender", "swarm-ops-1216", "--recipient", _run.recipient.bus_recipient(_config.site("launcher")), "--kind", "report",
                         "--summary", f"swarm sandbox job {task['id']} failed twice, not run on host: {err[:200]}"], capture_output=True, cwd=_config.site_path("bus").parents[1] if _config.site("bus") else None)
     log.write_text(f"sandbox failed: {_run.scrub(err)}\n"); return "fail sandbox", "no-run", log.name
 def stream_error(log, size, model, last_grow):
@@ -453,28 +542,52 @@ def keep_box_log(log):
 LAND_BOX_NOTE = ("\nThis run is on a remote box whose git copy is thrown away when it ends, so a merge made here never reaches the host. "
                  "Prepare a branch only: commit your work on this job's own branch and never merge into main/master or report a merge as landed.\n")
 def box_land_note(tid):
-    return LAND_BOX_NOTE if _run.base(tid).startswith("land-") else ""
+    return LAND_BOX_NOTE if _run.base(tid).startswith(("land-", "landprep-")) else ""
+SIGNIN_CLIS = frozenset({"devin", "grok", "claude", "codex"})
+def box_block_reason(lane):
+    """Why this lane may not run on a box, or "": names the CLI/login or key that would have to be on the box."""
+    L = pools.R["lanes"].get(lane, {}); model = pools.LANES[lane][0]
+    if L.get("via_gateway"): return "lane cannot run on box: local gateway"
+    if "key" in L and not _run.offload_key(lane): return "lane cannot run on box: lane key stays on host"
+    if not model:
+        tool = L.get("tool") or "?"
+        if _run.sandbox_ssh.signed_in(tool): return ""
+        return f"lane cannot run on box: {tool} CLI needs sign-in" if tool in SIGNIN_CLIS else f"lane cannot run on box: {tool} is not opencode"
+    return ""
+def host_path_reason(task, tree):
+    """Which pin kept a brief on this host, as one fixed label."""
+    body = task.get("brief") or ""
+    if tree and tree[1] and not _run.sandbox_ssh.allowed(tree[1]): return "repo denied on box"
+    if not _run.base(str(task.get("id") or "")).startswith("rv") and live_file_named(task.get("cwd") or "", body): return "brief names a live file"
+    if REF_READS.search(body) and not _REF_GLOB_CARRY.search(body): return "brief reads all refs"
+    if HOST_SAID.search(body): return "brief says where: host"
+    return "brief names host path"
 def offload(lane, task, tree, brief, limit, fresh=False):
     L = pools.R["lanes"].get(lane, {}); _run.zdr_guard(L)
     def host(reason):
         task["host_reason"] = ("pinned where:host" if task.get("opts", {}).get("where") == "host"
                                else "box fallback" if BOX_FAILS.get(task["id"]) or task.get("host_reason") == "box fallback" else reason)
-    keyed = "key" in L; model = pools.LANES[lane][0]; att = task.pop("_attach", None); why = "reattached after a restart"
+    keyed = "key" in L; att = task.pop("_attach", None); why = "reattached after a restart"
     if not att:
-        if L.get("via_gateway") or (keyed and not _run.offload_key(lane)) or not model: return host("lane cannot run on box")
-        if time.time() < pools.paused.get("agent37", 0) and not (_run.sandbox_ssh.available() and _run.sandbox_ssh.slot_free()): return host("other: box pool held")
+        if blocked := box_block_reason(lane): return host(blocked)
         if not (tree and _run.git(tree[1], "rev-parse", "HEAD")): return host("other: no git tree")
+        if heavy_host_hold(lane, task, tree):
+            _run.note(lane, task["id"], "held", "heavy brief waits for a box; a host run hits the job cap and reads as oom"); return "held", "-", "-"
+        if time.time() < pools.paused.get("agent37", 0) and not (_run.sandbox_ssh.available() and _run.sandbox_ssh.slot_free() and not pools.box_limited(lane, "ssh")): return host("other: box pool held")
         if not box_available(): return host("other: boxes unavailable")
         if BOX_FAILS.get(task["id"], 0) >= 2: return host("box fallback")
         if task.get("opts", {}).get("where") == "host": return host("pinned where:host")
         why = "box only" if task.get("box_only") else offload_why(lane, task, tree)
-        if not why: return host("brief names host path" if host_file_brief(task, tree) else "offload not triggered")
-        if not box_slot_free(): return host("other: no box slot")
+        if not why: return host(host_path_reason(task, tree) if host_file_brief(task, tree) else "offload not triggered")
+        if not box_slot_free(lane): return host("other: no box slot")
     brief = "\n".join(l for l in brief.splitlines() if "swarm search QUERY" not in l)
     task["host_reason"] = "box fallback"
-    tier_plans = pools.tier_plan(L, task); tier_i = int(task.get("_tier", 0) or 0); keep_tier = bool(task.pop("_tier_resume", False))
+    login = L.get("tool") if L.get("tool") in _run.sandbox_ssh.LOGIN_TOOLS else None
+    tier_plans = [] if login else pools.tier_plan(L, task); tier_i = int(task.get("_tier", 0) or 0); keep_tier = bool(task.pop("_tier_resume", False))
     ta = tier_plans[tier_i] if tier_i < len(tier_plans) else None
-    model, variant = (ta["model"], task.get("opts", {}).get("variant") or L.get("variant")) if ta else pools.pool_model(L, task.get("opts", {})); env = None
+    if login: model, variant = L["model"], None
+    elif ta: model, variant = ta["model"], task.get("opts", {}).get("variant") or L.get("variant")
+    else: model, variant = pools.pool_model(L, task.get("opts", {}))
     if att: model, variant = att["model"] or model, att["variant"]
     task["model_eff"] = model
     log = _run.OUT / f"{task['id']}.{lane}.log"; box_text = ""
@@ -499,7 +612,8 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         return None
     def quota_return(qline=None, state="quota", logname=None):
         if qline: hold_lane_for_quota(qline)
-        _run.save_wip(lane, task, tree, "quota, continue")
+        try: _run.save_wip(lane, task, tree, "quota, continue")
+        except CommitError as e: return "fail commit", _run.scrub(str(e))[:160], logname or log.name
         return state, _run.receipt(task, tree, lane, state), logname or log.name
     def tier_fallback():
         if nt := _run.tier_next(tier_plans, tier_i, _run.tool_errors(box_text, lane, model)):
@@ -508,19 +622,33 @@ def offload(lane, task, tree, brief, limit, fresh=False):
             return offload(lane, task, tree, brief, limit)
         return no_fb
     group_specs = []
+    delivered = set()   # member ids whose result landed through on_result: never finished twice, never released
     def release_group():
-        if group_specs: _run.group_release([x["task"] for x in group_specs[1:] if x.get("task") is not task])
-    reports = done_reports_named(brief, read_only_job(task["id"])); shown = box_brief(brief, reports) + box_land_note(task["id"])
+        if group_specs: _run.group_release([x["task"] for x in group_specs[1:] if x.get("task") is not task and str(x["task"].get("id")) not in delivered])
+    reports = done_reports_named(brief, read_only_job(task["id"])); writes = write_targets(task, tree); shown = box_brief(brief, reports, tree and tree[1], writes) + box_land_note(task["id"])
     try:
         stall = _run.sandbox_a37.REVIEW_STALL_S if task["id"].startswith(("rv", "sec-", "hunt-")) else _run.sandbox_a37.STALL_S
-        job_env = pools.pool_env_attempt(L, ta)
-        run = _run.sandbox_a37.opencode_cmd(model, shown, stall=stall, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
-        if keyed: env = job_env
+        job_env = {} if login else pools.pool_env_attempt(L, ta)
+        if not login and tree and len(tree) > 1 and tree[1] and pools.pair_drop_all(tree[1]):   # box-safe: drop the relative CLAUDE.md entry outright, no host paths a box cannot see
+            try:
+                cfg = json.loads(job_env["OPENCODE_CONFIG_CONTENT"]); ins = cfg.get("instructions")
+                if isinstance(ins, list) and "CLAUDE.md" in ins:
+                    cfg["instructions"] = [x for x in ins if x != "CLAUDE.md"]
+                    job_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
+            except (ValueError, TypeError): pass
+        def command(member, prompt, seconds, stall_s):
+            if login == "devin":
+                dm, argv = devin_argv(L, member.get("opts") or {}, _run.base(member["id"]).startswith("rv"), prompt)
+                return dm, f"DEVIN_DELEGATE_TIMEOUT={int(seconds)} " + shlex.join(argv)
+            if login == "codex": return model, shlex.join(codex_argv(L, prompt, binary="codex"))
+            return model, _run.sandbox_a37.opencode_cmd(model, prompt, stall=stall_s, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
+        model, run = command(task, shown, limit, stall)
+        task["model_eff"] = model
         run = mirror.prelude(_run.sandbox_ssh, tree[1] and _run.git(task["cwd"], "rev-parse", "--show-toplevel"), pathlib.Path.home()) + run
-        contract = {k: task["opts"][k] for k in ("output", "check", "review", "worktree", "branch", "privacy") if task.get("opts", {}).get(k)}
-        if why == "ssh slot free" or task.get("ssh_only") or same_path_brief(task, tree): contract["ssh_only"] = True
+        contract = {k: task["opts"][k] for k in ("output", "check", "review", "worktree", "branch", "privacy", "priority") if task.get("opts", {}).get(k)}
+        if login or why == "ssh slot free" or task.get("ssh_only") or same_path_brief(task, tree): contract["ssh_only"] = True
         all_reports = list(reports)
-        if not att and hasattr(_run, "group_claim"):
+        if not att and not writes and hasattr(_run, "group_claim"):
             claimed = _run.group_open(lane, _run.group_claim(lane, task))
             same_base, dropped = [], []
             for gt in claimed:
@@ -530,39 +658,42 @@ def offload(lane, task, tree, brief, limit, fresh=False):
                 try:
                     gopts = gt.get("opts") or {}
                     glimit = int(gopts["timeout"]) if str(gopts.get("timeout", "")).isdigit() else L.get("time_limit_s", limit)
-                    framed, frame_name = _run.frames.wrap(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts)
+                    framed, frame_name = _run.frames.wrap(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts, cwd=gt.get("cwd"))
                     gt["frame_name"] = frame_name
-                    gbrief = _run.routing.redact(framed + _run.frame_context(gt["cwd"], gt["tree"]) + _run.search_hygiene() + _run.job_tail(glimit, pools.LANES[lane][2], gt["tree"], gt["brief"]), pools.R)
+                    gbrief = _run.job_prompt(framed, gt["cwd"], gt["tree"], glimit, pools.LANES[lane][2], gt["brief"], output=gopts.get("output") or "")
                     gbrief = "\n".join(l for l in gbrief.splitlines() if "swarm search QUERY" not in l)
                     greports = done_reports_named(gbrief, read_only_job(gt["id"]))
-                    gshown = box_brief(gbrief, greports) + box_land_note(gt["id"])
+                    gshown = box_brief(gbrief, greports, gt["tree"][1]) + box_land_note(gt["id"])
                     gstall = _run.sandbox_a37.REVIEW_STALL_S if gt["id"].startswith(("rv", "sec-", "hunt-")) else _run.sandbox_a37.STALL_S
-                    grun = _run.sandbox_a37.opencode_cmd(model, gshown, stall=gstall, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
+                    gmodel, grun = command(gt, gshown, glimit, gstall)
                     group_specs.append({"id": gt["id"], "cmd": grun, "branch": gt["tree"][2], "collect": gopts.get("collect", ""), "timeout": glimit,
-                                        "task": gt, "model": model, "variant": variant})
+                                        "task": gt, "model": gmodel, "variant": variant})
                     all_reports = list(dict.fromkeys([*all_reports, *greports]))
                 except Exception as e:
-                    _run.note(lane, gt["id"], "box group member not started", str(e)[:120]); _run.group_release([gt])
+                    _run.note(lane, gt["id"], "box group member not started", _scrub_box_error(gt, e)[:120]); _run.group_release([gt])
             if group_specs:
                 primary_spec = {"id": task["id"], "cmd": run, "branch": tree[2], "collect": task.get("opts", {}).get("collect", ""), "timeout": limit,
                                 "task": task, "model": model, "variant": variant}
                 group_specs.insert(0, primary_spec)
                 _run.note(lane, task["id"], "box group", ", ".join(x["id"] for x in group_specs[1:]))
-        t2 = dict(task, opts={"where": "sandbox", "run": run, **({"env": env} if env else {"box_key": True}), **contract}, keep=True)
-        t2["model_eff"], t2["variant_eff"] = model, variant; t2["box_files"] = all_reports
+        if not login: contract.update({"env": job_env} if keyed else {"box_key": True})
+        t2 = dict(task, opts={"where": "sandbox", "run": run, **contract}, keep=True)
+        t2["model_eff"], t2["variant_eff"] = model, variant; t2["box_files"] = all_reports; t2["box_writes"] = writes
         if group_specs: t2["group"] = group_specs
         if keep_tier: t2["_tier_resume"] = True
+        t2["_delivered"] = delivered
         if att: t2["_attach"] = att
-        head = _run.git(tree[1], "rev-parse", "HEAD"); t_box = att["t0"] if att else time.time()
+        head = _run.git(tree[1], "rev-parse", "HEAD"); t_box = att["t0"] if att else time.time(); group_done = False
         try:
-            r = sandbox_once(lane, t2, tree, log, fresh, timeout=limit, only=["agent37"], branches=_run.box_branches(brief, tree[1], strict=_run.base(task["id"]).startswith("rv")))
+            r = sandbox_once(lane, t2, tree, log, fresh, timeout=limit, only=["agent37"], **({"login": login} if login else {}), branches=_run.box_branches(brief, tree[1], strict=_run.base(task["id"]).startswith("rv")))
         finally:
             box_text = _run.log_text(log)
             if not pools.STOPPING[0]: BOXED.pop(task["id"], None)
         if t2.get("group") and t2.get("group_results"):
             provider = (re.match(r"sandbox (\S+)", box_text) or [None, "agent37"])[1]
-            closed = _run.group_finish(lane, t2["group"], t2["group_results"], provider, t2.get("box_id", "-"))
+            closed = _run.group_finish(lane, t2["group"], t2["group_results"], provider, t2.get("box_id", "-"), skip=frozenset(delivered))
             if closed: _run.note(lane, task["id"], "box group finished", ", ".join(closed))
+            group_done = True
         if _run.cancel_requested(task["id"]):
             release_group(); return "cancelled", "-", log.name
         if r[0] == "stopped": return r
@@ -570,6 +701,8 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         spent = r[0] == "fail rc=124" and (bool(att and att.get("dead")) or time.time() - t_box >= limit)   # the whole time limit is gone
         if (r[0] in ("ok", "quota") or spent) and t2.get("box_id"): task["box_id"] = t2["box_id"]
         if r[0] != "ok":
+            if r[0] == "requeued" and "free usage limit reached" in (box_text or "").lower():
+                return quota_return(None, "requeued", r[2])
             if r[0] == "quota" or (qline := box_quota_line()):
                 if (fb := tier_fallback()) is not no_fb: return fb
                 if r[0] == "quota":
@@ -595,25 +728,39 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         changed = _run.git(tree[1], "rev-parse", "HEAD") != head or bool(t2.get("box_refs"))
         final = _run.land_ready.final_message(box_text) if not changed else ""
         verdict = _run.land_ready.review_outcome(final)[0] if re.match(r"(?i)^\W*VERDICT\b", final) else None
-        answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
+        answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text, _run.base_all(task["id"]), task.get("brief", "")) or _run.routing.verdict_answer(task.get("brief", ""), final) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
         if answered: task["reported_nochange"] = True; task.update({"review_verdict": verdict} if verdict else {})
         if not changed and _run.noop_task(task) and not _run.base(task["id"]).startswith("ulrv-") and not answered:
             return failed("offload gave no work, fresh box retry", "offload gave no work, needs host", r[0], n=2)
         return (r[0], _run.receipt(task, tree, lane, r[0]), r[2]) if r[1] == "kept" else r
+    except CommitError as e:
+        msg = _scrub_box_error(task, e)[:160]
+        _run.note(lane, task["id"], "commit failed, work left in worktree", msg)
+        if t2.get("group") and t2.get("group_results") and not group_done:
+            try:
+                provider = (re.match(r"sandbox (\S+)", box_text) or [None, "agent37"])[1]
+                closed = _run.group_finish(lane, t2["group"], t2["group_results"], provider, t2.get("box_id", "-"), skip=frozenset(delivered))
+                if closed: _run.note(lane, task["id"], "box group finished", ", ".join(closed))
+            except Exception: pass
+        release_group()
+        return "fail commit", msg, log.name
     except SshBusy as e:
         if _run.cancel_requested(task["id"]):
             release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
-        _run.note(lane, task["id"], "box slot gone, runs on host", str(e)[:120])
+        if _run.draining() == "restart": _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
+        if _run.host_busy():
+            task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "back to queue: " + _scrub_box_error(task, e)[:110])
+            return "held", "-", log.name
+        _run.note(lane, task["id"], "box full", "runs on host: " + _scrub_box_error(task, e)[:110])
         task.pop("host_reason", None); return host("other: no box slot")
     except Exception as e:
         if _run.cancel_requested(task["id"]):
             release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
-        try: msg = _run.scrub(str(e)).replace(_run.api_key(), "***")[:100]
-        except Exception: msg = _run.scrub(str(e))[:100]
+        msg = _scrub_box_error(task, e)[:100]
         if qline := box_quota_line():
             if (fb := tier_fallback()) is not no_fb: return fb
             return quota_return(qline)
@@ -716,7 +863,7 @@ def disk_low():
     p = _run.WORK if _run.WORK.exists() else _run.ROOT
     try: u = shutil.disk_usage(str(p))
     except OSError: return False
-    try: floor = float((pools.R.get("tidy") or {}).get("min_free_pct", (pools.R.get("limits") or {}).get("disk_min_free_pct", 15)))
+    try: floor = float((pools.R.get("tidy") or {}).get("min_free_pct", 15))
     except (TypeError, ValueError): floor = 15.0
     return bool(u.total) and 100.0 * u.free / u.total < floor
 
@@ -737,13 +884,20 @@ def mem_cap_kb(mem):
     if not m: return None
     return int(m[1]) * {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m[2].lower()] // 1024
 
-def host_mem_ok(mem):
+def host_mem_ok(mem, more=0):
     cap, avail = mem_cap_kb(mem), mem_avail()
     if cap is None or avail is None: return True
-    return avail >= cap + _run.MEM_RESERVE_KB
+    return avail >= cap * max(1, len(HOST) + more) + _run.MEM_RESERVE_KB
 
 def host_hold(lane):
-    return host_busy() and not (lane == "haiku" and _run.stuck_s() > 30 and mem_avail() >= 4_000_000) and not devin_floor(lane)
+    if not host_busy() or (lane == "haiku" and _run.stuck_s() > 30 and mem_avail() >= 4_000_000): return False
+    if lane != "devin" and (pools.R["lanes"].get(lane) or {}).get("tool") == "devin" and box_block_reason(lane):
+        return box_slot_free()   # a box-denied devin lane waits for a free box on box-eligible work; it may take host work when no box slot is free
+    return not devin_floor(lane)
+
+def host_floor():
+    """A load hold never stops work that can only run here: it keeps tick.host_floor slots, unless memory is low. Other programs can hold the load up for hours."""
+    return len(HOST) < pools.R.get("tick", {}).get("host_floor", 3) and mem_avail() >= 4_000_000
 
 def devin_floor(lane, own=0):
     if (pools.R["lanes"].get(lane) or {}).get("tool") != "devin": return False
@@ -752,7 +906,9 @@ def devin_floor(lane, own=0):
 
 def load_limits():
     cores = os.cpu_count() or 1
-    return float(_run.S.get("load_stop", cores)), float(_run.S.get("load_resume", cores * 0.75))
+    high = float(_run.S.get("load_stop", cores)); low = float(_run.S.get("load_resume", cores * 0.75))
+    if low >= high and low < 1e8: low = max(0.0, high - 2.0)
+    return high, low
 
 def host_jobs_max():
     return int(_run.S.get("host_jobs", max(1, (os.cpu_count() or 1) // 2)))

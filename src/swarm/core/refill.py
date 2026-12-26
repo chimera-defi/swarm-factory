@@ -1,0 +1,173 @@
+"""Refill the queue from open ASKS rows and dropped jobs when it runs low or slots sit idle (ASKS 970).
+
+Unlike queue.backfill this waits on no model loop. A duty of the ops tick, run before supply so open asks come first.
+An item is never queued while it has a live job, a row never after a job that passed, and refill.json caps the tries."""
+import calendar, json, re, time
+
+from swarm.core import queue as _queue
+
+LOW, FULL, HELD_MIN = 30, 60, 10   # queued briefs: below LOW refill; from FULL never; from HELD_MIN a load hold means "not empty"
+ROW_CAP, LEFT_CAP = 10, 10
+MAX_TRIES, LEFT_TRIES, RETRY_S, WAKE_S = 3, 2, 6 * 3600, 6 * 3600
+BLOCKED_OWED = re.compile(r"\s*(operator\b|op\b)", re.I)
+PARKED = re.compile(r"BLOCKED-OP|\bPARKED\b|\bSTANDING\b|\bHOLD\b|persistent|operator-blocked|waits? (for|on) (the )?operator", re.I)
+
+
+def need(queued, running, total, load, load_stop):
+    """(refill?, why): a queue held back by host load is full of work, not empty, so nothing is added."""
+    state = f"queue {queued}, running {running}/{total}, load {load:.0f}"
+    if queued >= FULL: return False, f"full: {state}"
+    if queued >= HELD_MIN and load >= load_stop: return False, f"held, not empty: {state} (stop {load_stop:g})"
+    if queued < LOW or total - running > total / 2: return True, state
+    return False, f"no need: {state}"
+
+
+def parked(cells, now):
+    """Why an ASKS row must not be queued: operator-owed, parked, or its next check is more than a week off."""
+    if len(cells) < 6: return "malformed"
+    if BLOCKED_OWED.match(cells[4]): return "operator"
+    if PARKED.search(cells[5][:160]): return "parked"
+    m = re.match(r"\s*(\d\d)-(\d\d)(?: (\d\d):(\d\d))? ?(Z|[+-]\d\d)?", cells[-1]) if len(cells) > 7 else None
+    if m:
+        zone = 0 if m[5] in (None, "Z") else int(m[5])
+        try: due = calendar.timegm((time.gmtime(now).tm_year, int(m[1]), int(m[2]), int(m[3] or 0), int(m[4] or 0), 0)) - zone * 3600
+        except ValueError: return ""
+        if now - due > 180 * 86400: due += 365 * 86400   # a January date written in December
+        if due - now > 7 * 86400: return "deferred"   # a dated next look is not parking; a week or more out is
+    return ""
+
+
+def names(rid, ids, rids):
+    """True when one of the job ids, or a brief's campaign line, names ask row rid."""
+    rx = re.compile(r"(?<![0-9A-Za-z])(?:asks?)?" + re.escape(rid) + r"(?![0-9A-Za-z])", re.I)
+    return rid in rids or any(rx.search(i) for i in ids)
+
+
+def brief_rid(bid, text):
+    m = re.search(r"(?im)^campaign:[ \t]*asks[ \t]+([0-9A-Za-z]+)", text)
+    return m[1] if m else _queue.ask_rid_of(bid, text)
+
+
+def jobs(env):
+    """(live ids, their ask rows, passed ids, their ask rows)."""
+    live = {f.stem: f for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
+    passed = {r[2] for r in env.sw.status_rows(14 * 24) if len(r) > 3 and r[3] in ("ok", "noop", "no_work")}
+    live_rids = {brief_rid(i, env.read(f)) for i, f in live.items()}
+    done_rids = {brief_rid(i, env.read(env.ROOT / "done" / f"{i}.md")) for i in passed}
+    return set(live), live_rids - {None}, passed, done_rids - {None}
+
+
+def brief(env, rid, words, by, stamp):
+    out = f"{env.LEDGER}/priv_reports/refill/{rid}.md"
+    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
+            f"Move ASKS row {rid} forward ({words[:300]}). Read the line starting \"| {rid} |\" in ASKS.md and the files, commits or PRs it names. "
+            "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
+            "send nothing, do not search swarm/work or swarm/out.\n"
+            f"Write {out}, at most 20 lines: line 1 is \"CLOSE <receipt token sha:|merge:|bus:>\", \"NEXT <one concrete step, owner>\" or "
+            "\"OPERATOR <exact step>\". If the next step is code or research a swarm job can do, add the full brief for it (cwd: line, lane: any, task). "
+            "Reply with line 1 only.\n")
+
+
+def spent(rec, now, tries):
+    return bool(rec) and (rec["n"] >= tries or now - rec["ts"] < RETRY_S)
+
+
+def mark(book, key, now, **extra):
+    rec = book.setdefault(key, {"n": 0, "ts": 0})
+    rec.update(n=rec["n"] + 1, ts=now, **extra)
+
+
+def fallback(env):
+    """The session named by the rule-3 row of DUE.tsv: it answers for idle slots."""
+    for line in env.read(env.ROOT / "DUE.tsv").splitlines():
+        f = line.split("\t")
+        if len(f) == 4 and f[2] == "rule-3": return f[1]
+    return ""
+
+
+def unowned_text(text, names):
+    """True when a path in the text is inside code nobody owns."""
+    return any(re.search(rf"(?<![\w.-]){re.escape(n)}/|/{re.escape(n)}(?![\w-])", text) for n in names)
+
+
+def rows(env, st, now, busy, stamp):
+    """Queue a read-only check for up to ROW_CAP open ASKS rows that have no job; -> ({session: [row]}, ids, skips)."""
+    live, live_rids, passed, done_rids = busy
+    sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
+    book, woke, ids, skips = st.setdefault("rows", {}), {}, [], {}
+    found = [r for r in env.open_rows() if not r[3].startswith("- [ ]")]
+    for rid, words, check, line in sorted(found, key=lambda r: book.get(str(r[0]), {}).get("n", 0)):
+        rid, cells, words = str(rid), line.split(" | "), str(words or "")
+        why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
+               or (spent(book.get(rid), now, MAX_TRIES) and "tried") or "")
+        if not why and len(ids) >= ROW_CAP: why = "over cap"
+        if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"
+        if why:
+            skips[why] = skips.get(why, 0) + 1
+            continue
+        owner = (cells[3].split() or [""])[0].strip(",;")
+        by = owner if owner in sessions else boss
+        bid = f"refill-{re.sub(r'[^0-9A-Za-z]', '', rid)}-{stamp}"
+        ok = env.add_brief(bid, brief(env, rid, words, by or "swarm-refill", stamp))
+        if not env.DRY: mark(book, rid, now, id=bid)
+        if ok:
+            ids.append(bid)
+            if by: woke.setdefault(by, []).append(rid)
+        else:
+            skips["add refused"] = skips.get("add refused", 0) + 1
+    return woke, ids, skips
+
+
+def leftovers(env, st, now, busy):
+    """Jobs that ended requeued, bounced or stopped with no successor go back on the queue, up to LEFT_CAP."""
+    live, _, passed, _ = busy
+    done = {env.base(i) for i in passed} | {env.base(i) for i in live}
+    book, pick = st.setdefault("left", {}), {}
+    for r in env.drop_rows():
+        key = env.base(r["brief"])
+        if r["disposition"] == "needs-requeue" and key not in done and key not in pick and not spent(book.get(key), now, LEFT_TRIES):
+            pick[key] = r
+        if len(pick) >= LEFT_CAP: break
+    ids = []
+    for bid, state, detail in env.requeue_rows(list(pick.values())):
+        if not env.DRY: mark(book, env.base(bid), now, state=state)
+        if state in ("queued", "dry"): ids.append(next((w for w in detail.split() if "-cont" in w), bid).rstrip(":"))
+    return list(dict.fromkeys(ids))   # a dry requeue_needs reports each row twice
+
+
+def unlanded(env, st, now, stamp):
+    """Once a day: one job that says what blocks each done-but-not-landed branch (a re-run would only duplicate the work)."""
+    day, boss = time.strftime("%Y%m%d", time.gmtime(now)), fallback(env)
+    if st.get("unlanded") == day: return []
+    bid = f"refill-unlanded-{stamp}"
+    ok = env.add_brief(bid, f"cwd: {env.ROOT}\nlane: any\nwhere: host\nby: {boss or 'swarm-refill'}\nprivacy: private\n"
+                       "Read-only. `swarm status` counts build jobs done but not landed. List each (job, branch, repo) with what blocks it "
+                       "(no review, verdict fix, conflict, owner lands, already on main) from the land ledgers and git. Change nothing, "
+                       f"do not search work/ or out/.\nWrite {env.LEDGER}/priv_reports/refill/unlanded-{day}.md, at most 30 lines, one per job with the next step and owner.\n")
+    if ok and not env.DRY: st["unlanded"] = day
+    return [bid] if ok else []
+
+
+def run(*, env, now=None):
+    """One pass; returns the log line."""
+    now = time.time() if now is None else now
+    sched = env.sw.load().get("schedule") or {}
+    queued = env.queued_count(supply=False)   # module passes must not hide a queue with no ask work
+    running = len(list((env.ROOT / "taken").glob("*.md")))
+    wanted, why = need(queued, running, int(sched.get("total") or 0), env.load1(), float(sched.get("load_stop") or 18))
+    if not wanted: return why
+    st = env.jload(env.ROOT / "refill.json", {})
+    stamp = time.strftime("%m%d%H%M", time.gmtime(now))
+    busy = jobs(env)
+    woke, ids, skips = rows(env, st, now, busy, stamp)
+    left = leftovers(env, st, now, busy)
+    extra = unlanded(env, st, now, stamp)
+    sent = st.setdefault("wake", {})
+    for who, asked in woke.items():
+        if env.DRY or now - sent.get(who, 0) < WAKE_S: continue
+        if env.wake(who, f"swarm refill: queued read-only checks for ASKS rows {', '.join(asked)}. "
+                         f"Reports land in {env.LEDGER}/priv_reports/refill/<row>.md; act on their NEXT lines."):
+            sent[who] = now
+    env.put("refill.json", json.dumps(st))
+    return (f"{why}; rows {len(ids)}: {' '.join(ids) or '-'}; leftovers {len(left)}: {' '.join(left) or '-'}; "
+            f"unlanded {' '.join(extra) or '-'}; skipped " + (", ".join(f"{n} {k}" for k, n in sorted(skips.items())) or "none"))

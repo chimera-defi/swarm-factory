@@ -8,9 +8,14 @@ from swarm.boxes import agent37 as sandbox_a37
 
 DEFAULTS = {"host": "", "admin": "agents", "port": 22, "key": "~/.ssh/id_ed25519", "slots": 1, "lease_s": 7200}
 JOBCTL = "/usr/local/sbin/jobctl"
+ACQUIRE_WAIT_S, ACQUIRE_STEP_S = 120.0, 10.0
+class BoxFull(RuntimeError): """jobctl acquire found no free job user on the box"""
 _cfg = {"m": 0, "d": {}}
 _probe = {"host": None, "at": 0.0, "ok": False}
 PROBE_S = 30
+LOGIN_TOOLS = frozenset({"devin", "codex"})
+_logins = {}
+_login_lock = threading.Lock()
 
 
 def _load():
@@ -57,11 +62,17 @@ def _ssh_base(user=None):   # LogLevel=ERROR: the login banner hid every real er
     return ["ssh", "-o", "LogLevel=ERROR", *_opts(), "-p", str(cfg("port")), _target(user)]
 
 
+def _lease(did):
+    """The job user and lease token a box id holds: ids are <user>.<lease token>.<job>."""
+    parts = str(did).split(".", 2)
+    if len(parts) < 2 or not re.fullmatch(r"job[0-9]+", parts[0]) or not re.fullmatch(r"[0-9a-f]+", parts[1]):
+        raise RuntimeError(f"not an ssh box id: {did}")
+    return parts[0], parts[1]
+
+
 def _user(did):
     """The job user a box id holds: ids are <user>.<lease token>.<job>."""
-    u = str(did).split(".", 1)[0]
-    if not re.fullmatch(r"job[0-9]+", u): raise RuntimeError(f"not an ssh box id: {did}")
-    return u
+    return _lease(did)[0]
 
 
 def reachable():
@@ -83,6 +94,22 @@ def available():
     return bool(host()) and reachable()
 
 
+def signed_in(tool):
+    """Cache both answers per SSH target. Status output never reaches the runner."""
+    if tool not in LOGIN_TOOLS or not host(): return False
+    key = (*_ssh_base(), "sudo", "-n", JOBCTL, "signed-in", tool)
+    with _login_lock:
+        until, ok = _logins.get(key, (0, False))
+        if time.monotonic() < until: return ok
+        try:
+            ok = subprocess.run(key, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=12).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        _logins[key] = time.monotonic() + PROBE_S, ok
+        return ok
+
+
 # Repos that never go to the persistent shared box (money, trading, personal or holdout data); sandbox.ssh.deny replaces the list.
 DENY = ["broker", "wallet", "trading", "crypto", "secrets"]   # generic; an installation lists its repos in sandbox.ssh.deny
 
@@ -92,6 +119,15 @@ def allowed(tree_path):
     out = [subprocess.run(["git", "-C", str(tree_path), *a], capture_output=True, text=True).stdout.strip() for a in (["rev-parse", "--path-format=absolute", "--git-common-dir"], ["config", "--get", "remote.origin.url"])]
     where = " ".join(out).lower()
     return bool(out[0]) and not any(str(d).lower() in where for d in (_load().get("deny") or DENY))
+
+
+def denied(path):
+    """True when the deny list matches this path, or, inside a git repo, its common dir or origin url.
+    allowed() answers False for any path outside a git repo, so a plain file needs this: its own path is matched too."""
+    p = pathlib.Path(path)
+    out = [subprocess.run(["git", "-C", str(p.parent), *a], capture_output=True, text=True).stdout.strip() for a in (["rev-parse", "--path-format=absolute", "--git-common-dir"], ["config", "--get", "remote.origin.url"])]
+    where = " ".join([str(p), *out]).lower()
+    return any(str(d).lower() in where for d in (_load().get("deny") or DENY))
 
 
 class _Slots:
@@ -180,8 +216,11 @@ def _unrecord(did):
         ids.remove(did); _write_ids(p, ids)
 
 
-def _ssh(user, argv, what, data=None, timeout=120):
-    """One ssh call as user; an unreachable box marks the probe so the next job goes elsewhere."""
+def _ssh(did, argv, what, data=None, timeout=120):
+    """One ssh call as the job user, with its lease token first; admin calls (did None) carry no token.
+    An unreachable box marks the probe so the next job goes elsewhere."""
+    user, token = (None, None) if did is None else _lease(did)
+    argv = argv if token is None else [token, *argv]
     try:
         r = subprocess.run([*_ssh_base(user), *argv], input=data, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -197,15 +236,30 @@ def _ssh(user, argv, what, data=None, timeout=120):
 
 def _jobctl(*args, timeout=180):
     r = _ssh(None, ["sudo", "-n", JOBCTL, *args], args[0], timeout=timeout)
-    if r.returncode != 0: raise RuntimeError(f"ssh box {args[0]} failed: " + _clean_msg(r.stderr.decode(errors="replace")))
+    if r.returncode != 0:
+        msg = f"ssh box {args[0]} failed: " + _clean_msg(r.stderr.decode(errors="replace"))
+        raise BoxFull(msg) if r.returncode == 3 and args[0] == "acquire" else RuntimeError(msg)
     return r.stdout.decode(errors="replace").strip()
 
 
-def create(job_id="job", env=None, mirror=False, **kw):
+def create(job_id="job", env=None, mirror=False, stop=None, login=None, **kw):
     """Lease a wiped, unprivileged job user for this job; the id carries the user and the lease token."""
     if not host(): raise RuntimeError("ssh box unavailable: sandbox.ssh.host is unset")
-    token = secrets.token_hex(8)
-    user = _jobctl("acquire", "swarm", str(cfg("lease_s")), token, *(["mirror"] if mirror else []))
+    if login and login not in LOGIN_TOOLS: raise ValueError("unsupported login")
+    grants = ["mirror"] if mirror else []
+    if login: grants = ["mirror" if mirror else "-", login]
+    token = secrets.token_hex(8); deadline = time.monotonic() + ACQUIRE_WAIT_S
+    while True:
+        try:
+            user = _jobctl("acquire", "swarm", str(cfg("lease_s")), token, *grants); break
+        except BoxFull:
+            if stop and stop(): raise
+            left = deadline - time.monotonic()
+            if left <= 0: raise
+            until = time.monotonic() + min(ACQUIRE_STEP_S, left)
+            while time.monotonic() < until:
+                if stop and stop(): raise
+                time.sleep(min(0.5, until - time.monotonic()))
     did = f"{user}.{token}.{job_id}"
     _record(did)   # a restart that kills us mid-job must still find this lease and give it back
     _user(did)
@@ -222,36 +276,51 @@ echo {cmd} | base64 -d > $D/c
 ({exports}exec /usr/bin/setsid bash $D/c) > $D/out 2>&1 < /dev/null & P=$!   # job env never reaches the watchdog
 end=$((SECONDS + {timeout}))
 while kill -0 $P 2>/dev/null && [ $SECONDS -lt $end ]; do sleep 0.2; done
-if kill -0 $P 2>/dev/null; then pkill -9 -s $P; cat $D/out; echo; echo '<<<124>>>'; rm -rf $D; exit 0; fi
-wait $P; R=$?; cat $D/out; rm -rf $D; exit $R
+if kill -0 $P 2>/dev/null; then pkill -9 -s $P; df -h >> $D/out 2>&1; free -m >> $D/out 2>&1; cat $D/out; echo; echo '<<<124>>>'; rm -rf $D; exit 124; fi
+wait $P; R=$?; if [ $R -ne 0 ]; then df -h >> $D/out 2>&1; free -m >> $D/out 2>&1; fi; cat $D/out; rm -rf $D; exit $R
 """
 
 
+def _diag(did, text):
+    """df -h and free -m from the box, appended to a command that kept its markers and failed; the text alone when the box cannot answer."""
+    before = dict(_probe)
+    try:
+        r = _ssh(did, ["bash", "-c", "df -h; free -m"], "diagnostics", timeout=60)
+        more = r.stdout.decode(errors="replace").rstrip()
+    except Exception:
+        _probe.update(before)
+        return text
+    return text + "\n" + more if more.strip() else text
+
+
 def drs(did, cmd, timeout=300, env=None):
-    """One remote bash command, same return shape as sandbox.drs; past timeout the last <<<>>> is 124.
+    """One remote bash command, same return shape as sandbox.drs; past timeout the exit code and the last <<<>>> are 124.
     env arrives only in this call's stdin script (shell env), never on the box's disk."""
     env = env or {}
     bad = [str(k) for k in env if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))]
     if bad: raise RuntimeError(f"ssh box cannot set env names: {', '.join(bad)[:100]}")
     exports = "".join(f"export {k}={shlex.quote(str(v))}; " for k, v in env.items())
     script = _WATCH.format(exports=exports, cmd=base64.b64encode(cmd.encode()).decode(), timeout=max(1, int(timeout)))
-    r = _ssh(_user(did), ["bash", "-s"], "command", data=script.encode(), timeout=timeout + 60)
+    r = _ssh(did, ["bash", "-s"], "command", data=script.encode(), timeout=timeout + 60)
     out = r.stdout.decode(errors="replace")
     m = re.findall(r"<<<(.*?)>>>", out, re.S)
-    return r.returncode, (m[-1] if m else out + r.stderr.decode(errors="replace"))   # no marker: the shell died, so its error is the answer
+    text = m[-1] if m else out + r.stderr.decode(errors="replace")   # no marker: the shell died, so its error is the answer
+    if m and r.returncode != 0 and not (r.returncode == 124 and m[-1].strip() == "124"):
+        text = _diag(did, text)
+    return r.returncode, text
 
 
 def put(did, path, data):
     """Upload raw bytes or a file (pathlib.Path)."""
     if isinstance(data, pathlib.Path): data = data.read_bytes()
-    r = _ssh(_user(did), ["cat > " + shlex.quote(str(path))], "upload", data=data, timeout=600)
+    r = _ssh(did, ["cat > " + shlex.quote(str(path))], "upload", data=data, timeout=600)
     if r.returncode != 0: raise RuntimeError(f"ssh box upload failed: {path}: {_clean_msg(r.stderr.decode(errors='replace'))}")
     return True
 
 
 def get(did, path):
     """Download raw bytes."""
-    r = _ssh(_user(did), ["cat " + shlex.quote(str(path))], "download", timeout=600)
+    r = _ssh(did, ["cat " + shlex.quote(str(path))], "download", timeout=600)
     if r.returncode != 0: raise RuntimeError(f"ssh box download failed: {path}: {_clean_msg(r.stderr.decode(errors='replace'))}")
     return r.stdout
 

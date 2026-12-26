@@ -19,11 +19,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 12
-EXPECTED_MASTER_ROWS = 63
+EXPECTED_VERSION = 22
+EXPECTED_MASTER_ROWS = 67
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "47d0e70386dc8663f49373fd65c9e164a83494caa7b4a45832eef880de7fd26d"
+EXPECTED_MASTER_SHA256 = "c5fc77e50c65d82a8d9f7e4441fa9cedea5ca79e810a81d0d8ba8b187292982f"
 
 
 def master_snapshot(db):
@@ -96,3 +96,45 @@ def test_flat_reads_and_patches_reach_schema_owner():
         mp.setattr(T, "_m5", marker)
         assert S._m5 is marker and T._m5 is marker
     assert S._m5 is not marker
+
+
+def test_metric_views_have_per_hour_and_per_lane_model_day_granularity(isolated_root):
+    db = isolated_root / "telemetry.db"
+    con = T.connect()
+    rows = [
+        ("b1|fw|1", "b1", "fw", "m1", "2026-12-20T09:05Z", 300, 60, 1, 1, None, 100, 50, 0.01, 1),
+        ("b2|fw|1", "b2", "fw", "m2", "2026-12-20T09:40Z", 600, 120, 1, 1, None, 200, 100, 0.02, 0),
+        ("b3|fw|1", "b3", "fw", "m1", "2026-12-20T10:15Z", 100, 0, 0, 0, "timeout", None, None, None, 0),
+        ("b4|fw|1", "b4", "fw", "m1", "2026-12-21T09:05Z", 50, 10, 1, 1, None, 10, 5, 0.01, 1),
+    ]
+    con.executemany("INSERT INTO jobs (id,job,lane,model_key,ended,dur_s,wait_s,ok,success,fail_cause,tokens_in,tokens_out,cost_usd,landed,brief_type) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'build')", rows)
+    con.commit()
+    hour = {tuple(r[:3]): r for r in con.execute("SELECT hour, lane, model, jobs, lands, avg_wait_s, avg_run_s FROM lane_hour")}
+    assert hour[("2026-12-20T09", "fw", "m1")][3:] == (1, 1, 60.0, 300.0)
+    assert hour[("2026-12-20T09", "fw", "m2")][3:] == (1, 0, 120.0, 600.0)
+    assert hour[("2026-12-20T10", "fw", "m1")][3:] == (1, 0, 0.0, 100.0)
+    day = {tuple(r[:3]): r for r in con.execute("SELECT day, lane, model, jobs, lands, avg_wait_s, avg_run_s, tokens_in, cost_usd FROM lane_model_day")}
+    assert day[("2026-12-20", "fw", "m1")][3:] == (2, 1, 30.0, 200.0, 100, 0.01)
+    assert day[("2026-12-20", "fw", "m2")][3:7] == (1, 0, 120.0, 600.0)
+    assert day[("2026-12-21", "fw", "m1")][3:] == (1, 1, 10.0, 50.0, 10, 0.01)
+    lane_day = con.execute("SELECT jobs, lands, avg_wait_s, avg_run_s FROM lane_day WHERE day='2026-12-20' AND lane='fw'").fetchone()
+    assert lane_day == (3, 1, 60.0, 333.0)
+    con.close()
+
+
+def test_v21_upgrade_excludes_split_landing_from_build_nochange(isolated_root):
+    views = ("lane_day", "lane_model_day", "lane_hour")
+    with T.connect() as con:
+        for name in views:
+            con.execute(f"DROP VIEW {name}")
+            con.execute(f"CREATE VIEW {name} AS SELECT 3 AS nochange")
+        con.execute("PRAGMA user_version=21")
+        con.executemany("INSERT INTO jobs (id,job,lane,brief_type,ok,success) VALUES (?,?,'fw','build',1,0)",
+                        [(job, job) for job in ("landprep-x", "landhost-x", "build-x")])
+    con.close()
+    with T.connect() as con:
+        for name in views:
+            assert con.execute(f"SELECT nochange FROM {name}").fetchall() == [(1,)]
+    con.close()
+    assert_golden(isolated_root / "telemetry.db")

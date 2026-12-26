@@ -1,0 +1,92 @@
+"""host_hold_line names the real limit (swarm total, lane caps, box wait) and counts SSH box jobs."""
+import types
+
+from swarm import cli
+
+
+def _line(tmp_path, monkeypatch, conf, run, queue=(), busy="1/49", ssh="", top=None):
+    (tmp_path / "live").mkdir(exist_ok=True); (tmp_path / "queue").mkdir(exist_ok=True)
+    if busy is not None: (tmp_path / "live" / "a37_busy").write_text(busy)
+    if ssh: (tmp_path / "live" / "ssh_dids").write_text("".join(i + "\n" for i in ssh))
+    for name, text in queue: (tmp_path / "queue" / name).write_text(text)
+    fake = types.SimpleNamespace(
+        box_guards=lambda lane: True, offload_why=lambda c, task, tree: "load",
+        host_only=lambda tid, opts, cwd, body: bool(opts.get("where") == "host"),
+        queued_block=lambda p, root=None: "")
+    monkeypatch.setattr(cli, "hooks", types.SimpleNamespace(run=fake))
+    monkeypatch.setattr(cli, "host_held", lambda root: True)
+    monkeypatch.setattr(cli, "running_by_lane", lambda c, root: run)
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=top(a[0][2]) if top else str(tmp_path / "repo")))
+    monkeypatch.setattr(cli.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    return cli.host_hold_line(conf, tmp_path, {})
+
+
+def test_swarm_full_and_ssh_busy(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}, "b": {"tool": "opencode", "cap": 2}}, "schedule": {"total": 5}}
+    line = _line(tmp_path, monkeypatch, conf, {"a": 1, "b": 4}, ssh=["did1", "did2"])
+    assert line == "held: host load 0, boxes 3/49 busy, swarm full 5/5", line
+
+
+def test_lanes_full(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}, "b": {"tool": "opencode", "cap": 2}}, "schedule": {"total": 10}}
+    line = _line(tmp_path, monkeypatch, conf, {"a": 1, "b": 2})
+    assert line.endswith(", lanes full"), line
+
+
+def test_wait_for_box_only_for_briefs_that_could_start(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}, "b": {"tool": "opencode", "cap": 2}}, "schedule": {"total": 10}}
+    queue = [("one.md", "cwd: /r\nlane: a\nDo it.\n"), ("two.md", "cwd: /r\nlane: b\nDo it.\n")]
+    line = _line(tmp_path, monkeypatch, conf, {"a": 0, "b": 2}, queue=queue)
+    assert line == "held: host load 0, boxes 1/49 busy, 0 host only (held by load), 1 box eligible", line
+
+
+def test_ssh_busy_counts_only_non_empty_lines(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}}, "schedule": {"total": 10}}
+    line = _line(tmp_path, monkeypatch, conf, {"a": 0}, ssh=["did1", "", "did2"])
+    assert line.endswith("boxes 3/49 busy, 0 host only (held by load), 0 box eligible"), line
+
+
+def test_pinned_non_opencode_lane_waits_for_a_box(tmp_path, monkeypatch):
+    conf = {"lanes": {"d": {"tool": "devin", "cap": 1}}, "schedule": {"total": 10}}
+    queue = [("one.md", "cwd: /r\nlane: d\nDo it.\n")]
+    line = _line(tmp_path, monkeypatch, conf, {"d": 0}, queue=queue)
+    assert line.endswith(", 0 host only (held by load), 1 box eligible"), line
+
+
+def test_host_only_briefs_are_split_from_box_eligible_ones(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 4}}, "schedule": {"total": 10}}
+    queue = [("pinned.md", "cwd: /r\nlane: a\nwhere: host\nDo it.\n"),
+             ("plain.md", "cwd: /r\nlane: a\nDo it.\n"),
+             ("nogit.md", "cwd: /tmp\nlane: a\nDo it.\n")]
+    line = _line(tmp_path, monkeypatch, conf, {"a": 0}, queue=queue, top=lambda cwd: "" if cwd == "/tmp" else "/r")
+    assert line == "held: host load 0, boxes 1/49 busy, 2 host only (held by load), 1 box eligible", line
+
+
+def test_show_hold_names_host_only_or_box_eligible(tmp_path, monkeypatch):
+    from swarm.boxes import offload
+    from swarm.core import claim
+    fake = types.SimpleNamespace(running=[], host_only=offload.host_only, repo_path=lambda cwd, *a: "/r" if cwd == "/r" else "")
+    monkeypatch.setattr(claim, "_run", fake); monkeypatch.setattr(offload, "_run", fake)
+    monkeypatch.setattr(offload, "host_file_brief", lambda task: False)
+    monkeypatch.setattr(claim, "repo_slot", lambda *a: (False, "k"))
+    monkeypatch.setattr(claim, "_cap_reason", lambda *a, **k: "")
+    monkeypatch.setattr(claim, "_overlap_reason", lambda *a, **k: "")
+    monkeypatch.setattr(claim, "_cooling_reason", lambda *a, **k: "")
+    monkeypatch.setattr(claim, "draining", lambda root=None: "")
+    monkeypatch.setattr(claim, "_host_held", lambda root=None: True)
+    assert claim.blocked_detail("/r", {"where": "host"}, "Do it.", "pinned-1", root=tmp_path) == "hold (host only)"
+    assert claim.blocked_detail("/tmp", {}, "Do it.", "nogit-1", root=tmp_path) == "hold (host only)"
+    assert claim.blocked_detail("/r", {}, "Do it.", "plain-1", root=tmp_path) == "hold (box eligible)"
+
+def test_box_eligible_briefs_counted_box_even_when_no_box_slot_is_free(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 4}}, "schedule": {"total": 10}}
+    queue = [("plain.md", "cwd: /r\nlane: a\nDo it.\n")]
+    monkeypatch.setattr(cli, "hooks", types.SimpleNamespace(run=types.SimpleNamespace(
+        box_guards=lambda lane: False, offload_why=lambda c, task, tree: "", host_only=lambda tid, opts, cwd, body: False,
+        queued_block=lambda p, root=None: "")))
+    (tmp_path / "live").mkdir(); (tmp_path / "queue").mkdir(); (tmp_path / "queue" / "plain.md").write_text(queue[0][1])
+    monkeypatch.setattr(cli, "host_held", lambda root: True)
+    monkeypatch.setattr(cli, "running_by_lane", lambda c, root: {"a": 0})
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="/r"))
+    monkeypatch.setattr(cli.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    assert cli.host_hold_line(conf, tmp_path, {}).endswith(", 0 host only (held by load), 1 box eligible")

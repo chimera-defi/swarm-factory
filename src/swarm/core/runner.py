@@ -4,7 +4,7 @@ The helpers that still live at the top of the repository may not be imported fro
 root (the `swarm` script) hands them to wire(). The core modules read them as attributes of this module."""
 import os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 
-from swarm.core import brief as _brief, claim, execute as _execute, flat as _flat, gates, pools, reviews, worker as _worker, worktree as _worktree
+from swarm.core import brief as _brief, claim, execute as _execute, flat as _flat, gates, pools, reviews, jobproc as _jobproc, worker as _worker, worktree as _worktree
 from swarm.core import brief as brief_reason, prompt as frames, release as deploy
 from swarm.core.config import NOOP_RETRY_LINE, load, noop_expected, reexec_uv, retry_brief, retry_lane
 from swarm.core.config import save_routing as _save_routing
@@ -23,7 +23,7 @@ def wire(**helpers):
     globals().update(helpers)
     QUEUE, TAKEN, DONE, OUT, WORK = (ROOT / n for n in ("queue", "taken", "done", "out", "work"))
     for m in _OWNERS: m.configure(run_module=this)
-    _flat.forward(globals(), *_OWNERS, _brief)
+    _flat.forward(globals(), *_OWNERS, _jobproc, _brief)
     S = pools.R["schedule"]
     _load_globals()
     stepped = dict.fromkeys(pools.LANES, time.time())
@@ -50,7 +50,6 @@ def _load_globals():
     AFTER_GRACE_S, STREAM_QUIET_S = float(T("after_grace_s")), float(T("stream_quiet_s"))
     STALL_WORK_S, STALL_REVIEW_S, STALL_DEVIN_S = (int(T(k)) for k in ("stall_work_s", "stall_review_s", "stall_devin_s"))
 USED_TTL = 10   # pools.used_up() caches one lane's answer this long
-GO_WINS = ("rolling", "weekly", "monthly")
 
 start_lock = threading.Lock()
 
@@ -127,6 +126,7 @@ def serve():
             return
         dump_skip_counts()
         dump_idle_lanes()
+        record_slot_refusal()
         time.sleep(10)
         try: now = ROUTING.stat().st_mtime
         except OSError: continue

@@ -16,10 +16,11 @@ Never print or commit an API key.
 uname -s                                  # Linux
 systemctl --user is-system-running        # running or degraded
 git --version; uv --version; python3 --version    # Python 3.12 or newer
+free -m                                   # at least 4 GB available for host jobs
 command -v opencode claude devin          # at least one, already signed in
 ```
 
-[uv](https://docs.astral.sh/uv/) is the only extra tool. The model tool must work on its own first: run one prompt with it.
+[uv](https://docs.astral.sh/uv/) is the only extra tool. The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). `uv` may fetch the pinned Python 3.12 when your `python3` is newer; below 4 GB available memory the runner holds new host jobs with `start hold: high load`.
 
 ## 2. Install
 
@@ -52,6 +53,8 @@ Edit `~/.config/crss/routing.json`:
 }
 ```
 
+`tests` is your project's own test command: install its test tool first (for a Python project, `uv add --dev pytest` and use `uv run pytest -q`). A missing tool fails the merge as `test-failed`.
+
 Keep the `site` block as it is. Every key is in [the reference](REFERENCE.md#config).
 
 ## 4. Deploy
@@ -68,15 +71,15 @@ Check: `status` prints an empty queue and your lanes.
 It must keep running after your session ends, so give it to systemd:
 
 ```sh
-systemd-run --user --unit=swarm --property=Restart=on-failure --working-directory="$PWD" --setenv=PATH="$PATH" python3 current/run.py
+systemd-run --user --unit=swarm --property=Restart=on-failure --working-directory="$PWD" --setenv=PATH="$PATH" "$PWD/current/swarm" run
 ```
 
-Check: `systemctl --user is-active swarm` says `active`. This lasts until the machine restarts. For a permanent service, write a normal unit file with the same command.
+Check: `systemctl --user is-active swarm` says `active`. This lasts until the machine restarts. For a permanent service, write a normal unit file with the absolute path this command expands to.
 
 If your user wants merges without anyone asking, add a landing pass every 15 minutes:
 
 ```sh
-systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory="$PWD" --setenv=PATH="$PATH" current/swarm train
+systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory="$PWD" --setenv=PATH="$PATH" "$PWD/current/swarm" train
 ```
 
 ## 6. Prove it with one job

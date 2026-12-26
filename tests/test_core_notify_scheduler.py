@@ -13,6 +13,18 @@ import swarm.core.notify as notify          # noqa: E402
 import swarm.core.secrets as secrets        # noqa: E402
 
 
+def _retired_routing(tmp_path, monkeypatch, status=None):
+    import json
+    from swarm.core import config
+
+    site = {"retired": {"swarm-build": "swarm-coorch"}}
+    if status: site["status"] = status
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"site": site}))
+    monkeypatch.setattr(config, "PATH", routing)
+    return config
+
+
 def test_notify_once_delivers_once_then_skips_duplicate(tmp_path):
     db = tmp_path / "t.db"
     calls = []
@@ -73,7 +85,8 @@ def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
     assert notify.notify_load(p, {"empty": True}) == {"empty": True}
     notify.notify_save(p, {"a": {"bus": True}}, indent=1); assert notify.notify_load(p) == {"a": {"bus": True}} and not (tmp_path / "seen.json.tmp").exists()
     p.write_text("{broken"); assert notify.notify_load(p, {}) == {}
-    assert notify.git(tmp_path, "rev-parse", "--is-inside-work-tree")[0] != 0 and notify.git(".", "rev-parse", "--is-inside-work-tree") == (0, "true")
+    repo = tmp_path / "repo"; repo.mkdir(); notify.subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    assert notify.git(tmp_path, "rev-parse", "--is-inside-work-tree")[0] != 0 and notify.git(repo, "rev-parse", "--is-inside-work-tree") == (0, "true")
     ok = lambda cmd, **kw: cp(cmd, 0, stdout='[{"name": "a"}, {"name": "b"}, {}]' if cmd[1] == "ls" else "", stderr="")
     names, data = notify.crss_live("crss", ok, timeout=7); assert names == {"a", "b"} and len(data) == 3 and notify.crss_send("crss", ok, "a", "hi", timeout=7)
     bad = lambda cmd, **kw: cp(cmd, 1, stdout="[]", stderr="")
@@ -82,7 +95,7 @@ def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
     assert notify.crss_live("crss", timeout) == (None, None) and not notify.crss_send("crss", timeout, "a", "hi")
     calls = []
     post = lambda summary, key, **kw: calls.append(("post", kw["to"])) or cp([], 1 if kw["to"] == "bob" else 0, stdout="", stderr="")
-    wake = lambda session, summary: calls.append(("wake", session)) or False
+    wake = lambda session, summary, **kw: calls.append(("wake", session)) or False
     targets = [{"who": "alice", "bus_to": "alice", "live_s": None}, {"who": "bob", "bus_to": "bob", "live_s": "bob-1221"}]
     done = {}; assert notify.deliver("s", "k", targets, done, 10.0, post=post, wake=wake) is False
     assert done["alice"] == {"bus": True, "at": 10.0} and not done.get("bob")
@@ -101,6 +114,20 @@ def _ack_spy(monkeypatch, tmp_path, calls, rc=0):
     return bus
 
 
+def test_landing_bus_recipient_strips_tmux_prefix_without_registry(tmp_path, monkeypatch):
+    import land_ready
+
+    calls = []
+    monkeypatch.setattr(land_ready, "BUS", _ack_spy(monkeypatch, tmp_path, calls))
+    monkeypatch.setattr(notify, "mailboxes", lambda: None)
+    session = "ah_worker-1226"
+    assert land_ready.post_bus("host-tools landed", "land-host-tools", to=session)
+    assert notify.ack_bus("msg-1", session)
+    assert [cmd[cmd.index("--recipient") + 1] for cmd in calls] == ["worker-1226"] * 2
+    assert notify._target(session, None)["bus_to"] == "worker-1226"
+    assert notify.mailbox_of("desk-ah_backup") == "desk-ah_backup"
+
+
 def test_deliver_acks_the_bus_row_only_after_a_successful_wake(tmp_path, monkeypatch):
     calls, posts, wakes = [], [], []
     bus = _ack_spy(monkeypatch, tmp_path, calls)
@@ -109,7 +136,7 @@ def test_deliver_acks_the_bus_row_only_after_a_successful_wake(tmp_path, monkeyp
         posts.append(kw["to"])
         return notify.subprocess.CompletedProcess([], 0, stdout='{"message_id":"msg-1"}', stderr="")
 
-    def wake(session, summary):
+    def wake(session, summary, **kw):
         wakes.append(session)
         return len(wakes) == 2
 
@@ -127,12 +154,172 @@ def test_deliver_does_not_repeat_post_or_wake_when_the_ack_fails(tmp_path, monke
     calls, posts, wakes = [], [], []
     _ack_spy(monkeypatch, tmp_path, calls, rc=1)
     post = lambda summary, key, **kw: posts.append(kw["to"]) or {"message_id": "msg-2"}
-    wake = lambda session, summary: wakes.append(session) or True
+    wake = lambda session, summary, **kw: wakes.append(session) or True
     target = [{"who": "bob", "bus_to": "bob", "live_s": "bob-1221"}]
     done = {}
     assert notify.deliver("s", "k", target, done, 10.0, post=post, wake=wake) is True
     assert notify.deliver("s", "k", target, done, 20.0, post=post, wake=wake) is True
     assert posts == ["bob"] and wakes == ["bob-1221"] and len(calls) == 1
+
+
+def test_crss_send_suppresses_the_bus_mirror_only_when_requested():
+    calls = []
+    cp = notify.subprocess.CompletedProcess
+
+    def ok(cmd, **kw):
+        calls.append(kw)
+        return cp(cmd, 0, stdout="", stderr="")
+
+    assert notify.crss_send("crss", ok, "alice", "hi", timeout=7)
+    assert "CRSS_NO_BUS_MIRROR" not in calls[-1].get("env", {})
+    assert notify.crss_send("crss", ok, "alice", "hi", timeout=7, no_bus_mirror=True)
+    assert calls[-1]["env"]["CRSS_NO_BUS_MIRROR"] == "1"
+
+
+def test_deliver_suppresses_the_crss_mirror_only_when_a_bus_row_was_posted():
+    wakes = []
+    post = lambda summary, key, **kw: True
+
+    def wake(session, summary, no_bus_mirror=False):
+        wakes.append((session, no_bus_mirror))
+        return True
+
+    targets = [
+        {"who": "buslive", "bus_to": "buslive", "live_s": "buslive-1221"},
+        {"who": "liveonly", "bus_to": None, "live_s": "liveonly-1221"},
+    ]
+    assert notify.deliver("s", "k", targets, {}, 10.0, post=post, wake=wake) is True
+    assert wakes == [("buslive-1221", True), ("liveonly-1221", False)]
+
+
+def test_status_recipient_maps_a_retired_status_seat(tmp_path, monkeypatch):
+    config = _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    assert config.successor("swarm-build") == "swarm-coorch"
+    assert config.successor("live-seat") == "live-seat"
+    assert config.status_recipient() == "swarm-coorch"
+
+
+def test_notify_watch_add_maps_a_retired_recipient(tmp_path, monkeypatch, capsys):
+    import json
+
+    _retired_routing(tmp_path, monkeypatch)
+    watches = {"watch": []}
+    changed = notify.watch_command(watches, "add", "sw-", "swarm-build", "swarm", as_json=True)
+    assert changed["watch"] == [{"prefix": "sw-", "to": "swarm-coorch", "sender": "swarm"}]
+    assert json.loads(capsys.readouterr().out)["to"] == "swarm-coorch"
+
+
+def test_landed_notify_maps_an_existing_retired_watch_recipient(tmp_path, monkeypatch):
+    import json, types
+    from swarm.core import state
+
+    _retired_routing(tmp_path, monkeypatch)
+    (tmp_path / "notify.json").write_text(json.dumps({"watch": [{"prefix": "watched-", "to": "swarm-build", "sender": "swarm"}], "seen": {}}))
+    posts = []
+
+    def jload(path, default):
+        try: return json.loads(path.read_text())
+        except (OSError, ValueError): return default
+
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False,
+        jload=jload, jsave=lambda path, data: path.write_text(json.dumps(data)),
+        status_file=lambda root: root / "STATUS.tsv",
+        sr=types.SimpleNamespace(raw_cells=lambda path: [["t", "free", "watched-1", "ok", "commits=1 sha=abc"]]),
+        _landed_info=lambda tid, cells: {"id": tid, "lane": cells[1], "verdict": "ok", "commits": "1", "sha": "abc", "detail": "commits=1 sha=abc", "branch": "lane/x"},
+        land_ready=types.SimpleNamespace(post_bus=lambda text, key, **kw: posts.append(kw) or True),
+        recipient=types.SimpleNamespace(resolve=lambda who, text, fallback: who),
+    )
+    assert state.landed_notify({}, env=env).startswith("posted 1")
+    assert posts and posts[0]["to"] == "swarm-coorch"
+
+
+def test_frame_ab_keep_frames_goes_to_audit(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    rows = [("free", "build", "off", 30, 20, 0, 0, 1000, 10), ("free", "build", "rv-batch", 30, 30, 10, 0, 1000, 10)]
+    con = types.SimpleNamespace(execute=lambda *a, **kw: types.SimpleNamespace(fetchall=lambda: rows))
+    posted = []
+    env = types.SimpleNamespace(post=lambda st, to, text: posted.append((to, text)) or True)
+    assert scheduler.frame_ab({}, con, "2026-12-20T00:00Z", env=env) == "free/build:rv-batch"
+    assert posted and posted[0][0] == "audit"
+
+
+def _ab_env(posted):
+    import types
+    return types.SimpleNamespace(post=lambda st, to, text: posted.append((to, text)) or True)
+
+
+def _ab_con(rows):
+    import types
+    return types.SimpleNamespace(execute=lambda *a, **kw: types.SimpleNamespace(fetchall=lambda: rows))
+
+
+def test_frame_ab_says_nothing_when_no_arm_beats_off(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    # the free 12-26 line: identical stats on both arms, 43 vs 43 jobs
+    rows = [("free", "build", "off", 43, 28, 10, 0, 1000, 10),
+            ("free", "build", "build-frame", 43, 28, 10, 0, 1000, 10)]
+    posted = []
+    out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
+    assert out == "" and not posted, (out, posted)
+
+
+def test_frame_ab_reports_the_frames_lose_outcome_when_landed_favours_off(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    # the vercel 12-26 line: ok 98/95 for rv-frame, landed 8/28 against it
+    rows = [("vercel", "rv", "off", 40, 38, 11, 0, 1000, 10),
+            ("vercel", "rv", "rv-frame", 40, 39, 3, 0, 1000, 10)]
+    posted = []
+    out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
+    assert out == "vercel/rv:off", out
+    assert posted and posted[0][0] == "swarm-coorch" and "frames lose here, turn frames off for this lane" in posted[0][1], posted
+
+
+def test_frame_ab_never_compares_arms_across_job_kinds(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    rows = [("vercel", "build", "off", 40, 24, 12, 0, 1000, 10),
+            ("vercel", "rv", "rv-frame", 40, 39, 3, 0, 1000, 10)]
+    posted = []
+    out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
+    assert out == "" and not posted, (out, posted)
+
+
+def test_frame_ab_posts_a_same_kind_winner(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    rows = [("free", "build", "off", 40, 24, 4, 0, 1000, 10),
+            ("free", "build", "build-frame", 40, 36, 12, 0, 1000, 10)]
+    posted = []
+    out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
+    assert out == "free/build:build-frame", out
+    assert posted and "keep frames on" in posted[0][1] and "audit" == posted[0][0], posted
+
+
+def test_frame_ab_ties_landed_no_arm_reaches_and_decides_on_ok(tmp_path, monkeypatch):
+    import types
+    from swarm.core import scheduler
+
+    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    rows = [("vercel", "rv", "off", 40, 38, 1, 0, 1000, 10),
+            ("vercel", "rv", "rv-frame", 40, 39, 1, 0, 1000, 10)]
+    posted = []
+    out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
+    assert out == "vercel/rv:rv-frame", out
+    assert posted and posted[0][0] == "audit"
 
 
 def test_scheduler_insights_records_findings_and_lane_table(tmp_path):
@@ -190,7 +377,7 @@ def test_completion_push_tells_each_asker_once_and_retries_only_the_failed_one(t
 
     hooks = {
         "history": history,
-        "campaign": types.SimpleNamespace(brief_campaign=lambda tid, root: "camp-x", pending=lambda cid, root: [], members=lambda cid, root: ["c1", "c2"]),
+        "campaign": types.SimpleNamespace(brief_campaign=lambda tid, root: "camp-x", scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: ["c1", "c2"]),
         "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
         "nudge": types.SimpleNamespace(_LIVE=[None], CRSS=str(crss), wake_failed_owners=lambda **k: ""),
         "landed_info": lambda tid, cells: {"verdict": cells[3], "lane": cells[1], "branch": "", "detail": ""},
@@ -205,6 +392,123 @@ def test_completion_push_tells_each_asker_once_and_retries_only_the_failed_one(t
     notify.completion_push(now=time.time())
     notify.completion_push(now=time.time())
     assert told == ["alice", "bob", "bob"], "a result is never lost and never sent twice"
+
+
+def _camp_push(tmp_path, monkeypatch, briefs):
+    """A completion_push over real rows and briefs: returns (finish a job, push) and the list of messages sent."""
+    import json, time, types
+    from swarm.core import history, state
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}]}))
+    for k, v in (("REGISTRY", tmp_path / "owners.json"), ("_cache", (None, None)), ("_live_cache", (0.0, None, None)), ("ROOT", tmp_path)): monkeypatch.setattr(notify, k, v)
+    for d in ("queue", "taken", "done"): (tmp_path / d).mkdir()
+    msgs, clock = [], [time.time() - 3600]
+    camp = lambda tid, root=None: briefs.get(notify._base(tid))
+    env = types.SimpleNamespace(ROOT=tmp_path, _has_successor=lambda tid: False)
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: set())
+    monkeypatch.setattr(notify, "live_sessions", lambda ttl=30: frozenset())
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: msgs.append(summary) or True)
+    monkeypatch.setattr(notify, "HOOKS", {
+        "history": history,
+        "campaign": types.SimpleNamespace(brief_campaign=camp, scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: sorted({notify._base(p.stem) for p in (tmp_path / "done").glob("*.md") if camp(p.stem) == cid})),
+        "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
+        "nudge": types.SimpleNamespace(_LIVE=[None], CRSS="", wake_failures=lambda *a, **k: ""),
+        "landed_info": lambda tid, cells: state._landed_info(tid, cells, env=env),
+        "note": lambda *a: None, "db_path": lambda root: tmp_path / "none.db"})
+
+    def finish(tid, status="ok", detail="commits=1 sha=abc", push=True):
+        clock[0] += 300
+        ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(clock[0]))
+        with open(tmp_path / "STATUS.tsv", "a") as f: f.write(f"{ts}\tfree\t{tid}\t{status}\t{detail}\t2s\t{tid}.free.log\n")
+        (tmp_path / "done" / f"{tid}.md").write_text("cwd: /tmp\nlane: any\nby: alice\nDo it.\n")
+        for _ in range(3 * push):
+            monkeypatch.setattr(notify.time, "time", lambda: clock[0] + 60)
+            notify.completion_push(now=clock[0] + 60)
+    return finish, msgs
+
+
+def test_a_job_added_to_an_announced_campaign_is_announced_once(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "a3": "c"})
+    finish("a1")
+    assert len(msgs) == 1 and "a1 ok" in msgs[0]
+    finish("a2")
+    assert len(msgs) == 2 and "a2 ok" in msgs[1] and "a1 ok" not in msgs[1], msgs
+    keys = []
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: keys.append(key) or msgs.append(summary) or True)
+    finish("a3", "fail rc=1", "-"); finish("a3-cont")
+    assert len(msgs) == 4 and "a3 ok" in msgs[3], msgs
+    assert len(set(keys)) == 2, "the bus drops a second message with the same key"
+
+
+def test_one_push_reads_the_briefs_once_for_all_campaigns(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {f"j{i}": f"c{i}" for i in range(5)})
+    reads = []
+    monkeypatch.setattr(notify.HOOKS["campaign"], "scan", lambda root: reads.append(root) or ({}, {}))
+    for i in range(4): finish(f"j{i}", push=False)
+    finish("j4")
+    assert len(msgs) == 5 and len(reads) == 1, (len(msgs), len(reads))   # later pushes have nothing new to look up
+
+
+def test_a_failed_announcement_names_every_new_job_again(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "a3": "c"})
+    finish("a1"); finish("a2", push=False)
+    tries = []
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: tries.append(summary) or len(tries) > 1)
+    finish("a3")
+    assert len(tries) == 2 and all("a2 ok" in t and "a3 ok" in t for t in tries), tries
+
+
+def test_a_job_added_after_an_old_mark_or_a_half_delivery_is_told_to_everyone(tmp_path, monkeypatch):
+    import json
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "b2": "c", "a3": "c"})
+    finish("a1", push=False)
+    (tmp_path / notify.SEEN_F).write_text(json.dumps({"campaign:c": {"at": notify.time.time() - 3000, "verdict": "campaign-done"}}))   # a mark from before the "to" field
+    monkeypatch.setattr(notify, "asker_of", lambda tid, *a, **k: "bob" if tid == "a2" else "alice")
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}, {"mailbox": "bob"}]}))
+    got, down = [], [True]
+    def post(summary, key, **kw):
+        to = kw.get("recipient") or kw.get("to")
+        if to == "bob" and down[0]: return False
+        got.append((to, summary)); return True
+    monkeypatch.setattr(notify, "POST", post)
+    finish("a2", push=False); finish("b2")
+    assert len(got) == 1 and got[0][0] == "alice" and "a2 ok" in got[0][1] and "b2 ok" in got[0][1], got   # bob's failed; alice is not told twice
+    down[0] = False
+    finish("a3")
+    assert {to for to, m in got if "a3 ok" in m} == {"alice", "bob"}, got
+
+
+def test_a_job_that_ends_during_a_push_is_told_at_the_next_one(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a2", "start", push=False)   # its brief is done, its end row was not there when the rows were read
+    finish("a1")
+    assert len(msgs) == 1 and "a2 state=start" in msgs[0], msgs
+    finish("a2")
+    assert len(msgs) == 2 and "a2 ok" in msgs[1], msgs
+
+
+def test_with_crss_unreadable_the_asking_session_is_still_tried(monkeypatch):
+    monkeypatch.setattr(notify, "mailboxes", lambda: set())
+    assert notify._target("ann-1221", None)["live_s"] == "ann-1221"
+    assert notify._target("ann-1221", ({"bob"}, [])[0]) is None
+
+
+@pytest.mark.parametrize("tid, status, hours, told", [("rv-solo", "reviewed", 3, 0), ("rv-solo", "reviewed", 1, 1), ("rv-solo", "ok", 3, 0), ("check-x", "reviewed", 3, 0), ("d1", "dropped", 3, 0), ("d1", "ok", 3, 1)])
+def test_an_old_review_or_drop_wakes_nobody(tmp_path, monkeypatch, tid, status, hours, told):
+    import time
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish(tid, status, "land", push=False)
+    notify.completion_push(now=time.time() - 3300 + hours * 3600)
+    assert len(msgs) == told, msgs
+
+
+def test_a_review_without_a_build_tells_its_asker_and_one_with_a_build_stays_silent(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"rv-solo": "c"})
+    finish("rv-solo", "reviewed", "fix first")
+    assert len(msgs) == 1 and "reviewed" in msgs[0] and "fix first" in msgs[0], msgs
+    finish("rv-pr-410", "reviewed", "land")
+    assert len(msgs) == 2 and "rv-pr-410" in msgs[1], msgs
+    finish("b1"); finish("rv-b1", "reviewed", "land")
+    assert len(msgs) == 3 and "b1 ok" in msgs[2], msgs
 
 
 @pytest.mark.parametrize("live, woken", [
@@ -230,6 +534,55 @@ def test_nudge_wakes_only_a_working_owner_never_a_parked_finished_or_desk_sessio
     notify.nudge_main(ctx)
     assert sent == woken
     assert "lane/x-swarm" in (tmp_path / "DIGEST" / "ann.md").read_text(), "the digest is written either way"
+
+
+def test_owner_nudge_backs_off_while_unanswered_and_resets_when_a_branch_leaves(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setattr(notify, "OWNER", {"ann": ["repo"]})
+    monkeypatch.setattr(notify, "BASE_OWNERS", {"ann"})
+    monkeypatch.setattr(notify, "DESK", {})
+    monkeypatch.setattr(notify, "FALLBACK", "nobody")
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: ({"ann-1221"}, [{"name": "ann-1221"}]))
+    monkeypatch.setattr(notify, "wake_failures", lambda *a: None)
+    clock, sent = [1_800_000_000.0], []
+    x, y = ["repo", "lane/x-swarm", "1", "land", "none", "READY", ""], ["repo", "lane/y-swarm", "1", "land", "none", "READY", ""]
+    rows = [x, y]
+    ctx = notify.NudgeCtx(root=tmp_path, crss="", now=lambda: clock[0], rows_fn=lambda: list(rows),
+                          status_rows_fn=list, row_stamp=None, brief_owner=None, resolve_recipient=None, send_fn=lambda to, msg: sent.append(to) or True,
+                          held_fn=set, tested_prs_fn=dict, is_automated=None, seen_file=None, base_of=None, pending_bases=None)
+    notify.nudge_main(ctx)
+    clock[0] += 25 * 3600; notify.nudge_main(ctx)
+    assert len(sent) == 1 and json.loads((tmp_path / "nudge_owners.json").read_text())["ann"]["gap"] == 12 * 3600
+    clock[0] += 11 * 3600; notify.nudge_main(ctx)
+    assert len(sent) == 1, "within the doubled gap"
+    clock[0] += 2 * 3600; notify.nudge_main(ctx)
+    st = json.loads((tmp_path / "nudge_owners.json").read_text())["ann"]
+    assert len(sent) == 2 and st["unanswered"] == 2 and st["gap"] == 24 * 3600
+    clock[0] += 12 * 3600; notify.nudge_main(ctx)
+    assert len(sent) == 2, "within the 24h gap"
+    rows[:] = [y]; notify.nudge_main(ctx)
+    st = json.loads((tmp_path / "nudge_owners.json").read_text())["ann"]
+    assert len(sent) == 3 and st["unanswered"] == 1 and st["gap"] == 12 * 3600, "a branch leaving resets the backoff and nudges at once"
+
+
+def test_nudge_never_reports_a_dropped_ready_row(tmp_path, monkeypatch):
+    monkeypatch.setattr(notify, "OWNER", {"ann": ["repo"]})
+    monkeypatch.setattr(notify, "BASE_OWNERS", {"ann"})
+    monkeypatch.setattr(notify, "DESK", {})
+    monkeypatch.setattr(notify, "FALLBACK", "nobody")
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: ({"ann-1221"}, [{"name": "ann-1221"}]))
+    monkeypatch.setattr(notify, "wake_failures", lambda *a: None)
+    (tmp_path / "dropped.tsv").write_text("lane/x-swarm\tvoid\t\n")
+    clock, sent = [1_800_000_000.0], []
+    row = [["repo", "lane/x-swarm", "1", "land", "none", "READY", ""]]
+    ctx = notify.NudgeCtx(root=tmp_path, crss="", now=lambda: clock[0], rows_fn=lambda: row,
+                          status_rows_fn=list, row_stamp=None, brief_owner=None, resolve_recipient=None, send_fn=lambda to, msg: sent.append(to) or True,
+                          held_fn=set, tested_prs_fn=dict, is_automated=None, seen_file=None, base_of=None, pending_bases=None)
+    notify.nudge_main(ctx)
+    clock[0] += 25 * 3600
+    notify.nudge_main(ctx)
+    assert sent == []
+    assert not (tmp_path / "DIGEST" / "ann.md").exists()
 
 
 def test_sweep_line_flags_only_the_largest_day_on_day_rise(tmp_path, monkeypatch):
@@ -269,3 +622,94 @@ def test_wake_line_carries_log_and_verdict_path(tmp_path, monkeypatch):
     (tmp_path / "reports" / "rv-j1.md").write_text("VERDICT: land\n")
     line = notify._line("j1", {"verdict": "ok", "lane": "free", "branch": "lane/j1-swarm", "detail": "commits=1", "log": "j1.free.log"})
     assert "log=j1.free.log" in line and "verdict=reports/rv-j1.md" in line, line
+
+
+def test_a_finished_retry_notice_names_its_real_branch_and_already_landed(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    monkeypatch.setattr(notify.HOOKS["land_ready"], "verdict", lambda *a, **k: "land", raising=False)
+    monkeypatch.setattr(notify.HOOKS["land_ready"], "landed_set", lambda *a, **k: {"lane/bugs-x-retry-swarm"}, raising=False)
+    finish("bugs-x-retry", "ok", "commits=2 sha=bdb67825")
+    assert msgs and "branch=lane/bugs-x-retry-swarm" in msgs[-1] and "already landed" in msgs[-1], msgs
+    assert "branch=lane/bugs-x-swarm" not in msgs[-1], msgs
+
+
+def _push_case(tmp_path, monkeypatch, submitter, brief, verdict="ok", tid="demo-job", mailboxes=(), live=("live-1", "owner-1"), queue_briefs=()):
+    import json, sqlite3, time, types
+    from swarm.core import history
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": m} for m in mailboxes]}))
+    monkeypatch.setattr(notify, "REGISTRY", tmp_path / "owners.json")
+    monkeypatch.setattr(notify, "_cache", (None, None))
+    monkeypatch.setattr(notify, "_live_cache", (0.0, None, None))
+    for d in ("queue", "taken", "done"): (tmp_path / d).mkdir()
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 60))
+    (tmp_path / "STATUS.tsv").write_text(f"{ts}\tfree\t{tid}\tok\tcommits=1 sha=abc\t2s\t{tid}.free.log\n")
+    (tmp_path / "done" / f"{tid}.md").write_text(brief)
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE job_submitters (id TEXT PRIMARY KEY, submitter TEXT, brief_id TEXT)")
+    con.execute("INSERT INTO job_submitters VALUES (?,?,?)", (f"{tid}|free|{ts}", submitter, tid))
+    con.commit(); con.close()
+    wakes, posts = [], []
+    for qid, qtext in queue_briefs: (tmp_path / "queue" / f"{qid}.md").write_text(qtext)
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: set(live))
+    monkeypatch.setattr(notify, "live_sessions", lambda ttl=30: frozenset(live))
+    monkeypatch.setattr(notify, "send_crss", lambda session, msg, **kw: wakes.append(session) or True)
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: posts.append(kw["to"]) or notify.subprocess.CompletedProcess([], 0, stdout="{}", stderr=""))
+    monkeypatch.setattr(notify, "HOOKS", {
+        "history": history,
+        "campaign": types.SimpleNamespace(brief_campaign=lambda tid, root: None, scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: []),
+        "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
+        "nudge": types.SimpleNamespace(_LIVE=[None], CRSS="", wake_failures=lambda *a, **k: ""),
+        "landed_info": lambda tid, cells: {"verdict": verdict if verdict != "ok" else cells[3], "lane": cells[1], "branch": "lane/demo-job-swarm", "detail": cells[4], "sha": "abc", "commits": "1"},
+        "note": lambda *a: None,
+        "db_path": lambda root: db,
+    })
+    monkeypatch.setattr(notify, "ROOT", tmp_path)
+    notify.completion_push(now=time.time())
+    return wakes, posts
+
+def test_a_review_job_with_no_build_wakes_the_status_seat(tmp_path, monkeypatch):
+    monkeypatch.setattr(notify._config, "status_recipient", lambda: "owner-1")
+    wakes, _ = _push_case(tmp_path, monkeypatch, "owner-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n", tid="rv-demo")
+    assert wakes == ["owner-1"], wakes
+
+
+def test_live_submitter_with_no_mailbox_is_woken(tmp_path, monkeypatch):
+    wakes, posts = _push_case(tmp_path, monkeypatch, "ah_live-1", "cwd: /w/repo\nlane: free\nDo the work.\n")
+    assert wakes == ["live-1"], wakes
+    assert posts == [], "a live queuing session without a mailbox is woken directly"
+    assert notify._target("ah_live-1", frozenset({"live-1"}))["live_s"] == "live-1"
+
+
+def test_gone_submitter_is_not_woken_and_falls_back_to_owner(tmp_path, monkeypatch):
+    wakes, posts = _push_case(tmp_path, monkeypatch, "ah_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n")
+    assert wakes == ["owner-1"], wakes
+    assert notify._target("gone-1", frozenset({"owner-1"})) is None
+    assert notify.wake_line("cwd: /w/repo\nlane: free\nby: owner-1\nDo it.\n") == "you will be woken: owner-1"
+
+
+def _automated_asker(monkeypatch, recorded):
+    monkeypatch.setattr(notify, "is_automated", lambda tid: True)
+    monkeypatch.setattr(notify, "recorded_of", lambda tid, base: recorded)
+    monkeypatch.setattr(notify, "by_of", lambda text: None)
+
+
+def test_asker_of_maps_a_retired_seat_to_its_successor(tmp_path, monkeypatch):
+    _retired_routing(tmp_path, monkeypatch)
+    _automated_asker(monkeypatch, "swarm-build")
+    monkeypatch.setattr(notify, "mailboxes", lambda: frozenset({"swarm-coorch"}))
+    assert notify.asker_of("j1", "j1") == "swarm-coorch"
+
+
+def test_asker_of_leaves_a_seat_not_in_the_retired_map(tmp_path, monkeypatch):
+    _retired_routing(tmp_path, monkeypatch)
+    _automated_asker(monkeypatch, "live-seat")
+    monkeypatch.setattr(notify, "mailboxes", lambda: frozenset({"live-seat"}))
+    assert notify.asker_of("j1", "j1") == "live-seat"
+
+
+def test_the_production_bus_guard_keeps_the_legacy_name_and_the_configured_bus():
+    assert notify._prod_notice(["python3", "/anywhere/bin/coordination_bus_cli.py", "post"])
+    assert notify._prod_notice(["python3", "bin/coordination_bus_cli.py"])
+    assert notify._prod_notice(["python3", notify._BUS_HOMES[-1] + "/bin/" + notify._BUS_NAMES[-1]])
+    assert notify._prod_notice(["crss", "send"]) and not notify._prod_notice(["git", "status"])

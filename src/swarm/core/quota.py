@@ -1,8 +1,11 @@
 """Quota windows, reset math, meter readings and target used fraction: pure rules, no config file or provider access."""
 import calendar
 import datetime as dt
+import fcntl
+import os
 import pathlib
 import re
+import tempfile
 import time
 
 GO_WINS = ("rolling", "weekly", "monthly")
@@ -133,17 +136,32 @@ def meter_stale(m, now=None, windows=None):
 
 
 def write_meter_line(root, lane, vals=None, resets=None, now=None, extra=None, held=False, at=None, replace=True, note=""):
-    """Write one dated METERS.md line for a lane (shared by `swarm meter` and quota_probe); replaces older lane lines when replace."""
+    """Write one dated METERS.md line for a lane (shared by `swarm meter` and quota_probe); replaces older lane lines when replace.
+    The read-modify-write runs under a file lock and writes a unique temp file: concurrent callers lose no lane line."""
     root = pathlib.Path(root); now = _now(now); at = now if at is None else at
-    p = root / "METERS.md"; lines = p.read_text().splitlines() if p.exists() else []
-    keep = [l for l in lines if not (replace and l.split(None, 1)[:1] == [lane])]
-    parts = [f"{k}={v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else f"{k}={v}" for k, v in (vals or {}).items()]
-    parts += [f"reset_{k}={iso_ts(t)}" for k, t in (resets or {}).items() if t]
-    parts += [f"{k}={v}" for k, v in (extra or {}).items()]
-    line = f"{lane} " + " ".join(parts) + f" at={time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(at))}" + (" (held)" if held else "") + note
-    keep.append(line); root.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp"); tmp.write_text("\n".join(keep) + "\n"); tmp.replace(p)
-    return line
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / "METERS.md"
+    with open(root / "METERS.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            lines = p.read_text().splitlines() if p.exists() else []
+            keep = [l for l in lines if not (replace and l.split(None, 1)[:1] == [lane])]
+            parts = [f"{k}={v:g}" if isinstance(v, (int, float)) and not isinstance(v, bool) else f"{k}={v}" for k, v in (vals or {}).items()]
+            parts += [f"reset_{k}={iso_ts(t)}" for k, t in (resets or {}).items() if t]
+            parts += [f"{k}={v}" for k, v in (extra or {}).items() if v is not None]
+            line = f"{lane} " + " ".join(parts) + f" at={time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(at))}" + (" (held)" if held else "") + note
+            keep.append(line)
+            fd, tmp_name = tempfile.mkstemp(dir=str(root), prefix=".METERS.md.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w") as fh: fh.write("\n".join(keep) + "\n")
+                os.replace(tmp_name, p)
+            except BaseException:
+                try: os.unlink(tmp_name)
+                except OSError: pass
+                raise
+            return line
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def iso_ts(ts):
@@ -345,12 +363,6 @@ def reading_reset(win, at):
     kind = _norm_kind(win.get("kind")) or "daily"; dur = QUOTA_WIN_S[kind]
     spec = _parse_resets(win.get("resets"), kind)
     return at + dur if spec["mode"] == "rolling" else _fixed_bounds(kind, spec, at)[1]
-
-
-def meter_cadence(lane_or_windows, name=None):
-    """Recheck cadence seconds: 5 h for 5h/daily windows (shortest capped at 5 h), weekly-only lanes weekly."""
-    ws = lane_or_windows if isinstance(lane_or_windows, list) else quota_windows(lane_or_windows, name)
-    return 7 * 86400 if recheck_s(ws) == 7 * 86400 else 5 * 3600
 
 
 def quota_target(R, lane=None):

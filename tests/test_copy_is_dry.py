@@ -1,5 +1,5 @@
 """A worktree or scratch copy of the code never acts for real (23 Dec: a copy ran a full maintenance pass on the live host)."""
-import os, pathlib, shutil, subprocess, sys
+import json, os, pathlib, shutil, subprocess, sys
 
 import pytest
 
@@ -22,6 +22,31 @@ def copy_code(to):
     return to
 
 
+def swarm_calls(code, lines, tmp, **extra):
+    driver = tmp / "drive_swarm.py"
+    driver.write_text("""import contextlib, importlib.machinery, importlib.util, io, json, pathlib, sys
+code = pathlib.Path(sys.argv[1]); lines = json.loads(sys.argv[2]); sys.path.insert(0, str(code))
+ld = importlib.machinery.SourceFileLoader('swarm_copy', str(code / 'swarm'))
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader('swarm_copy', ld)); ld.exec_module(m)
+out = []
+for line in lines:
+    sys.argv = [str(code / 'swarm'), *line.split()]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try: m.main(); rc = 0
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+            if not isinstance(e.code, int) and e.code: print(e.code, file=sys.stderr)
+        except BaseException as e: rc, _ = 97, print(type(e).__name__ + ': ' + str(e), file=sys.stderr)
+    out.append({'rc': rc, 'out': stdout.getvalue(), 'err': stderr.getvalue()})
+print(json.dumps(out))
+""")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp), "SWARM_UV_RUN": "1", "SWARM_ROUTING": os.environ.get("SWARM_ROUTING") or os.path.expanduser("~/.config/crss/routing.json"), **extra}
+    r = subprocess.run([sys.executable, str(driver), str(code), json.dumps(lines)], env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    return json.loads(r.stdout)
+
+
 @pytest.mark.parametrize("line", ACTING)
 def test_a_copy_refuses_to_act(line, tmp_path):
     code = copy_code(tmp_path / "copy")
@@ -34,10 +59,12 @@ def test_a_copy_may_only_read_an_installed_swarm(tmp_path):
     code = copy_code(tmp_path / "copy"); root = tmp_path / "state"
     rel = root / "releases" / "abc"; rel.mkdir(parents=True); (rel / "STATE_ROOT").write_text(str(root)); (root / "current").symlink_to("releases/abc"); (root / "queue").mkdir()
     brief = root / "queue" / "x.md"; brief.write_text("cwd: /tmp\nlane: any\ndo it\n")
-    for line in ("swarm drop x --why void", "swarm bump x 3", "swarm land", "swarm digest", "swarm drain", "swarm status", "swarm pulse", "swarm quota-pulse", "swarm wait x --on-done"):
-        r = start(code, line, tmp_path, SWARM_ROOT=str(root)); assert r.returncode == 1 and "is a copy" in r.stderr, line + r.stdout + r.stderr
-    for line in ("show x", "stats", "fails", "study", "news", "peek x", "queue", "ls", "wait y", "ab any model", "sql select+1", f"lint-brief {brief}"):
-        r = start(code, f"swarm {line}", tmp_path, SWARM_ROOT=str(root)); assert "is a copy" not in r.stderr, line
+    acting = ("drop x --why void", "bump x 3", "land", "digest", "drain", "status", "pulse", "quota-pulse", "wait x --on-done")
+    for line, r in zip(acting, swarm_calls(code, list(acting), tmp_path, SWARM_ROOT=str(root))):
+        assert r["rc"] == 1 and "is a copy" in r["err"], line + r["out"] + r["err"]
+    reading = ("show x", "stats", "fails", "study", "news", "peek x", "queue", "ls", "wait y", "ab any model", "sql select+1", f"lint-brief {brief}")
+    for line, r in zip(reading, swarm_calls(code, list(reading), tmp_path, SWARM_ROOT=str(root))):
+        assert r["rc"] != 97 and "is a copy" not in r["err"], line + r["err"]
     r = subprocess.run([sys.executable, "-c", "import sys, swarm_paths; from swarm.core import telemetry as T; T.connect().close(); T.query(sys.argv[1])", f"ATTACH DATABASE '{tmp_path}/new.db' AS x"], cwd=code, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, capture_output=True, text=True)
     assert "too many attached" in r.stderr and not (tmp_path / "new.db").exists(), r.stderr
     assert brief.read_text().endswith("do it\n") and sorted(p.name for p in root.iterdir()) == ["current", "queue", "releases"]

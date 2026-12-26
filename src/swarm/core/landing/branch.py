@@ -1,8 +1,9 @@
 """The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. merge_train.py injects the names this one may not import."""
-import os, pathlib, re, subprocess, time
+import os, pathlib, re, shlex, shutil, subprocess, time
 
-from swarm.core import history
+from swarm.core import config, history
 from swarm.core.landing import proof, ready as _rd, restack, state as landing_state
+from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
 from swarm.core.landing.testrun import _tested_tids, _tested_verdicts
 from swarm.core.paths import ROOT
@@ -16,9 +17,7 @@ MERGIRAF_GLOBS = ("*.java","*.properties","*.kt","*.kts","*.rs","*.go","go.mod",
 MARK = "<!-- merge-train -->"
 
 def _g(d, *a, timeout=900):
-    r = landing_state.run_git(d, *a, timeout=timeout, config=("user.name=swarm-train", "user.email=swarm@localhost"))
-    if r is None: return 124, "git unavailable or timed out"
-    return r.returncode, (r.stdout + r.stderr).strip()
+    return landing_state.run_rc(d, *a, timeout=timeout, config=("user.name=swarm-train", "user.email=swarm@localhost"))
 
 def git(d, *a):
     rc, out = _g(d, *a)
@@ -55,17 +54,24 @@ def _fork(repo, branch, upstream):
     bases = [b for b in (git(repo, "merge-base", m, branch) for m in (_main_ref(repo), upstream)) if b]
     return min(bases, key=lambda b: int(git(repo, "rev-list", "--count", f"{b}..{branch}") or 0)) if bases else upstream
 
-REPORT_PATTERN = r"(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT-[^/]*)\.md$|(^|/)review\.notes(\.md)?$|^reports/[^/]*\.md$|(^|/)docs/audit/FINDINGS[^/]*\.md$|^out/(log|[^/]*report[^/]*|rv\d?[-_][^/]*\.log|review[^/]*\.log)$"
+def _moved_elsewhere(repo, src, base, main):
+    """True when main only gained commits since `base`, all in files the branch at `src` does not touch."""
+    if not base or base == main or _g(repo, "merge-base", "--is-ancestor", base, main)[0]: return False
+    mine, theirs = (set(git(repo, "diff", "--name-only", span).splitlines()) for span in (f"{base}...{src}", f"{base}..{main}"))
+    return bool(mine) and not mine & theirs
 
-REPORT_FILE = re.compile(REPORT_PATTERN, re.I)   # a report unless the build changed the file
+REPORT_PATTERN = landing_state.REPORT_PATTERN
+REPORT_FILE = landing_state.REPORT_FILE   # a report unless the build changed the file
+_REPORT_NOTE = landing_state._REPORT_NOTE  # canonical notes classifier, not monkeypatched with REPORT_FILE
 
-_REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier, not monkeypatched with REPORT_FILE
-
-def _report_only_branch(repo, branch, main=None):
-    """True when the branch's diff against main changes only report/notes files: no review needed."""
+def _report_only_branch(repo, branch, main=None, requested=(), brief=""):
+    """True when the branch's diff against main changes only report/notes files, or a brief that says it writes nothing left only new
+    non-code files it never names (an edit of an existing doc, or a file the brief names, is work to land)."""
     main = main or _rd.base_of(repo)
-    files = [f for f in git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines() if f]
-    return bool(files) and all(REPORT_FILE.search(f) for f in files)
+    return (landing_state.report_only_branch(repo, branch, main, REPORT_FILE, requested)
+            or bool(config.WRITES_NOTHING.search(brief or "") and landing_state.report_only_branch(repo, branch, main, landing_state.REPORT_DIFF, requested)
+                    and not git(repo, "diff", "--no-renames", "--name-only", "--diff-filter=a", f"{main}...{branch}").strip()
+                    and not any(pathlib.PurePath(f).stem.lower() in brief.lower() for f in git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines())))
 
 def _prep_repo(repo):
     """Once per repo per tick: rerere on, language-scoped mergiraf attributes, and the checksum-verified driver when git supports it."""
@@ -112,50 +118,6 @@ def _landed_skip(root, repo, main, branch, job_tid):
 def _dropped(root):
     return _rd.dropped_branches(root)
 
-def _until_ts(value):
-    """Epoch seconds for a hold's until: a number as-is, an ISO-8601 string (Z allowed), else None (never expires)."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    text = str(value).strip()
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    try:
-        from datetime import datetime, timezone
-        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except ValueError:
-        return None
-
-def _active_holds(entries, now):
-    """RCA Rule 6: the holds that still stand, {realpath: {owner, why, until}}. A structured entry
-    {repo, owner, until, why} lapses once now > until, so an expired hold never blocks the train;
-    a plain repo name (legacy) is held until the operator clears it."""
-    if isinstance(entries, dict):   # a single structured entry, or a legacy {repo: why} mapping
-        entries = [entries] if entries and {"repo", "owner", "until", "why"} & set(entries) else [
-            {**v, "repo": v.get("repo") or k} if isinstance(v, dict) else {"repo": k, "why": v if isinstance(v, str) else ""}
-            for k, v in entries.items()]
-    out = {}
-    for e in entries or []:
-        repo = owner = why = ""
-        until = None
-        if isinstance(e, dict):
-            repo = str(e.get("repo") or "")
-            owner = str(e.get("owner") or "operator")
-            why = str(e.get("why") or "")
-            until = _until_ts(e.get("until"))
-        elif isinstance(e, str):
-            repo = e
-        repo = repo.strip()
-        if not repo or (until is not None and now > until):
-            continue
-        out[os.path.realpath(os.path.expanduser(repo))] = {"owner": owner or "operator", "why": why.strip() or "held", "until": until}
-    return out
-
 def _undo_blocklist(root, repo=None):
     """Branches in the operator's undo list: reports/UNDO_BRANCHES_1223.txt under the state root or the repo.
     A missing file is an empty blocklist: nothing is refused on a guess."""
@@ -181,7 +143,7 @@ def _ready_rows(root, cfg):
     _rd.ROOT, _rd.LANDED_F, _rd.LANDED = root, proof.landed_file(root), proof.landed_set(root)
     try:
         dropped = _dropped(root)
-        return [r for r in _rd.rows(_rd.listed_repos(cfg, root)) if r[1] not in dropped]
+        return [r for r in _rd.rows(_rd.listed_repos(cfg, root), skip_no_code=False) if r[1] not in dropped]
     finally: _rd.ROOT, _rd.LANDED_F, _rd.LANDED = old
 
 def _ok_jobs(root):
@@ -190,16 +152,20 @@ def _ok_jobs(root):
 
 def _base_tid(tid):
     """The logical job a continuation belongs to; one logical branch series gets one review."""
-    return re.sub(r"(-(?:cont|retry\d*|r\d+|t\d+|rq))+$", "", tid or "")
+    return re.sub(r"(-(?:cont|retry\d*|r\d+|rq))+$", "", tid or "")   # a -t<date> stamp is another day's job, not a round
 
 def _resolver_id(tid):
     """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res-...
     Only for naming: jobs may really be called res-x, so the prefix says nothing about whose verdict or review applies."""
     return "res-" + re.sub(r"^(?:res-)+", "", tid)
 
-def _review_none(root, tid):
-    """True when the brief for tid (or its logical base) carries `review: none`."""
-    root = pathlib.Path(root)
+def _req_id(tid):
+    """The one requirements-row resolver brief for a branch: req-<tid>, never req-req-..."""
+    return "req-" + re.sub(r"^(?:req-)+", "", tid or "")
+
+def _review_header(root, tid):
+    """The brief's `review:` header value (none/owner) for tid or its logical base, else ""."""
+    root = pathlib.Path(root); seen = set()
     for bid in dict.fromkeys(x for x in (tid, _base_tid(tid)) if x):
         for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
             try: text = (root / d / f"{bid}.md").read_text(errors="replace")
@@ -209,9 +175,19 @@ def _review_none(root, tid):
                 m = re.match(r"([A-Za-z][\w-]*):[ \t]*(.*?)[ \t]*$", line)
                 if not m or m[1].lower() not in _HEADER_KEYS: break
                 if m[1].lower() == "review":
-                    if m[2].strip().lower() == "none": return True
+                    if v := m[2].strip().lower(): seen.add(v)
                     break
-    return False
+    return "owner" if "owner" in seen else "none" if "none" in seen else ""
+
+
+def _review_none(root, tid):
+    """True when the brief for tid (or its logical base) carries `review: none`."""
+    return _review_header(root, tid) == "none"
+
+
+def _review_owner(root, tid):
+    """True when the brief for tid (or its logical base) carries `review: owner`: only its owner lands it."""
+    return _review_header(root, tid) == "owner"
 
 def _stale_base(repo, main, branch):
     rc, out = _g(repo, "diff", "--numstat", f"{main}...{branch}")
@@ -256,6 +232,139 @@ def _tree_gate(repo, main, candidate, train, base=None, exclude_work=False):
     if len(back) >= RESTORED_MAX: return f"undoes landed work on main in {len(back)} files: " + ", ".join(back[:20])
     return ""
 
+
+PAGE_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]+\.(?:html?|xhtml|css|scss|sass|less|vue|svelte|astro|jsx|tsx|ejs|hbs|pug|twig|njk|liquid)|(?:pages|app|components?|views|layouts|templates?|routes|screens)/.*\.(?:[cm]?js|jsx|tsx?|vue|svelte|astro|html?))$")
+_PROOF_IMG = re.compile(r"(?i)\.(?:png|jpe?g|webp|gif|avif|pdf)\b|\bprobe(?:\.js)?\b|\bscreenshots?\b|\brendered\b")
+
+
+def _pr_body(repo, branch):
+    """The open PR's body for branch when gh can read it; '' when there is no remote, no gh or no PR."""
+    if not shutil.which("gh") or not git(repo, "remote"): return ""
+    try:
+        r = subprocess.run(["gh", "pr", "view", branch, "--json", "body", "-q", ".body"], cwd=repo, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired): return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+_POST_HOOK = lambda *a, **kw: False   # land_ready.post_bus, wired by merge_train
+_HOOK_SENT = set()
+
+
+def _hook_words(hooks):
+    """Read shell words without executing commands from settings."""
+    for groups in hooks.values():
+        if not isinstance(groups, list): continue
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list): continue
+            for hook in group["hooks"]:
+                if not isinstance(hook, dict) or hook.get("type", "command") != "command": continue
+                command = hook.get("command")
+                if not isinstance(command, str): continue
+                lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+                lexer.whitespace_split = True
+                try:
+                    words = list(lexer)
+                    yield from words
+                    for shell, flag, script in zip(words, words[1:], words[2:]):
+                        if os.path.basename(shell) in ("sh", "bash", "dash", "zsh", "ksh") and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", flag):
+                            inner = shlex.shlex(script, posix=True, punctuation_chars=True)
+                            inner.whitespace_split = True
+                            yield from inner
+                except ValueError: continue
+
+
+def _hook_files(repo):
+    """Keep both a tracked link and its target, relative to the checkout going live."""
+    settings = os.path.expanduser(os.getenv("SWARM_CLAUDE_SETTINGS", "~/.claude/settings.json"))
+    data = landing_state.json_read(settings, {})
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict): return set()
+    base, files = pathlib.Path(repo).resolve(), set()
+    for word in set(_hook_words(hooks)):
+        word = re.sub(r"^\w+=", "", word)
+        word = re.sub(r"^\$(HOME|\{HOME\})/", "~/", word)
+        path = pathlib.Path(os.path.expanduser(word))
+        if not path.is_absolute(): continue
+        try: paths = (path, path.resolve())
+        except (ValueError, RuntimeError, OSError): continue
+        for target in paths:
+            if target.is_relative_to(base): files.add(str(target.relative_to(base)))
+    return files
+
+
+_BEHAVIOUR_HOOKS = ("repeat-lint.py", "delegate-guard.py", "compact-rules.py", "compact-open-rows.py",
+                    "symlink-find-hint.py", "precompact-lessons", "chrome-tabs-stop/stop.py")
+
+
+def _behaviour_hook_file(path):
+    """A behaviour hook the owner-lands hold no longer covers: exact file name or trailing path."""
+    p = str(path).replace(os.sep, "/")
+    for entry in _BEHAVIOUR_HOOKS:
+        if "/" in entry:
+            if p == entry or p.endswith("/" + entry): return True
+        elif p.rsplit("/", 1)[-1] == entry: return True
+    return False
+
+
+def _live_hook_hold(root, repo, branch, main=None, extra="", files=None):
+    if files is None: files = _hook_files(repo)
+    files = {f for f in files if not _behaviour_hook_file(f)}
+    if not files: return None
+    upstream = _upstream(repo)
+    for ref in (branch, extra):
+        if not ref: continue
+        base = _fork(repo, ref, upstream) if upstream else (main or _main_ref(repo))
+        changed = git(repo, "diff", "--no-renames", "--name-only", "-z", f"{base}...{ref}")
+        if hits := files.intersection(changed.split("\0")): break
+    else: return None
+    tid = branch.removeprefix("lane/").removesuffix("-swarm")
+    owner = history.brief_owner("", landing_state.brief_text(root, _base_tid(tid)))
+    if owner == "unknown": owner = _repo_owner(repo)
+    why = "live hook file: owner lands (" + ", ".join(sorted(hits)) + ")"
+    key = f"live-hook:{os.path.realpath(repo)}:{branch}:{git(repo, 'rev-parse', branch)}"
+    if key not in _HOOK_SENT and _POST_HOOK(f"{repo} {branch}: {why}", key, to="" if owner == "repo owner" else owner):
+        _HOOK_SENT.add(key)   # the bus idempotency key also covers other processes and restarts
+    return {"owner": owner, "why": why}
+
+
+def _repo_owner(repo):
+    base = os.path.basename(os.path.realpath(str(repo)))
+    try: owners = (_ROUTING_LOAD().get("site") or {}).get("owners") or {}
+    except Exception: owners = {}
+    for owner, repos in owners.items():
+        if any(os.path.basename(os.path.realpath(os.path.expanduser(str(x)))) == base for x in (repos or [])): return owner
+    return "repo owner"
+
+
+def _proof_texts(root, tids, repo, branch):
+    texts = [_pr_body(repo, branch)]
+    root = pathlib.Path(root)
+    for tid in filter(None, dict.fromkeys(tids)):
+        texts.append(landing_state.brief_text(root, tid) or "")
+        out = root / "out"
+        if out.is_dir():
+            for p in sorted(out.glob(f"{tid}*.log")):
+                try: texts.append(p.read_text(errors="replace")[-8000:])
+                except OSError: pass
+    return "\n".join(texts)
+
+
+def _visual_proof_gap(repo, branch, main, root, tids=()):
+    """Why a change to a user-facing page lacks rendered proof (390/1280 wide, light/dark, built page), else ''."""
+    files = git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines()
+    pages = [f for f in files if PAGE_FILE.search(f)]
+    if not pages: return ""
+    text = _proof_texts(root, tids, repo, branch)
+    has_render = bool(_PROOF_IMG.search(text))
+    widths = {w for w in ("390", "1280") if re.search(rf"(?<!\d){w}(?!\d)", text)}
+    themes = {t for t in ("light", "dark") if re.search(rf"(?i)\b{t}\b", text)}
+    missing = [f"{w} {t}" for w in ("390", "1280") for t in ("light", "dark") if w not in widths or t not in themes]
+    if has_render and not missing: return ""
+    why = [] if has_render else ["rendered proof (built-page screenshot or probe output)"]
+    if missing: why.append("missing " + ", ".join(missing))
+    return f"page files {', '.join(pages[:5])}: " + "; ".join(why)
+
+
 def _drop_swarm_work(root, repo, wt, train, tid):
     """Drop committed work/ paths from a swarm-repo train after saving report blobs outside git; '' or why it failed."""
     if os.path.realpath(repo) != os.path.realpath(root): return ""
@@ -275,6 +384,16 @@ def _drop_swarm_work(root, repo, wt, train, tid):
     if rc: return "git rm work failed: " + o[-80:]
     rc, o = _g(wt, "commit", "-q", "-m", "Drop committed swarm work files before landing")
     return "" if rc == 0 else "commit dropping work/ failed: " + o[-80:]
+
+def _drop_job_reports(repo, wt, main, train, requested=()):
+    """Drop unrequested root-level/dated job report files from the train: (files, '') or ([], why it failed).
+    The lane branch keeps them; only the merge into main is spared, and the caller names the files it dropped."""
+    files = landing_state.job_report_files(repo, train, main, requested)
+    if not files: return [], ""
+    rc, o = _g(wt, "rm", "-q", "--ignore-unmatch", "--", *files)
+    if rc: return [], "git rm job reports failed: " + o[-80:]
+    rc, o = _g(wt, "commit", "-q", "-m", "Drop unrequested job report files before landing")
+    return ([], "commit dropping job reports failed: " + o[-80:]) if rc else (files, "")
 
 def _park(st, repo, main, branch, ref, is_pr, attempts, name, bought=None):
     """Park on the conflict the resolve was bought for (res_hash), so a main that changed it meanwhile gets a new one; else on that of ref, the ref the next tick compares."""
@@ -350,10 +469,13 @@ def status_line(root=None, ready=None, cfg=None):
         if not p.startswith(local): return False
         if p not in remotes: remotes[p] = git(p, "remote")
         return not remotes[p]
+    owners = 0
     for branch, v in brs.items():
         if v.get("state") != "tested" or branch in dropped: continue
         vs = _tested_verdicts(root, branch, v)
         if "drop" in vs and "land" not in vs: continue
+        if any(_review_owner(root, t) for t in _tested_tids(branch, v)):
+            owners += 1; continue
         land = "land" in vs or any(_review_none(root, t) for t in _tested_tids(branch, v))
         if not land:
             review += 1
@@ -365,7 +487,7 @@ def status_line(root=None, ready=None, cfg=None):
     except OSError: share = None
     # land_share.tested() reads git for each row (18 s), so its last count is used: rows it found merged, dropped, skipped or report-only wait for nobody
     closed = max(0, owner_pr - sum(int(n) for n in re.findall(r"\bowner (?:needed|active) (\d+)", share[1]))) if share else 0
-    owner_pr -= closed; tested = review + turn + owner_pr
+    owner_pr -= closed; tested = review + turn + owner_pr + owners
     mt = st.get("merged_today", {}); merged = len(mt.get("branches", [])) if mt.get("date") == today else 0
     if ready is None:
         try:
@@ -373,4 +495,4 @@ def status_line(root=None, ready=None, cfg=None):
         except OSError:
             ready = 0
     return (f"train: READY {ready}, resolving {resolving}, tested {tested} "
-            f"(awaiting review {review}, awaiting train turn {turn}, awaiting owner PR {owner_pr}), nothing to land {closed}, merged today {merged}")
+            f"(awaiting review {review}, awaiting train turn {turn}, awaiting owner PR {owner_pr}{f', awaiting owner {owners} (waits for its owner)' if owners else ''}), nothing to land {closed}, merged today {merged}")

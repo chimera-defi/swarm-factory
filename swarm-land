@@ -24,7 +24,7 @@ WAIT_S = 5          # seconds between merge-train retries while another pass is 
 WAIT_ROUNDS = 120   # up to ten minutes of waiting before the manual retry the operator asked to avoid
 
 
-def main(argv=None):
+def main(argv=None, sleep=time.sleep):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("repo")
     ap.add_argument("branch")
@@ -40,6 +40,10 @@ def main(argv=None):
     mt._g(repo, "fetch", "-q", "origin", a.branch)
     if mt._g(repo, "rev-parse", "--verify", "-q", a.branch + "^{commit}")[0]:
         raise SystemExit(f"refused: branch {a.branch} not found in {repo.name}")
+    import swarm.core.landing.reject as _rej
+    bad, why = _rej.rejected(pathlib.Path(a.root), repo, a.branch, ask=True)
+    if bad:
+        raise SystemExit(f"refused: {a.branch} is rejected work ({why}); it lands again only when someone re-queues it")
     main = mt._main_ref(repo)
     if not main:
         raise SystemExit(f"refused: {repo.name} has no main branch")
@@ -78,7 +82,7 @@ def main(argv=None):
                 break
             waited += 1
             print(f"merge train busy ({res.strip()}); waiting {WAIT_S}s and retrying", flush=True)
-            time.sleep(WAIT_S)
+            sleep(WAIT_S)
         parts = res.split("; ")
         if "another pass is running" in res:
             print(f"merge train still busy after {waited} waits; rerun swarm-land", flush=True)

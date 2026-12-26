@@ -1,11 +1,11 @@
 model	unit	usd	source	date
-flowmusic	track	0.06	recipes/media-route.md:24	2026-12-05
-ai-music	track	UNKNOWN	v6.1 not found (plan MEDIA_JOBS_1222.md:21)	2026-12-23
-seedance-2.5	second	0.217125	filmkit/gen/models.json:551	2026-12-05
-seedance-2.5-flash	second	0.0637	filmkit/gen/models.json:575	2026-12-23
-seedance-2-6	clip	UNKNOWN	not found (plan MEDIA_JOBS_1222.md:22)	2026-12-23
-kling-v3 (std)	second	0.0672	filmkit/gen/models.json:488	2026-12-23
-kling-v4-flash	second	0.0857	filmkit/gen/models.json:509	2026-12-23
-kling-v4	clip	UNKNOWN	not found (plan MEDIA_JOBS_1222.md:23)	2026-12-23
-MiniMax-Hailuo-2.3-Fast	second	0.0252	filmkit/gen/models.json:424	2026-12-23
-gemini-omni-1.2-flash	second	0.056	recipes/media-route.md:28	2026-12-05
+flowmusic	track	0.06	provider price list	2026-12-05
+ai-music	track	UNKNOWN	not listed	2026-12-23
+seedance-2.5	second	0.217125	provider price list	2026-12-05
+seedance-2.5-flash	second	0.0637	provider price list	2026-12-23
+seedance-2-6	clip	UNKNOWN	not listed	2026-12-23
+kling-v3 (std)	second	0.0672	provider price list	2026-12-23
+kling-v4-flash	second	0.0857	provider price list	2026-12-23
+kling-v4	clip	UNKNOWN	not listed	2026-12-23
+MiniMax-Hailuo-2.3-Fast	second	0.0252	provider price list	2026-12-23
+gemini-omni-1.2-flash	second	0.056	provider price list	2026-12-05

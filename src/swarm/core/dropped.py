@@ -428,20 +428,48 @@ def row_record(row, briefs):
     bid = row.get("brief") or _brief_id(row.get("branch", ""))
     return briefs[bid] if bid in briefs else source_record(bid, bid, by_base(briefs).get(base(bid), []))
 
-
+_REDO_SFX = re.compile(r"-(?:swarm|train|rs|fix|land)$")
+_REPLACED = re.compile(r"\b(?:only|(?:superseded|replaced|covered)[- ]by|moved[- ]to|redone (?:as|in))[:\s]+([a-z0-9][\w./-]*)|([a-z0-9][\w./-]*)\s+(?:lands|landed|replaces|supersedes|covers)\b", re.I)
+_REDO_LIVE = {"ok", "start", "sandbox", "box", "offloaded", "held", "landed", "land-ready", "split-done"}   # last STATUS word of work that can still land
 def _redo_base(n):
     t = _brief_id(n)
-    while (x := _CHAINX.sub("", t)) != t:
-        t = x
+    while (x := _CHAINX.sub("", _REDO_SFX.sub("", t))) != t: t = x
     return t
-
-
-def build_redo(row, rec, taken_ids):
+def _redo_exists(base, ids):
+    p = re.compile(rf"^{re.escape(base)}-again\d*(?:-(?:cont|retry|rq\d*))*$"); return any(p.match(str(i)) for i in ids)
+def _named_jobs(reason, successor, base, pool):
+    """Pool ids the reason or successor names as the replacement; a reviewer, a conflict or this row's own base is not one."""
+    n = {}
+    for i in (x for x in pool if not str(x).startswith("rv-")):
+        for k in {i, _brief_id(i), _redo_base(i)}:
+            if k: n.setdefault(k, []).append(i)
+    toks = [*_succs(reason, successor), *((m.group(1) or m.group(2)).strip("./-") for m in _REPLACED.finditer(reason or ""))]
+    out = []
+    for tok in map(_branch_name, toks):
+        for k in (tok, _brief_id(tok), _redo_base(tok)):
+            for i in n.get(k, ()):
+                if _redo_base(i) != base and i not in out: out.append(i)
+    return out
+def build_redo(row, rec, taken_ids, briefs=None, root=None, status_rows=None):
     base_id = _redo_base(row.get("brief") or row.get("branch", "")) or "redo"
+    if briefs is None and root is not None:
+        briefs = {i: r for i, r in read_briefs(root).items() if r["place"] in ("queue", "taken", "done", "queue-merged")}
+    pool = set(taken_ids or ()) | set((briefs or {}).keys())
+    if _redo_exists(base_id, pool): return None
+    named = _named_jobs(row.get("reason", ""), row.get("successor", ""), base_id, pool)
+    if named:
+        if status_rows is None and root is not None:
+            try: status_rows = _HOOKS["history"].latest_rows_all(root, 0)
+            except Exception: status_rows = {}
+        def alive(i):
+            place = ((briefs or {}).get(i) or {}).get("place")
+            if place in ("queue", "taken", "queue-parked"): return True
+            state = " ".join(((status_rows or {}).get(i) or [])[3:4]).split()   # unknown or ended without work: a spare redo beats lost work
+            return state[0] in _REDO_LIVE if state else place == "queue-merged"
+        if any(alive(i) for i in named): return None
     tid, n = base_id + "-again", 2
-    while tid in taken_ids:
-        tid = f"{base_id}-again{n}"
-        n += 1
+    while tid in pool:
+        tid = f"{base_id}-again{n}"; n += 1
     reason, detail = re.sub(r"\s+", " ", row.get("reason", ""))[:300], re.sub(r"\s+", " ", row.get("detail", ""))[:160]
     note = (
         f"Redo after drop (LOST): branch {row.get('branch', '-')} was dropped ({reason})"

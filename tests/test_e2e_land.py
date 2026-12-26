@@ -50,7 +50,7 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     fake_bin.add_runner_fakes(FAKE_LANE)
     repo = mkrepo(tmp_path / "repo")
 
-    put_brief(root / "queue", "work", repo, "Add feat.txt and commit it.")
+    put_brief(root / "queue", "work", repo, "Add feat.py and commit it.")
     task = run.take(LANE)
     assert task and task["id"] == "work", task
     state, got, log = run.run(LANE, task)
@@ -69,7 +69,7 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     ready(root, "work", "land")
     out2 = merge_train.run_tick(root=root, cfg=cfg, now=time.time() + 1)
     assert ": merged " in out2, out2
-    assert (repo / "feat.txt").read_text() == "feature\n", "main checkout holds the merged file"
+    assert (repo / "feat.py").read_text() == "feature\n", "main checkout holds the merged file"
 
     branch = "lane/work-swarm"
     assert branch in (root / "landed.txt").read_text().split(), "landed.txt must record the branch"
@@ -106,8 +106,14 @@ def test_failing_landing_test_blocks_merge_and_leaves_main(swarm_stack, tmp_path
 
 
 def test_conflict_queues_one_resolver_not_two(swarm_stack, tmp_path):
-    """Two branches that conflict with main queue exactly one resolver between them, however many passes
-    run: the second waits, and the one brief is never rewritten into a second."""
+    _check_conflict_queue(swarm_stack, tmp_path, overlap=True)
+
+
+def test_disjoint_conflicts_queue_two_resolvers(swarm_stack, tmp_path):
+    _check_conflict_queue(swarm_stack, tmp_path, overlap=False)
+
+
+def _check_conflict_queue(swarm_stack, tmp_path, overlap):
     st = _stack(swarm_stack)
     root = st.root
     import merge_train
@@ -120,7 +126,8 @@ def test_conflict_queues_one_resolver_not_two(swarm_stack, tmp_path):
     git(repo, "add", ".")
     git(repo, "commit", "-qm", "base")
     make_branch(repo, "bb", [("c.txt", "theirs\n" + C[4:])])
-    make_branch(repo, "bc", [("d.txt", "theirsD\n" + D[4:])])
+    second = ("c.txt", "theirsC\n" + C[4:]) if overlap else ("d.txt", "theirsD\n" + D[4:])
+    make_branch(repo, "bc", [second])
     (repo / "c.txt").write_text("mine\n" + C[4:])
     (repo / "d.txt").write_text("mineD\n" + D[4:])
     git(repo, "add", ".")
@@ -132,15 +139,14 @@ def test_conflict_queues_one_resolver_not_two(swarm_stack, tmp_path):
 
     for i in range(3):
         merge_train.run_tick(root=root, cfg=cfg, now=time.time() + i)
-    assert len(res_briefs(root)) == 1, res_briefs(root)
-    assert not (root / "queue" / "res-bb-2.md").exists()
-    assert not (root / "queue" / "res-bc.md").exists(), "one resolver per repo, not one per branch"
-    first = (root / "queue" / res_briefs(root)[0]).read_text()
-    states = {train_state(root, f"lane/{t}-swarm").get("state") for t in ("bb", "bc")}
-    assert "resolving" in states and "waiting-resolver" in states, states
+    expected = {"res-bb.md"} if overlap else {"res-bb.md", "res-bc.md"}
+    assert set(res_briefs(root)) == expected
+    first = {name: (root / "queue" / name).read_text() for name in expected}
+    states = [train_state(root, f"lane/{t}-swarm").get("state") for t in ("bb", "bc")]
+    assert states == ["resolving", "waiting-resolver" if overlap else "resolving"]
     for i in range(3, 6):
         merge_train.run_tick(root=root, cfg=cfg, now=time.time() + i)
-    assert len(res_briefs(root)) == 1 and (root / "queue" / res_briefs(root)[0]).read_text() == first
+    assert {name: (root / "queue" / name).read_text() for name in res_briefs(root)} == first
     assert not merge_train.git(str(repo), "show", "main:c.txt").startswith("theirs")
     assert not merge_train.git(str(repo), "show", "main:d.txt").startswith("theirsD")
 
@@ -163,7 +169,7 @@ def test_tick_train_land_nudge_concurrently_one_merge_one_review(swarm_stack, tm
     make_branch(repo, "ee", [("e.txt", "ready work\n")])
     add_worktree(root, repo, "ee")
     ready(root, "ee", "land")
-    make_branch(repo, "ff", [("f.txt", "reviewed later\n")])
+    make_branch(repo, "ff", [("f.py", "reviewed later\n")])
     add_worktree(root, repo, "ff")
     with open(root / "STATUS.tsv", "a") as fh:
         fh.write(f"{time.strftime('%H:%MZ', time.gmtime())}\t{LANE}\tff\tok\tcommits=1\n")
@@ -207,7 +213,7 @@ def test_tick_train_land_nudge_concurrently_one_merge_one_review(swarm_stack, tm
               if "Merge lane/ee-swarm" in l]
     assert len(merges) == 1, merges
     assert merge_train.git(str(repo), "show", "main:e.txt") == "ready work"
-    assert "f.txt" not in git(repo, "ls-tree", "--name-only", "main").split() and not (repo / "f.txt").exists(), \
+    assert "f.py" not in git(repo, "ls-tree", "--name-only", "main").split() and not (repo / "f.py").exists(), \
         "the tested-but-unreviewed branch must not merge"
     assert rv_briefs(root) == ["rv-ff.md"], rv_briefs(root)
 
@@ -253,7 +259,7 @@ def test_second_train_pass_with_main_unchanged_does_no_rebase_or_test(swarm_stac
     import merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
-    make_branch(repo, "gg", [("g.txt", "work\n")])
+    make_branch(repo, "gg", [("g.py", "work\n")])
     add_worktree(root, repo, "gg")
     with open(root / "STATUS.tsv", "a") as fh:
         fh.write(f"{time.strftime('%H:%MZ', time.gmtime())}\t{LANE}\tgg\tok\tcommits=1\n")
@@ -270,12 +276,45 @@ def test_second_train_pass_with_main_unchanged_does_no_rebase_or_test(swarm_stac
     assert train_state(root, "lane/gg-swarm").get("state") == "tested"
 
 
+
+def test_owner_pr_branch_is_not_retested_when_main_changed_other_files(swarm_stack, tmp_path):
+    """Main moving in files the branch does not touch keeps the owner-PR test result; a touched file retests."""
+    st = _stack(swarm_stack)
+    root = st.root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    lines = "".join(f"l{i}\n" for i in range(20))
+    (repo / "a.txt").write_text(lines)
+    (repo / "b.txt").write_text("base\n")
+    git(repo, "add", "a.txt", "b.txt")
+    git(repo, "commit", "-qm", "base")
+    make_branch(repo, "gg", [("a.txt", "first\n" + "".join(lines.splitlines(True)[1:]))])
+    add_worktree(root, repo, "gg")
+    ready(root, "gg", "land")
+    counter = tmp_path / "test-runs"
+    cfg = {"pr_only": [str(repo)], "tests": {repo.name: f"sh -c 'echo run >> {counter}; true'"}}
+    def move(name, text):
+        (repo / name).write_text(text)
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", "main moves")
+
+    merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+    assert counter.read_text().count("run") == 1
+    move("b.txt", "other\n")
+    out = merge_train.run_tick(root=root, cfg=cfg, now=time.time() + 1)
+    assert counter.read_text().count("run") == 1, out
+    assert "ready for owner PR" in out and train_state(root, "lane/gg-swarm").get("state") == "tested"
+    move("a.txt", "".join(lines.splitlines(True)[:-1]) + "main\n")
+    merge_train.run_tick(root=root, cfg=cfg, now=time.time() + 2)
+    assert counter.read_text().count("run") == 2
+
 def test_swarm_run_takes_a_brief_stops_on_sigterm_and_a_restart_keeps_the_job(swarm_stack, tmp_path, fake_bin):
     """`swarm run` started as swarm.service starts it: it takes a brief, stops on SIGTERM with the job back in queue/, and the
     next start finishes it (ok row with its commit) and stops cleanly. The lane's first call hangs, so the stop lands mid-job."""
     st = _stack(swarm_stack); (tmp_path / "home").mkdir(); started = tmp_path / "started"
     fake_bin.add_runner_fakes(f"if [ ! -e {started} ]; then touch {started}; sleep 60; fi\n" + FAKE_LANE)
-    repo = mkrepo(tmp_path / "repo"); put_brief(st.root / "queue", "work", repo, "Add feat.txt and commit it.")
+    repo = mkrepo(tmp_path / "repo"); put_brief(st.root / "queue", "work", repo, "Add feat.py and commit it.")
     env = {**os.environ, "HOME": str(tmp_path / "home"), "SWARM_COPY_ACTS": "1", "SWARM_UV_RUN": "1", "PYTHONFAULTHANDLER": "1"}
     status = lambda: (st.root / "STATUS.tsv").read_text()
 

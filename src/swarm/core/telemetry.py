@@ -1,9 +1,9 @@
 """The event store: telemetry.db (SQLite, WAL, git-ignored) is the source of truth for lane scorecards.
-Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day, settings_summary, v_provider/v_speed/v_cost/v_plan_use/v_failures/v_coverage.
+Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day/lane_model_day/lane_hour, settings_summary, v_provider/v_speed/v_cost/v_plan_use/v_failures/v_coverage.
 Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v<N>.bak); `swarm telemetry backfill` fills old rows NULL-only.
-ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), POOL_USAGE.tsv, POOL_TUNE.tsv and run.py's out/<job>.<lane>.json records.
+ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and run.py's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
-import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
+import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, time, urllib.request
 
 from swarm.core import brief as _brief
 from swarm.core import config as routing
@@ -11,22 +11,34 @@ from swarm.core import history as sr
 from swarm.core import quota as _quota
 from swarm.core.landing import proof as lp
 from swarm.core.landing import restack as rebase
+from swarm.core.landing import state as landing_state
+from swarm.core.landing import review as _lr
 from swarm.core.paths import ROOT
 from swarm.core import telemetry_parse as _tp
 from swarm.core import telemetry_views as _tv
 from swarm.core import telemetry_schema as _tschema
 from swarm.core import telemetry_boxes as _boxes
+from swarm.core import telemetry_host as _host
 from swarm.core import telemetry_export as _export
 from swarm.core import telemetry_ingest as _ingest
 from swarm.core import task as _task
 from swarm.core.flat import forward as _forward
 from swarm.core.telemetry_views import (PROVIDER_KEYS, LANE_DEFAULTS, LINEAGE_RULES, RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
-    success_sql, _default, _lane_cfg, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql,
+    success_sql, _default, _lane_cfg, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
     coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows)
 
-OCDB = pathlib.Path.home() / ".local/share/opencode/opencode.db"
+OCDB = routing.site_path("opencode_db")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 THINK_DEFAULT = "provider default"
+
+def thinking_level(L, variant=None, req=None, tool=None):
+    """Thinking level actually sent: the variant, a Devin model suffix, the lane effort, else its options.reasoningEffort; provider default when none."""
+    L = L or {}
+    if variant not in (None, "", "-"): return variant
+    if (tool or L.get("tool")) == "devin" and (m := re.search(r"-(minimal|low|medium|high|xhigh|max)$", req or "")): return m[1]
+    for v in (L.get("effort"), (L.get("options") or {}).get("reasoningEffort")):
+        if v in EFFORTS: return v
+    return THINK_DEFAULT
 
 def plan_name(provider, billing, usd, period):
     if billing == "plan" and usd: return f"{provider} ${float(usd):g}/{period or 'month'}"
@@ -69,11 +81,36 @@ def _sync_landed(con):
     want = "(id IN (SELECT job_row_id FROM lands WHERE job_row_id IS NOT NULL))"
     con.execute(f"UPDATE jobs SET landed={want} WHERE coalesce(landed,0) != {want}")
 
-def _land_tasks(con):
-    """A proven landing by any route (train, hand or PR merge) closes its task, but not one reopened after the proof."""
-    con.executemany("""UPDATE task SET state='landed', step='merged', landed_sha=coalesce(?, landed_sha), changed=?
+def _land_tasks(con, tips=None):
+    """A proven landing by any route (train, hand or PR merge) closes its task with its source branch, source commit and landed commit. tips: {brief: lane tip}, read before the write lock, for a job that recorded no commit."""
+    rows = con.execute("""SELECT l.brief_id, l.merge_sha, coalesce(l.proof_ts, l.ts) ts, l.branch,
+        coalesce((SELECT j.head_sha FROM jobs j WHERE j.id=l.job_row_id AND j.head_sha<>''),
+                 (SELECT j.head_sha FROM jobs j WHERE j.brief_id=l.brief_id AND j.head_sha<>'' ORDER BY j.ended DESC, j.rowid DESC LIMIT 1))
+        FROM lands l WHERE l.basis='proof'""").fetchall()
+    con.executemany("""UPDATE task SET state='landed', step='merged', branch=coalesce(nullif(?,''), branch),
+        source_sha=coalesce(?, source_sha), landed_sha=coalesce(?, landed_sha), changed=?
         WHERE id=? AND (state='archived' OR (state='closed' AND step='ended') OR (state='open' AND step='built' AND changed<=?))""",
-        [(sha, ts, _task.canonical(brief), ts) for brief, sha, ts in con.execute("SELECT brief_id, merge_sha, ts FROM lands WHERE basis='proof'").fetchall()])
+        [(branch, src or (tips or {}).get(brief), sha, ts, _task.canonical(brief), ts) for brief, sha, ts, branch, src in rows])
+
+def _commit_minute(cwd, sha):
+    """The merge commit's own committer time as lands.ts stores it (UTC, minute), else None when git does not have the sha."""
+    if not sha: return None
+    out = rebase.git(cwd, "show", "-s", "--format=%cI", sha)
+    try: return dt.datetime.fromisoformat(out.strip()).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except Exception: return None
+
+
+def lands_backfill_ts(con, root=None):
+    """Old lands rows keep the proof time in lands.ts; where git has the merge commit (merge_sha), record its commit time as the merge time."""
+    filled = 0
+    for brief, repo, sha, ts, branch in con.execute("SELECT brief_id, repo, merge_sha, ts, branch FROM lands WHERE coalesce(merge_sha,'')<>''").fetchall():
+        cwd = str(pathlib.Path(repo).expanduser()) if repo else str(root or ROOT)
+        if branch and (ref := lp.lane_ref(cwd, branch)) and rebase.git(cwd, "rev-parse", "--verify", "-q", ref) == sha: continue   # fast-forwarded: no merge commit to date it by
+        mt = _commit_minute(cwd, sha)
+        if mt and mt != ts:
+            con.execute("UPDATE lands SET ts=? WHERE brief_id=?", (mt, brief)); filled += 1
+    return filled
+
 
 def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     """One lands row per brief lineage on positive landed_proof for a lane/<job>-swarm branch; without briefs, recent unlanded lineages."""
@@ -81,7 +118,7 @@ def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     q = "SELECT DISTINCT brief_id FROM jobs WHERE brief_id IS NOT NULL AND brief_id NOT IN (SELECT brief_id FROM lands)"
     todo = [r[0] for r in con.execute(q + ("" if briefs is not None else " AND ended>=?"), () if briefs is not None else (iso(now - dt.timedelta(days=7)),))]
     if briefs is not None: todo = [b for b in todo if b in set(briefs)]
-    new, seen, repos, dirs = [], {}, {}, {}
+    new, seen, repos, dirs, srcs = [], {}, {}, {}, {}
     def repo_of(cwd):
         """(default branch, lane branches inside it, every lane's tip), read once per repo however many worktrees name it."""
         if cwd not in dirs: dirs[cwd] = lp.repo_key(cwd) if pathlib.Path(cwd).is_dir() else ""
@@ -101,7 +138,7 @@ def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
             main, merged, tips = repo_of(cwd)
             if br not in merged:   # archived, or landed rebased: the ledger or train row must hold this repo's current tip
                 tip = tips.get(br, ("", ""))[1]
-                if not (tip and lp.landing(root, cwd, br, tip, main)[0]): continue
+                if not (tip and lp.landed_trio(root, cwd, br, tip, main)[2]): continue
             if (cwd, br) not in seen:
                 try:
                     seen[cwd, br] = main if lp.landed_proof(cwd, br, main, status_file=sr.status_file(root))[0] else None
@@ -116,13 +153,15 @@ def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
             row = on[0] if len(on) == 1 else None
         ref = lp.lane_ref(cwd, br) or f"refs/heads/{br}"
         tip = rebase.git(cwd, "rev-parse", "--verify", "-q", ref) or ""
+        trio = lp.landed_trio(root, cwd, br, tip, main) if tip else ("", "", "", "")
         merge = (rebase.git(cwd, "rev-list", "--merges", "--ancestry-path", "--reverse", f"{ref}..{main}") or "").split("\n")[0]
-        if rebase._g(cwd, "merge-base", "--is-ancestor", ref, main)[0]: merge = lp.landing(root, cwd, br, tip, main)[0]   # rebased: the train's merge
+        if rebase._g(cwd, "merge-base", "--is-ancestor", ref, main)[0]: merge = lp.landing(root, cwd, br, tip, main)[0] or trio[2]   # rebased: the train's merge, else git proof alone
+        elif not merge: merge = trio[2]   # tip on main, or squash/copied landing: the landed commit on main
         repo = rebase.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") or None
-        new.append((brief, repo, br, merge or None, row, "proof", _ts(now)))
+        new.append((brief, repo, br, merge or None, row, "proof", (merge != tip and _commit_minute(cwd, merge)) or _ts(now), _ts(now))); srcs[brief] = tip or None   # a tip's own date is when it was written, not when it landed
     # written only now, so no git call runs while the write lock is held
-    added = con.executemany("INSERT OR IGNORE INTO lands (brief_id, repo, branch, merge_sha, job_row_id, basis, ts) VALUES (?,?,?,?,?,?,?)", new).rowcount if new else 0
-    _sync_landed(con); _land_tasks(con)
+    added = con.executemany("INSERT OR IGNORE INTO lands (brief_id, repo, branch, merge_sha, job_row_id, basis, ts, proof_ts) VALUES (?,?,?,?,?,?,?,?)", new).rowcount if new else 0
+    _sync_landed(con); _land_tasks(con, srcs)
     return added
 
 def _legacy_lands(con, now):
@@ -137,7 +176,7 @@ def _legacy_lands(con, now):
     for (brief,) in con.execute("SELECT DISTINCT brief_id FROM jobs WHERE landed=1 AND brief_id IS NOT NULL").fetchall():
         wins = con.execute(f"SELECT id, coalesce(landed,0) FROM jobs WHERE brief_id=? AND {sx}=1", (brief,)).fetchall()
         row = next((i for i, landed in wins if landed == 1), wins[0][0] if len(wins) == 1 else None)
-        con.execute("INSERT OR IGNORE INTO lands (brief_id, job_row_id, basis, ts) VALUES (?,?,'legacy',?)", (brief, row, _ts(now)))
+        con.execute("INSERT OR IGNORE INTO lands (brief_id, job_row_id, basis, ts, proof_ts) VALUES (?,?,'legacy',?,?)", (brief, row, _ts(now), _ts(now)))
     _sync_landed(con)
 
 def coverage_warnings(con, win="48h"):
@@ -163,6 +202,12 @@ def results(window="24h", lane=None):
     try: return results_split(con, con.execute(f"SELECT strftime('%Y-%m-%dT%H:%MZ','now','{ago}')").fetchone()[0], lane=lane)
     finally: con.close()
 
+def success_by_day(lane=None, days=7):
+    """Read-only wrapper for `swarm stats`: live_success over telemetry.db for the last days."""
+    con = connect(ro=True)
+    try: return live_success(con, days=days, lane=lane)
+    finally: con.close()
+
 def connect(ro=False, path=None, timeout=30):
     p = pathlib.Path(path or ROOT / "telemetry.db")
     con = _task.connect(p, timeout=timeout, ro=ro, isolation_level="", schema=False)
@@ -179,11 +224,58 @@ def open_ro(root=None, path=None):
     """Read-only connection to the unified telemetry db: never migrates, never writes (the reports' one opener)."""
     return connect(ro=True, path=path or db_path(root))
 
+def finish_open_owner(root, name, job):
+    """Job-finish open branch with its owner: the task row read and write core/landing asks for, here because only this module opens telemetry.db."""
+    try:
+        db = db_path(root)
+        tid = job or _task.canonical(str(name).removeprefix("lane/").removesuffix("-swarm"))
+        now = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+        con = _task.connect(db, timeout=10)
+        try:
+            row = con.execute("SELECT id, owner, branch FROM task WHERE id=? OR branch=?", (_task.canonical(tid), name)).fetchone()
+            if row is not None:
+                con.execute("UPDATE task SET owner=COALESCE(owner,?), branch=COALESCE(branch,?), changed=? WHERE id=?",
+                            (job, name, now, row[0]))
+            else:
+                con.execute("INSERT INTO task(id, ask, project, kind, state, step, why, owner, until, branch, source_sha, landed_sha, replaced_by, created, changed)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (_task.canonical(tid), "", "", "build", "open", "built", "finish state", job, None, name, None, None, None, now, now))
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        pass
+
 def query(sql, args=()):   # read-only: the `swarm sql` path
     con = connect(ro=True); con.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)   # ATTACH would create a file even here
     try:
         cur = con.execute(sql, args); return [d[0] for d in cur.description], cur.fetchall()
     finally: con.close()
+
+def _zen_payg_lanes(con):
+    """Lanes whose latest lane_hist entry is the pay-as-you-go provider without a balance API (zen)."""
+    try:
+        latest = con.execute("SELECT lane, provider_key, billing FROM lane_hist h WHERE ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)").fetchall()
+    except sqlite3.Error: return set()
+    return {lane for lane, pk, b in latest if pk == "opencode zen" and b == "payg"}
+
+def zen_days(root=None):
+    """[(UTC day, usd)] of served-job spend for the zen pay-as-you-go provider, from recorded job cost in the telemetry store (no balance API exists to read)."""
+    if not db_path(root).exists(): return []
+    try: con = open_ro(root)
+    except sqlite3.Error: return []
+    try:
+        lanes = _zen_payg_lanes(con)
+        ph = ",".join("?" * len(lanes)) or "NULL"
+        rows = con.execute(f"SELECT substr(ended,1,10), cost_usd FROM jobs WHERE ended IS NOT NULL AND cost_usd IS NOT NULL "
+                           f"AND cost_source<>'unknown' AND billing='payg' AND (provider_key='opencode zen' OR lane IN ({ph}))",
+                           tuple(lanes)).fetchall()
+    except sqlite3.Error: return []
+    finally: con.close()
+    days = {}
+    for d, c in rows:
+        if d: days[d] = days.get(d, 0.0) + (c or 0.0)
+    return [(d, round(v, 6)) for d, v in sorted(days.items())]
 
 def log_tune(lane, old, new, reason, ts=None):
     con = connect(); con.execute("INSERT OR IGNORE INTO tune (ts, lane, old, new, reason) VALUES (?,?,?,?,?)", (ts or time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), lane, old, new, reason)); con.commit(); con.close()
@@ -300,20 +392,41 @@ def lane_target(R, lane):
         return max(0.0, v / 100.0 if v > 1.5 else v)
     return 0.5
 
+REVIEW_ID_PREFIXES = ("rv", "hamster-rv", "sec-", "hunt-")
+_CHANGE_RE = re.compile(r"^(?:please\s+)?(?:implement|fix|add|build)\b", re.I)
+_FIRST_REVIEW_RE = re.compile(r"^(?:re-)?review\b|^audit\b", re.I)
+_CODE_EXT_RE = re.compile(r"\.(?:py|js|ts|tsx|jsx|go|rs|c|h|cc|cpp|hpp|sh|bash|zsh|rb|java|kt|swift|cs|php|pl|lua|sql|html|css|scss|vue|svelte|ex|exs|erl|hs|ml)\b", re.I)
+
+def _paths_code(headers):
+    for line in (headers or "").splitlines():
+        m = re.match(r"paths:\s*(.*)", line, re.I)
+        if m and _CODE_EXT_RE.search(m.group(1)): return True
+    return False
+
 def brief_type(job, text):
-    body = re.sub(r"^(\w+:[^\n]*\n)+", "", text)[:800].lower()
-    if job.startswith("rv"): return "review"
-    if re.search(r"\b(scan|survey|summari[sz]e|inventory|read-only|list every|catalog)\b", body): return "scan"
-    if re.search(r"\b(plan|design|propose|outline|spec)\b", body) and not re.search(r"\b(implement|fix|add|build)\b", body): return "plan"
-    return "review" if re.search(r"\breview\b", body) else "build"
+    hm = re.match(r"((?:\w+:[^\n]*\n)+)", text)
+    headers = hm.group(1) if hm else ""
+    body = text[len(headers):][:800]
+    first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+    if first.startswith("Continue ") and (m := re.search(r"\nOriginal brief:\n", text or "")):
+        return brief_type(re.sub(r"(?:-cont|-retry\d*|-rq\d*)+$", "", str(job or "")), text[m.end():])
+    if str(job or "").startswith(REVIEW_ID_PREFIXES): return "review"
+    if re.search(r"(?mi)^by:[ \t]*review-fix\b", headers): return "build"
+    if _FIRST_REVIEW_RE.search(first): return "review"
+    if _CHANGE_RE.search(first) or _paths_code(headers): return "build"
+    low = body.lower()
+    if re.search(r"\b(scan|survey|summari[sz]e|inventory|read-only|list every|catalog)\b", low): return "scan"
+    if re.search(r"\b(plan|design|propose|outline|spec)\b", low) and not re.search(r"\b(implement|fix|add|build)\b", low): return "plan"
+    return "review" if re.search(r"\breview\b", low) else "build"
 
 VERDICT_LINE = re.compile(r"(?im)^\s*(?:\*\*|__)?VERDICT(?:\*\*|__)?\s*:")
 COMMITS_RE = re.compile(r"\bcommits=(\d+)\b")
-REPORT_LINE = re.compile(r"(?im)\b(?:output|outputs|artifact|report):\s*[`'\"]?([\w./-]+\.[A-Za-z0-9]+)")
+REPORT_LINE = re.compile(r"(?im)^(?![ \t]{2,}).*?\b(?:output|outputs|artifact|report):\s*[`'\"]?([\w./-]+\.[A-Za-z0-9]+)")
 
 def has_verdict(text):
-    """True when the answer carries a VERDICT line (the review success definition)."""
-    return bool(VERDICT_LINE.search(_tp.oc2_plain(text)))
+    """True when the answer carries a VERDICT line (the review success definition), in any form the landing parser accepts."""
+    plain = _tp.ANSI_RE.sub("", _tp.oc2_plain(text))
+    return bool(VERDICT_LINE.search(plain)) or bool(_lr.review_outcome(plain)[0])
 
 def report_name(text):
     """The named report file a brief asks for (output:/report: line), or None."""
@@ -321,42 +434,9 @@ def report_name(text):
     return m.group(1) if m else None
 
 def brief_text_at(root, job):
-    root = pathlib.Path(root or ROOT)
-    for d in ("done", "taken", "queue", "queue-parked"):
-        p = root / d / f"{job}.md"
-        if p.exists():
-            try: return p.read_text(errors="replace")
-            except OSError: pass
-    return ""
+    return landing_state.brief_text(root or ROOT, job, dirs=("done", "taken", "queue", "queue-parked"))
 
 # ---- Claude Code session usage from ~/.claude/projects/*/*.jsonl (haiku lane and interactive sessions)
-FLEET_PATTERNS = ("crss", "ph_", "ah_", "rb-", "rv-")   # the swarm's own project dirs
-
-def fleet_project(name):
-    """True when a Claude project dir name is one of the fleet's own (crss, ph_, ah_, rb-, rv-)."""
-    return any(str(name or "").startswith(p) for p in FLEET_PATTERNS)
-
-def swarmable_threshold(cfg):
-    """The configured threshold under which a fleet project's output tokens per message keep it swarmable (None when unset)."""
-    if not isinstance(cfg, dict): return None
-    lanes = cfg.get("lanes")
-    sources = [(cfg.get("swarmable"), ("out_per_msg", "max_out_per_msg", "out_per_msg_max", "threshold", "max_out")),
-               (cfg, ("swarmable_out_per_msg", "swarmable_max_out_per_msg")),
-               (cfg.get("quota"), ("swarmable_out_per_msg", "out_per_msg"))]
-    if isinstance(lanes, dict):
-        sources += [(lane, ("swarmable_out_per_msg", "out_per_msg", "swarmable_max_out_per_msg")) for lane in lanes.values()]
-    for src, keys in sources:
-        if isinstance(src, dict):
-            for k in keys:
-                v = src.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool): return float(v)
-    return None
-
-def project_swarmable(name, out_per_msg, cfg):
-    """A fleet project stays swarmable while its output tokens per message stay under the configured threshold."""
-    th = swarmable_threshold(cfg)
-    return bool(fleet_project(name)) and th is not None and out_per_msg is not None and out_per_msg < th
-
 FIX_CLASS = {"brief": "educate-agent", "swarm": "fix-swarm", "provider": "provider-ask", "host": "fix-swarm", "lane": "fix-swarm"}
 def _not_expected_noop(a):
     likes = " OR ".join(f"coalesce({a}.brief_id,'') LIKE '{k}%'" for k in routing.NOOP_EXPECTED_KINDS)
@@ -375,9 +455,7 @@ def failures_report(now=None, days=7, limit=15):
 
 def _brief_cwd(job):
     for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
-        try: txt = (ROOT / d / f"{job}.md").read_text(errors="replace")
-        except OSError: continue
-        if (m := re.match(r"cwd:\s*(\S+)", txt)): return m.group(1)
+        if (m := re.match(r"cwd:\s*(\S+)", landing_state.brief_text(ROOT, job, dirs=(d,)))): return m.group(1)
     return None
 
 
@@ -441,6 +519,27 @@ def accounts(con, now, lanes, fetch, every_h=6):
             sr.append(sr.status_file(ROOT), iso(now), "-", lane, "ACCOUNT CREDIT_DEPLETED: top up the Fireworks balance", "")
     con.commit()
 
+# OpenCode fireworks-ai catalog, USD per million fresh input, cache read and output tokens.
+_FIREWORKS_LIST = {
+    "accounts/fireworks/models/deepseek-v4p1-flash": (0.30, 0.006, 1.20),
+    "accounts/fireworks/models/deepseek-v4p1-flash-1017": (0.30, 0.006, 1.20),
+    "accounts/fireworks/models/deepseek-v4p1-flash-1214": (0.15, 0.003, 0.60),
+}
+
+def _plan_list_prices(con):
+    fresh, cache, out = token_parts_sql()
+    rows = con.execute(f"""SELECT id, coalesce(model_res, model), {fresh}, {cache}, {out}
+        FROM jobs WHERE lane='fireworks' AND cost_source='plan' AND list_usd IS NULL
+        AND coalesce(tok_cache_write,0)=0""")
+    filled = 0
+    for jid, model, ti, cr, to in rows:
+        rates = _FIREWORKS_LIST.get((model or "").removeprefix("fireworks/"))
+        if not rates: continue
+        lane = dict(billing="plan", price_in=rates[0], price_cache_read=rates[1], price_out=rates[2])
+        _, _, price = job_cost(lane, ti, to, cache_read=cr)
+        filled += _ingest.enrich(con, jid, {"list_usd": price}, "computed")
+    return filled
+
 def backfill_costs(con, lanes):
     """Price unpriced rows with the billing in force at their end (lane_hist); priced rows are never rewritten from today's routing."""
     up = []
@@ -454,12 +553,19 @@ def backfill_costs(con, lanes):
     if up: con.executemany("UPDATE jobs SET cost_usd=?, cost_source=?, list_usd=?, prov=json_set(coalesce(prov,'{}'),'$.cost_source','repriced') WHERE id=?", up)
     con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.cost_usd', CASE WHEN where_run='box' THEN 'estimate_upper' ELSE 'estimate_lower' END) "
                 "WHERE cost_source='estimated' AND cost_usd>0 AND json_extract(coalesce(prov,'{}'),'$.cost_usd') IS NULL")   # no cache price: a bound
-    return len(up)
+    return len(up) + _plan_list_prices(con)
 
 def log_speed(rows, ts):
     con = connect()
     con.executemany("INSERT OR IGNORE INTO speed (ts, provider, model, n, med_tps, p90_tps, tokens, cost) VALUES (?,?,?,?,?,?,?,?)", [(ts, r["provider"], r["model"], r["n"], r["med_tps"], r["p90_tps"], r["tokens"], r["cost"]) for r in rows])
     con.commit(); con.close()
+
+def ingest_host(root=None, now=None, sar_dir=None, host="hetzner", runner=None):
+    """Read-only sar/sysstat history into host_meter (called by the telemetry tick timer; 0 when sar/files are absent)."""
+    con = connect()
+    try:
+        n = _host.ingest(con, root=root or ROOT, now=now, sar_dir=sar_dir, host=host, runner=runner); con.commit(); return n
+    finally: con.close()
 
 def log_step(step, wall_s, cpu_s):
     """One maintenance step's wall and CPU seconds, children included; `swarm sql "SELECT * FROM v_step"` reads them. Never fails the step."""
@@ -480,5 +586,5 @@ def limits(lane):
 _tp.brief_reason = _brief
 _tp._cfg_lanes = _cfg_lanes
 _tv._cfg_lanes = _cfg_lanes
-_forward(globals(), _tp, _tschema, _boxes, _export, _ingest)
+_forward(globals(), _tp, _tschema, _boxes, _host, _export, _ingest)
 _boxes._T = _export._T = _ingest._T = globals()

@@ -1,13 +1,15 @@
 """Merge train refusals that protect main, unsaved work, money and the train lock. Temp dirs only."""
 import fcntl
 import json
+import pathlib
 import threading
 import time
+import types
 
 import pytest
 
 from conftest import git, lane, mkrepo, point_root
-from fixtures_land import add_worktree, land_cfg, make_branch, ready, res_briefs, train_state
+from fixtures_land import add_worktree, land_cfg, make_branch, ready, res_briefs, swarm_land, train_state
 
 LINES = "".join(f"l{i}\n" for i in range(20))
 
@@ -64,6 +66,20 @@ def test_swarm_repo_work_files_stay_out_of_main_but_the_report_is_saved(swarm_st
     assert (root / "out" / "work-reports" / "wp" / "work" / "wp" / "report.md").read_text() == "the report\n"
 
 
+def test_every_eligible_branch_is_reported_even_when_unserved(swarm_stack, tmp_path):
+    """A pass limited to one merge still names the branch it could not reach and why."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "aa", [("a.txt", "a\n")])
+    _branch(root, repo, "bb", [("b.txt", "b\n")])
+    out = M.run_tick(root=root, cfg={**land_cfg(repo), "per_tick": 1}, now=time.time())
+    assert ": merged " in out, out
+    assert "lane/aa-swarm" in out and "lane/bb-swarm" in out, out
+    merged = "lane/aa-swarm" if "lane/aa-swarm: merged" in out else "lane/bb-swarm"
+    other = "lane/bb-swarm" if merged == "lane/aa-swarm" else "lane/aa-swarm"
+    assert f"{other}: waiting (per-tick limit" in out, out
+    assert (root / "LANDING.md").read_text().count(other) >= 1
+
+
 def test_work_files_in_other_repos_still_land_unchanged(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path)
     _branch(root, repo, "ow", [("feature.txt", "feature\n"), ("work/ow/report.md", "other repo report\n")])
@@ -90,12 +106,95 @@ def test_one_resolver_per_conflict(swarm_stack, tmp_path):
     assert res_briefs(root) == ["res-hh.md"]
 
 
+def test_an_already_landed_branch_clears_a_stuck_resolving_row(monkeypatch, tmp_path):
+    """A train row left 'resolving' for a branch that already landed must not keep holding it."""
+    from swarm.core.landing import train as T
+    branch = "lane/fx-meters-1226-swarm"
+    obj = types.SimpleNamespace(root=tmp_path, st={"branches": {branch: {"state": "resolving"}}}, reported=set(), results=[])
+    obj.say = types.MethodType(T.Pass.say, obj)
+    monkeypatch.setattr(T, "_landed_skip", lambda *a: True)
+    monkeypatch.setattr(T, "proof", types.SimpleNamespace(landed_set=lambda root: {branch}, log_no_landed=lambda *a: None))
+    monkeypatch.setattr(T, "_proof", lambda *a: (True, "merge-parent"))
+    run = types.SimpleNamespace(repo="r", name="n", base_ref="main")
+    T.Pass.branch(obj, run, (branch, "fx-meters-1226", None, True))
+    assert obj.st["branches"][branch]["state"] == ""
+    assert obj.results == [f"n {branch}: already landed"]
+
+
 def test_a_branch_that_guts_a_file_is_refused_as_stale(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path, [("big.txt", LINES)])
     _branch(root, repo, "dd", [("big.txt", "keep\n")])
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert train_state(root, "lane/dd-swarm")["state"] == "stale-base"
     assert (repo / "big.txt").read_text() == LINES
+
+
+def test_a_branch_that_leaves_REQUIREMENTS_md_stale_is_refused(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
+    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/rq-swarm")["state"] == "requirements-stale"
+    assert not (repo / "feature.txt").exists()
+    _branch(root, repo, "rqd", [("feature-ok.txt", "ok\n"), ("REQUIREMENTS.md", "| feature | state |\n| new | unverified |\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    assert train_state(root, "lane/rqd-swarm")["state"] == "merged"
+    assert (repo / "feature-ok.txt").exists() and not (repo / "feature.txt").exists()
+
+
+def _req_briefs(root):
+    return sorted(p.name for p in (pathlib.Path(root) / "queue").glob("req-*.md"))
+
+
+def test_requirements_stale_queues_one_resolver_and_lands_its_row_only(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
+    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
+    cfg = land_cfg(repo)
+    M.run_tick(root=root, cfg=cfg, now=time.time())
+    assert train_state(root, "lane/rq-swarm")["state"] == "requirements-stale"
+    assert _req_briefs(root) == ["req-rq.md"]
+    brief = (root / "queue" / "req-rq.md").read_text()
+    assert "lane/rq-swarm" in brief and "REQUIREMENTS.md" in brief and "feature.txt" not in brief
+    assert not (repo / "feature.txt").exists()
+    M.run_tick(root=root, cfg=cfg, now=time.time() + 1)
+    assert _req_briefs(root) == ["req-rq.md"] and not (repo / "feature.txt").exists()
+    (root / "queue" / "req-rq.md").rename(root / "done" / "req-rq.md")
+    git(repo, "checkout", "-q", "-b", "lane/req-rq-swarm", "lane/rq-swarm")
+    (repo / "REQUIREMENTS.md").write_text("| feature | state |\n| rq | verified |\n")
+    git(repo, "add", "REQUIREMENTS.md"); git(repo, "commit", "-qm", "requirements row")
+    git(repo, "checkout", "-q", "main")
+    M.run_tick(root=root, cfg=cfg, now=time.time() + 2)
+    assert train_state(root, "lane/rq-swarm")["state"] == "merged"
+    assert (repo / "feature.txt").exists() and "| rq | verified |" in (repo / "REQUIREMENTS.md").read_text()
+
+
+def test_requirements_resolver_changing_other_files_is_refused_for_a_new_review(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
+    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
+    cfg = land_cfg(repo)
+    M.run_tick(root=root, cfg=cfg, now=time.time())
+    (root / "queue" / "req-rq.md").rename(root / "done" / "req-rq.md")
+    git(repo, "checkout", "-q", "-b", "lane/req-rq-swarm", "lane/rq-swarm")
+    (repo / "REQUIREMENTS.md").write_text("| feature | state |\n| rq | verified |\n")
+    (repo / "feature.txt").write_text("sneaky code change\n")
+    git(repo, "add", "REQUIREMENTS.md", "feature.txt"); git(repo, "commit", "-qm", "row plus code")
+    git(repo, "checkout", "-q", "main")
+    M.run_tick(root=root, cfg=cfg, now=time.time() + 1)
+    st = train_state(root, "lane/rq-swarm")
+    assert st["state"] == "requirements-stale" and "new review" in st.get("note", "")
+    assert not (repo / "feature.txt").exists() and _req_briefs(root) == []
+
+
+def test_requirements_resolver_honours_drop_and_owner_review(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
+    _branch(root, repo, "dr", [("dropped.txt", "x\n")])
+    (root / "dropped.tsv").write_text("lane/dr-swarm\tduplicate\n")
+    _branch(root, repo, "ow", [("owned.txt", "x\n")])
+    (root / "done" / "ow.md").write_text(f"cwd: {repo}\nlane: any\nreview: owner\nMake owned.\n")
+    cfg = land_cfg(repo)
+    M.run_tick(root=root, cfg=cfg, now=time.time())
+    assert _req_briefs(root) == ["req-ow.md"]
+    assert "review: owner" in (root / "queue" / "req-ow.md").read_text()
+    assert train_state(root, "lane/dr-swarm").get("state", "") != "requirements-stale"
 
 
 def test_uncommitted_edits_in_the_main_checkout_are_not_merged_over(swarm_stack, tmp_path):
@@ -276,21 +375,23 @@ def test_a_hung_box_test_frees_the_train_lock(swarm_stack, tmp_path, monkeypatch
     finally:
         hang.set()
     assert train_state(root, "lane/hz-swarm")["state"] == "test-timeout" and gone == ["box"]
+    calls = []
+    monkeypatch.setattr(M.sandbox, "run_job", lambda *a, **k: calls.append(1) or (0, "ran", b"", b""))
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    assert not calls and "test-timeout on the same main and branch" in out, out
     with open(root / ".train.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_swarm_land_lands_only_through_the_train(swarm_stack, tmp_path):
     """The manual command cannot merge a red or unreviewed branch."""
-    import os, subprocess, sys
-    from conftest import REPO
+    import os
     M, root, repo = _train(swarm_stack, tmp_path)
     make_branch(repo, "x", [("b.txt", "feature\n")])
     add_worktree(root, repo, "x")
 
     def land(test):
-        return subprocess.run([sys.executable, str(REPO / "swarm-land"), str(repo), "lane/x-swarm",
-                               "--test", test, "--root", str(root)], capture_output=True, text=True, env=dict(os.environ))
+        return swarm_land(repo, "lane/x-swarm", test, root)
 
     cfg = json.loads(open(os.environ["SWARM_ROUTING"]).read())
     cfg["landing"] = {"auto": [str(repo)], "tests": {"repo": "true"}}
@@ -303,8 +404,7 @@ def test_swarm_land_lands_only_through_the_train(swarm_stack, tmp_path):
 
 
 def test_swarm_land_waits_when_the_train_is_busy(swarm_stack, tmp_path):
-    import os, subprocess, sys
-    from conftest import REPO
+    import os
     M, root, repo = _train(swarm_stack, tmp_path)
     make_branch(repo, "w", [("b.txt", "feature\n")])
     add_worktree(root, repo, "w")
@@ -314,14 +414,9 @@ def test_swarm_land_waits_when_the_train_is_busy(swarm_stack, tmp_path):
     open(os.environ["SWARM_ROUTING"], "w").write(json.dumps(cfg))
     lock = open(root / ".train.lock", "w")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    timer = threading.Timer(0.4, lock.close)
-    timer.start()
-    try:
-        r = subprocess.run([sys.executable, str(REPO / "swarm-land"), str(repo), "lane/w-swarm", "--test", "true", "--root", str(root)],
-                           capture_output=True, text=True, env=dict(os.environ))
-    finally:
-        timer.cancel(); lock.close()
-    assert r.returncode == 0 and (repo / "b.txt").exists(), r.stdout + r.stderr
+    with lock:
+        r = swarm_land(repo, "lane/w-swarm", "true", root, sleep=lambda s: lock.close())
+    assert "merge train busy" in r.stdout and r.returncode == 0 and (repo / "b.txt").exists(), r.stdout + r.stderr
 
 
 def test_one_resolver_per_repo_at_a_time(swarm_stack, tmp_path):
@@ -355,3 +450,334 @@ def test_root_REPORT_md_is_never_merged(swarm_stack, tmp_path):
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert train_state(root, "lane/rp-swarm")["state"] == "report-only"
     assert (repo / "REPORT.md").read_text() == "main report\n"
+
+
+def test_audit_report_branch_is_report_only_but_a_mixed_branch_lands_its_code_not_its_job_reports(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "au", [("SEO_AUDIT_1224.md", "audit\n"), ("DESIGN_AUDIT_1224.md", "audit\n"),
+                               ("design-audit-1224/companies/1280-light.png", "png\n")])
+    _branch(root, repo, "mx", [("feature.txt", "feature\n"), ("docs/guide.md", "# Guide\n"),
+                               ("docs/assets/logo.png", "png\n"), ("OTHER_AUDIT_1225.md", "audit\n")])
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/au-swarm")["state"] == "report-only"
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert not any(n in names for n in ("SEO_AUDIT_1224.md", "DESIGN_AUDIT_1224.md", "design-audit-1224/companies/1280-light.png"))
+    assert train_state(root, "lane/mx-swarm")["state"] == "merged"
+    for path in ("feature.txt", "docs/guide.md", "docs/assets/logo.png"):
+        assert path in names, path
+    assert "OTHER_AUDIT_1225.md" not in names, "a root-level job report must not reach main"
+    assert "OTHER_AUDIT_1225.md" in out, "one clear line must name the file kept off main"
+
+
+def test_a_real_docs_change_under_docs_audit_is_not_sunk(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "da", [("docs/audit/overview.md", "# Audit\n"), ("docs/audit/diagram-1224/flow.png", "png\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert train_state(root, "lane/da-swarm")["state"] == "merged"
+    assert "docs/audit/overview.md" in names and "docs/audit/diagram-1224/flow.png" in names
+
+
+def test_a_root_job_report_the_brief_asked_for_lands(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    (root / "done" / "rr.md").write_text(f"cwd: {repo}\nlane: any\noutput: SEO_AUDIT_1224.md\n\nWrite the report.\n")
+    _branch(root, repo, "rr", [("SEO_AUDIT_1224.md", "asked for\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert train_state(root, "lane/rr-swarm")["state"] == "merged"
+    assert "SEO_AUDIT_1224.md" in names
+
+
+def test_priv_report_is_report_only_but_a_brief_requested_tracked_report_lands(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "pr", [("priv_reports/leak.md", "private\n")])
+    (root / "done" / "tr.md").write_text(f"cwd: {repo}\nlane: any\noutput: reports/TRACKED_REPORT.md\n\nWrite the tracked report.\n")
+    _branch(root, repo, "tr", [("reports/TRACKED_REPORT.md", "asked for\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/pr-swarm")["state"] == "report-only"
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "priv_reports/leak.md" not in names
+    assert train_state(root, "lane/tr-swarm")["state"] == "merged"
+    assert "reports/TRACKED_REPORT.md" in names
+
+
+def test_a_review_branch_with_code_commits_lands_the_fix_not_the_builders_sha(swarm_stack, tmp_path):
+    """12-25: fx-581b landed the builder sha without the review branch's code fix; a report-only review branch still lands the builder sha."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "rvfix", [("f.txt", "build\n")])
+    git(repo, "branch", "lane/rv-rvfix-rq-swarm", "lane/rvfix-swarm")
+    git(repo, "checkout", "-q", "lane/rv-rvfix-rq-swarm")
+    (repo / "f.txt").write_text("fixed\n"); git(repo, "commit", "-qam", "review fix")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "rvfix")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "f.txt").read_text() == "fixed\n"
+    assert train_state(root, "lane/rvfix-swarm")["state"] == "merged"
+
+    _branch(root, repo, "rprep", [("g.txt", "build\n")])
+    git(repo, "branch", "lane/rv-rprep-rq-swarm", "lane/rprep-swarm")
+    git(repo, "checkout", "-q", "lane/rv-rprep-rq-swarm")
+    (repo / "reports").mkdir(exist_ok=True)
+    (repo / "reports" / "RV_rprep.md").write_text("review\n")
+    git(repo, "add", "reports/RV_rprep.md"); git(repo, "commit", "-qm", "review report")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "rprep")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    assert (repo / "g.txt").read_text() == "build\n"
+    assert not (repo / "reports" / "RV_rprep.md").exists()
+    assert train_state(root, "lane/rprep-swarm")["state"] == "merged"
+
+def test_review_owner_branch_never_lands_and_its_resolver_carries_owner(swarm_stack, tmp_path):
+    """review: owner is never merged by the train; status names its owner; a resolve brief for it keeps review: owner."""
+    M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
+    for tid in ("ow", "oc"):
+        (root / "done" / f"{tid}.md").write_text(f"cwd: {repo}\nreview: owner\nDo the work.\n")
+        with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tplain\t{tid}\tok\n")
+    _branch(root, repo, "ow", [("w.txt", "feature\n")])
+    _branch(root, repo, "oc", [("c.txt", "theirs\n" + LINES[3:])])
+    _move_main(repo, "c.txt", "mine\n" + LINES[3:])
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "lane/ow-swarm: tested, waits for its owner" in out, out
+    assert train_state(root, "lane/ow-swarm")["state"] == "tested" and not (repo / "w.txt").exists(), "owner branch must not merge"
+    assert "review: owner\n" in (root / "queue" / "res-oc.md").read_text(), "resolver must carry review: owner"
+    line = M.status_line(root, 0, land_cfg(repo))
+    assert "awaiting owner 1" in line and "awaiting review 0" in line, line
+    import land_share as L
+    scan = L.tested(root, time.time(), land_cfg(repo))
+    assert scan["counts"].get("waits for its owner") == 1 and not scan["rows"], scan
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    assert not (repo / "w.txt").exists() and not (repo / "c.txt").read_text().startswith("theirs"), "owner work stays unlanded"
+
+
+def test_an_unreviewed_review_branch_with_code_commits_is_refused(swarm_stack, tmp_path):
+    """12-25: a review branch the landing does not take may not carry code commits either; the taken fix still travels."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "nt", [("f.txt", "build\n")])
+    git(repo, "branch", "lane/rv-nt-swarm", "lane/nt-swarm")
+    git(repo, "checkout", "-q", "lane/rv-nt-swarm")
+    (repo / "f.txt").write_text("fixed\n"); git(repo, "commit", "-qam", "review fix")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "lane/rv2-nt-swarm", "lane/nt-swarm")
+    git(repo, "checkout", "-q", "lane/rv2-nt-swarm")
+    (repo / "g.txt").write_text("stray code\n"); git(repo, "add", "g.txt"); git(repo, "commit", "-qm", "unreviewed code")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "nt")
+    before = git(repo, "rev-parse", "main")
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "code commits not taken" in out, out
+    assert git(repo, "rev-parse", "main") == before, "the landing must be refused"
+    assert train_state(root, "lane/nt-swarm")["state"] == "rv-conflict"
+
+
+def test_a_report_only_branch_is_refused_as_that_before_any_other_gate(swarm_stack, tmp_path, monkeypatch):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "rpo", [("reports/RV_rpo.md", "review report\n")])
+    from swarm.core.landing import train as T
+    monkeypatch.setattr(T, "_tree_gate", lambda *a, **k: "tree differs")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/rpo-swarm")["state"] == "report-only"
+
+
+def test_report_only_build_still_takes_its_review_code_commits(swarm_stack, tmp_path):
+    """A report-only build branch with a review fix that adds code must land the code, not stop as report-only before taking it."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    make_branch(repo, "rpv", [("reports/RV_rpv.md", "review report\n")])
+    add_worktree(root, repo, "rpv")
+    git(repo, "branch", "lane/rv-rpv-swarm", "lane/rpv-swarm")
+    git(repo, "checkout", "-q", "lane/rv-rpv-swarm")
+    (repo / "tests").mkdir(); (repo / "tests" / "test_fix.py").write_text("def test_x(): pass\n")
+    git(repo, "add", "tests/test_fix.py"); git(repo, "commit", "-qm", "review fix")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "rpv")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/rpv-swarm")["state"] == "merged"
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "tests/test_fix.py" in names and "reports/RV_rpv.md" in names
+
+
+def test_a_report_only_brief_committing_a_root_report_file_is_skipped(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    (root / "done" / "chk.md").write_text(f"cwd: {repo}\nlane: any\nWrite nothing into the repo; a check only.\n")
+    _branch(root, repo, "chk", [("ASKS_731_WRAPPED_LABEL.md", "report\n")])
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/chk-swarm")["state"] == "report-only", out
+    assert "report-only" in out and "ASKS_731_WRAPPED_LABEL.md" not in git(repo, "ls-tree", "-r", "--name-only", "main")
+
+
+def test_a_docs_build_is_never_skipped_as_report_only(tmp_path):
+    from swarm.core.landing import branch as B
+    repo = tmp_path / "r"; repo.mkdir()
+    git(repo, "init", "-q", "-b", "main"); git(repo, "config", "user.email", "t@t"); git(repo, "config", "user.name", "t")
+    (repo / "README.md").write_text("a\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "base")
+    def branch(name, path):
+        git(repo, "checkout", "-q", "-B", name, "main"); (repo / path).parent.mkdir(exist_ok=True); (repo / path).write_text("new\n")
+        git(repo, "add", "-A"); git(repo, "commit", "-qm", name); return name
+    skipped = lambda br, brief: B._report_only_branch(str(repo), br, "main", brief=brief)
+    edited, page, named, note = branch("e", "README.md"), branch("p", "docs/guide.md"), branch("n", "GUIDE.md"), branch("x", "FINDINGS_X.md")
+    assert not skipped(edited, "Document flag X, no code change.") and not skipped(page, "Write a page on X, no code change.")
+    assert not skipped(named, "Write the guide, no code change.") and not skipped(note, "Document X.\nrun: grep -q X README.md\n")
+    guide = branch("c", "CONTRIBUTING.md")
+    for brief in ("Document how to contribute, no code change.", "Document how to contribute; write nothing in src/.", "Document how to contribute and the read-only review workflow."):
+        assert not skipped(guide, brief), brief
+    assert skipped(note, "Read-only audit of X. Commit nothing.")
+
+
+def test_train_tests_the_branch_with_the_reviewers_commit(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "rvt", [("f.txt", "build\n")])
+    git(repo, "branch", "lane/rv-rvt-swarm", "lane/rvt-swarm")
+    git(repo, "checkout", "-q", "lane/rv-rvt-swarm")
+    (repo / "f.txt").write_text("fixed\n"); git(repo, "commit", "-qam", "review fix")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "rvt")
+    out = M.run_tick(root=root, cfg=land_cfg(repo, "grep -q fixed f.txt"), now=time.time())
+    assert train_state(root, "lane/rvt-swarm")["state"] == "merged", out
+    assert (repo / "f.txt").read_text() == "fixed\n"
+
+
+def test_live_hook_owner_lands(swarm_stack, tmp_path, monkeypatch):
+    M, root, repo = _train(swarm_stack, tmp_path, [("hook file.py", "old\n")])
+    import land_share as L
+    _branch(root, repo, "hook", [("hook file.py", "new\n")])
+    _branch(root, repo, "other", [("other.txt", "ok\n")])
+    (root / "done" / "hook.md").write_text("by: hook-desk\n")
+    (tmp_path / "link").symlink_to(repo / "hook file.py")
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", str(settings))
+    command = f'timeout 5 python3 "{tmp_path}/link"'
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}}))
+    posts = []
+    monkeypatch.setattr(L.land_ready, "post_bus", lambda msg, key, to: posts.append((msg, key, to)) or True)
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "hook file.py").read_text() == "old\n", out
+    assert "live hook file: owner lands" in out and (repo / "other.txt").exists()
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    row = dict(repo=str(repo), name="repo", wait=[dict(info="lane/hook-swarm", tested=True, at=time.time())])
+    monkeypatch.setattr(L, "policy", lambda *a: "pr_only")
+    assert not L.owners(root, [row], {str(repo): "main"}, time.time(), lambda *a: True)
+    assert len(posts) == 1 and posts[0][2] == "hook-desk" and "live hook file: owner lands" in posts[0][0]
+
+
+@pytest.mark.parametrize("contents", [None, "{broken", '{"hooks":null}'])
+def test_bad_hook_settings_allow_landing(swarm_stack, tmp_path, monkeypatch, contents):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", str(settings))
+    if contents: settings.write_text(contents)
+    _branch(root, repo, "ok", [("hook.py", "ok\n")])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "hook.py").exists()
+
+
+def test_review_hook_stays_unmerged(swarm_stack, tmp_path, monkeypatch):
+    M, root, repo = _train(swarm_stack, tmp_path, [("hook.py", "old\n")])
+    make_branch(repo, "build", [("hook.py", "build\n")])
+    make_branch(repo, "rv-build-rq", [("hook.py", "new\n")], base="lane/build-swarm")
+    git(repo, "checkout", "-q", "main")
+    add_worktree(root, repo, "build")
+    ready(root, "build")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", "~/settings.json")
+    def install_hook(cmd, wt):
+        (tmp_path / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "python3 -I ~/repo/hook.py"}]}]}}))
+        return True, ""
+
+    monkeypatch.setattr(M._train, "_run_tests", install_hook)
+    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "live hook file: owner lands" in out
+    assert (repo / "hook.py").read_text() == "old\n"
+
+
+def test_behaviour_hook_lands_guard_stays_held(swarm_stack, tmp_path, monkeypatch):
+    M, root, repo = _train(swarm_stack, tmp_path, [("repeat-lint.py", "old\n"), ("private-repo-guard.py", "old\n")])
+    _branch(root, repo, "bh", [("repeat-lint.py", "new\n")])
+    _branch(root, repo, "gd", [("private-repo-guard.py", "new\n")])
+    _branch(root, repo, "ts", [("chrome-tabs-stop/stop.py", "new\n")])
+    _branch(root, repo, "bare", [("hooks/stop.py", "new\n")])
+    settings = tmp_path / "settings.json"
+    monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", str(settings))
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
+        {"command": f"python3 {repo}/repeat-lint.py"},
+        {"command": f"python3 {repo}/private-repo-guard.py"},
+        {"command": f"python3 {repo}/chrome-tabs-stop/stop.py"},
+        {"command": f"python3 {repo}/hooks/stop.py"}]}]}}))
+    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "repeat-lint.py").read_text() == "new\n", out
+    assert (repo / "chrome-tabs-stop" / "stop.py").read_text() == "new\n", out
+    assert (repo / "private-repo-guard.py").read_text() == "old\n", out
+    assert not (repo / "hooks" / "stop.py").exists(), out
+    assert "live hook file: owner lands" in out
+
+
+def _seed_waiting(root, repo, branch, files="c.txt", since=None):
+    p = root / "train.json"
+    st = json.loads(p.read_text()) if p.exists() else {"branches": {}}
+    st["branches"][branch] = {"state": "waiting-resolver", "repo": str(repo), "tid": branch[5:-5], "job_tid": branch[5:-5], "attempts": 0, "note": f"conflict: {files}", "since": since}
+    p.write_text(json.dumps(st))
+
+
+def _taken(root, repo, rid, files):
+    (root / "taken").mkdir(parents=True, exist_ok=True)
+    (root / "taken" / f"{rid}.md").write_text(f"cwd: {repo}\nlane: any\nConflicting files: {files}\nLast line: REPORT: sha\n")
+
+
+def test_a_waiting_resolver_row_whose_branch_is_gone_gets_a_terminal_state(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
+    _seed_waiting(root, repo, "lane/gone-swarm")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/gone-swarm")["state"] == "gone"
+
+
+def test_a_waiting_resolver_row_for_a_dropped_branch_is_parked_not_left_waiting(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
+    _branch(root, repo, "dd", [("c.txt", "dd\n" + LINES[3:])])
+    _seed_waiting(root, repo, "lane/dd-swarm")
+    (root / "dropped.tsv").write_text("lane/dd-swarm\t-\tdropped\n")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/dd-swarm")["state"] == "parked"
+
+
+def test_resolvers_on_disjoint_files_run_side_by_side_up_to_three_per_repo(swarm_stack, tmp_path):
+    from swarm.core.landing.resolve import _resolver_live
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _taken(root, repo, "res-a", "c.txt")
+    assert _resolver_live(root, repo, "x", files={"d.txt"}) is False
+    assert _resolver_live(root, repo, "x", files={"c.txt", "e.txt"}) is True
+    _taken(root, repo, "res-b", "e.txt")
+    assert _resolver_live(root, repo, "x", files={"f.txt"}) is False
+    _taken(root, repo, "res-c", "g.txt")
+    assert _resolver_live(root, repo, "x", files={"h.txt"}) is True
+
+
+def test_the_oldest_waiting_conflict_takes_the_free_repo_slot(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
+    for tid in ("aa", "bb"):
+        _branch(root, repo, tid, [("c.txt", f"{tid}\n" + LINES[3:])])
+    _move_main(repo, "c.txt", "mine\n" + LINES[3:])
+    _seed_waiting(root, repo, "lane/aa-swarm", since=2000000000)
+    _seed_waiting(root, repo, "lane/bb-swarm", since=1000)
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert len(res_briefs(root)) == 1
+    assert "lane/bb-swarm" in (root / "queue" / res_briefs(root)[0]).read_text()
+    assert train_state(root, "lane/aa-swarm")["state"] == "waiting-resolver"
+
+
+@pytest.mark.parametrize("ahead", [False, True])
+def test_live_hook_branch_base(swarm_stack, tmp_path, monkeypatch, ahead):
+    M, root, repo = _train(swarm_stack, tmp_path, [("hook.py", "old\n")])
+    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
+    git(repo, "branch", "-m", "master")
+    old = git(repo, "rev-parse", "HEAD").strip()
+    _move_main(repo, "hook.py", "landed\n")
+    git(repo, "remote", "add", "origin", str(tmp_path / "offline.git"))
+    git(repo, "update-ref", "refs/remotes/origin/master", old if ahead else "HEAD")
+    make_branch(repo, "other", [("other.txt", "ok\n")], base="master")
+    make_branch(repo, "hook", [("hook.py", "changed\n")], base="master")
+    git(repo, "checkout", "-q", "--detach")
+    if not ahead:
+        git(repo, "branch", "-f", "master", old)
+    assert not M._live_hook_hold(root, repo, "lane/other-swarm", files={"hook.py"})
+    assert not M._live_hook_hold(root, repo, "lane/other-swarm", "origin/master", files={"hook.py"})
+    assert M._live_hook_hold(root, repo, "lane/hook-swarm", files={"hook.py"})

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from swarm.core import config as _config
-import base64, collections, fcntl, hashlib, io, json, os, pathlib, re, shlex, subprocess, threading, time, urllib.error, urllib.request
+import base64, collections, fcntl, hashlib, io, json, os, pathlib, re, shlex, subprocess, threading, time
 from swarm.core import config as _config, paths as _paths
 from .base import box_reply, http, reply_size
 
@@ -79,7 +79,7 @@ def key():
     if _KEY is None:
         try:
             for n in ("agent37_api.key", "agent37"):
-                f = pathlib.Path.home() / "secrets" / n
+                f = _config.site_path("secrets_dir") / n
                 if f.exists(): _KEY = f.read_text().strip() or None; break
         except OSError:
             return None
@@ -365,7 +365,7 @@ def drs(did, cmd, timeout=300, env=None, bg=None):
         out = r.get("stdout") or ""
         m = re.findall(r"<<<(.*?)>>>", out, re.S)
         code = _rc(r.get("exit_code"))
-        text = m[-1] if m else out
+        text = m[-1] if m else out + (r.get("stderr") or "")
         return code, (_diag(did, text) if (code or not m) else text)
     n = bg or f"/tmp/bg{time.time_ns()}"
     launch = (f"echo {base64.b64encode(cmd.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; c=$?; echo $c > {n}.code; {{ [ $c -ne 0 ] || ! grep -q \">>>\" {n}.out; }} && {{ df -h; free -m; }} >> {n}.out 2>&1; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {PIDF}; for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
@@ -638,8 +638,8 @@ def _ensure_create(did, born):
 def _save():
     """Persist owned boxes so a restart adopts them into the warm pool instead of leaking them; merge with other live writers (merge_train)
     and replace atomically so one writer never drops another's; keyed-env boxes carry a never-pool flag."""
-    data = {d: [BORN.get(d, time.time()), USES.get(d, 1), int(d in SECRET), BTYPE.get(d, "vm"), sorted(REPOS.get(d, ())), int(d in TAINT)] for d in list(LIVE)}
-    with _slock:
+    with _slock:   # the snapshot is taken under the lock: an older one written last would drop a keyed flag or bring back a deleted box
+        data = {d: [BORN.get(d, time.time()), USES.get(d, 1), int(d in SECRET), BTYPE.get(d, "vm"), sorted(REPOS.get(d, ())), int(d in TAINT)] for d in list(LIVE)}
         gone = set(_gone); lockp = _BOXES.with_name(_BOXES.name + ".lock"); tmp = _BOXES.with_name(f".{_BOXES.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             with open(lockp, "a") as lf:
@@ -717,8 +717,15 @@ try:
             if e > s: busy, edge = busy + e - s, e
         if b - a - busy >= 200: x["gen_ms"] += b - a - busy; x["gen_tok"] += o
 except Exception: pass
+calls = ""
+try:
+    # Count tool parts even when their timing is missing. No session means no measurement.
+    count = c.execute("SELECT count(*) FROM part WHERE session_id IN (SELECT id FROM session WHERE time_created>=?) AND json_extract(data,'$.type')='tool'", (t0 * 1000,)).fetchone()[0]
+    if c.execute("SELECT 1 FROM session WHERE time_created>=? LIMIT 1", (t0 * 1000,)).fetchone():
+        calls = " tool_calls=%d" % count
+except sqlite3.Error: pass
 ti, to, cache = c.execute(q, (t0 * 1000,)).fetchone()
-print("box-tokens in=%d out=%d cache=%d cr=%d cw=%d reason=%d model=%s variant=%s gen_ms=%d gen_tok=%d t0=%d" % (ti, to, cache, x["cr"], x["cw"], x["reason"], "".join(x["model"].split()), "".join(x["variant"].split()), x["gen_ms"], x["gen_tok"], t0))
+print("box-tokens in=%d out=%d cache=%d cr=%d cw=%d reason=%d model=%s variant=%s gen_ms=%d gen_tok=%d t0=%d" % (ti, to, cache, x["cr"], x["cw"], x["reason"], "".join(x["model"].split()), "".join(x["variant"].split()), x["gen_ms"], x["gen_tok"], t0) + calls)
 """   # last lines of a box job's output (after cat): its opencode.db dies with the box, so telemetry reads speed (as speed.messages counts it) and tokens from the log
 
 

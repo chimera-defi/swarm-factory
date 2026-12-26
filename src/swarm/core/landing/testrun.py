@@ -3,14 +3,17 @@ import base64, os, pathlib, re, shlex, shutil, subprocess, threading, time
 
 from swarm.boxes import agent37, job
 from swarm.core import history
-from swarm.core.landing import proof, ready, resolve as _resolve, restack, state as landing_state
-from swarm.core.landing.resolve import _git, _run   # the train's git helpers, one copy in the package
+from swarm.core import pools
+from swarm.core.landing import proof, ready, restack, state as landing_state
+from swarm.core.landing.resolve import _git, _review_refs, _run   # the train's git helpers, one copy in the package
+from swarm.core.landing.testcmd import _tests_for, _uv_pytest
 from swarm.core.paths import ROOT
 
 # Injected by merge_train.py; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
 _ROUTING_PATH = None                                                  # routing.PATH
 _A37 = agent37                                                        # the flat sandbox_a37 module (a box job's backend)
+_SSH = None                                                           # sandbox_ssh, the flat-cost ssh box backend
 _WORKTREE = lambda *a, **k: None                                      # merge_train._worktree
 _LANDED_SKIP = lambda *a, **k: False                                  # merge_train._landed_skip
 _STALE_BASE = lambda *a, **k: None                                    # merge_train._stale_base
@@ -23,39 +26,6 @@ def _train_has_lane_commits(repo, main, train, candidate, fork):
     base = fork or _git(repo, "merge-base", main, candidate) or main
     lane = set(_git(repo, "log", "--no-merges", "--format=%s", f"{base}..{candidate}").splitlines())
     return bool(lane and (train_c := set(_git(repo, "log", "--no-merges", "--format=%s", f"{main}..{train}").splitlines())) and lane & train_c)
-
-def _uv_pytest(wt):
-    """pytest under uv, the cwd on sys.path; --frozen needs a lockfile, --isolated resolves without writing one."""
-    unlocked = (pathlib.Path(wt) / "pyproject.toml").is_file() and not (pathlib.Path(wt) / "uv.lock").is_file()
-    return f"uv run {'--isolated' if unlocked else '--frozen'} --with pytest python -m pytest"
-
-def _tests_for(repo, wt, main, train, tests, name):
-    if not isinstance(tests, dict): tests = {}   # a bare path/command (or any non-map) is not a repo -> test command table
-    for k in (name, str(repo), os.path.realpath(str(repo))):
-        v = tests.get(k)
-        if isinstance(v, str) and v.strip(): return v
-    changed = [f for f in _git(wt, "diff", "--name-only", f"{main}..{train}").splitlines() if f]
-    picks = []
-    for f in changed:
-        p = pathlib.Path(f); b = p.name
-        if b.endswith(".py") and (b.startswith("test_") or b.endswith("_test.py")): picks.append(f)
-        elif b.endswith(".py"):
-            stem = p.stem
-            for base in (p.parent, pathlib.Path("."), pathlib.Path("tests"), pathlib.Path("tests/unit")):
-                for tp in (base / f"test_{stem}.py", base / f"{stem}_test.py"):
-                    if (wt / tp).is_file(): picks.append(str(tp))
-    picks = list(dict.fromkeys(p for p in picks if (wt / p).is_file()))
-    if picks:
-        return (_uv_pytest(wt) if shutil.which("uv") else "python3 -m pytest") + " -q " + " ".join(shlex.quote(p) for p in picks)
-    cmds = []
-    for f in changed:
-        if not (wt / f).is_file(): continue
-        q = shlex.quote(f)
-        if f.endswith(".py"): cmds.append(f"python3 -m py_compile {q}")
-        elif f.endswith(".sh"): cmds.append(f"bash -n {q}")
-        elif f.endswith((".js", ".mjs", ".cjs")): cmds.append(f"node --check {q}")
-    cmds.append(f"git diff --check {shlex.quote(main)}..{shlex.quote(train)}")
-    return " && ".join(cmds)
 
 class _AnyOverlap(set):
     """Overlaps every change; the overlap reads as the reason held here."""
@@ -82,30 +52,53 @@ def _main_worktree(repo, main):
     return None
 
 def _sandbox_enabled():
+    try: return "agent37" in ((_ROUTING_LOAD().get("sandbox") or {}).get("provider") or []) and bool(_A37.available())
+    except Exception: return False
+def _ssh_test_enabled(wt):
+    try: return _SSH is not None and _SSH.available() and _SSH.allowed(wt) and (proof.repo_key(wt) != proof.repo_key(ROOT) or bool(((_ROUTING_LOAD().get("sandbox") or {}).get("ssh") or {}).get("test_root", False)))   # sandbox.ssh.deny never reaches the ssh box; own suite behind test_root (default off)
+    except Exception: return False
+
+def _box_setup(cmd, wt, backend):
+    branches = () if not re.search(r"\bgit\b", cmd) else tuple(dict.fromkeys([b for b in ("main", "master") if subprocess.run(["git", "-C", str(wt), "show-ref", "--verify", "--quiet", f"refs/heads/{b}"], capture_output=True).returncode == 0] + [b for b in [subprocess.run(["git", "-C", str(wt), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()] if b]))
+    _stop = _ROUTING_LOAD()["schedule"].get("load_stop", os.cpu_count()); prepared = job.prepare(str(wt), backend, branches=branches, history=bool(branches), load_stop=_stop, other_running=lambda: any((ROOT / "live").glob("*.start")))
+    return branches, prepared
+
+def _box_cmd(cmd, wt):
+    cmd = re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd); box_cmd, rp = cmd, pathlib.Path(_ROUTING_PATH) if _ROUTING_PATH else None   # a box's system python3 has no pytest and sees none of the synced .venv; uv is on every box and sees both
     try:
-        if "agent37" not in ((_ROUTING_LOAD().get("sandbox") or {}).get("provider") or []): return False
-        return bool(_A37.available())
-    except Exception:
-        return False
+        if rp and rp.is_file(): b64, dest = base64.b64encode(rp.read_bytes()).decode(), f"~/.config/crss/{rp.name}"; box_cmd = f"mkdir -p ~/.config/crss && printf %s {shlex.quote(b64)} | base64 -d > {dest} && export SWARM_ROUTING={dest}; {cmd}"
+    except OSError: pass
+    return box_cmd
+
+def _box_verdict(rc, text):
+    lines = text.strip().splitlines(); gap = next((x for x in lines if "No module named" in x), None) if rc else None; return rc == 0, ((gap or lines[-1])[-200:] if lines else f"rc={rc}")   # pytest ends on a count: the missing module is further up
+
+def _run_tests_ssh(cmd, wt):
+    if not _SSH.take_slot(): raise RuntimeError("ssh box pool full")   # full pool falls through to the next provider
+    did = prepared = None
+    try:
+        branches, prepared = _box_setup(cmd, wt, _SSH); did = _SSH.create("merge-train")   # no repo mirror grant for test runs
+        rc, text, _, _ = job.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", 900, backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+        return _box_verdict(rc, text)
+    finally:
+        for clean in (lambda: did and _SSH.cleanup(did), lambda: prepared and prepared["snap"].cleanup()):   # a lease is not recorded in the train process, so always clean it up; one failed cleanup does not skip the other
+            try: clean()
+            except Exception: pass
+        _SSH.release_slot()
+
+def _run_tests_boxrun(cmd, wt):
+    try: r = subprocess.run(["boxrun", str(wt), _box_cmd(cmd, wt)], capture_output=True, text=True, timeout=1200, env={**os.environ, "BOXRUN_TIMEOUT": "900", "BOXRUN_WAIT": "120"})   # a full box falls back to the host
+    except subprocess.TimeoutExpired: raise RuntimeError("boxrun transport timeout")
+    lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
+    if not r.returncode: return True, tail
+    if r.returncode == 124: return None, "box test timeout 900 s"
+    if r.returncode in (2, 3, 75) or r.returncode >= 128: raise RuntimeError(f"boxrun unavailable (rc {r.returncode})")
+    return False, tail
 
 def _run_tests_sandbox(cmd, wt):
     did = prepared = None
     try:
-        branches = ()
-        if re.search(r"\bgit\b", cmd):
-            branches = tuple(dict.fromkeys(
-                [b for b in ("main", "master") if subprocess.run(["git", "-C", str(wt), "show-ref", "--verify", "--quiet", f"refs/heads/{b}"], capture_output=True).returncode == 0]
-                + [b for b in [subprocess.run(["git", "-C", str(wt), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()] if b]))
-        prepared = job.prepare(str(wt), _A37, branches=branches, history=bool(branches), load_stop=_ROUTING_LOAD()["schedule"].get("load_stop", os.cpu_count()), other_running=lambda: any((ROOT / "live").glob("*.start")))
-        did = _A37.create("merge-train")
-        # a box's system python3 has no pytest and sees none of the synced .venv; uv is on every box and sees both
-        cmd = re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd)
-        box_cmd, rp = cmd, pathlib.Path(_ROUTING_PATH) if _ROUTING_PATH else None
-        try:
-            if rp and rp.is_file():
-                b64, dest = base64.b64encode(rp.read_bytes()).decode(), f"~/.config/crss/{rp.name}"
-                box_cmd = f"mkdir -p ~/.config/crss && printf %s {shlex.quote(b64)} | base64 -d > {dest} && export SWARM_ROUTING={dest}; {cmd}"
-        except OSError: pass
+        branches, prepared = _box_setup(cmd, wt, _A37); did = _A37.create("merge-train"); box_cmd = _box_cmd(cmd, wt)
         orig_direct, res = _A37.DIRECT, {}
         def _job():
             try: res["ok"] = job.run_job(did, "train", str(wt), box_cmd, "", 900, backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
@@ -137,9 +130,7 @@ def _run_tests_sandbox(cmd, wt):
     except Exception:
         try: _A37.delete(did)
         except Exception: pass
-    lines = text.strip().splitlines()
-    gap = next((x for x in lines if "No module named" in x), None) if rc else None   # pytest ends on a count: the missing module is further up
-    return rc == 0, ((gap or lines[-1])[-200:] if lines else f"rc={rc}")
+    return _box_verdict(rc, text)
 
 def _run_tests_host(cmd, wt):
     try: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=900)
@@ -158,15 +149,27 @@ def _box_gap(note):
 
 def _run_tests(cmd, wt):
     box = ""   # a real box failure is kept beside the host's verdict
-    if _sandbox_enabled() and proof.repo_key(wt) != proof.repo_key(ROOT):   # the swarm's own suite takes 3 min here and never ends in a box (15 min limit)
+    root_repo = proof.repo_key(wt) == proof.repo_key(ROOT)
+    for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("boxrun", root_repo and shutil.which("boxrun"), _run_tests_boxrun), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then boxrun for our own repo, then Agent37
+        if not enabled: continue
         try:
-            ok, tail = _run_tests_sandbox(cmd, wt)
+            ok, tail = run(cmd, wt)
             if ok is None: return None, tail
             if ok: return ok, tail   # a box failure is confirmed here: boxes fail tests the host passes
-            if not _box_gap(tail): box = f"; box: {tail}"
-        except Exception: pass
+            if not _box_gap(tail): box = f"{box}; box: {tail}"
+        except Exception as e:
+            first = (str(e).strip().splitlines() or [""])[0]
+            try: first = pools.scrub(first)[:160]
+            except Exception: first = first[:160]
+            failed = f"{name} runner failed: {type(e).__name__}: {first}"
+            print(f"testrun: {failed}; falling back", flush=True)   # the journal keeps it even when the host tests then pass
+            box = f"{box}; {failed}"
     ok, tail = _run_tests_host(cmd, wt)
     return ok, tail if ok else f"{tail} (host){box}"   # the host's word first: callers read how it starts
+
+def _review_changes_code(repo, ref, tip):
+    rc, paths = _run(repo, "diff", "--no-renames", "--name-only", ref, tip)
+    return rc or any(not landing_state.REPORT_FILE.search(f) for f in paths.splitlines())
 
 def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
@@ -175,11 +178,15 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
     if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, main): return [], set()
     size = st.setdefault("stack_max", {})   # repo -> stack size: halved when a stack's test gave no answer (timeout), doubled when it passed whole
     limit = min(limit, size.get(name, limit))
-    for branch, job_tid, _, _ in ready[:limit]:
+    for branch, job_tid, _, _ in ready:
+        if len(stack) >= limit: break   # skip branches that conflict with main or the stack; later clean ones still fill it
         v = st["branches"].get(branch, {})
         ref = v["candidate"] if v.get("candidate") and _git(repo, "rev-parse", "--verify", "-q", v["candidate"]) else branch
         if v.get("state") not in (None, "", "tested", "main-moved") or _run(repo, "merge-base", "--is-ancestor", ref, main)[0] == 0 \
-                or _LANDED_SKIP(root, repo, main, branch, job_tid) or _resolve._review_branches(repo, root, job_tid) or _STALE_BASE(repo, main, ref): continue
+                or _LANDED_SKIP(root, repo, main, branch, job_tid) or _STALE_BASE(repo, main, ref): continue
+        # A builder tree superseded by review fixes can mask a failing earlier branch.
+        if any(_review_changes_code(repo, ref, tip) for _, tip, *_ in _review_refs(repo, root, job_tid)):
+            continue
         prev = _git(wt, "rev-parse", "HEAD")
         if _run(wt, "merge", "--no-ff", "-q", "-m", f"stack {branch}", ref)[0]:
             _run(wt, "merge", "--abort"); continue

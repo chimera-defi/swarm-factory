@@ -47,12 +47,15 @@ def configure(quota=None, load=None, lane_held=None, providers=None, db=None):
 
 
 def boost_line(L, now=None):
-    """'Ultra Fast until HH:MMZ' while the lane's timed boost is active, else None."""
+    """'Ultra Fast until HH:MMZ' (or 'MM-DD HH:MMZ' when not today) while the lane's timed boost is active, else None."""
     b = L.get("boost")
     if not isinstance(b, dict) or not b.get("model"): return None
-    u = b.get("until", 0)
-    if isinstance(u, str): u = _ts(u, now or time.time())
-    return "Ultra Fast until " + time.strftime("%H:%MZ", time.gmtime(u)) if u is not None and (now or time.time()) < u else None
+    now = now or time.time(); u = b.get("until", 0)
+    if isinstance(u, str): u = _ts(u, now)
+    if u is None or now >= u: return None
+    tu, tn = time.gmtime(u), time.gmtime(now)
+    fmt = "%H:%MZ" if (tu.tm_year, tu.tm_yday) == (tn.tm_year, tn.tm_yday) else "%m-%d %H:%MZ"
+    return "Ultra Fast until " + time.strftime(fmt, tu)
 
 def _usage_vals(tokens):
     try: return {k: float(v) for k, _, v in (tok.partition("=") for tok in tokens)}
@@ -198,6 +201,7 @@ def _lane_aliases(cfg):
     go_lanes = [n for n, L in lanes.items() if str(L.get("gateway", "")).lower() == "go"]
     if go_lanes: aliases["go"] = "godeepseek" if "godeepseek" in go_lanes else go_lanes[0]
     else: aliases["go"] = next((c for c in ("godeepseek", "go") if c in lanes), aliases.get("go", ""))
+    aliases.update({name.strip().lower(): name for name in lanes})  # Explicit lane names outrank shared gateways and model prefixes.
     return {k: v for k, v in aliases.items() if k and v}
 
 def _quota_source_key(root, cfg):
@@ -360,12 +364,6 @@ def lane_quota(R, lane, root=None, now=None):
             "next_reset": min(future) if future else None, "target": target, "target_pct": target * 100.0,
             "ratio": (used / target) if (used is not None and target > 0) else None, "held": held}
 
-def quota_used_pct(R, lane, root=None, now=None):
-    """Per-lane quota used percent from real in-window readings only (binding window); None when the lane has no reading."""
-    try:
-        return lane_quota(R, lane, root, now)["used_pct"]
-    except Exception:
-        return None
 
 def quota_window_cell(q):
     """Per-lane labelled windows, binding headline first: 'omp week 91% resets 12-27 19:49Z | 5h 7% | read 3m ago'."""
@@ -486,14 +484,14 @@ def _probe_reply(lane, b, now):
         o = _dig(b, path)
         if o is None and path.startswith("usage."): o = _dig(b, path[6:])
         if not isinstance(o, dict):
-            if path != "token_pass.window": continue
+            if path != "token_pass.window" or o is None: continue
             o = {}
         if (not o and extra == "cc") or (need_cap and (o.get(uk) is None or float(o.get(ck) or 0) <= 0)): continue
         u = float(o.get(uk) or 0)
         vals[kind] = (100 if scale < 0 else 0) + scale * (u / max(1e-9, float(o.get(ck) or 1)) if ck else u)
         resets[kind] = _probe_ts(o.get(rk), now)
     if extra == "balance": return vals, resets, {"balance": f"{float(b.get('balance_usd') or 0):.2f}USD"}, False
-    if extra == "vercel": return vals, {**resets, "monthly": resets.get("monthly")}, {"balance": f"{b.get('balance')}USD", "total_used": f"{b.get('total_used')}USD"}, False
+    if extra == "vercel": tp = b.get("token_pass") or {}; return vals, {**resets, "monthly": resets.get("monthly")}, {"balance": f"{b.get('balance')}USD", "total_used": f"{b.get('total_used')}USD", "granted": tp.get("granted"), "remaining": tp.get("remaining")}, False
     if extra == "omp": return vals, resets, {"plan": str((b.get("plan") or {}).get("name") or "n/a")}, False
     if extra == "go": return vals, resets, {"plan": "go"}, False
     c = b.get("credits") or {}
@@ -553,6 +551,9 @@ def apply_ultrafast(d, now=None):
     try:
         now = time.time() if now is None else now
         model, end = d.get("ultrafastModel"), d.get("ultrafast_end")
+        source = d.get("ultrafast_source")
+        source = source.strip().lower() if isinstance(source, str) else ""
+        if source not in ("free", "drop", "daily_drop", "scheduled_drop"): return None
         if not d.get("ultrafast_active") or not isinstance(model, str) or not model.startswith("accounts/fireworks/routers/") or not isinstance(end, str): return None
         e = _ts(end, now, True)
         if e is None or not 0 < e - now <= 48 * 3600: return None
@@ -572,8 +573,8 @@ FW_PROMPT = ("Read-only. Load tools in ONE ToolSearch: select:mcp__claude-in-chr
  "Run tabs_context_mcp without createIfEmpty first; createIfEmpty:true only if no group; ONE tab; never type credentials; stop at a login form; change nothing. "
  "Navigate to https://nexus.fireworks.ai/ then javascript_tool: const t=await (await fetch('/',{credentials:'include'})).text(); "
  "const m=t.match(/planUsage[^]{0,400}/); return the numbers monthly.usedPercent, monthly.resetsAtMs, session.usedPercent, session.resetsAtMs found in that text (the RSC payload escapes quotes). "
- "In the same text find the escaped-quote snapshot with \"status\":{\"active\":<bool>,\"windowStartTime\":\"...\",\"windowEndTime\":\"...\",...,\"activeWindow\":{\"source\":...}} and the \"ultrafastModels\" list whose entries have \"model\" and \"ultrafastModel\" (the router id). Return ultrafast_active = status.active, ultrafast_end = status.windowEndTime, and ultrafastModel = the ultrafastModel of the newest DeepSeek V4.1 Flash entry (highest version in model); use null when absent. "
- "If that text has no planUsage this browser is signed out: close your tab, then list_connected_browsers, select_browser the next one not tried yet, and repeat there; error only when every connected browser is signed out. Close your tab, then answer with ONE line of JSON only: {\"monthly\":<pct>,\"session\":<pct>,\"monthly_reset_ms\":<n>,\"session_reset_ms\":<n>} or {\"error\":\"...\"}.")
+ "In the same text find the escaped-quote snapshot with \"status\":{\"active\":<bool>,\"windowStartTime\":\"...\",\"windowEndTime\":\"...\",...,\"activeWindow\":{\"source\":...}} and the \"ultrafastModels\" list whose entries have \"model\" and \"ultrafastModel\" (the router id). Return ultrafast_active = status.active, ultrafast_end = status.windowEndTime, ultrafast_source = activeWindow.source, and ultrafastModel = the ultrafastModel of the newest DeepSeek V4.1 Flash entry (highest version in model); use null when absent. "
+ "If that text has no planUsage this browser is signed out: close your tab, then list_connected_browsers, select_browser the next one not tried yet, and repeat there; error only when every connected browser is signed out. Close your tab, then answer with ONE line of JSON only: {\"monthly\":<pct>,\"session\":<pct>,\"monthly_reset_ms\":<n>,\"session_reset_ms\":<n>,\"ultrafast_active\":<bool>,\"ultrafast_end\":\"<ISO or null>\",\"ultrafastModel\":\"<router id or null>\",\"ultrafast_source\":\"<activeWindow.source or null>\"} or {\"error\":\"...\"}.")
 
 
 SIGNED_OUT = re.compile(r"(?i)\bsigned[ -]?out\b|\bsign[ -]?in\b|\blog ?in\b|\bnot logged in\b")
@@ -610,11 +611,27 @@ def append_row(root, d, now=None):
         fh.write(f"{int(now)}\tfireworks\t0\tmonthly={float(d['monthly'])/100:.4f} session={float(d['session'])/100:.4f}\n")
 
 
+def refresh_fw_meters(root, d, now=None):
+    """Refresh the hand-written fireworks METERS.md line from one Chrome read (monthly + session->daily windows),
+    replacing the older lane lines so a stale suspend= reading cannot stand in for a real meter."""
+    now = time.time() if now is None else now
+    resets = {}
+    for key, kind in (("monthly_reset_ms", "monthly"), ("session_reset_ms", "daily")):
+        try:
+            ms = float(d.get(key) or 0)
+        except (TypeError, ValueError):
+            ms = 0
+        if ms > 0: resets[kind] = ms / 1000.0
+    vals = {"monthly": float(d.get("monthly") or 0), "daily": float(d.get("session") or 0)}
+    _quota.write_meter_line(root, "fireworks", vals, resets, now, replace=True)
+
+
 def handle_reply(stdout, root=None, now=None):
     """Parse one child reply; append exactly one POOL_USAGE row on success, nothing on error."""
     d = parse_reply(stdout)
     if "error" in d: print("fw_meter: signed out" if d["error"] == "signed out" else f"fw_meter: {d}"); return 1
     append_row(pathlib.Path(root or _paths.ROOT), d, now)
+    refresh_fw_meters(pathlib.Path(root or _paths.ROOT), d, now)
     if end := apply_ultrafast(d, now): print(f"fw_meter Ultra Fast until {end}")
     print("fw_meter ok", d)
     return 0
@@ -655,5 +672,5 @@ def flyrouter_guard():
     _config.save_routing(_cap)
     if not changed[0]:
         return 0
-    subprocess.run([os.path.expanduser("~/.local/bin/notify-op"), f"FlyRouter charged (usage {used}); the swarm lane is off."])
+    subprocess.run([str(_config.site_path("notify_op")), f"FlyRouter charged (usage {used}); the swarm lane is off."])
     return 1

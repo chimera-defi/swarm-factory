@@ -66,6 +66,11 @@ def _known():
     return [v for v in _KEYS.values() if v]
 
 
+def env_secret_values(env):
+    """CMD_ZDR=1 is a public boolean flag. Preserve even short keys in all other fields."""
+    return [str(v) for k, v in (env or {}).items() if v and (k, str(v)) != ("CMD_ZDR", "1")]
+
+
 def _all_variants(values):
     out = set()
     for v in values:
@@ -73,10 +78,10 @@ def _all_variants(values):
     return out
 
 
-def scrub(text, refs=None):
+def scrub(text, refs=None, values=None):
     """Remove every known key from text: plain, base64-wrapped and whole PEM blocks that carry one."""
-    values = [get(r) for r in refs] if refs is not None else _known()
-    values = [v for v in values if v]
+    values = ([get(r) for r in refs] if refs is not None else _known()) + list(values or ())
+    values = [v for v in dict.fromkeys(values) if v]
     if not values or not text:
         return text
     variants = _all_variants(values)

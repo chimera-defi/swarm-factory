@@ -206,6 +206,8 @@ def test_timed_lane_boost(swarm_stack):
     assert r.pool_model(L, {})[0] == "a/fast"
     assert r.pool_model(L, {"model": "a/std"})[0] == "a/std"
     assert "a/fast" in r.pool_models(L)
+    T = {**L, "tiers": {"priority": 9, "normal": [{"model": "a/spot"}]}}
+    assert r.tier_plan(T, {}) == [] and r.tier_plan({**T, "boost": None}, {})[0]["model"] == "a/spot", "a timed boost beats the price tiers"
     assert "fast" in r.pool_config({**L, "base_url": "u"})["provider"]["a"]["models"], "boost model registered under provider a"
     # an unprefixed boost id takes the lane's provider prefix (pool_model, pool_models, pool_config)
     L2 = {"model": "a/std", "boost": {"model": "fast", "until": time.time() + 60}}
@@ -424,3 +426,109 @@ def test_three_provider_errors_in_a_row_clear_the_boost_and_other_failures_do_no
     assert strikes("all good", "ok", 1)
     assert strikes("HTTP 503 from provider", "outage", 2), "an ok run resets the count"
     assert not strikes("HTTP 503 from provider", "outage", 1), "the dearer boosted model must stop being used"
+
+
+def test_starved_yield_keeps_brief_when_peer_cannot_start(swarm_stack, monkeypatch, tmp_path):
+    lanes = {
+        "fw": {**lane(model="fw/m", gateway="fw", cap=6), "pool": "dsflash", "reset": "daily", "budget_jobs": 5000},
+        "cc": {**lane(model="cc/m", gateway="cc", cap=4), "pool": "dsflash", "reset": "daily", "budget_jobs": 40},
+    }
+    st = swarm_stack(lanes)
+    r = st.load("run")
+    r.SPACING = 0
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    T = st.root
+    repo = mkrepo(tmp_path / "repo")
+    now = time.time()
+    con = sqlite3.connect(T / "telemetry.db")
+    con.execute("CREATE TABLE jobs (lane TEXT, ended TEXT)")
+    ended = dt.datetime.fromtimestamp(now - 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    con.executemany("INSERT INTO jobs VALUES (?,?)", [(l, ended) for l, n in (("fw", 222), ("cc", 5)) for _ in range(n)])
+    con.commit(); con.close()
+    iso = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    (T / "METERS.md").write_text(f"fw 5h=90% at={iso}\ncc 5h=5% at={iso}\n")
+    assert r.pool_yield("fw") == "share"
+    assert "cc" in r.pool_fair("fw", time.time())[3]
+
+    def brief(name):
+        f = T / "queue" / f"{name}.md"
+        f.write_text(f"cwd: {repo}\nlane: any\nDo the thing and test it.\n")
+        os.utime(f, (time.time() - 60, time.time() - 60))
+
+    def take(ln, fill=None):
+        r.running.clear(); r.active[ln] = 0
+        if fill: r.active.update(fill)
+        t = r.take(ln)
+        if t: t["file"].unlink(missing_ok=True)
+        return t
+
+    brief("b1")
+    assert take("fw") is None, "an able starved peer keeps first look"
+    (T / "queue" / "b1.md").unlink(missing_ok=True)
+    brief("b2")
+    t = take("fw", fill={"zz": 8})
+    assert t and t["id"] == "b2", t
+    r.active.pop("zz", None)
+    brief("b3")
+    r.skip_yields["cc"] = "share"
+    t = take("fw")
+    assert t and t["id"] == "b3", t
+    del r.skip_yields["cc"]
+    brief("b4")
+    assert take("fw") is None, "starved first look returns when the peer can start"
+    (T / "queue" / "b4.md").unlink(missing_ok=True)
+
+
+def test_mutual_yield_targets_never_hold_a_shared_brief_for_each_other(swarm_stack, monkeypatch, tmp_path):
+    lanes = {
+        "a": {**lane(model="a/m", gateway="a", cap=4), "pool": "dsflash", "reset": "daily", "budget_jobs": 1000},
+        "b": {**lane(model="b/m", gateway="b", cap=4), "pool": "dsflash", "reset": "daily", "budget_jobs": 1000},
+    }
+    st = swarm_stack(lanes)
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r.pools, "pool_yield_targets", lambda lane, now=None: {"b"} if lane == "a" else {"a"})
+    repo = mkrepo(tmp_path / "repo")
+    f = st.root / "queue" / "shared.md"
+    f.write_text(f"cwd: {repo}\nlane: any\nDo the thing and test it.\n")
+    os.utime(f, (time.time() - 60, time.time() - 60))
+    r.running.clear(); r.active.update({"a": 0, "b": 0})
+    assert r.pool_yield("a") == "share" and r.pool_yield("b") == "share"
+    r.skip_yields.clear()
+    t = r.take("a")
+    assert t and t["id"] == "shared", "a brief both lanes yield to each other must still be taken by one"
+    assert r.skip_counts["starved_peers"] == 0
+
+
+def test_a_box_eligible_brief_is_not_yielded_to_a_load_held_peer(swarm_stack, monkeypatch, tmp_path):
+    """12-26: host load 44, boxes 16/49 busy, yet a box-eligible brief sat queued as 'held by load' because its lane yielded it to a peer the load hold would not start."""
+    lanes = {
+        "fw": {**lane(model="fw/m", gateway="fw", cap=6), "pool": "dsflash", "reset": "daily", "budget_jobs": 5000},
+        "cc": {**lane(model="cc/m", gateway="cc", cap=4), "pool": "dsflash", "reset": "daily", "budget_jobs": 40},
+    }
+    st = swarm_stack(lanes, tick={"offload_load": 4, "offload_jobs": 2, "daily_usd": 10, "host_floor": 6},
+                     schedule={"host_jobs": 12, "load_stop": 18, "load_resume": 14})
+    r, worker = st.load("run"), st.load("swarm.core.worker")
+    r.SPACING = 0
+    T = st.root
+    repo = mkrepo(tmp_path / "repo")
+    now = time.time()
+    con = sqlite3.connect(T / "telemetry.db")
+    con.execute("CREATE TABLE jobs (lane TEXT, ended TEXT)")
+    ended = dt.datetime.fromtimestamp(now - 3600, dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    con.executemany("INSERT INTO jobs VALUES (?,?)", [(l, ended) for l, n in (("fw", 222), ("cc", 5)) for _ in range(n)])
+    con.commit(); con.close()
+    iso = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    (T / "METERS.md").write_text(f"fw 5h=90% at={iso}\ncc 5h=5% at={iso}\n")
+    monkeypatch.setattr(os, "getloadavg", lambda: (44.0, 44.0, 44.0))
+    monkeypatch.setattr(r, "mem_avail", lambda: 64_000_000)
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    f = T / "queue" / "b1.md"
+    f.write_text(f"cwd: {repo}\nlane: any\nDo the thing and test it.\n")
+    os.utime(f, (time.time() - 60, time.time() - 60))
+    r.active.update({"fw": 0, "cc": 0}); r.look_after.clear(); r.start_due.clear()
+    assert r.host_hold("fw") and r.pool_yield("fw") == "share", "fw yields to the starved cc while the host is held"
+    t = worker._claim("fw", "fw")
+    assert t and t["id"] == "b1" and t["box_only"], "fw boxes the brief itself instead of yielding it to a load-held peer"
+    assert "host" not in r.start_due, "the box start does not use up the host's start gap"

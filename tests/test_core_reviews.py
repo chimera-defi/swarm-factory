@@ -1,5 +1,5 @@
 """When a branch counts as landed or reviewed: wrong answers lose work or merge a refused patch."""
-import pathlib
+import os, pathlib, time
 
 from conftest import git, lane, mkrepo, point_root
 
@@ -54,6 +54,22 @@ def test_a_review_that_could_not_read_the_diff_is_no_verdict(swarm_stack, tmp_pa
     assert run.report_review({"id": "rv-x"}, "rv-x.log") is None
 
 
+def test_a_read_only_review_verdict_is_marked_and_still_reads_as_land(swarm_stack, tmp_path):
+    run, root, _ = _run(swarm_stack, tmp_path)
+    (root / "out" / "rv-ro.log").write_text(
+        "this sandbox has no git, no python3 and no checkout, so nothing was executed.\n"
+        "Commands run: none.\nVERDICT: land — fine by the diff.\n")
+    got = run.report_review({"id": "rv-ro"}, "rv-ro.log")
+    assert got.startswith("land (read only)"), got
+    from swarm.core.landing import ready
+    assert ready.parse_verdict((root / "reports" / "rv-ro.md").read_text()) == "land"
+    for line in ("land only if tests pass", "land after fixes", "fix — wrong land check", "drop"):   # the mark never changes a verdict
+        text = f"Commands run: none.\nVERDICT: {line}\n"
+        (root / "out" / "rv-ro.log").write_text(text)
+        run.report_review({"id": "rv-ro"}, "rv-ro.log")
+        assert ready.parse_verdict((root / "reports" / "rv-ro.md").read_text()) == ready.parse_verdict(text) != "land", line
+
+
 def test_a_continuation_starts_from_the_saved_branch_not_main(swarm_stack, tmp_path):
     run, _, repo = _run(swarm_stack, tmp_path)
     base = git(repo, "rev-parse", "HEAD").strip()
@@ -63,6 +79,24 @@ def test_a_continuation_starts_from_the_saved_branch_not_main(swarm_stack, tmp_p
     _, tree = run.worktree(task)
     assert (pathlib.Path(tree[1]) / "a.txt").read_text() == "saved work"
     assert tree[3] == base, "base must be where the carried work left main"
+
+
+def test_a_regenerated_branch_ruling_brief_hits_the_same_nochange_target(swarm_stack, tmp_path):
+    run, _, repo = _run(swarm_stack, tmp_path)
+    head = git(repo, "rev-parse", "HEAD").strip()
+
+    def body(intro, first="lane/one", sha="aaaaaaa", second="wt/two"):
+        rows = [(first, sha, "x.py:1"), (second, "bbbbbbb", "y.py:2")]
+        if intro.endswith("reordered"):
+            rows.reverse()
+        return (f"Rule on 2 old unmerged branches and port what main still lacks. {intro}\n"
+                "Branches (tip; files whose lines are missing on main, with counts):\n"
+                + "".join(f"- {name} {tip} {files}\n" for name, tip, files in rows))
+
+    first = body("first wording")
+    run.remember_nochange({"id": "rnl-x-1-1223", "cwd": str(repo), "brief": first, "start": head})
+    assert run.skip_reason("rnl-x-1b-1223", str(repo), body("reordered")) == "no-change on this base before"
+    assert run.skip_reason("rnl-x-1c-1223", str(repo), body("reordered", sha="ccccccc")) is None
 
 
 def test_skip_reason_skips_resolvers_for_landed_or_dropped_targets(swarm_stack, tmp_path):
@@ -78,6 +112,94 @@ def test_skip_reason_skips_resolvers_for_landed_or_dropped_targets(swarm_stack, 
         assert run.skip_reason(tid, str(repo), "resolve it\n") == "target dropped", tid
     for tid in ("res-live1", "rb-live1", "rb-repo-live1"):
         assert run.skip_reason(tid, str(repo), "resolve it\n") is None, tid
+
+
+def test_resolver_is_judged_by_the_branch_its_brief_names_not_by_a_reused_sweep_name(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "sec-app", "yesterday's sweep")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge sec-app", "lane/sec-app-swarm")
+    _branch(repo, "sec-app-t122608", "today's sweep")
+    text = "Resolve the {} conflict of lane/{}-swarm{} (merge train, attempt 1/1).\n"
+
+    for kind, tail in (("rebase", " onto main"), ("review-fix", "")):
+        assert run.skip_reason("res-sec-app", str(repo), text.format(kind, "sec-app-t122608", tail)) is None, kind
+        assert run.skip_reason("res-sec-app", str(repo), text.format(kind, "sec-app", tail)) == "target already landed", kind
+    task = {"id": "res-sec-app", "cwd": str(repo), "brief": text.format("rebase", "sec-app-t122608", " onto main")}
+    assert run.target_landed_or_dropped(task) == ""
+
+
+def test_a_dated_sweep_gets_its_own_resolver(tmp_path):
+    from swarm.core.landing import branch, resolve
+    assert branch._resolver_id(branch._base_tid("sec-app-t122608-cont")) == "res-sec-app-t122608"
+    (tmp_path / "done").mkdir(); (tmp_path / "STATUS.tsv").touch()
+    (tmp_path / "done" / "res-sec-app-t122508.md").write_text("cwd: /x\n")
+    assert not resolve._brief_done(tmp_path, "res-sec-app-t122608")
+    assert not resolve._brief_done(tmp_path, "res-sec-app")
+
+
+def test_skip_reason_skips_continuations_and_redos_of_landed_or_dropped_targets(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "done2", "landed work")
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge done2", "lane/done2-swarm")
+    _branch(repo, "live2", "still open")
+    (root / "dropped.tsv").write_text("lane/drop2-swarm\toperator: no\n")
+    (root / "STATUS.tsv").write_text("10:00Z\tplain\tdrop3\tdropped\toperator: no\n")
+
+    for tid in ("done2-cont", "done2-cont-cont", "done2-again", "done2-again2"):
+        assert run.skip_reason(tid, str(repo), "continue it\n") == "target already landed", tid
+    for tid in ("drop2-cont", "drop2-again", "drop3-cont", "drop3-again"):
+        assert run.skip_reason(tid, str(repo), "continue it\n") == "target dropped", tid
+    for tid in ("live2-cont", "live2-again"):
+        assert run.skip_reason(tid, str(repo), "continue it\n") is None, tid
+
+
+def test_a_lost_redo_is_not_skipped_as_target_dropped(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "live4", "open work")
+    (root / "dropped.tsv").write_text("lane/lost4-swarm\tstorm\tlost\n")
+    body = "Redo after drop (LOST): the branch was lost in a storm; redo it.\n"
+    assert run.skip_reason("lost4-rq", str(repo), body) is None
+
+
+def test_the_review_and_retry_of_a_redo_run_until_the_redo_itself_is_dropped(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    git(repo, "checkout", "-q", "-b", "lane/lost5-again-swarm"); (repo / "redo.txt").write_text("x"); git(repo, "add", "redo.txt")
+    git(repo, "commit", "-qm", "redone"); git(repo, "checkout", "-q", "main")
+    (root / "dropped.tsv").write_text("lane/lost5-swarm\trejected:wrong: first try\n")
+    (root / "STATUS.tsv").write_text("10:00Z\tplain\tlost5\tdropped\trejected:wrong: first try\n")
+    (root / "done" / "lost5-again.md").write_text(f"cwd: {repo}\nlane: any\n\ntask\nRedo after drop (LOST): branch lane/lost5-swarm was dropped\n")
+    review = "Review branch lane/lost5-again-swarm\n"
+    assert run.skip_reason("rv-lost5-again", str(repo), review) is None, "the redo's own review does not carry the redo line"
+    assert run.skip_reason("rb-repo-lost5-again", str(repo), "resolve it\n") is None
+    assert run.skip_reason("lost5-cont", str(repo), "see 'Redo after drop (LOST):' in the notes\n") == "target dropped", "a quote is no redo"
+    assert run.target_landed_or_dropped({"id": "lost5-again", "cwd": str(repo), "brief": "task"}, root) == ""
+    with (root / "dropped.tsv").open("a") as f: f.write("lane/lost5-again-swarm\trejected:wrong: second try\n")
+    assert run.skip_reason("rv-lost5-again", str(repo), review) == "target dropped"
+
+
+def test_a_target_landed_between_scan_and_start_is_not_started(swarm_stack, tmp_path, monkeypatch):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "live3", "open work")
+    body = "resolve it\n"
+    assert run.skip_reason("res-live3", str(repo), body, fresh=False) is None
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge live3", "lane/live3-swarm")
+    f = root / "queue" / "res-live3.md"
+    f.write_text(f"cwd: {repo}\nlane: any\n{body}")
+    os.utime(f, (time.time() - 60,) * 2)
+    monkeypatch.setattr(run, "host_hold", lambda *a, **k: False)
+    assert run.take("plain") is None, "a cached scan answer must not start a target that just landed"
+    assert (root / "done" / "res-live3.md").exists()
+    assert "target already landed" in (root / "STATUS.tsv").read_text()
+
+
+def test_a_scan_answer_is_asked_again_once_main_moves(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "live4", "open work")
+    wt = tmp_path / "wt4"
+    git(repo, "worktree", "add", "-q", str(wt), "lane/live4-swarm")   # its HEAD stays put when main moves
+    assert run.skip_reason("res-live4", str(wt), "resolve it\n", fresh=False) is None
+    git(repo, "merge", "-q", "--no-ff", "-m", "merge live4", "lane/live4-swarm")
+    assert run.skip_reason("res-live4", str(wt), "resolve it\n", fresh=False) == "target already landed"
 
 
 def test_a_review_without_a_verdict_is_retried_once(swarm_stack, tmp_path):
@@ -98,7 +220,7 @@ def test_a_review_without_a_verdict_is_retried_once(swarm_stack, tmp_path):
     finish_rv("rv-nov")
     retry_f = root / "queue" / "rv-nov-retry.md"
     assert retry_f.exists(), "verdict-less ok review must requeue once"
-    assert "VERDICT: land or VERDICT: drop." in retry_f.read_text()
+    assert "VERDICT: land | fix | drop." in retry_f.read_text()
     assert (root / "done" / "rv-nov.md").exists()
     retry_f.unlink()
 
@@ -114,3 +236,50 @@ def test_a_review_without_a_verdict_is_retried_once(swarm_stack, tmp_path):
 
     finish_rv("rv-skip", log_name="-")
     assert not (root / "queue" / "rv-skip-retry.md").exists(), "skipped no-change review must not requeue"
+
+
+def test_a_review_retry_waits_out_its_running_original(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "open", "x")
+    tip = git(repo, "rev-parse", "lane/open-swarm").strip()
+    body = f"cwd: {repo}\nlane: any\npri: 6\nrepo: {repo}\ncommit: {tip}\nIndependent review of commits abc..HEAD in this repo.\nBranch lane/open-swarm; main here is main.\n"
+    (root / "taken" / "rv-open.md").write_text(body)
+    (root / "STATUS.tsv").write_text("05:37Z\tplain\trv-open\tstart\t2026-12-25T05:37Z\n")
+
+    retry_f = root / "queue" / "rv-open-retry.md"
+    assert run.queue_brief(retry_f, body) is False and not retry_f.exists(), "retry not queued while the original review runs"
+    assert run.skip_reason("rv-open-retry", str(repo), body) == "review still running: rv-open"
+
+    (root / "STATUS.tsv").write_text("05:37Z\tplain\trv-open\tstart\n05:47Z\tplain\trv-open\tok\t582s\trv-open.plain.log\n")
+    (root / "out" / "rv-open.plain.log").write_text("VERDICT: land\n")
+    assert run.skip_reason("rv-open-retry", str(repo), body) == "review verdict already exists", "once the original ended with a verdict the retry is skipped"
+
+
+def test_skip_reason_skips_a_review_of_a_branch_with_no_commits_ahead(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    git(repo, "checkout", "-q", "-b", "lane/quiet-swarm", "main")
+    git(repo, "checkout", "-q", "main")
+    assert run.skip_reason("rv-quiet", str(repo), "Review lane/quiet-swarm.\n") == "reviewed branch has no commits ahead"
+    git(repo, "checkout", "-q", "lane/quiet-swarm")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "branch ahead")
+    git(repo, "checkout", "-q", "main")
+    assert run.skip_reason("rv-quiet", str(repo), "Review lane/quiet-swarm.\n") != "reviewed branch has no commits ahead"
+
+
+def test_the_review_only_lane_does_not_ask_git_about_builds_and_worked_bases_follow_the_ledger(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"plain": lane(), "subq": lane(tool="subq")})
+    import run
+    point_root(st.root, run)
+    repo, asked = mkrepo(tmp_path / "repo"), []
+    monkeypatch.setattr(run, "skip_reason", lambda tid, *a, **k: asked.append(tid))
+    for tid in ("build-a", "rv-a"): run.claim.lane_refuses_brief("subq", tid, "any", str(repo), "do it\n", {}, tid.startswith("rv"), 1, 60, check_host=False)
+    assert asked == ["rv-a"], "asking for every queued build holds the start lock for minutes"
+    asked.clear()
+    f = st.root / "queue" / "build-b.md"
+    f.write_text(f"cwd: {repo}\nlane: any\ndo it\n"); os.utime(f, (time.time() - 60,) * 2)
+    assert run.take("subq") is None and asked == [] and f.exists()
+    ledger = st.root / "STATUS.tsv"
+    ledger.write_text("10:00Z\tplain\ta\tok\tcommits=1\n")
+    assert run.reviews.worked_bases() == {"a"}
+    with ledger.open("a") as f: f.write("10:01Z\tplain\tb\tok\tcommits=2\n")
+    assert run.reviews.worked_bases() == {"a", "b"}

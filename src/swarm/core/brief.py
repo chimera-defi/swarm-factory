@@ -2,7 +2,7 @@
 
 A brief is a short header of `key: value` lines with known keys, then free task
 text. This is the same header the `swarm` CLI and the runner read (one key list,
-copied from `routing.HEADER_KEYS`, with `timeout:` included), and the same
+`routing.HEADER_KEYS`, `timeout:` included), and the same
 reasons and wording `swarm.problems`/`brief_reason` report, so a brief accepted
 here is accepted there.
 
@@ -22,13 +22,9 @@ import threading
 from dataclasses import dataclass, field
 from swarm.core import config as _config
 
-# One header-key list (routing.HEADER_KEYS). `timeout:` is honoured by the
+# One header-key list (routing.HEADER_KEYS, which is core.config's). `timeout:` is honoured by the
 # runner, so it must be recognised here too (REQUIREMENTS.md:40).
-KEYS = frozenset(
-    "cwd lane where host_why by run collect paths model tier priority pri session keep "
-    "variant speed parallel frame consumes scratch check output review worktree branch "
-    "campaign timeout after repo commit privacy media".split()
-)
+KEYS = _config.HEADER_KEYS
 MAX_BRIEF = 64 * 1024
 PRIV_REPORT = _config.site_path("priv_reports")
 PRIV_REPORT_REL = re.compile(r"(?<![\w./-])(?:\./)?priv_reports/[^\s\"'`]+")
@@ -89,12 +85,56 @@ class Brief:
     raw: str = ""
 
 # "never touch a.tsv, b.db", "change no code and no live state (x.tsv)": up to the sentence end or a turn back to work
-FORBIDDEN = re.compile(r"(?i)(?:\b(?:never|do not|don'?t)\s+(?:hand-)?(?:touch|write|change|edit|modify|open)\b\s*:?|\b(?:change|touch|write|edit|modify)\s+no\b)"
+FORBIDDEN = re.compile(r"(?i)(?:\b(?<!reference only \()(?:never|do not|don'?t)\s+(?:hand-)?(?:touch|write|change|edit|modify|open|install)\b\s*:?|\bno\s+search(?:ing)?\s+(?:across|under)\b|\b(?:change|touch|write|edit|modify)\s+no\b)"
                        r"(?:(?!\.(?:\s|$)|[;]|\b(?:but|then|instead|only)\b|[,:]\s*(?:just\s+)?(?:add|change|check|count|create|edit|fix|inspect|modify|patch|read|run|write)\b).)*")
 
 def allowed_text(text):
     """Brief text without what it forbids: a file named only there is neither needed nor written by the job."""
     return FORBIDDEN.sub(" ", text or "")
+
+FILE_TOKEN = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?![\w/])")   # "~/.local/share/x" is no file "~/.local"
+WRITE_VERBS = re.compile(r"(?i)\b(?:edit\w*|chang\w+|modif\w*|add(?:s|ing)?\s+to|fix(?:es|ing)?\s+in|patch\w*|writ(?:e|es|ing|ten))\b(?![._\w])")
+READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?)\b(?![._\w])")
+# a verb after a negation: up to 3 words on, or a noun ("never carry a return across a seg change") up to the next comma
+NEGATED = re.compile(r"(?i)\b(?:no|not|never|without|avoid(?:s|ing)?|don'?t|doesn'?t|mustn'?t|cannot|can'?t)\b(?:(?:\W+\w+){0,3}\W*|[^,;:]*\b(?:an?|the|any|or|each|every)\s+(?:\w+\s+)?)$")
+HAS_NOUN = re.compile(r"(?i)\b(?:has|have|had|holds?|contains?|carr(?:y|ies)|includes?)\s+(?:an?|the|this|that|its|your)\s+$")   # "main already has the change" states a fact, "make the change" is a write
+
+def _file_tokens(text):
+    files = set()
+    for tok in FILE_TOKEN.findall(text or ""):
+        tok = tok.strip(".,;:()[]{}\"'`"); tok = tok[2:] if tok.startswith("./") else tok
+        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$", tok): files.add(tok)   # "1.day" and "127.0.0.1" are no files
+    return files
+
+def _intent_line_tokens(line):
+    """File tokens governed by a write verb on one non-fenced line; read/verify/test/see/cite phrases are ignored."""
+    files = set()
+    for clause in re.split(r";|\.(?=\s|$)", allowed_text(line)):
+        verbs = sorted([(m, True) for m in WRITE_VERBS.finditer(clause)] + [(m, False) for m in READ_VERBS.finditer(clause)], key=lambda x: x[0].start())
+        for i, (m, is_write) in enumerate(verbs):
+            before = clause[:m.start()].rsplit(";", 1)[-1][-60:]
+            if not is_write or NEGATED.search(before) or HAS_NOUN.search(before): continue
+            files.update(_file_tokens(clause[0 if i == 0 else m.end():verbs[i + 1][0].start() if i + 1 < len(verbs) else len(clause)]))
+    return files
+
+def body_write_files(body):
+    files = set(); fence = fenced_files = files_heading = False
+    for line in (body or "").splitlines():
+        s = line.strip()
+        if s.startswith("```") or s.startswith("~~~"):
+            fence, fenced_files, files_heading = (True, files_heading, False) if not fence else (False, False, False); continue
+        if fence:
+            m = re.match(r"(?i)^\s*Files\s*:\s*(.*)$", line)
+            if m: fenced_files = True; files.update(_file_tokens(m[1]))
+            elif fenced_files:
+                if not s or re.match(r"^[A-Za-z][A-Za-z0-9 _-]*:", line): fenced_files = False
+                else: files.update(_file_tokens(line))
+            continue
+        if re.match(r"(?i)^\s*Files\s*:\s*$", line): files_heading = True; continue
+        if files_heading and s: files_heading = False
+        files.update(_intent_line_tokens(line))
+    return files
+
 
 def parse_headers(text: str) -> tuple[dict[str, str], str]:
     """(headers, body): leading known `key: value` lines, then free text.
@@ -163,6 +203,17 @@ def options(headers: dict[str, str]) -> dict[str, str]:
     if "pri" in out:
         out["priority"] = out.pop("pri")
     return out
+
+
+def review_sha(text: str) -> str:
+    """The commit a review brief explicitly says it reviews, else ''."""
+    for p in (r"(?m)^commit:\s*([0-9a-f]{7,40})\b", r"\b(?:at )?head\s+([0-9a-f]{7,40})\b", r"\bcommit\s+([0-9a-f]{7,40})\b"):
+        if m := re.search(p, text or "", re.I): return m[1]
+    return ""
+
+
+def same_commit(a: str, b: str) -> bool:
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
 
 
 def parse(text: str) -> Brief:
@@ -257,6 +308,17 @@ def fix(reason):
             return text
     return ""
 
+DELIVERABLE_RE = re.compile(r"(?i)\b(commit\w*|report\w*|verdict|output|reports/|diff|patch)\b")
+DELIVERABLE_LINE = "Deliverable: commit your change on your branch, or write a named report file; end with its path."
+def with_deliverable_line(text: str, review: bool) -> str:
+    """Append one default deliverable line to a non-review brief that names none."""
+    if not text or review or DELIVERABLE_RE.search(text): return text
+    return text.rstrip("\n") + "\n" + DELIVERABLE_LINE + "\n"
+def deliverable_warning(text: str) -> str:
+    """Warn (never refuse) when a brief does not say what to leave behind: a commit or the named report file."""
+    if DELIVERABLE_RE.search(text or ""): return ""
+    return "warning: brief does not say what to leave behind; name the commit/branch change or the report file the job must write (a run that leaves neither gives nothing usable)"
+
 def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     """Why this brief would not run as written ([] when it is fine).
 
@@ -285,8 +347,8 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append("where needs run: CMD (any lane) or lane: devin")
     if headers.get("parallel") not in (None, "yes", "no"):
         err.append("parallel must be yes or no")
-    if headers.get("review") not in (None, "none"):
-        err.append("review must be none")
+    if headers.get("review") not in (None, "none", "owner"):
+        err.append("review must be none or owner")
     if (w := headers.get("worktree")) and (w in (".", "..") or not re.fullmatch(r"[\w.-]+", w)):
         err.append(f"worktree {w!r} must be a simple name")
     if (br := headers.get("branch")) and _bad_branch(br):
@@ -295,6 +357,8 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append("check: needs a command")
     if headers.get("output") is not None and not headers["output"].strip():
         err.append("output: needs a path")
+    elif (out := headers.get("output")) and (out in (".", "..") or out.endswith("/") or ("/" not in out and "." not in pathlib.PurePosixPath(out).name)):
+        err.append(f"output: {out} is not a file path; name the file to write, for example reports/{out}.md")
     if headers.get("session") and (why := session_reason(headers["session"])):
         err.append(why)
     b = _body.strip()

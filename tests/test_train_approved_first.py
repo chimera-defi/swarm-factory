@@ -16,11 +16,11 @@ def test_tested_approved_branch_merges_before_untested_and_without_a_retest(swar
     cfg["tests"][second.name] = cfg["tests"][first.name]
     def built(tid):
         with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
-    make_branch(second, "done", [("done.txt", "x\n")])
+    make_branch(second, "done", [("done.py", "x\n")])
     add_worktree(root, second, "done")
     built("done")
     assert "lane/done-swarm: tested, awaiting review" in merge_train.run_tick(root=root, cfg=cfg, now=time.time())
-    make_branch(first, "new", [("new.txt", "x\n")])
+    make_branch(first, "new", [("new.py", "x\n")])
     add_worktree(root, first, "new")
     built("new")
     ready(root, "done", "land")
@@ -40,7 +40,7 @@ def test_proven_branches_keep_to_the_pass_budget(swarm_stack, tmp_path):
     cfg["tests"][repos[1].name] = "true"
     for repo in repos:
         tid = f"done-{repo.name}"
-        make_branch(repo, tid, [("done.txt", "x\n")])
+        make_branch(repo, tid, [("done.py", "x\n")])
         add_worktree(root, repo, tid)
         with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
     assert str(merge_train.run_tick(root=root, cfg=cfg, now=time.time())).count("tested, awaiting review") == 2

@@ -1,0 +1,90 @@
+"""Merge train throughput: READY branches stack even when reviewed, and a fast repo is not left behind a slow one."""
+import time
+
+from conftest import git, mkrepo, point_root
+from fixtures_land import add_worktree, land_cfg, make_branch, ready
+
+
+def _reviewed_branch(root, repo, tid, path):
+    make_branch(repo, tid, [(path, path + "\n")])
+    add_worktree(root, repo, tid)
+    git(repo, "checkout", "-q", "-b", f"lane/rv-{tid}-swarm", f"lane/{tid}-swarm")
+    (repo / "reports").mkdir(exist_ok=True)
+    (repo / "reports" / f"RV-{tid}.md").write_text("review report\n")
+    git(repo, "add", f"reports/RV-{tid}.md")
+    git(repo, "commit", "-qm", f"review {tid}")
+    git(repo, "checkout", "-q", "main")
+    ready(root, tid)
+
+
+def test_ready_branches_with_reviews_stack_into_one_test(swarm_stack, tmp_path):
+    root = swarm_stack({}).root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    _reviewed_branch(root, repo, "aa", "a.txt")
+    _reviewed_branch(root, repo, "bb", "b.txt")
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests=f"echo run >> {runs}"), now=time.time())
+    assert "lane/aa-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
+    assert len(runs.read_text().splitlines()) == 1, "both READY branches share one stack test"
+
+
+def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, tmp_path):
+    """A stack keeps scanning past branches that conflict with main so clean READY branches still share one test."""
+    root = swarm_stack({}).root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    for tid, text in (("aa", "aa\n"), ("ab", "ab\n")):
+        make_branch(repo, tid, [("shared.txt", text)])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    (repo / "shared.txt").write_text("main\n")
+    git(repo, "add", "shared.txt")
+    git(repo, "commit", "-qm", "main moves shared.txt")
+    for tid in ("ba", "bb"):
+        make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    cfg = {**land_cfg(repo, tests=f"echo run >> {runs}"), "per_tick": 2}
+    out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+    assert "lane/ba-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
+    assert len(runs.read_text().splitlines()) == 1, "clean branches behind conflicting ones share one stack test"
+
+
+def test_a_fast_repo_does_not_wait_behind_a_slow_one_when_the_budget_is_spent(swarm_stack, tmp_path):
+    root = swarm_stack({}).root
+    import merge_train
+    point_root(root, merge_train)
+    slow, fast = mkrepo(tmp_path / "a-slow"), mkrepo(tmp_path / "z-fast")
+    runs = tmp_path / "runs"
+    cfg = land_cfg(slow, tests=f"echo slow >> {runs}")
+    cfg["auto"].append(str(fast))
+    cfg["tests"][fast.name] = f"echo fast >> {runs}"
+    for repo, tid in ((slow, "slow"), (fast, "fast")):
+        make_branch(repo, tid, [("f.txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    out = merge_train.run_tick(root=root, cfg={**cfg, "pass_budget_s": 0}, now=time.time())
+    assert "lane/slow-swarm: merged" in out and "lane/fast-swarm: merged" in out, out
+    assert "slow" in runs.read_text() and "fast" in runs.read_text(), runs.read_text()
+
+
+def test_fifteen_ready_branches_merge_in_one_pass_at_the_default_per_tick(swarm_stack, tmp_path):
+    """The default per-repo slot count serves a hand-batch-sized stack: 15 READY branches merge in one pass."""
+    root = swarm_stack({}).root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    tids = [f"b{i:02d}" for i in range(15)]
+    for tid in tids:
+        make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests=f"echo run >> {runs}"), now=time.time())
+    for tid in tids:
+        assert f"lane/{tid}-swarm: merged" in out, out
+    assert len(runs.read_text().splitlines()) <= 2, "the stack shares one suite run"

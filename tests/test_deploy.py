@@ -1,8 +1,10 @@
 """A release is built from a commit, goes live by one link, can be undone, and never moves the state."""
-import pathlib, subprocess, sys, time
+import pathlib, subprocess, sys
 import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from swarm.core import release as deploy
+from swarm.core import state as core_state
+import types
 
 
 def commit(repo, text, msg):
@@ -33,13 +35,13 @@ def test_deploy_back_and_state(repo):
 
 
 def test_a_running_process_keeps_its_release(repo):
-    a = commit(repo, "import swarm_paths\ninput()\nimport late; print(late.V)\n", "a"); (repo / "late.py").write_text("V = 'a'\n"); a = commit(repo, (repo / "app.py").read_text(), "a2")
+    a = commit(repo, "import swarm_paths\nprint('ready', flush=True)\ninput()\nimport late; print(late.V)\n", "a"); (repo / "late.py").write_text("V = 'a'\n"); a = commit(repo, (repo / "app.py").read_text(), "a2")
     monkey = deploy.SMOKE; deploy.SMOKE = "pass"
     try:
         deploy.point(deploy.build(a, repo), "deploy", repo)
         p = subprocess.Popen([sys.executable, str(repo / "current" / "app.py")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert p.stdout.readline().strip() == "ready", "the process did reach its first input"
         (repo / "late.py").write_text("V = 'b'\n"); b = commit(repo, (repo / "app.py").read_text() + "# b\n", "b")
-        time.sleep(0.5)   # past its first imports
         deploy.point(deploy.build(b, repo), "deploy", repo)
         assert p.communicate("\n", timeout=20)[0].strip() == "a"
     finally: deploy.SMOKE = monkey
@@ -107,3 +109,38 @@ def test_a_release_runs_on_its_own_pinned_environment(repo, monkeypatch):
     (repo / "land_ready.py").write_text("import nothing_like_this\n"); commit(repo, "V = 2\n", "b")
     with pytest.raises(SystemExit, match="outside"): deploy.build("main", repo)
     assert deploy.current(repo) == a and deploy.behind(repo) == 1
+
+
+def test_deploy_crss_records_the_running_crss_commit_as_a_live_ref(tmp_path):
+    calls = []
+
+    def git(repo, *a):
+        calls.append(a)
+        return "abc123\n" if a[:2] == ("rev-parse", "HEAD") else ""
+
+    env = types.SimpleNamespace(WS=tmp_path, DRY=False, CRSS="crss", git=git,
+                                run=lambda *a, **k: (0, ""), log_line=lambda *a: None)
+    assert core_state.deploy_crss(env=env) == []
+    assert ("update-ref", "refs/swarm-live/crss", "abc123") in calls
+
+
+def test_drift_swarm_records_the_running_swarm_commit_as_a_live_ref(tmp_path):
+    calls = []
+
+    def git(repo, *a):
+        calls.append(a)
+        return {"status": "", "rev-list": "deadbeef\n", "diff": ""}.get(a[0], "")
+
+    def run(*a, **k):
+        if a[:3] == ("systemctl", "--user", "show"):
+            return 0, "2026-12-20 00:00:00 UTC"
+        if a[0] == "date":
+            return 0, "1700000000"
+        if a[:3] == ("systemctl", "--user", "is-active"):
+            return 0, ""
+        return 0, ""
+
+    env = types.SimpleNamespace(ROOT=tmp_path, DRY=False, git=git, run=run, log_line=lambda *a: None,
+                                deploy=types.SimpleNamespace(running=lambda root: None, current=lambda root: None))
+    core_state.drift_swarm({}, env=env)
+    assert ("update-ref", "refs/swarm-live/swarm", "deadbeef") in calls

@@ -57,6 +57,18 @@ def test_a_hand_edit_inside_a_merge_comes_back_from_a_box(repo, tmp_path):
     assert not sandbox.adopt_own(str(wt), "mj", got), "the branch still holds the setup commit: the patch carries the work"
 
 
+def test_resolver_briefs_queue_at_review_priority(repo, tmp_path):
+    r, g = repo
+    root = tmp_path / "root"; root.mkdir()
+    merge_train._queue_resolve(root, str(r), "tid", "lane/x-swarm", "res-x", ["f"], "hunks", "task", "intent", 1, False)
+    merge_train._queue_rv_resolve(root, str(r), "tid", "lane/x-swarm", "lane/x-swarm", "res-rvx", "why", [("lane/rv-x-swarm", "s")], "task", 1, False)
+    brief = merge_train._rebase_fresh_brief(str(r), "lane/x-swarm", "main", "tip moved")
+    for stem in ("res-x", "res-rvx"):
+        head = (root / "queue" / f"{stem}.md").read_text().splitlines()[:4]
+        assert "pri: 7" in head, head
+    assert "pri: 7" in brief.splitlines()[:4]
+
+
 def test_a_branch_that_main_has_moved_past_still_sets_up_in_a_box(repo, tmp_path):
     r, g = repo
     class Box:

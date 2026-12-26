@@ -6,7 +6,7 @@ import re
 # Error wording absorbed from run.py and telemetry.py.
 QUOTA = re.compile(
     r"(?:http|status|status code|error)\W{0,8}(?:402|403|429)\b|"
-    r"freeusagelimit|gousagelimit|usage limit (?:has been )?(?:reached|exceeded)|"
+    r"freeusagelimit|gousagelimit|hit your usage limit|usage limit (?:has been )?(?:reached|exceeded)|"
     r"reached (?:your )?(?:[\w-]+ ){0,3}usage limit|usage limit for your plan|"
     r"quota exceeded|quota has been exhausted|out_of_quota|out of quota|"
     r"billing[_ -]?restricted|balance (?:is )?(?:empty|exhausted)|balance exhausted|"

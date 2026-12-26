@@ -44,7 +44,7 @@ sed "s#/absolute/path/to/project#$HOME/workspace/project#" examples/slugify/slug
 run "cat slugify.md"
 run "current/swarm add slugify.md 2>&1 | tail -1"
 say "start the runner; it gives the job to a model"
-run "python3 current/run.py > runner.log 2>&1 &"
+run "current/swarm run > runner.log 2>&1 &"
 run "current/swarm wait slugify --timeout 420"
 grep -q $'slugify\tok' STATUS.tsv || exit 1
 say "a second model run reviews the diff"
@@ -58,7 +58,7 @@ run "cat ~/workspace/project/text_utils.py"
 sleep 2
 E
 clean env SRC="$tmp/swarm-factory" timeout 1000 asciinema rec -q --overwrite -i 2 --cols 110 --rows 32 -c "bash $tmp/scene.sh" "$tmp/raw.cast" < /dev/null || log "recording ended with an error"
-sed "s#$home#/home/dev#g; s#$tmp#/srv#g" "$tmp/raw.cast" > "$out"
+sed "s#$home#/srv/dev#g; s#$tmp#/srv#g" "$tmp/raw.cast" > "$out"
 log "model $model"; log "result rows:"; cat "$home/swarm/STATUS.tsv" >&3 || true
 log "tail of the model's own logs:"; tail -n 12 "$home"/swarm/out/*slugify*.log >&3 || true
 if grep -q "Merge lane/slugify-swarm" "$out"; then log "merged: yes"; else log "merged: no"; fi

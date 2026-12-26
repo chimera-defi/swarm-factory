@@ -78,7 +78,8 @@ def test_log_no_landed_is_once_per_branch_and_reason(tmp_path):
     assert text.endswith("\n") and "T" in text and "Z" in text
 
 
-def test_git_proof_evidence_kinds(tmp_path):
+def test_git_proof_evidence_kinds(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
     repo = mkrepo(tmp_path)
     git(repo, "branch", "lane/empty-swarm")   # never advanced past creation
 
@@ -116,6 +117,19 @@ def test_status_commits_is_the_evidence_for_a_fast_forward(tmp_path):
     status = tmp_path / "STATUS.tsv"
     status.write_text("00:00Z\tfw\tstatus\tok\tcommits=1\n")
     assert P.landed_proof(repo, "lane/status-swarm", "main", status) == (True, "status-commits")
+
+
+def test_a_rebuilt_pr_copy_is_landed_proof(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
+    repo = mkrepo(tmp_path)
+    git(repo, "checkout", "-qb", "lane/rebuilt-swarm")
+    (repo / "r").write_text("r\n"); git(repo, "add", "r"); git(repo, "commit", "-qm", "rebuilt work")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n"); git(repo, "add", "m"); git(repo, "commit", "-qm", "main moved")
+    git(repo, "cherry-pick", "lane/rebuilt-swarm")
+    status = tmp_path / "STATUS.tsv"
+    status.write_text("")
+    assert P.landed_proof(repo, "lane/rebuilt-swarm", "main", status) == (True, "copied")
 
 
 def test_claim_parsing_and_negation():

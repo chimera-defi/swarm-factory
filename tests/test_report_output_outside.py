@@ -45,3 +45,17 @@ def test_prose_named_report_file_must_exist_after_ok(swarm_stack, tmp_path):
     assert run.output_gate(task, "ok") == "fail missing_output"
     (repo / "notes").mkdir(); (repo / "notes" / "out.md").write_text("done\n")
     assert run.output_gate(task, "ok") is None
+
+
+def test_indented_example_log_report_line_is_not_a_brief_contract(swarm_stack, tmp_path):
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    brief = ("Fix repeated failure cause.\n3 newest example brief ids with the last 15 log lines of each:\n"
+             "  Report: `research/comeback/forward_tickers.md`\n  Verdict: done\n"
+             "find the root cause, fix it in code with one test\n")
+    assert run.telemetry.report_name(brief) is None
+    repo = tmp_path / "repo"; repo.mkdir()
+    task = {"id": "rep-example-1", "cwd": str(repo), "brief": brief, "opts": {}, "t_start": time.time() - 10}
+    assert run.output_gate(task, "ok") is None
+    assert run.telemetry.report_name("Write the reconciliation.\nREPORT: notes/out.md\n") == "notes/out.md"

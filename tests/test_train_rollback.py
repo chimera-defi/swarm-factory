@@ -138,8 +138,9 @@ def test_box_fail_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, mon
     assert ok is False
     assert tail.startswith("timeout 900 s (host)")
     assert "box: 1 failed in box" in tail
-    with monkeypatch.context() as m:   # the swarm's own suite never ends in a box: straight to the host
+    with monkeypatch.context() as m:   # without boxrun the swarm's own suite goes straight to the host
         m.setattr(testrun, "ROOT", repo)
+        m.setattr(testrun.shutil, "which", lambda n: None)
         git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "train-wt"))
         assert "box" not in testrun._run_tests("pytest", tmp_path / "train-wt")[1]
 
@@ -199,3 +200,114 @@ def test_box_test_failure_retries_on_host_once(tmp_path, repo, monkeypatch):
         assert ok is False and tail == "host fail (host)" and host == ["cmd"]
     finally:
         pass
+
+
+def test_boxrun_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatch):
+    from types import SimpleNamespace
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "ROOT", repo)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(testrun, "_SSH", None)
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/boxrun" if name == "boxrun" else None)
+    host, box = [], []
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+
+    real_run = testrun.subprocess.run
+
+    def fake_run(cmd, **kw):
+        if cmd and cmd[0] == "boxrun":
+            box.append((cmd, kw))
+            return fake_run.reply
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    cmd = "python3 -m pytest tests -q"
+    boxcmd = testrun._box_cmd(cmd, repo)
+    assert f"{testrun._uv_pytest(repo)} tests -q" in boxcmd
+    fake_run.reply = SimpleNamespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")
+    assert testrun._run_tests(cmd, repo) == (True, "1 passed in 0.1s")
+    assert not host and box[0][0] == ["boxrun", str(repo), boxcmd]
+    assert box[0][1]["timeout"] > 900 + int(box[0][1]["env"]["BOXRUN_WAIT"]) and box[0][1]["env"]["BOXRUN_TIMEOUT"] == "900"
+
+    fake_run.reply = SimpleNamespace(returncode=75, stdout="", stderr="boxrun: could not get a job user on the box (exit 255), run here or retry\n")
+    assert testrun._run_tests(cmd, repo) == (True, "host pass") and host == [cmd]
+
+    host.clear()
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (False, "host fail"))[1])
+    fake_run.reply = SimpleNamespace(returncode=1, stdout="1 failed in 0.2s\n", stderr="")
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is False and "host fail (host); box: 1 failed in 0.2s" == tail and host == [cmd]
+
+
+def test_ssh_cleanup_failure_does_not_skip_snapshot_cleanup(tmp_path, repo, monkeypatch):
+    from swarm.core.landing import testrun
+
+    class Ssh:
+        def take_slot(self): return True
+        def create(self, *a, **k): return "job1.tok.merge-train"
+        def cleanup(self, did): raise RuntimeError("box cleanup failed")
+        def release_slot(self): self.released = True
+
+    class Snap:
+        cleaned = False
+        def cleanup(self): self.cleaned = True
+
+    ssh, snap = Ssh(), Snap()
+    monkeypatch.setattr(testrun, "_SSH", ssh)
+    monkeypatch.setattr(testrun, "_ROUTING_LOAD", lambda: {"schedule": {}})
+    monkeypatch.setattr(testrun.job, "prepare", lambda *a, **k: {"snap": snap})
+    monkeypatch.setattr(testrun.job, "run_job", lambda *a, **k: (0, "1 passed\n", b"", b""))
+    assert testrun._run_tests_ssh("true", repo) == (True, "1 passed")
+    assert snap.cleaned and ssh.released
+
+
+def test_ssh_test_box_used_only_for_allowed_repo(tmp_path, repo, monkeypatch):
+    from swarm.core.landing import testrun
+
+    class Ssh:
+        def __init__(self, ok, slot=True): self.ok, self.slot, self.calls = ok, slot, []
+        def available(self): return True
+        def allowed(self, wt): self.calls.append(("allowed", str(wt))); return self.ok
+        def take_slot(self): self.calls.append("take"); return self.slot
+        def release_slot(self): self.calls.append("release")
+        def create(self, *a, **k): self.calls.append(("create", k)); return "job1.tok.merge-train"
+        def cleanup(self, did): self.calls.append(("cleanup", did))
+
+    ssh, runs = Ssh(True), []
+    monkeypatch.setattr(testrun, "_SSH", ssh)
+    monkeypatch.setattr(testrun, "_ROUTING_LOAD", lambda: {"schedule": {}, "sandbox": {"provider": ["agent37"]}})
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(testrun, "ROOT", tmp_path / "root")
+    monkeypatch.setattr(testrun.job, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
+    monkeypatch.setattr(testrun.job, "run_job", lambda did, tid, wt, cmd, collect, timeout, **kw: (runs.append((kw["backend"] is ssh, kw)), (0, "1 passed in 0.1s\n", b"", b""))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda *a: pytest.fail("the host was used instead"))
+    assert testrun._run_tests("pytest -q", repo) == (True, "1 passed in 0.1s")
+    assert runs and runs[0][0] and "release" in ssh.calls and ("cleanup", "job1.tok.merge-train") in ssh.calls
+    assert not any(c[0] == "create" and c[1].get("mirror") for c in ssh.calls), "no repo mirror grant for test runs"
+
+    denied, host = Ssh(False), []
+    monkeypatch.setattr(testrun, "_SSH", denied)
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    assert testrun._run_tests("pytest -q", repo) == (True, "host pass")
+    assert denied.calls and all(c[0] == "allowed" for c in denied.calls) and host == ["pytest -q"]
+
+    full, host = Ssh(True, slot=False), []
+    monkeypatch.setattr(testrun, "_SSH", full)
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    assert testrun._run_tests("pytest -q", repo) == (True, "host pass")
+    assert "take" in full.calls and not any(c[0] == "create" for c in full.calls if isinstance(c, tuple)) and host == ["pytest -q"]
+
+
+def test_trailer_rewrite_carries_the_lane_and_model_trailer_onto_every_commit(repo, monkeypatch):
+    git(repo, "checkout", "-qb", "job")
+    commit(repo, "work", w="w")
+    base = git(repo, "rev-parse", "main")
+    assert execute.rewrite_trailers(str(repo), base, "T <t@t>", LANES)
+    msgs = git(repo, "log", "--format=%B", f"{base}..HEAD")
+    assert "Co-Authored-By: T <t@t>" in msgs, msgs
+    from swarm.core import pools as _pools
+    monkeypatch.setitem(_pools.R, "lanes", {"devin": {"tool": "devin", "model": "swe-2-1",
+                                                    "trailer_by_model": {"swe-2-1": "Devin", "swe-2-1-max": "Devin Max"}}})
+    assert execute.used_model("devin", {"opts": {"model": "swe-2-1-max"}}) == ("swe-2-1-max", "Devin Max")
+    assert execute.used_model("devin", {"opts": {}})[1] == "Devin"

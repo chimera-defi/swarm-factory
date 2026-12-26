@@ -151,8 +151,8 @@ def test_the_public_export_carries_no_ids_paths_or_balances(tmp_path, monkeypatc
     at = T.iso(now - dt.timedelta(minutes=5))
     con = T.connect()
     con.execute("INSERT INTO jobs (id, job, lane, ended, ok, success, provider_key, model_key, repo, session_ids) VALUES "
-                "('secret-id','secret-job','fireworks',?,1,1,'fireworks','m','/home/u/secret-repo','secret-session')", (at,))
-    con.execute("INSERT INTO jobs (id, job, lane, ended, ok, model_key) VALUES ('n','n','fireworks',?,1,'/home/u/secret-repo/m.gguf')", (at,))
+                "('secret-id','secret-job','fireworks',?,1,1,'fireworks','m','/srv/u/secret-repo','secret-session')", (at,))
+    con.execute("INSERT INTO jobs (id, job, lane, ended, ok, model_key) VALUES ('n','n','fireworks',?,1,'/srv/u/secret-repo/m.gguf')", (at,))
     con.execute("INSERT INTO meter (ts, lane, window, used_frac, spend) VALUES (?,'fireworks','monthly',0.4217,12.3456)", (at,))
     con.execute("INSERT INTO account_flag (ts, lane, flag, value) VALUES (?,'fireworks','balance','SECRET_BALANCE')", (at,))
     con.commit()
@@ -160,8 +160,31 @@ def test_the_public_export_carries_no_ids_paths_or_balances(tmp_path, monkeypatc
     data = telemetry_export.export(hours=48, now=now)
     assert any(r["jobs"] for r in data["rows"]), data["rows"]
     text = json.dumps(data)
-    for bad in ("secret-id", "secret-job", "secret-repo", "/home/u", "secret-session", "SECRET_BALANCE", "0.4217", "12.3456"):
+    for bad in ("secret-id", "secret-job", "secret-repo", "/srv/u", "secret-session", "SECRET_BALANCE", "0.4217", "12.3456"):
         assert bad not in text, bad
+
+
+def test_export_carries_speed_settings_where_run_and_speed_basis(tmp_path, monkeypatch):
+    import json
+    from swarm.core import telemetry as T
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(T.routing, "PATH", tmp_path / "routing.json")
+    (tmp_path / "routing.json").write_text(json.dumps({"lanes": {"fireworks": {"model": "fireworks/auto", "gateway": "fireworks", "cap": 1}}}))
+    now = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+    at = T.iso(now - dt.timedelta(minutes=5))
+    con = T.connect()
+    for jid, wr, sb in (("a", "host", "msg_net"), ("b", "box", None)):
+        con.execute("INSERT INTO jobs (id, job, lane, ended, ok, success, provider_key, model_key, effort, fast, boost, where_run, speed_basis, brief_type) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (jid, jid, "fireworks", at, 1, 1, "fireworks", "m", "high", 1, 0, wr, sb, "build"))
+    con.commit()
+    con.close()
+    data = telemetry_export.export(hours=48, now=now)
+    det = [r for r in data["rows"] if not r["rollup"]]
+    assert len(det) == 2 and {(r["where_run"], r["speed_basis"]) for r in det} == {("host", "msg_net"), ("box", None)}, det
+    box = next(r for r in det if r["where_run"] == "box")
+    assert box["speed_basis"] is None and box["null_reasons"]["speed_basis"] == "speed basis not recorded", box
+    roll = next(r for r in data["rows"] if r["rollup"])
+    assert roll["where_run"] is None and roll["null_reasons"]["where_run"] == "provider roll-up (no single value)", roll
 
 
 def test_failures_report_skips_restart_kills(tmp_path, monkeypatch):
@@ -181,3 +204,56 @@ def test_failures_report_skips_restart_kills(tmp_path, monkeypatch):
     con.commit(); con.close()
     out = T.failures_report(now=now, days=7, limit=15)
     assert "timeout\tlane\t2" in out and "stopped_requeued" not in out, out
+
+
+def test_token_coverage_alarms_watch_every_token_column(tmp_path, monkeypatch):
+    """Every token column a job must record is watched: cache write and reasoning join fresh/cache read/output."""
+    from swarm.core import telemetry as T
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    ts = T.iso(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5))
+    con = T.connect()
+    for i in range(12):
+        con.execute("INSERT INTO jobs (id,job,lane,provider_key,brief_id,attempt_no,success,ok,fail_cause,brief_type,ended,dur_s,"
+                    "effort,head_sha,tok_output,gen_s,cost_usd,cost_source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"t{i}", f"t{i}", "zenpay", "zen", f"b{i}", 1, 1, 1, None, "build", ts, 60,
+                     "medium", "h", 5, 1.0, 0.1, "estimated"))
+    con.commit(); con.close()
+    con = T.connect(ro=True)
+    try:
+        alarms = V.coverage_alarms(con)
+        text = "; ".join(alarms.values())
+        for col in ("tok_in_fresh", "tok_cache_read", "tok_cache_write", "tok_reasoning"):
+            assert col in text, (col, alarms)
+        assert "tok_output" not in text
+    finally:
+        con.close()
+
+
+def test_thinking_from_options_reasoning_effort_and_stats_lever(tmp_path, monkeypatch):
+    """A lane's options.reasoningEffort is its thinking level, recorded per job and shown by the stats view."""
+    import json
+    from swarm.core import telemetry as T
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(T.routing, "PATH", tmp_path / "routing.json")
+    lanes = {"deepseek": {"tool": "opencode", "model": "opencode/deepseek-v4.1-flash", "options": {"reasoningEffort": "low"}},
+             "prime": {"tool": "opencode", "model": "prime/x", "variant": "high"},
+             "devin": {"tool": "devin", "model": "swe-2-1-max"}}
+    (tmp_path / "routing.json").write_text(json.dumps({"lanes": lanes}))
+    assert T.thinking_level(lanes["deepseek"], None, lanes["deepseek"]["model"]) == "low"
+    assert T.thinking_level(lanes["prime"], "high", lanes["prime"]["model"]) == "high"
+    assert T.thinking_level(lanes["devin"], None, "swe-2-1-max") == "max"
+    assert T.thinking_level({"model": "m/m"}) == T.THINK_DEFAULT
+    now = dt.datetime.now(dt.timezone.utc)
+    ts = (now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%MZ")
+    jid = f"j1|deepseek|{ts}"
+    con = T.connect()
+    con.execute("INSERT INTO jobs (id,job,lane,model,ended,ok,success,brief_type) VALUES (?,?,?,?,?,?,?,?)",
+                (jid, "j1", "deepseek", "opencode/deepseek-v4.1-flash", ts, 1, 1, "build"))
+    con.execute("INSERT INTO job_settings (id,job,lane,started,model_eff,variant,speed,boost,where_run) VALUES (?,?,?,?,'opencode/deepseek-v4.1-flash',NULL,NULL,0,'host')",
+                (jid, "j1", "deepseek", ts))
+    con.commit()
+    T.fill(con, lanes, [jid], live=True)
+    assert con.execute("SELECT effort FROM jobs WHERE id=?", (jid,)).fetchone()[0] == "low"
+    rows = con.execute("SELECT value FROM settings_summary WHERE win='24h' AND lane='deepseek' AND lever='thinking'").fetchall()
+    assert rows == [("low",)], rows
+    con.close()

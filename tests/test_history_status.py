@@ -7,6 +7,7 @@ import json
 import pathlib
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -140,6 +141,19 @@ def test_status_rows_windows_by_hours(tmp_path, monkeypatch):
     assert [r[2] for r in H.status_rows(tmp_path, hours=2, at=now)] == ["recent"]
 
 
+def test_status_rows_reads_trailing_and_leading_stamps_the_same(tmp_path, monkeypatch):
+    now = 1_800_000_000.0
+    iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60))
+    clock = time.strftime("%H:%MZ", time.gmtime(now - 60))
+    (tmp_path / "STATUS.tsv").write_text(
+        f"{iso}\tfree\tleading\tok\tdetail\n"
+        f"{clock}\tfree\ttrailing\tok\tdetail\t{iso}\n")
+    _no_systemctl(monkeypatch)
+    rows = {r[2]: r for r in H.status_rows(tmp_path, hours=2, at=now)}
+    assert rows["leading"][1:4] == ["free", "leading", "ok"]
+    assert rows["trailing"][1:4] == ["free", "trailing", "ok"]
+
+
 def test_status_rows_keeps_undated_row_only_in_long_window(tmp_path, monkeypatch):
     (tmp_path / "STATUS.tsv").write_text("00:01Z\tfree\tundated\tok\n")
     _no_systemctl(monkeypatch)
@@ -268,6 +282,37 @@ def test_requirements_flag_with_injected_hooks():
     assert H.requirements_flag(".", "a", "b", run=hang) == ""   # a slow git never stops a review from being queued
 
 
+def test_requirements_stale_refuses_review_and_build_brief_updates_doc(tmp_path, monkeypatch):
+    from swarm.core import prompt as P
+    assert "drop" in H.REQ_FLAG.lower()
+    repo = tmp_path / "repo"; repo.mkdir()
+    (repo / "REQUIREMENTS.md").write_text("doc\n")
+    frames = tmp_path / "frames.json"
+    frames.write_text(json.dumps({"enabled": True, "frames": {"build": {"head": "H", "tail": "T"}}}))
+    monkeypatch.setattr(P, "PATH", frames)
+    brief = f"cwd: {repo}\nlane: any\nFix feature.\n"
+    out, _ = P.wrap("t-1", brief, "build", "free")
+    assert P.REQ_UPDATE in out
+    again, _ = P.wrap("t-1", out, "build", "free")
+    assert again.count(P.REQ_UPDATE) == 1
+    assert P.REQ_UPDATE not in P.wrap("rv-1", brief, "review", "free")[0]
+    empty = tmp_path / "empty"; empty.mkdir()
+    assert P.REQ_UPDATE not in P.wrap("t-2", f"cwd: {empty}\nlane: any\nFix.\n", "build", "free")[0]
+
+
+def test_requirements_note_reaches_a_body_only_brief(tmp_path):
+    from swarm.core import prompt as P
+    repo = tmp_path / "repo"; repo.mkdir()
+    (repo / "REQUIREMENTS.md").write_text("doc\n")
+    body = "lane: any\nFix feature.\n"   # header-stripped body, as claim.py passes it: no cwd: line
+    assert P.REQ_UPDATE not in P.wrap("t-3", body, "build", "free")[0]
+    out, _ = P.wrap("t-3", body, "build", "free", cwd=str(repo))
+    assert P.REQ_UPDATE in out
+    assert P.REQ_UPDATE not in P.wrap("rv-3", body, "review", "free", cwd=str(repo))[0]
+    empty = tmp_path / "empty"; empty.mkdir()
+    assert P.REQ_UPDATE not in P.wrap("t-4", body, "build", "free", cwd=str(empty))[0]
+
+
 def test_current_session_env_and_validation(monkeypatch):
     monkeypatch.setenv("CRSS_SESSION", "my-session")
     assert H.current_session() == "my-session"
@@ -356,3 +401,25 @@ def test_swarm_news_display_caps_at_ten_entries(tmp_path):
     (tmp_path / "SWARM_NEWS.md").write_text("# head\n\n" + "".join(f"e{i} changed\ndo {i}\nwho {i}\n\n" for i in range(12)))
     out = H.news_display(tmp_path)
     assert out.startswith("e0 changed\ndo 0\nwho 0\n\ne1") and "who 9" in out and "e10" not in out, out
+
+def test_requirements_note_reaches_worktree_cont_and_review_fix_briefs(tmp_path):
+    from swarm.core import prompt as P
+    from swarm.core.telemetry import brief_type
+    repo = tmp_path / "repo"; repo.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
+    git("init", "-q", "-b", "main")
+    (repo / "REQUIREMENTS.md").write_text("doc\n")
+    git("add", "REQUIREMENTS.md"); git("commit", "-qm", "requirements")
+    git("checkout", "-q", "-b", "old")
+    git("rm", "-q", "REQUIREMENTS.md"); git("commit", "-qm", "drop doc")
+    git("checkout", "-q", "main")
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(wt), "old"], check=True)
+    assert P.REQ_UPDATE in P.wrap("t-wt", f"cwd: {wt}\nlane: any\nFix it.\n", "build", "free", cwd=str(wt))[0]
+    fix = f"cwd: {repo}\nlane: any\nby: review-fix\nA review said fix first for lane/x-swarm. Fix it.\n"
+    assert brief_type("fx-x", fix) == "build"
+    assert P.REQ_UPDATE in P.wrap("fx-x", fix, brief_type("fx-x", fix), "free")[0]
+    orig = f"cwd: {repo}\nlane: any\nFix the parser after the review.\n"
+    cont = f"cwd: {repo}\nlane: any\nContinue x: your worktree holds the commits.\nOriginal brief:\n{orig}"
+    assert brief_type("x-cont", cont) == "build"
+    assert P.REQ_UPDATE in P.wrap("x-cont", cont, brief_type("x-cont", cont), "free")[0]

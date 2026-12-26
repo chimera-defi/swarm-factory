@@ -1,0 +1,171 @@
+"""Rejected work must never land again: PR closed unmerged, reverted merge, rejected drop, or the same content renamed."""
+import json
+import os
+
+from conftest import git, mkrepo, point_root
+from fixtures_land import add_worktree, make_branch, ready, swarm_land
+
+
+def _cfg_land(st, repo, root):
+    cfg = json.loads(open(os.environ["SWARM_ROUTING"]).read())
+    cfg["landing"] = {"auto": [str(repo)], "tests": {pathlib_repo(repo): "true"}}
+    open(os.environ["SWARM_ROUTING"], "w").write(json.dumps(cfg))
+
+
+def pathlib_repo(repo):
+    import pathlib
+    return pathlib.Path(repo).name
+
+
+def test_drop_rejected_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
+    import pathlib
+    from conftest import point_root
+    import merge_train as M
+    from conftest import lane
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x")
+    ready(st.root, "x")
+    (st.root / "dropped.tsv").write_text("lane/x-swarm\trejected:bloat\t\n")
+    ok = swarm_land(repo, "lane/x-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_pr_closed_unmerged_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
+    import pathlib
+    from conftest import point_root
+    import merge_train as M
+    import swarm.core.landing.reject as R
+    from conftest import lane
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x")
+    ready(st.root, "x")
+    monkeypatch.setattr(R, "pr_state", lambda repo, branch: "CLOSED")
+    ok = swarm_land(repo, "lane/x-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_reverted_merge_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
+    import pathlib
+    from conftest import point_root, commit
+    import merge_train as M
+    from conftest import lane
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    git(repo, "checkout", "-q", "-b", "lane/x-swarm")
+    (repo / "b.txt").write_text("feature\n")
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "feature")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "--no-ff", "-q", "-m", "merge x", "lane/x-swarm")
+    git(repo, "revert", "--no-edit", "-m", "1", "HEAD")
+    ok = swarm_land(repo, "lane/x-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_renamed_copy_of_dropped_rejected_work_stops(swarm_stack, tmp_path):
+    import pathlib
+    from conftest import point_root
+    import merge_train as M
+    from conftest import lane
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    make_branch(repo, "y", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x")
+    add_worktree(st.root, repo, "y")
+    ready(st.root, "x"); ready(st.root, "y")
+    (st.root / "dropped.tsv").write_text("lane/x-swarm\trejected:off-brief\t\n")
+    ok = swarm_land(repo, "lane/y-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_requeued_rejected_work_may_land(swarm_stack, tmp_path):
+    import pathlib
+    from conftest import point_root
+    import merge_train as M
+    from conftest import lane
+    import swarm.core.landing.reject as R
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x")
+    ready(st.root, "x")
+    (st.root / "dropped.tsv").write_text("lane/x-swarm\trejected:bloat\t\n")
+    (st.root / "queue" / "x-cont.md").write_text("cwd: %s\nlane: any\nredo\n" % repo)
+    bad, why = R.rejected(st.root, repo, "lane/x-swarm")
+    assert not bad, why
+
+
+def test_renamed_copy_after_pr_closed_unmerged_stops(swarm_stack, tmp_path, monkeypatch):
+    import pathlib
+    from conftest import point_root
+    import merge_train as M
+    from conftest import lane
+    import swarm.core.landing.reject as R
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    make_branch(repo, "y", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x"); add_worktree(st.root, repo, "y")
+    ready(st.root, "x"); ready(st.root, "y")
+    monkeypatch.setattr(R, "pr_state", lambda repo, branch: "")
+    monkeypatch.setattr(R, "closed_heads", lambda root, repo, url: {"lane/x-swarm"})
+    ok = swarm_land(repo, "lane/y-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_renamed_copy_after_reverted_merge_stops(swarm_stack, tmp_path):
+    import pathlib
+    from conftest import point_root, git as g
+    import merge_train as M
+    from conftest import lane
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    g(repo, "checkout", "-q", "main")
+    g(repo, "merge", "--no-ff", "-q", "-m", "merge x", "lane/x-swarm")
+    g(repo, "revert", "--no-edit", "-m", "1", "HEAD")
+    make_branch(repo, "y", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "y")
+    ready(st.root, "y")
+    ok = swarm_land(repo, "lane/y-swarm", "true", st.root)
+    assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
+
+
+def test_a_pass_asks_github_once_per_repo(tmp_path, monkeypatch):
+    """One call per local branch, asked again every 10 s, used the hourly GitHub quota and hung the tick (26 Dec)."""
+    import swarm.core.landing.reject as R
+    repo = mkrepo(tmp_path / "repo"); root = tmp_path / "root"; root.mkdir()
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    for i in range(6): make_branch(repo, f"b{i}", [(f"f{i}.txt", f"{i}\n")])
+    make_branch(repo, "copy", [("f0.txt", "0\n")])
+    pr = lambda n, b, s, x=False: {"number": n, "headRefName": f"lane/{b}-swarm", "state": s, "isCrossRepository": x}
+    prs = [pr(9, "b1", "MERGED"), pr(8, "b2", "CLOSED"), pr(7, "b2", "OPEN"), pr(6, "b3", "CLOSED", True), pr(5, "b0", "CLOSED"), pr(4, "b1", "CLOSED")]
+    calls, answer = [], [(0, json.dumps(prs))]
+    monkeypatch.setattr(R, "gh_run", lambda repo, *a, **k: calls.append(a) or answer[0])
+    bad = lambda: {b for b in ("b0", "b1", "b2", "b3", "b4", "b5", "copy") if R.rejected(root, repo, f"lane/{b}-swarm")[0]}
+    assert bad() == {"b0", "copy"}, "closed, and its renamed copy; a reopened, merged or fork PR is not"
+    R._CACHE.clear(); assert bad() == {"b0", "copy"} and len(calls) == 1, "another process reads the saved list"
+    with monkeypatch.context() as m:
+        m.setattr(R, "pr_state", lambda repo, branch: "OPEN")
+        assert not R.rejected(root, repo, "lane/b0-swarm", ask=True)[0], "reopened since the list was read: the merge asks and goes on"
+    monkeypatch.setattr(R, "CLOSED_S", -1); answer[0] = (1, ""); R._CACHE.clear()
+    assert bad() == {"b0", "copy"} and len(calls) == 2, "gh failing keeps the last list"

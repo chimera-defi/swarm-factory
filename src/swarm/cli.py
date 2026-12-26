@@ -1,12 +1,12 @@
 """swarm CLI: subcommands, argument parsing and report/status formatting. The flat `swarm` script injects the
 still-flat helpers (routing, feed, run, ...) as its own globals and re-homes these functions, so a
 monkeypatch on the `swarm` module still reaches them; this module imports only the standard library and swarm.*."""
-import argparse, collections, contextlib, fcntl, io, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
-from swarm.core import allocator as _allocator, brief as _brief, config as _config, history as _history, notify as _notify, queue as _queue, release as _release
+import argparse, collections, contextlib, io, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time
+from swarm.core import allocator as _allocator, brief as _brief, campaign as _campaign, config as _config, derived as _derived, history as _history, mirror as _mirror, notify as _notify, queue as _queue, release as _release, reviews as _reviews
 from swarm.core.landing import batch as _landing_batch, state as _landing_state, archive as _archive
 from swarm.adapters import probe
-from swarm.addons import media, operator as _operator, pulse, reports, scorecard, tokens, views
-from swarm.boxes import agent37, hamster, offload
+from swarm.addons import bench as _bench, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, unlanded, views
+from swarm.boxes import agent37, hamster, offload, mirror
 
 class _Hooks:
     """Lazy module lookup for the still-flat helpers; `swarm` installs resolve."""
@@ -20,15 +20,15 @@ hooks = _Hooks()
 KEYS = set(_config.HEADER_KEYS)
 MAX_BRIEF = _brief.MAX_BRIEF
 
-TEMPLATE = """Brief format (copy, save as <id>.md, check with `swarm lint-brief FILE`, queue with `swarm add FILE`):
+TEMPLATE = """Brief format (copy, save as <id>.md, check with `swarm lint-brief F && swarm add F`):
 
 cwd: /absolute/path/to/repo
 lane: any
-One change in this repo, under about 20 minutes: what to do, the one narrow test to run, what to report.
+One change in this repo, under about 20 minutes: what to do, the one narrow test to run, and what to leave behind (a commit on your branch, or the named report file).
 
 Lines 1 and 2 are always cwd: then lane: (any, or a lane name). Optional lines go directly under lane:
 tier: 0|1|2, priority: INT (default 5, higher first), by: NAME (who asked), where: host (only when a box cannot do it: a box gets the repo and every branch the brief names; say why in host_why:, else the pin may be dropped)|sandbox|sandbox-or-local, run:, collect:, paths:, model:, parallel: yes, frame: none|NAME, campaign: ID
-check: CMD (must exit 0 before ok), output: PATH (an ok job must leave it), review: none (no auto rv), worktree: NAME, branch: NAME, session: NAME (interactive crss session)
+check: CMD (must exit 0 before ok), output: PATH (an ok job must leave it), review: none|owner (no auto rv; owner keeps it for its owner), worktree: NAME, branch: NAME, session: NAME (interactive crss session)
 after: ID[,ID] (start only once those jobs ended ok); rv-* briefs: repo: DIR and commit: SHA (reviewed there if the cwd worktree is gone)
 No new docs, no review briefs (rv-* only for a branch about to merge), few tests, verify the real thing end to end."""
 
@@ -39,6 +39,11 @@ def sh(*a):
 def header(text):
     """Parse a brief into (headers, body)."""
     return _brief.parse_headers(text)
+
+def _fail(msg, code=2):
+    """One error line on stderr and a crss exit code (2 usage/unknown/refused, 1 failed)."""
+    print(msg, file=sys.stderr)
+    raise SystemExit(code)
 
 PLACES = ("taken", "queue", "done", "queue-parked")
 
@@ -120,25 +125,38 @@ def quota_closed(lane, conf_lane):
                     or (R.go_plan_lane(lane) and not R.go_ok()) or (lane == "haiku" and R.claude_meter() >= 98))
     except Exception: return False
 
-def host_hold_line(conf, root, queued):
-    """'held: host load L, boxes B busy, N wait for a box' during a host hold, else ''."""
+def host_hold_line(conf, root, queued, run=None):
+    """'held: host load L, boxes B busy, ...': what the waiting briefs wait for during a host hold, else ''."""
     try:
         if not host_held(root): return ""
-        R = hooks.run; lanes = sorted(k for k, v in conf.get("lanes", {}).items() if v.get("tool") == "opencode"); n, tops = 0, {"": ""}; guards = {c: R.box_guards(c) for c in lanes}
+        R = hooks.run; lanes_conf = conf.get("lanes", {}); lanes = sorted(k for k, v in lanes_conf.items() if v.get("tool") == "opencode")
+        live = lambda name: f.read_text().strip() if (f := root / "live" / name).is_file() else ""
+        busy, ssh = live("a37_busy"), sum(1 for l in live("ssh_dids").splitlines() if l.strip())
+        if ssh:
+            m = re.fullmatch(r"(\d+)(/.*)?", busy)
+            busy = f"{int(m[1]) + ssh}{m[2] or '/?'}" if m else str(ssh)
+        base = f"held: host load {os.getloadavg()[0]:.0f}, boxes {busy or '?'} busy"
+        if run is None: run = running_by_lane(conf, root)
+        total, running = int((conf.get("schedule") or {}).get("total") or 0), sum(run.values())
+        if total and running >= total: return f"{base}, swarm full {running}/{total}"
+        caps = {k: v.get("cap") or 0 for k, v in lanes_conf.items() if (v.get("cap") or 0) > 0}
+        if caps and all(run.get(k, 0) >= cap for k, cap in caps.items()): return f"{base}, lanes full"
+        host, box, tops = 0, 0, {"": ""}
         for p in (root / "queue").glob("*.md"):
             try:
                 h, body = header(p.read_text(errors="replace"))
                 if h.get("session"): continue
-                want, cwd = h.get("lane", "any").strip(), h.get("cwd", "")
+                want, cwd, opts = h.get("lane", "any").strip(), h.get("cwd", ""), _brief.options(h)
                 if cwd not in tops: tops[cwd] = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
-                top = tops[cwd]
-                if not top or (not p.name.startswith("rv") and R.queued_block(p, root) not in ("", "hold")): continue   # a repo cap or an overlap holds it, not a box; take() caps no review
-                task, tree = {"id": p.stem, "cwd": cwd, "brief": body, "opts": {}}, (top, top, None, None)
-                if any(guards.get(c) and R.offload_why(c, task, tree) for c in ([want] if want in conf.get("lanes", {}) else lanes)): n += 1
+                top = tops[cwd]; blocked = "" if p.name.startswith("rv") else R.queued_block(p, root)
+                if blocked and not blocked.startswith("hold"): continue   # a repo cap or an overlap holds it, not a box; take() caps no review
+                cands = [want] if want in lanes_conf else lanes
+                room = [c for c in cands if c not in lanes_conf or lanes_conf[c].get("cap") is None or run.get(c, 0) < (lanes_conf[c].get("cap") or 0)]
+                if not room: continue
+                if top and not R.host_only(p.stem, opts, cwd, body): box += 1
+                else: host += 1
             except Exception: continue
-        try: busy = (root / "live" / "a37_busy").read_text().strip()
-        except OSError: busy = ""
-        return f"held: host load {os.getloadavg()[0]:.0f}, boxes {busy or '?'} busy, {n} wait for a box"
+        return f"{base}, {host} host only (held by load), {box} box eligible"
     except Exception: return ""
 
 def lane_why(lane, v, now=None, bounds=None):
@@ -199,6 +217,14 @@ def status_coverage_warnings():
     """Coverage warnings for swarm status (cached up to an hour)."""
     return views.coverage_warnings(ROOT, hooks.telemetry, COVERAGE_WARNINGS_S)
 
+def _queue_lane_counts(root):
+    """Queued brief count per lane; a brief that vanishes between listing and read is skipped."""
+    q = collections.Counter()
+    for p in (root / "queue").glob("*.md"):
+        try: q[header(p.read_text(errors="replace"))[0].get("lane", "any")] += 1
+        except OSError: continue
+    return q
+
 def cmd_status(a):
     conf = load(); R = conf["lanes"]; ids = getattr(a, "ids", None)
     if getattr(a, "json", False) and not ids:
@@ -212,13 +238,14 @@ def cmd_status(a):
             print("\t".join(show) + f"\trv={lr.verdict('rv', tid) or '-'}\trv2={lr.verdict('rv2', tid) or '-'}")
         return
     full = getattr(a, "all", False)
-    q = collections.Counter(header(p.read_text(errors="replace"))[0].get("lane", "any") for p in (ROOT / "queue").glob("*.md"))
+    if (m := _mirror.line(ROOT)): print(m)
+    q = _queue_lane_counts(ROOT)
     rows = list(status_rows(2, True)); run = running_by_lane(conf)
     print(f"queue {sum(q.values())} ({', '.join(f'{k} {v}' for k, v in q.most_common())})  load {open('/proc/loadavg').read().split()[0]}  up since {sh('systemctl', '--user', 'show', 'swarm.service', '-p', 'ActiveEnterTimestamp', '--timestamp=utc').split('=', 1)[-1]}")
     print(sr.saved_work_disk(ROOT))
     try: print(next(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith("done but not landed")))   # counted by the tick's pulse: the git proof takes 30 s
     except (OSError, StopIteration): pass
-    for line in (host_hold_line(conf, ROOT, q), queue_waits_line(ROOT)):
+    for line in (host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT)):
         if line: print(line)
     lim = [f"{l} {q.get(l, 0)} queued, run {run.get(l, 0)}/{v.get('cap') or 0} at cap" for l, v in R.items() if q.get(l, 0) and (v.get("cap") or 0) and run.get(l, 0) >= (v.get("cap") or 0)]
     if lim: print("queue lane-limited: " + "; ".join(lim))
@@ -269,7 +296,6 @@ def cmd_status(a):
 ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,80}")
 def id_err(tid):
     return "" if ID_RE.fullmatch(tid or "") and "--" not in tid else f"bad id {tid!r} must match ^[a-z0-9][a-z0-9._-]{{2,80}}$ with no '--'"
-
 LANE_BRIEF_DEFAULT = {"hamster": 32000}
 
 def briefs_line(days=7):
@@ -289,7 +315,7 @@ def cmd_lint(a):
     if err:
         sys.exit("lint-brief failed:\n  " + "\n  ".join(err))
     print(f"ok {f.name}")
-    for w in filter(None, [pin_warning(h), artifact_warning(text), *overlap_warnings(text, f.stem)]): print(w)
+    for w in filter(None, [pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), _campaign.ask_warning(f.stem, h, text), *overlap_warnings(text, f.stem)]): print(w)
 
 def cmd_add(a):
     if a.file:
@@ -305,6 +331,10 @@ def cmd_add(a):
     except ValueError as e:
         why = brief_reason.named(str(e)); print(bounce(tid, [why], text), file=sys.stderr); sys.exit("add rejected:\n  " + why)
     text = brief_reason.repair_cwd(text, tid)
+    if (pri := getattr(a, "priority", None)) is not None:
+        try: pri = int(pri)
+        except (TypeError, ValueError): sys.exit(f"add: --priority must be an integer, got {pri!r}")
+        text = sr.with_priority(text, pri)
     if val := (getattr(a, "by", None) or "").strip():
         if not re.fullmatch(r"[\w.:-]+", val): sys.exit(f"add: --by {val!r} must match [A-Za-z0-9_.:-]+")
         text = sr.with_by(text, val)
@@ -312,7 +342,9 @@ def cmd_add(a):
     if not h.get("by"):
         asker = recipient.asker(text) or sr.current_session() or pane_session()
         if asker and re.fullmatch(r"[\w.:-]+", asker): text = sr.with_by(text, asker); h, body = header(text)
-        else: print("no asking session found (no by: header, BUS_SENDER or CRSS_SESSION); queued without one")
+    if not (h.get("campaign") or "").strip() and (cid := _campaign.auto_campaign(tid, h, text)):
+        text = _history.with_campaign(text, cid); h, body = header(text); print(f"fixed: campaign: {cid}")
+    text = _derived.mark_derived(ROOT, tid, text, load())
     text, notes = brief_fix(text, tid)
     for n in notes:
         print("fixed: " + n)
@@ -327,6 +359,8 @@ def cmd_add(a):
     if hits:
         text = routing.mark_private(text)
         for ln, n in dict.fromkeys(hits): print(f"private {a.file or tid}:{ln} {n} (value withheld)")
+        if removed := sorted(k for k, v in load().get("lanes", {}).items() if v.get("privacy") != "any"):
+            print(f"private marking removes public-only lanes: {', '.join(removed)}")
     text = brief_reason.repair_cwd(text, tid)
     if not sr.by_value(text) and (sess := sr.current_session()): text = sr.with_by(text, sess)
     h, body = header(text)
@@ -334,26 +368,33 @@ def cmd_add(a):
         print(f"{a.file or tid}:{ln}: {line if not brief_reason._privacy_hit(line) else f'<private line {ln}>'}", file=sys.stderr)
         if fix := brief_reason.fix(why): print(f"  fix: {fix}", file=sys.stderr)
     err = problems(text, tid)
-    if any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")): err.append(f"duplicate: id {tid} already exists in queue, taken or done")
+    if (held := _queue.id_holder(ROOT, tid))[0]: err.append(f"duplicate: id {tid} is already held in {held[0]} (cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
+    if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip()): err.append(why)
+    if tid.startswith(("rv-", "rv2-")):
+        seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else "")
+        sha = _brief.review_sha(text)
+        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)): err.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
     if err: print(bounce(tid, err, text), file=sys.stderr); sys.exit("add rejected:\n  " + "\n  ".join(err))
     cwd0 = (h.get("cwd") or "").strip()
     if cwd0 and pathlib.Path(cwd0).is_dir():
-        ls = sh("git", "-C", cwd0, "ls-files").splitlines()
-        for tok in sorted({m.group(0) for m in re.finditer(r"[\w./-]*test_[A-Za-z0-9_]+\.py", text)}):
-            if not (pathlib.Path(tok) if tok.startswith("/") else pathlib.Path(cwd0) / tok).exists() and not (not tok.startswith("/") and any(x == tok or x.endswith("/" + tok) for x in ls)):
-                print(f"warning: {tok} named in the brief does not exist in {cwd0}")
+        for w in _landing_state.input_file_warnings(cwd0, text): print(w)
     if tid.startswith("rv") and _claim.rv_no_diff(h.get("cwd", ""), body):
         print(f"rv {tid}: no diff against its base in {h['cwd']}; nothing to review, not queued"); return
     if twin := queued_twin(h.get("cwd", ""), body, tid): sys.exit(f"add rejected: same cwd and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
-    for w in (pin_warning(h), artifact_warning(text)):
+    for w in (pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), _campaign.ask_warning(tid, h, text)):
         if w: print(w)
     if getattr(a, "replace", None):
         try: cmd_cancel(argparse.Namespace(id=a.replace, why=f"replaced by {tid}"))
         except SystemExit as e: print(f"warning: {a.replace} not stopped ({e}); queueing {tid} anyway")
+    if tid.startswith(("rv", "rv2")) and _reviews._RETRY_ROUND.search(tid):
+        sibs = _reviews.running_review_siblings(tid, cwd0 or "", ROOT)
+        if sibs:
+            sys.exit(f"add rejected: review still running: {', '.join(sibs[:3])}; one review per change, never paired")
     tmp = ROOT / "queue" / f".{tid}.tmp"; tmp.write_text(text); tmp.rename(ROOT / "queue" / f"{tid}.md")
     extra = queue_eta(tid)
     print(f"queued {tid} (lane {h.get('lane', 'any')}, {len(text)} bytes)" + (f"; {extra}" if extra else ""))
+    print(recipient.wake_line(text))
 
 def cmd_cancel(a):
     """Stop ID in any state (12-24): a queued brief drops, a running one is stopped."""
@@ -366,26 +407,121 @@ def cmd_drop(a):
     if re.fullmatch(r"[\w.-]+", tid) is None or not why: sys.exit("drop: need a valid ID and --why TEXT")
     _d, _p, text = brief_lookup(tid, "queue", "done", "queue-parked", "taken")
     _queue.drop(ROOT, tid, why, header=header(text)[0] if text else {}, place_of=brief_place,
-                db_path=lambda: hooks.telemetry.db_path(ROOT), tidy_reap=lambda *a, **k: hooks.ops_loop.tidy_reap(*a, **k))
+                db_path=lambda: hooks.telemetry.db_path(ROOT), tidy_reap=lambda *a, **k: hooks.ops_loop.tidy_reap(*a, **k),
+                repos=_archive.configured_repos(ROOT) if "landed:" in why else ())
+
+def spawn_state(tid):
+    """State of an existing job id ('queued' | 'running' | 'done' | 'dropped' | its last STATUS word), else None."""
+    place = brief_place(tid)
+    if place in ("queue", "queue-parked"): return "queued"
+    if place == "taken": return "running"
+    d = ROOT / "done"
+    c = latest_rows_all(0).get(tid)
+    if c and c[3] == "dropped": return "dropped"
+    if (d / f"{tid}.md").exists(): return "done"
+    if any(d.glob(f"{tid}.dropped-*.md")): return "dropped"
+    if c: return c[3] or "?"
+    return None
+
+def cmd_spawn(a):
+    """crss-style NAME-first queue alias of add: spawn NAME FILE|- (or spawn NAME --repo R --task T).
+    Existing NAME prints its state and exits 0; '-' reads the brief from stdin."""
+    name = (getattr(a, "name", None) or "").strip()
+    f = getattr(a, "file", None)
+    tid = (getattr(a, "id", None) or name or "").strip()
+    as_json = bool(getattr(a, "json", False))
+    repo, task = getattr(a, "repo", None), getattr(a, "task", None)
+    if not tid or id_err(tid): _fail(id_err(tid) or "spawn: need NAME FILE|-, or NAME --repo R --task T", 2)
+    state = spawn_state(tid)
+    if state is not None:
+        if as_json: print(json.dumps({"name": tid, "id": tid, "state": state}))
+        else: print(f"{tid} state: {state}")
+        return
+    if not f and not (repo and task):
+        _fail(f"spawn {name}: need NAME FILE|-, or NAME --repo R --task T", 2)
+    tmp = None
+    if f == "-":
+        fd, tmp = tempfile.mkstemp(prefix=f".spawn-{tid}-")
+        with os.fdopen(fd, "w") as fh: fh.write(sys.stdin.read())
+        f = tmp
+    try:
+        ns = argparse.Namespace(file=f, repo=repo, task=task, lane=getattr(a, "lane", "any"), where=getattr(a, "where", None),
+                                run=getattr(a, "run", None), model=getattr(a, "model", None), id=tid, by=getattr(a, "by", None),
+                                replace=getattr(a, "replace", None), priority=getattr(a, "priority", None))
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cmd_add(ns)
+        except SystemExit as e:
+            code = e.code
+            if isinstance(code, str) and code: print(code, file=sys.stderr)
+            elif code not in (0, None): print(f"spawn {tid} failed", file=sys.stderr)
+            raise SystemExit(2 if code not in (0, None) else 0)
+        except (OSError, UnicodeDecodeError) as e:
+            _fail(f"spawn {tid}: {e}", 2)
+        if as_json:
+            print(json.dumps({"name": tid, "id": tid, "state": "queued"}))
+        else:
+            print(buf.getvalue(), end="")
+    finally:
+        if tmp:
+            try: os.unlink(tmp)
+            except OSError: pass
+
+def cmd_reap(a):
+    """crss-style NAME-first drop alias: reap NAME --why TEXT over the existing drop handler."""
+    name = (getattr(a, "name", None) or "").strip()
+    as_json = bool(getattr(a, "json", False))
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            cmd_drop(argparse.Namespace(id=name, why=getattr(a, "why", None)))
+    except SystemExit as e:
+        code = e.code
+        if isinstance(code, str) and code: print(code, file=sys.stderr)
+        elif code not in (0, None): print(f"reap {name} failed", file=sys.stderr)
+        raise SystemExit(0 if code in (0, None) else 2)
+    if as_json:
+        print(json.dumps({"name": name, "id": name, "state": "dropped"}))
+    else:
+        print(buf.getvalue(), end="")
 
 def save_routing(mut):
     """Edit the config atomically through routing.save_routing (lock, validation, backup); reloads within 10 s: no restart."""
     return routing.save_routing(mut, ROUTING)
 
 def cmd_caps(a):
-    _allocator.set_caps(ROOT, load(), a.pairs, save_routing)
+    as_json = bool(getattr(a, "json", False))
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _allocator.set_caps(ROOT, load(), a.pairs, save_routing)
+    if as_json:
+        L = load()["lanes"]
+        caps = {k: L[k]["cap"] for k in L} if not a.pairs else dict(x.partition("=")[::2] for x in a.pairs)
+        print(json.dumps({"state": "ok", "caps": caps}))
+    else:
+        print(buf.getvalue(), end="")
 
 def cmd_model(a):
     k, _, m = a.pair.partition("="); L = load()["lanes"]
     valid = sorted(L.get(k, {}).get("trailer_by_model", {}))
-    if not valid or m not in valid: sys.exit(f"model: only {k}=<{'|'.join(valid)}> (lanes: {', '.join(n for n, v in L.items() if v.get('trailer_by_model'))})")
-    save_routing(lambda r: r["lanes"][k].__setitem__("model", m)); print(f"{k} model {m} (applies within 10 s, no restart)")
+    if not valid or m not in valid: _fail(f"model: only {k}=<{'|'.join(valid)}> (lanes: {', '.join(n for n, v in L.items() if v.get('trailer_by_model'))})", 2)
+    save_routing(lambda r: r["lanes"][k].__setitem__("model", m))
+    if getattr(a, "json", False): print(json.dumps({"state": "ok", "lane": k, "model": m}))
+    else: print(f"{k} model {m} (applies within 10 s, no restart)")
 
 MANUAL_DRAIN_S = 4 * 3600
 def cmd_restart(a):
-    a.no_restart = False; restart(a)
+    a.no_restart = False
+    if not getattr(a, "json", False): restart(a); return
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf): restart(a)
+    msg = buf.getvalue().strip()
+    state = "soaked" if "takes effect at the next" in msg else "pending" if "already pending" in msg else "scheduled" if "scheduled" in msg else "restarted"
+    print(json.dumps({"state": state, "message": msg}))
 
 def cmd_land(a):
+    as_json = bool(getattr(a, "json", False))
     tid = getattr(a, "id", None)
     if tid:
         lr = hooks.land_ready; tid = tid.removesuffix(".md"); w = ROOT / "work" / tid
@@ -393,29 +529,41 @@ def cmd_land(a):
             for d in ("taken", "queue", "done"):
                 _d, _p, h = brief_header(tid, d)
                 if h.get("worktree"): w = ROOT / "work" / h["worktree"]; break
-        if not (w / ".git").exists(): sys.exit(f"land: no worktree work/{tid} to diff")
+        if not (w / ".git").exists(): _fail(f"land: no worktree work/{tid} to diff", 2)
         br = lr.git(str(w), "rev-parse", "--abbrev-ref", "HEAD")
-        if not br: sys.exit(f"land: worktree {w} is not on a branch")
+        if not br: _fail(f"land: worktree {w} is not on a branch", 2)
         common = lr.git(str(w), "rev-parse", "--path-format=absolute", "--git-common-dir")
         repo = str(pathlib.Path(common).parent) if common else ""
         base = lr.base_of(repo) if repo else "HEAD"
-        print(f"{tid}: {br} vs {base}\n" + (lr.git(str(w), "diff", "--stat", f"{base}..{br}") or "(no changes)"))
-        if getattr(a, "dry", False): return
+        diff = lr.git(str(w), "diff", "--stat", f"{base}..{br}") or "(no changes)"
+        if not as_json: print(f"{tid}: {br} vs {base}\n" + diff)
+        if getattr(a, "dry", False):
+            if as_json: print(json.dumps({"id": tid, "branch": br, "base": base, "state": "dry", "diff": diff}))
+            return
     out = subprocess.run([sys.executable, str(tool("land_ready.py", ROOT))], capture_output=True, text=True).stdout
-    ready_write(ROOT, out); print(f"LAND_READY: {sum(1 for l in out.splitlines() if l.endswith('READY') or '\tREADY\t' in l)} READY of {len(out.splitlines())} branches")
+    ready_write(ROOT, out)
+    nready = sum(1 for l in out.splitlines() if l.endswith("READY") or "\tREADY\t" in l)
+    if as_json: print(json.dumps({"state": "ok", "ready": nready, "rows": len(out.splitlines()), **({"id": tid} if tid else {})}))
+    else: print(f"LAND_READY: {nready} READY of {len(out.splitlines())} branches")
 
 def cmd_nudge(a):
+    as_json = bool(getattr(a, "json", False))
     tid = getattr(a, "id", None)
     if not tid:
-        hooks.nudge.main(); print("nudge sent (stale READY branches, one line per owner)"); return
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf): hooks.nudge.main()
+        if as_json: print(json.dumps({"state": "ok", "action": "nudge"}))
+        else: print("nudge sent (stale READY branches, one line per owner)")
+        return
     text = _txt(a)
-    if not text: sys.exit("nudge: ID then TEXT (a follow-up to a running or finished job, sent to its submitter)")
+    if not text: _fail("nudge: ID then TEXT (a follow-up to a running or finished job, sent to its submitter)", 2)
     dp = hooks.done_push; base = _history.CHAIN_RE.sub("", tid)
-    sub = dp.submitter_of(tid, base, dp.brief_text_of(tid) or dp.brief_text_of(base))
-    if not sub or sub in ("rv", "unknown", "-"): sys.exit(f"nudge: no submitter mailbox recorded for {tid}")
+    sub = _config.successor(dp.submitter_of(tid, base, dp.brief_text_of(tid) or dp.brief_text_of(base)))
+    if not sub or sub in ("rv", "unknown", "-"): _fail(f"nudge: no submitter mailbox recorded for {tid}", 2)
     r = recipient.run_notice([hooks.nudge.CRSS, "send", sub, f"swarm follow-up on job {tid} (branch lane/{base}-swarm): {text}"], strict=True, capture_output=True, text=True)
-    if r.returncode == 0: print(f"nudge {sub}: follow-up sent on {tid}")
-    else: sys.exit(f"nudge refused by crss send (rc={r.returncode}): {(r.stdout + r.stderr).strip()[:200]}")
+    if r.returncode != 0: _fail(f"nudge refused by crss send (rc={r.returncode}): {(r.stdout + r.stderr).strip()[:200]}", 2)
+    if as_json: print(json.dumps({"state": "sent", "id": tid, "to": sub}))
+    else: print(f"nudge {sub}: follow-up sent on {tid}")
 
 def cmd_flag(a):
     f = ROOT / "DRAIN"
@@ -424,11 +572,16 @@ def cmd_flag(a):
 
 def cmd_doctor(a):
     """One real call per lane, one at a time, 3 s apart; prints ok or the exact error tail."""
-    L = load()["lanes"]; d = str(pathlib.Path.home() / ".cache/swarm-doctor"); q = "Reply with the single word OK."
-    for lane in a.lanes or [k for k, v in L.items() if v["cap"]]:
+    as_json = bool(getattr(a, "json", False))
+    L = load()["lanes"]; d = str(_config.site_path("doctor_cache")); q = "Reply with the single word OK."
+    lanes = a.lanes or [k for k, v in L.items() if v["cap"]]
+    unknown = [x for x in lanes if x not in L]
+    if unknown: _fail(f"doctor: unknown lane {unknown[0]}", 2)
+    results, bad = [], False
+    for lane in lanes:
         v = L[lane]
         cmd = {"opencode": ["opencode", *agent37.opencode_args(v["model"]), "--dir", d, q], "devin": ["devin", "--model", v["model"], "--respect-workspace-trust", "false", "--permission-mode", "dangerous", "-p", "--", q],
-               "claude": ["claude", "-p", "--model", v["model"], q], "grok": ["grok", "-p", q, "--cwd", d, "--always-approve", "--no-subagents"], "subq": ["subq", "--timeout", "60", q],
+               "claude": ["claude", "-p", "--model", v["model"], q], "grok": ["grok", "-p", q, "--cwd", d, "--always-approve", "--no-subagents"], "codex": ["codex-slot", "exec", "-m", v.get("model", ""), "-c", "service_tier=priority", "--sandbox", "read-only", "--skip-git-repo-check", "-C", d, "--", q], "subq": ["subq", "--timeout", "60", q],
                "hamster": [sys.executable, str(tool("swarm", ROOT)), "hamster", "--limit", "100", q]}[v["tool"]]
         env = None
         if "key" in v:
@@ -436,8 +589,12 @@ def cmd_doctor(a):
         t = time.time()
         try: r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env); out, rc = (r.stdout + r.stderr).strip(), r.returncode
         except subprocess.TimeoutExpired: out, rc = "timeout 120 s", 124
-        print(f"{lane:9} {'ok' if rc == 0 and out else 'FAIL rc=' + str(rc)} {time.time() - t:.0f}s" + ("" if rc == 0 and out else "  " + re.sub(r"\s+", " ", out[-300:])))
+        ok = rc == 0 and bool(out); bad = bad or not ok
+        results.append({"lane": lane, "ok": ok, "rc": rc, "seconds": round(time.time() - t), "output": re.sub(r"\s+", " ", out[-300:]) if not ok else out})
+        if not as_json: print(f"{lane:9} {'ok' if ok else 'FAIL rc=' + str(rc)} {time.time() - t:.0f}s" + ("" if ok else "  " + re.sub(r"\s+", " ", out[-300:])))
         time.sleep(3)
+    if as_json: print(json.dumps({"lanes": results, "ok": not bad}))
+    if bad: raise SystemExit(1)
 
 def lane_rate(rows, lane):
     """(success, done) in the window using the shared success definition; restart kills (rc=-9/-15) and requeues are not the lane's fault."""
@@ -458,15 +615,23 @@ def cmd_a37_watch(a):
     offload.a37_watch()
 
 def cmd_tidy(a):
-    print(hooks.ops_loop.tidy({}, dry=a.dry_run))
+    as_json = bool(getattr(a, "json", False))
+    summary = hooks.ops_loop.tidy({}, dry=a.dry_run)
+    if not as_json: print(summary)
     if a.dry_run:
         f = ROOT / "out" / "tidy-dry.tsv"
         if f.exists():
             n, size = collections.Counter(), collections.Counter()
             for row in f.read_text().splitlines()[1:]:
                 _, reason, b = row.split("\t", 2); n[reason] += 1; size[reason] += int(b) if b.isdigit() else 0
+            if as_json:
+                print(json.dumps({"state": "ok", "summary": summary, "dry_run": True,
+                                  "reasons": {r: {"items": n[r], "gb": round(size[r] / 1e9, 2)} for r in size}, "paths": str(f)}))
+                return
             for reason, _ in size.most_common(): print(f"{reason}: {n[reason]} item(s), {size[reason] / 1e9:.2f} GB")
             print(f"paths: {f}")
+            return
+    if as_json: print(json.dumps({"state": "ok", "summary": summary}))
 
 def cmd_groom(a):
     """Groom the queue: drop dead/dedup, batch rb, merge fill kinds, park stale chains; --dry-run only prints rows."""
@@ -504,16 +669,27 @@ def cmd_deploy(a):
 
 def cmd_tick(a):
     """Every 30 min (swarm-tick.timer): land and nudge READY, write STATUS_NOW.md, post to the bus only for a growing STUCK list."""
+    if getattr(a, "json", False):
+        buf = io.StringIO()
+        ns = argparse.Namespace(**{**vars(a), "json": False})
+        with contextlib.redirect_stdout(buf): _cmd_tick(ns)
+        print(json.dumps({"state": "ok", "output": buf.getvalue()}))
+        return
+    _cmd_tick(a)
+
+def _cmd_tick(a):
     st, d = tick_state(), ROOT / "DRAIN"
-    if d.exists() and time.time() - d.stat().st_mtime > (300 if d.read_text().startswith("restart") else MANUAL_DRAIN_S) and not any((ROOT / "taken").glob("*.md")): d.unlink(); print("stale DRAIN cleared")
+    ours, pend = d.exists() and d.read_text().startswith("restart"), ROOT / ".restart_pending"
+    waiting = ours and pend.exists() and pend_alive(pend)   # a live restart reads a missing DRAIN as "stand down"; a dead pending flag is ignored
+    if d.exists() and not waiting and time.time() - d.stat().st_mtime > (300 if ours else MANUAL_DRAIN_S) and not (restart_waits(drain_since()) if ours else any((ROOT / "taken").glob("*.md"))): d.unlink(); print("stale DRAIN cleared")
     try: lr_old = time.time() - ready_path(ROOT).stat().st_mtime > 2700
     except OSError: lr_old = True
     if lr_old: cmd_land(a)
-    cmd_nudge(a)
+    cmd_nudge(a); mirror.tick_sync(ROOT, tool("box/mirror_sync.py", ROOT))
     stuck = len((ROOT / "STUCK.md").read_text().strip().splitlines()) if (ROOT / "STUCK.md").exists() else 0
     if stuck > st["stuck"]:
         bus = _config.site_path("bus")
-        if bus: recipient.run_notice(["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick", "--recipient", _config.site("launcher"), "--kind", "report", "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see swarm/STUCK.md"], strict=True, cwd=bus.parents[1], capture_output=True)
+        if bus: recipient.run_notice(["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick", "--recipient", recipient.bus_recipient(_config.site("launcher")), "--kind", "report", "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see swarm/STUCK.md"], strict=True, cwd=bus.parents[1], capture_output=True)
         st["stuck"] = stuck
     tmp = ROOT / f".tick.json.{os.getpid()}.tmp"; tmp.write_text(json.dumps(st)); os.replace(tmp, ROOT / "tick.json")
     b = io.StringIO()
@@ -523,7 +699,8 @@ def cmd_tick(a):
 
 def cmd_notify(a):
     """Manage notify.json watches for ops_loop landed_notify."""
-    changed = _notify.watch_command(notify_load(), a.action, getattr(a, "prefix", ""), getattr(a, "to", None), getattr(a, "sender", None))
+    changed = _notify.watch_command(notify_load(), a.action, getattr(a, "prefix", ""), getattr(a, "to", None),
+                                    getattr(a, "sender", None), as_json=getattr(a, "json", False))
     if changed: notify_save(changed)
 
 def cmd_pulse(a):
@@ -549,12 +726,12 @@ def cmd_digest(a):
         print(f"wrote DIGEST.md, PULSE.md and reports/DIGEST_{time.strftime('%F', time.gmtime())}.md")
 
 def cmd_sql(a):
-    """Read-only SELECT on the telemetry DB (jobs, lands, lane_hist, views v_provider, v_speed, v_cost, v_plan_use, v_failures, v_coverage, lane_day); tab-separated with a header."""
-    views.sql_view(hooks.telemetry, "sql", a.query)
+    """Read-only SELECT on the telemetry DB (jobs, lands, lane_hist, views v_provider, v_speed, v_cost, v_plan_use, v_failures, v_coverage, lane_day, lane_model_day, lane_hour); tab-separated with a header."""
+    views.sql_view(hooks.telemetry, "sql", a.query, as_json=getattr(a, "json", False))
 
 def cmd_study(a):
-    """The token-usage study per UTC day from the telemetry DB swarm_study; tab-separated like swarm sql."""
-    views.study_view(hooks.telemetry, getattr(a, "days", 7)); print(reports.rework_line(getattr(a, "days", 7) or 7))
+    """The token-usage study and rework per UTC day, then the north star per operator-zone day (tokens per landed job, n, coverage)."""
+    d = getattr(a, "days", 7) or 7; views.study_view(hooks.telemetry, d); print("\n".join([*reports.north_star_lines(days=d, tele=hooks.telemetry), reports.rework_line(d)]))
 
 def cmd_telemetry(a):
     """swarm telemetry backfill [--dry-run] | swarm telemetry export --hours 48 [--out FILE]: fill old rows; public JSON export."""
@@ -570,7 +747,7 @@ def cmd_telemetry(a):
 
 def cmd_ab(a):
     """On vs off for one lane lever over the last 24 h (settings_summary): swarm ab deepseek boost|speed|variant|model|surge (lane any = all lanes)."""
-    views.ab_view(hooks.telemetry, a.lane, a.lever)
+    views.ab_view(hooks.telemetry, a.lane, a.lever, as_json=getattr(a, "json", False))
 
 def cmd_stats(a):
     """The article numbers as one JSON object, read-only, for the MCP server: settings_summary rows (provider/lane, model and each lever) plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--lane L] [--lever X]."""
@@ -578,7 +755,15 @@ def cmd_stats(a):
 
 def cmd_fails(a):
     """Recent failures from the telemetry DB with cause, blame, detail and brief_head; filters --submitter and --cause."""
-    views.fails_view(hooks.telemetry, ROOT, a.submitter, a.cause, getattr(a, "limit", 30))
+    views.fails_view(hooks.telemetry, ROOT, a.submitter, a.cause, getattr(a, "limit", 30), as_json=getattr(a, "json", False))
+
+def cmd_bench(a):
+    """Daily per-lane bench and charts from the telemetry views (lane_day), windowed rows only: swarm bench [--days 7] [--lane L] [--out DIR writes LANE_BENCH.md/.tsv and TOKEN_STUDY.md]."""
+    d = getattr(a, "days", 7) or 7
+    if getattr(a, "out", None):
+        md, tsv = _bench.bench_write(hooks.telemetry, a.out, d); study = _bench.study_write(hooks.telemetry, a.out, d)
+        print(f"wrote {md}, {tsv} and {study}"); return
+    _bench.bench_view(hooks.telemetry, d, getattr(a, "lane", None), as_json=getattr(a, "json", False))
 
 OPTIONAL = re.compile(r"(?:" + "|".join(sorted(_config.OPTIONAL_KEYS)) + r"):")
 
@@ -620,6 +805,8 @@ def cmd_peek(a):
 def cmd_queue(a):
     """Queued-brief counts grouped by raw by header, extracted owner, repo and lane."""
     views.queue_counts(ROOT, _repo_key)
+
+def cmd_unlanded(_): unlanded.print_rows(ROOT)
 
 def cmd_ls(a):
     out = views.job_list(ROOT)
@@ -692,6 +879,10 @@ def cmd_campaign(a):
     else:
         camp.report(cid, root=ROOT, asks=pathlib.Path(ROOT).parent / "ASKS.md")
 
+def cmd_research(a):
+    """Persistent research track: ledger, solution-only relay/AFnF arm/referee briefs, scores and back-off."""
+    print(_research.cli(a, root=ROOT), end="" if getattr(a, "out", None) or getattr(a, "out_dir", None) else "\n")
+
 def cmd_feedback(a):
     """File swarm feedback into FEEDBACK.tsv, close KEY with evidence, or list open and dropped rows."""
     raw = a.text; args = list(raw) if isinstance(raw, (list, tuple)) else ([raw] if raw else [])
@@ -701,15 +892,23 @@ def cmd_feedback(a):
         except (KeyError, ValueError) as exc: sys.exit(f"feedback close: {exc}")
         print(f"fb-{row[0]} {row[4]}" + (f" merge {row[10]}" if row[4] == "landed" else f": {row[9]}")); return
     text = sys.stdin.read() if (args and args[0] == "-") else (" ".join(args) if args else "")
-    if " ".join(text.split()).lower() == "list": args = []   # `swarm feedback list` lists rows; never files "list" as feedback text, however it is spelled (fb-38b62b)
+    words = text.lower().split()
+    if words in (["list"], ["ls"]): args = []   # `swarm feedback list` lists rows; never files "list" as feedback text, however it is spelled (fb-38b62b)
+    if words[:1] == ["show"] and len(words) == 2:
+        row = next((r for r in fb.read_rows(ROOT) if r[0] == words[1].removeprefix("fb-")), None)
+        print("\t".join(row) if row else f"feedback show: no row {words[1]}"); sys.exit(0 if row else 1)
     if not args:
         rows = fb.read_rows(ROOT)
         for r in rows:
             if r[4] not in fb.TERMINAL: print("\t".join(r[:6] + [r[7], r[8][:60]]))
         dropped = [r for r in rows if r[4] == "dropped"]
         for r in dropped: print("\t".join(r[:6] + [r[7], "reason: " + (r[9] or "-")]))
+        landed = [r for r in rows if r[4] == "landed" and r[6] and (d := fb.age_days(r[6])) is not None and d <= 7]
+        if getattr(a, "from_name", None):
+            landed = [r for r in landed if getattr(a, "from_name", None) in r[2].split(", ")]
+        for r in landed: print(f"fb-{r[0]}\t{r[2]}\t{r[10]}")
         print(f"open {len(fb.fb_open_rows(ROOT))}, dropped {len(dropped)}"); return
-    if not text.strip(): sys.exit("feedback: empty note")
+    if len(words) < 2: sys.exit("feedback: empty note" if not words else f"feedback: {text.strip()!r} is no command and too short for a note; nothing filed")
     key, folded = fb.fb_file(text, a.kind, a.from_name or fb.fb_from(), root=ROOT)
     print(f"fb-{key} filed" + (" folded n+1" if folded else ""))
 
@@ -759,9 +958,9 @@ def cmd_ask(a):
         print("\n".join(answer.splitlines()[:max_lines])); print(f"lane={lane} tokens={tokens} cost={cost:.6f}")
     finally: shutil.rmtree(scratch, ignore_errors=True)
 
-ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "restart", "run", "send", "tick", "tidy", "train", "tune"}
+ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
 
-READS = {"search", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show"}
+READS = {"search", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench"}
 
 def acts(a):
     """True when this command line changes something a copy of the code must leave alone: anything outside its own state
@@ -815,56 +1014,71 @@ COMMANDS = [
     ("meter", "operator meter update: swarm meter LANE reset | used=NN", cmd_meter, ("lane", "action")),
     ("add", "validate and queue a brief", cmd_add,
      ("file?", "--repo", "--task", ("--lane", {"default": "any"}), "--where", "--run", "--model", "--id", "--by",
+      ("--priority", {"type": int, "help": "priority: INT (default 5, higher first)"}),
       ("--replace", {"help": "lint FILE, cancel job ID, then queue FILE (nothing changes when the lint fails)"})),
-     {"epilog": TEMPLATE, "formatter_class": argparse.RawDescriptionHelpFormatter}),
+      {"epilog": TEMPLATE, "formatter_class": argparse.RawDescriptionHelpFormatter}),
+    ("spawn", "queue a brief NAME-first, crss-style alias of add: spawn NAME FILE|- (or NAME --repo R --task T); existing NAME prints its state, exit 0", cmd_spawn,
+     ("name", "file?", "--repo", "--task", ("--lane", {"default": "any"}), "--where", "--run", "--model", "--id", "--by", "--json!",
+      ("--priority", {"type": int, "help": "priority: INT (default 5, higher first)"}),
+      ("--replace", {"help": "lint FILE, cancel job ID, then queue FILE (nothing changes when the lint fails)"})),
+      {"epilog": TEMPLATE, "formatter_class": argparse.RawDescriptionHelpFormatter}),
     ("lint-brief", "check a brief file before dropping it (exit 1 + reason)", cmd_lint, ("file",)),
     ("cancel", "stop a job in any state (queued, running, on a box) and finish it without a requeue", cmd_cancel, ("id", ("--why", {"required": True}))),
     ("drop", "move a queued brief to done/ and write a dropped STATUS row", cmd_drop,
-     ("id", ("--why", {"required": True, "help": "dup-of:<id|branch>, landed:<sha>, superseded-by:<id|branch> (or moved-to:<id>), 'operator: <reason>', void or rejected:<wrong|incomplete|tests-fail|off-brief|bloat|bad-brief>"}))),
-    ("land", "refresh the land-ready list; `swarm land ID --dry` shows the diff stat that would merge", cmd_land, ("id?", "--dry!")),
-    ("nudge", "tell owners about stale READY branches (crss send); `swarm nudge ID TEXT` follows up a job with its submitter", cmd_nudge, ("id?", "text*")),
+     ("id", ("--why", {"required": True, "help": "dup-of:<id|branch>, landed:<sha>, superseded-by:<id|branch> (or moved-to:<id>), 'operator: <reason>', 'void: <reason>' or rejected:<wrong|incomplete|tests-fail|off-brief|bloat|bad-brief>"}))),
+    ("reap", "drop a queued brief NAME-first, crss-style alias of drop: reap NAME --why TEXT [--json]", cmd_reap, ("name", ("--why", {"required": True}), "--json!")),
+    ("land", "refresh the land-ready list; `swarm land ID --dry` shows the diff stat that would merge", cmd_land, ("id?", "--dry!", "--json!")),
+    ("nudge", "tell owners about stale READY branches (crss send); `swarm nudge ID TEXT` follows up a job with its submitter", cmd_nudge, ("id?", "text*", "--json!")),
     ("train", "the landing pass (swarm-train.service)", cmd_train, ("--dry!",)),
     ("tune", "the lane cap pass (swarm-tune.service)", cmd_tune, ("--dry!",)),
     ("hamster-feed", "queue review briefs for the hamster lane (hamster-feed.service)", cmd_hamster_feed, ()),
     ("drain", "stop new starts", cmd_flag, ()),
     ("resume", "allow starts again", cmd_flag, ()),
-    ("caps", "show lane caps, or set them: swarm caps deepseek=14 devin=5", cmd_caps, ("pairs*", "--no-restart!")),
-    ("model", "swarm model devin=swe-2-1-max", cmd_model, ("pair", "--no-restart!")),
-    ("restart", "the one graceful restart after batched edits (drain: no new starts, running jobs finish up to 10 min, then restart)", cmd_restart,
-     (("--now", FLAG(help="restart at once, no drain, even if the service is under 2 h old (kills running jobs; work is kept)")),)),
-    ("doctor", "one real call per lane, quotes the exact error", cmd_doctor, ("lanes*",)),
-    ("sql", "read-only SELECT on the telemetry DB: swarm sql 'SELECT * FROM lane_day'", cmd_sql, ("query",)),
+    ("caps", "show lane caps, or set them: swarm caps deepseek=14 devin=5", cmd_caps, ("pairs*", "--no-restart!", "--json!")),
+    ("model", "swarm model devin=swe-2-1-max", cmd_model, ("pair", "--no-restart!", "--json!")),
+    ("restart", "the one graceful restart after batched edits (drain: no new starts, waits for running jobs; never kills them)", cmd_restart,
+     (("--now", FLAG(help="restart at once, no drain, even if the service is under 2 h old (kills running jobs; work is kept)")), "--json!")),
+    ("doctor", "one real call per lane, quotes the exact error", cmd_doctor, ("lanes*", "--json!")),
+    ("sql", "read-only SELECT on the telemetry DB: swarm sql 'SELECT * FROM lane_day'", cmd_sql, ("query", "--json!")),
     ("telemetry", "swarm telemetry backfill [--dry-run] | export --hours 48 [--out FILE]", cmd_telemetry,
      (("action", {"choices": ("backfill", "export")}), "--dry-run!", ("--hours", INT(48)), "--out",
       ("--root", {"help": "swarm dir to read"}), ("--db", {"help": "telemetry db to read/write"}))),
-    ("ab", "on vs off for one lane lever, last 24 h: swarm ab deepseek boost", cmd_ab, ("lane", ("lever", {"help": "boost | speed | variant | model | surge"}))),
+    ("ab", "on vs off for one lane lever, last 24 h: swarm ab deepseek boost", cmd_ab, ("lane", ("lever", {"help": "boost | speed | variant | model | surge"}), "--json!")),
     ("stats", "settings and their results as JSON (read-only): swarm stats [--window 7d] [--lane L] [--lever boost]; --merged: share of finished builds merged within 6 h, per day", cmd_stats,
      (("--window", {"choices": ("24h", "7d", "all"), "default": "24h"}), "--lane", "--lever", "--merged!")),
     ("fails", "recent failures with cause, blame, detail and brief_head", cmd_fails,
-     ("--submitter", "--cause", ("--limit", INT(30)))),
+     ("--submitter", "--cause", ("--limit", INT(30)), "--json!")),
+    ("bench", "daily per-lane bench and charts from the telemetry views (lane_day): swarm bench [--days 7] [--lane L] [--json] [--out DIR]", cmd_bench,
+     (("--days", INT(7)), "--lane", "--json!", ("--out", {"help": "write LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md into DIR (the ops tick does this daily)"}))),
     ("campaign", "campaign view: swarm campaign ID [--plan | --reconcile] (briefs with campaign: ID, or an ASKS row id)", cmd_campaign, ("id", "--plan!", "--reconcile!")),
+    ("research", "persistent research track: swarm research status|init|new|relay|arms|referee|score|backoff|artifacts ...", cmd_research,
+     (("action", {"choices": ("status", "init", "new", "relay", "arms", "referee", "score", "round", "backoff", "artifacts")}), "args*",
+      "--question", "--objective", "--metric", "--direction", ("--baseline", {"type": float}), "--repo", "--lane",
+      ("--round", {"type": int}), "--solution-file", "--out", "--out-dir", "--ideas", "--frame", "--brief", "--receipt",
+      "--outcome", "--artifact", "--arm", "--dry-run!")),
     ("drops", "dropped.tsv audit: counts then LOST rows (--all adds the rest), classed landed/replaced-landed/replaced-waiting/LOST/operator/closed", cmd_drops,
      (("--days", INT(7)), "--requeue!", "--dry-run!", "--all!")),
     ("landed-verify", "audit the landed ledger against git/proof; dry-run unless --apply removes false rows and requeues their briefs", cmd_landed_verify,
      ("--apply!", ("--root", {"help": argparse.SUPPRESS}))),
-    ("study", "token-usage study per UTC day: tokens/day incl cache reads + excl cache, commits/day, jobs landed/day, lines added/day, tokens per landed commit, top lanes", cmd_study, (("--days", INT(7)),)),
-    ("feedback", "swarm feedback TEXT [--kind papercut|idea|bug] [--from NAME] | close KEY --sha SHA | --stale-reason TEXT | no args lists open and dropped rows", cmd_feedback,
+    ("study", "token-usage study and rework per UTC day plus the north star per operator-zone day (job-level tokens per landed job split work/review/rebase with n and coverage; low coverage not comparable)", cmd_study, (("--days", INT(7)),)),
+    ("feedback", "swarm feedback TEXT [--kind papercut|idea|bug] [--from NAME] | show KEY | close KEY --sha SHA | --stale-reason TEXT | no args lists open and dropped rows", cmd_feedback,
      ("text*", ("--kind", {"choices": ("papercut", "idea", "bug"), "default": "papercut"}), ("--from", {"dest": "from_name"}), "--sha",
       ("--stale-reason", {"dest": "stale_reason"}))),
     ("news", "print the 10 newest SWARM_NEWS.md entries", cmd_news, ()),
     ("notify", "watch brief prefixes for landed_notify: swarm notify add PREFIX [--to MAILBOX] | ls | rm PREFIX", cmd_notify, (),
-     {"sub": (("add", ("prefix", ("--to", {"default": _config.site("status")}), ("--sender", {"default": "swarm"}))), ("ls", ()), ("rm", ("prefix",)))}),
-    ("tidy", "remove merged/finished worktrees, scratch paths and old logs", cmd_tidy, ("--dry-run!",)),
+     {"sub": (("add", ("prefix", ("--to", {"default": _config.status_recipient()}), ("--sender", {"default": "swarm"}), "--json!")), ("ls", ("--json!",)), ("rm", ("prefix", "--json!")))}),
+    ("tidy", "remove merged/finished worktrees, scratch paths and old logs", cmd_tidy, ("--dry-run!", "--json!")),
     ("groom", "groom the queue: drop dead, dedupe, batch rb, merge fill kinds, park stale chains, bump rbb pri", cmd_groom, ("--dry-run!",)),
     ("queue-unmerge", "undo a groom batch in queue-merged/INDEX.tsv (refuses once taken)", cmd_queue_unmerge, ("id",)),
     ("deploy", "make main live: build and smoke-test a release, point current at it; --back undoes the last one", cmd_deploy,
      (("sha", {"nargs": "?", "default": "main"}), "--back!", "--list!")),
-    ("tick", "what swarm-ops does by hand, every 30 min", cmd_tick, ()),
+    ("tick", "what swarm-ops does by hand, every 30 min", cmd_tick, ("--json!",)),
     ("wait", "block until ID... finishes; exit 0 ok / 1 failed with the verdict line, 2 on --timeout; --on-done detaches and is woken by done_push", cmd_wait,
      ("ids+", ("--timeout", INT(None)), "--json!", ("--on-done", {"dest": "on_done", "action": "store_true"}))),
     ("peek", "last lines of a job's output log: swarm peek ID [LINES]", cmd_peek, ("id", ("lines", {"nargs": "?", "type": int}))),
     ("send", "send TEXT to a session: NAME job (batch jobs get a swarm add hint): swarm send ID TEXT...", cmd_send, ("id", "text*")),
     ("queue", "queued-brief counts: swarm queue --by", cmd_queue, ("--by!",)),
+    ("unlanded", "list done-but-not-landed work (id, repo, branch, age, verdict, reason), including reviewer branches holding code", cmd_unlanded, ()),
     ("ls", "jobs across queue, taken and done: swarm ls [--json]", cmd_ls, ("--json!",)),
     ("show", "one job: state/lane/branch/age: swarm show ID", cmd_show, ("id",)),
     ("edit", "open a queued brief in place ($EDITOR) and re-lint: swarm edit ID", cmd_edit, ("id",)),

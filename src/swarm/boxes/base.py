@@ -1,38 +1,5 @@
-"""Box spec and info records shared by the sandbox box providers; stdlib only: create, move files, run, list/delete and report cost."""
-from __future__ import annotations
+"""Shared HTTP and command reply helpers for boxes."""
 
-import dataclasses
-
-
-@dataclasses.dataclass(frozen=True)
-class BoxSpec:
-    """What a caller needs from a box."""
-
-    size: str
-    image: str
-    need: str = "plain"
-    project: str = ""
-    required_refs: tuple[str, ...] = ()
-    required_files: tuple[str, ...] = ()
-
-
-@dataclasses.dataclass
-class BoxInfo:
-    """What a provider knows about one box."""
-
-    box_id: str
-    provider: str
-    project: str
-    size: str
-    created_at: float
-    busy: bool = False
-    cost_usd: float = 0.0
-
-
-def no_call(msg):
-    """A provider method that raises NotImplementedError naming this provider and the service call it lacks."""
-    def missing(self, *a, **k): raise NotImplementedError(f"{self.name}: the service {msg}")
-    return missing
 
 def http(method, url, data=None, headers=None, timeout=60, opener=None):
     """One box HTTP call: (status, body bytes); 4xx/5xx come back as (code, error body) for caller-specific."""

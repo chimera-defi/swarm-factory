@@ -30,3 +30,29 @@ def test_runway_flags_short_prepaid_balance():
 def test_go_rows_carry_resets_at():
     rows = O.go_rows({"rolling": {"percent": 5, "resetsAt": "2026-12-20T20:00:00Z", "status": "ok"}})
     assert rows == {"go_rolling_used_pct": 5, "go_rolling_resets_at": "2026-12-20T20:00:00Z"}, rows
+
+
+def test_zen_provider_without_balance_api_records_daily_spend(tmp_path):
+    """The pay-as-you-go provider with no balance API (zen) gets daily spend rows from served jobs in telemetry.db."""
+    import sqlite3
+    root = tmp_path / "swarm"; root.mkdir()
+    db = root / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE lane_hist (lane TEXT, ts TEXT, provider_key TEXT, billing TEXT);"
+                      "CREATE TABLE jobs (id TEXT, lane TEXT, provider_key TEXT, billing TEXT, ended TEXT, cost_usd REAL, cost_source TEXT);")
+    con.execute("INSERT INTO lane_hist VALUES ('deepseek','2026-12-01T00:00Z','opencode zen','payg')")
+    today = "2026-12-18"; yesterday = "2026-12-17"
+    con.executemany("INSERT INTO jobs (id,lane,provider_key,billing,ended,cost_usd,cost_source) VALUES (?,?,?,?,?,?,?)", [
+        ("a", "deepseek", None, "payg", f"{today}T10:00Z", 2.0, "estimated"),
+        ("b", "deepseek", None, "payg", f"{today}T11:00Z", 1.0, "estimated"),
+        ("c", "deepseek", None, "payg", f"{yesterday}T10:00Z", 4.0, "estimated"),
+        ("d", "other", "opencode zen", "payg", f"{today}T10:00Z", 99.0, "unknown"),
+    ])
+    con.commit(); con.close()
+    out = root / "provider_costs.tsv"
+    ts = "2026-12-18T07:00:00+00:00"
+    O.zen_spend_rows(root, ts, out)
+    text = out.read_text()
+    assert "\tzen\tspend_today_usd\t3.0\ttelemetry.db\n" in text, text
+    assert "\tzen\tspend_7d_usd\t7.0\ttelemetry.db\n" in text, text
+    assert "\tzen\tdays_observed_7d\t2\ttelemetry.db\n" in text, text

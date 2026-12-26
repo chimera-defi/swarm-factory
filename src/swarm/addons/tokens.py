@@ -10,12 +10,10 @@ import pathlib
 import re
 import sys
 import time
-import urllib.error
-import urllib.request
 
-from .reports import PULSE, _merge, columns, connect_ro, dict_rows, fmt_tokens, iso_minute, job_token_parts, md_row, md_table, median, num, percentile, row, rows, tsv
+from .reports import PULSE, _merge, columns, dict_rows, fmt_tokens, iso_minute, job_token_parts, md_row, md_table, median, num, percentile, row, rows, tsv
 from swarm.core import config, telemetry
-from swarm.core.telemetry_parse import MIN_GEN_S, gen_stats, messages
+from swarm.core.telemetry_parse import MIN_GEN_S, messages
 
 TOKEN_NO_OWNER = "swarm, no owner recorded"
 TOKEN_CHANGE_DATE = "2026-12-16"
@@ -278,9 +276,8 @@ def token_render(d, db_name, change_date=TOKEN_CHANGE_DATE):
 
 
 # ---------------------------------------------------------------- opencode tokens/s (SPEED.tsv)
-DB = pathlib.Path.home() / ".local/share/opencode/opencode.db"
+DB = config.site_path("opencode_db")
 WINDOW_H, GAP_S, STOP = 24, 2.0, {401, 403, 429}
-PROMPT = "Reply with one word: pong."
 f2 = lambda x, nd=2: "" if x is None else f"{x:.{nd}f}"
 NOW = lambda: dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
@@ -322,7 +319,7 @@ def main(argv=None):
     ap.add_argument("--days", type=int, default=7)
     ap.add_argument("--no-transcripts", action="store_true", help="use the claude_usage table only")
     a = ap.parse_args(argv)
-    meters = (here / "meters.json", home / ".config/crss/meters.json")
+    meters = (here / "meters.json", config.site_path("meters_file"))
     data = token_collect(a.today, a.days, a.db, not a.no_transcripts, None, meters, config.site_path("weekly_limit"), here / "provider_costs.tsv", tele)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(token_render(data, token_db(here, tele).name, TOKEN_CHANGE_DATE))

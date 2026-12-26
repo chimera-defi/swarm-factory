@@ -52,8 +52,7 @@ def checkout(d):
 def repo_of(root, job):
     """The job's main checkout, from its brief or worktree."""
     for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
-        try: cwd = brief_core.parse_headers((root / d / f"{job}.md").read_text(errors="replace"))[0].get("cwd", "")
-        except OSError: continue
+        cwd = brief_core.parse_headers(landing_state.brief_text(root, job, dirs=(d,)))[0].get("cwd", "")
         if cwd and os.path.isdir(os.path.expanduser(cwd)) and (got := checkout(os.path.expanduser(cwd))): return got
     return None
 main_ref = lambda repo: next((b for b in ("main", "master") if git(repo, "rev-parse", "-q", "--verify", b)), "")
@@ -67,14 +66,14 @@ def policy(repo, landing, conf, now):
     """The landing rule that covers repo: a listed one, else local (no remote), pr_only (the operator's own GitHub), or no-rule (someone else's remote)."""
     url, org = git(repo, "remote", "get-url", "origin") or "", config.role("org")
     return ("land_skip" if _covers(landing.get("land_skip"), repo) else "hold" if os.path.realpath(repo) in merge_train._active_holds(landing.get("hold"), now) else "no-merge" if "sharedstake" in url.lower() else "pr_only" if _covers(landing.get("pr_only"), repo) else "auto" if _auto_repo(repo, landing) else _visibility(repo, conf) or ("local" if not url else "pr_only" if org and re.search(r"[:/]" + re.escape(org) + "/", url) else "no-rule"))   # SharedStake waits for the operator
+PREP, HOST = "landprep", "landhost"   # box-safe rebase and tests; host push/merge/cleanup after it
 def active_land(root):
     """Canonical repos with a land brief queued or running now."""
     out = set()
-    for d in ("queue", "taken"):
-        for p in (root / d).glob("land-*.md"):
-            try: cwd = brief_core.parse_headers(p.read_text(errors="replace"))[0].get("cwd", "")
-            except OSError: continue
-            if cwd: cwd = os.path.expanduser(cwd); out.add(os.path.realpath((checkout(cwd) if os.path.isdir(cwd) else "") or cwd))
+    for p in [p for d in ("queue", "taken") for pat in ("land-*.md", PREP + "-*.md", HOST + "-*.md") for p in (root / d).glob(pat)]:
+        try: cwd = brief_core.parse_headers(p.read_text(errors="replace"))[0].get("cwd", "")
+        except OSError: continue
+        if cwd: cwd = os.path.expanduser(cwd); out.add(os.path.realpath((checkout(cwd) if os.path.isdir(cwd) else "") or cwd))
     return out
 def _tip(repo, ref):
     return git(repo, "rev-parse", (lp.lane_ref(repo, ref) if str(ref).startswith("lane/") else "") or ref) or "" if ref else ""
@@ -90,6 +89,7 @@ def tested(root, now, conf=None):
         vs = merge_train._tested_verdicts(root, branch, v)
         block = lambda why: (counts.__setitem__(why, counts[why] + 1), True)[1]
         if "drop" in vs and "land" not in vs and block("drop verdict"): continue
+        if any(merge_train._review_owner(root, t) for t in merge_train._tested_tids(branch, v)) and block("waits for its owner"): continue
         if not ("land" in vs or any(merge_train._review_none(root, t) for t in merge_train._tested_tids(branch, v))) and block("awaiting review"): continue
         raw = v.get("repo") or ""; repo = checkout(raw) if raw and os.path.isdir(raw) else ""
         if not repo and block("repo missing"): continue
@@ -100,6 +100,12 @@ def tested(root, now, conf=None):
         if not tips and block("branch missing"): continue
         if (ok or any(git(repo, "merge-base", "--is-ancestor", tip, main) is not None for tip in tips)) and block("already merged"): continue
         if (branch in dropped or candidate in dropped) and block("dropped"): continue
+        import swarm.core.landing.reject as _rej
+        _rejwhy = ""
+        for _b in (branch, candidate):
+            _bad, _why = _rej.rejected(pathlib.Path(root), repo, _b)
+            if _bad: _rejwhy = _why; break
+        if _rejwhy and block(f"rejected: {_rejwhy}"): continue
         if rule not in ("land_skip", "hold", "no-merge", "no-rule") and v.get("src") and OPERATIONAL.match(CHAIN.sub("", re.sub(r"^(?:res-)+", "", tid))) and (git(repo, "diff", "--quiet", f"{main}...{v['src']}") is not None or merge_train._report_only_branch(repo, v["src"], main)) and block("operational report"): continue
         counts[rule if rule in ("land_skip", "hold", "no-merge", "no-rule") else "owner active" if os.path.realpath(repo) in active else "owner needed"] += 1
         if rule == "no-rule": unruled[repo] += 1
@@ -164,6 +170,12 @@ def collect(root, now, scan=None, seen=None):
         if got and got[0] in ("waiting", "unverified"):   # an unverified claim is itself a dropped.tsv row, so given_up says nothing about it
             if got[0] == "waiting" and lp.lane_name(got[1]) in given_up: got = ("dropped", "dropped.tsv")
             elif "drop" in land_ready.verdict("rv", key, root).split(","): got = ("dropped", "review said drop")
+            elif any(merge_train._review_owner(root, j) for j in (key, *u["jobs"])): continue   # waits for its owner, not a land job's work
+            elif got[0] == "waiting":
+                import swarm.core.landing.reject as _rej
+                _br = got[1] or f"lane/{key}-swarm"
+                _bad, _why = _rej.rejected(pathlib.Path(root), repo, _br, main)
+                if _bad: continue   # rejected work is never listed for the lander again
         if got: repos.setdefault(repo, []).append({**u, "key": key, "state": got[0], "info": got[1]})
     live = {f"{repo}|{key}" for key, repo in at.items()}
     for k in [k for k in seen if k not in live]: del seen[k]
@@ -189,15 +201,9 @@ def share(units, lo, hi):
 pct = lambda x: f"{100 * x[0] / x[1]:.0f}% ({x[0]}/{x[1]})" if x[1] else "-"
 _tok = lambda n: RPT.fmt_tokens(int(n or 0), billion_nd=2, thousand_nd=0)
 PRI_BASE, PRI_STEP, PRI_CAP = 8, 5, 13
-def land_priority(waiting, conf=None):
-    """Priority base 8, +1 per PRI_STEP waiting branches past the first, capped; landing.priority_* overrides."""
-    c = conf if isinstance(conf, dict) else {}
-    try: base, step = int(c.get("priority_base", PRI_BASE)), max(1, int(c.get("priority_step", PRI_STEP))); cap = max(base, int(c.get("priority_cap", PRI_CAP)))
-    except (TypeError, ValueError): base, step, cap = PRI_BASE, PRI_STEP, max(PRI_BASE, PRI_CAP)
-    return min(cap, base + max(0, int(waiting or 0) - 1) // step)
-def _landing_conf():
-    try: return config.load().get("landing") or {}
-    except BaseException: return {}
+def land_priority(waiting):
+    """Priority base 8, +1 per PRI_STEP waiting branches past the first, capped."""
+    return min(PRI_CAP, PRI_BASE + max(0, int(waiting or 0) - 1) // PRI_STEP)
 def _landed_drops(root):
     """Job ids whose dropped.tsv reason says the branch landed; landed work is no discarded tokens."""
     out = set()
@@ -245,7 +251,18 @@ def rows(repos, mains, now, discarded=None):
 def stalled(r, now):
     """Nothing landed for STALL_H, or the oldest has waited 4x that while newer work landed past it."""
     age = now - r["wait"][0]["at"] if r["wait"] else 0; return age >= 4 * STALL_H * 3600 or age >= STALL_H * 3600 and (r["since_h"] is None or r["since_h"] >= STALL_H)
-def brief(r, main):
+def brief_prep(r, main):
+    """Box-safe half of a landing: rebase and test the named branches, no host tools, no host paths."""
+    swarm = config.role("swarm")
+    if not swarm: return ""
+    listing = "\n".join(f"- {u['info']}" for u in r["wait"][:25])
+    return (f"cwd: {r['repo']}\nlane: commandcode\npri: {land_priority(len(r['wait']))}\nreview: none\nby: {swarm}\n"
+            f"Land prep: rebase each branch below onto {main} and test it in this checkout, so a later job can land it. The rebase of the named branches is the whole job: nothing is pushed, nothing is merged into {main}, no PR is opened and no branch is dropped or deleted.\n"
+            f"Branches, oldest first:\n{listing}\n"
+            f"For each branch: `git checkout -q BRANCH`, then `git rebase {main}`. If a conflict stops it, resolve it keeping both sides' intent, `git add` the files and `git rebase --continue`; a conflict you cannot resolve means `git rebase --abort` and listing the branch as conflicted. Do not rewrite commit messages or trailers.\n"
+            "After each rebase run the tests for what changed (the touched test files with `python3 -m pytest FILE -q`, or the repo's test command from AGENTS.md or CLAUDE.md). A branch whose tests fail stays rebased and is listed as failed.\n"
+            "Final message, one line per branch: branch, rebased or conflicted, tests pass or fail with the command. Nothing else.\n")
+def brief(r, main, prep=None):
     import archive_land   # it imports this module
     swarm = config.role("swarm")
     if not swarm: return ""
@@ -256,13 +273,21 @@ def brief(r, main):
     leak_rule = "This repo is public: before any push or PR inspect every file added anywhere in the branch's commits, commit by commit and including files later deleted, not only the final diff (walk `git rev-list --reverse MAIN..BRANCH`; for each commit inspect every `git diff-tree --no-commit-id --name-only -r --diff-filter=A COMMIT` path as `git show COMMIT:PATH`); a key, token, secret, private-memory path or personal data means stop and report it, never publish it.\n" if r.get("public") else ""
     trigger = "; the merge train has tested owner-PR work ready now" if any(u.get("tested") for u in r["wait"]) else f" and nothing has landed for {STALL_H}h or more"
     return (f"cwd: {r['repo']}\n"
-            f"lane: commandcode\npri: {land_priority(len(r['wait']), _landing_conf())}\nwhere: host\nreview: none\nby: {swarm}\n"
+            f"lane: commandcode\npri: {land_priority(len(r['wait']))}\nwhere: host\nhost_why: merging into this repo's local main, gh push/PR host tools, branch archive refs and the worktree/checkout cleanup all live on this host\nreview: none\nby: {swarm}\n"
             f"You own landing for this repo now; follow its AGENTS.md / CLAUDE.md. {len(r['wait'])} finished branches wait{trigger}. Oldest first:\n{listing}\n{pr_rule}{leak_rule}\n"
+            "Before combining or merging, check ~/.claude/settings.json hook commands (resolve ~ and symlinks). Leave changes to safety guard hook files unmerged and report ‘live hook file: owner lands’.\n"
             f"For each branch: check it is still wanted and not already on {main}. Already there: `swarm drop <job> --why landed:<sha>`. Replaced by\nanother branch: `swarm drop <job> --why superseded-by:<job>`. Branches that touch the same files: combine them on one branch first.\n"
-            f"Rebase on current {main}, run the tests for what changed, then merge visibly (if origin is on GitHub a local merge does not count: push a branch, `gh pr create` with a body ending '— Written by <your model> (as swarm lander){behalf}.', wait with `gh pr checks <n> --watch` and only when every check passes `gh pr merge --merge`, then pull; an open PR by someone else touching the same files means leave that branch; local-only repo:\n`git merge --no-ff`), update the local checkout. Done also needs the test result in the merge message\n"
-            f"(a line `Tested: <command> pass`; with gh, `gh pr merge <n> --merge --body \"Tested: <command> pass\"`), the change checked live where the code is deployed, the\njob's worktree removed (`git worktree remove`, never --force), and then the merged branch archived{archive}. Review: a branch needs a review by a model other than the one in its\n"
+            f"Review: a branch needs a review by a model other than the one in its\n"
             f"commit trailer (`swarm status rv-<job>` shows one already done). Without one, queue an rv brief with `swarm add` and leave that branch;\nif you are a Claude model, never review it yourself. Do not push or open PRs on SharedStake repos. Do not merge a branch under held/,\n"
-            f"one marked do-not-land, or one whose review says drop or fix. Do not force-push or reset.\nReport in your final message, not in a file or commit: merged branch and sha per line, dropped with reason, left with what it waits for.\n")
+            f"one marked do-not-land, or one whose review says drop or fix. Do not force-push or reset.\n"
+            f"On GitHub a local merge does not count. First look for an open PR for this branch into {main}. Leave the branch if someone else's open PR touches the same files.\n"
+            + (f"Prep job {prep} rebased these branches onto {main} and ran their tests on a box (its STATUS row is ok). For each branch check `git merge-base --is-ancestor {main} BRANCH`; a branch that fails it gets the rebase and its tests here.\n" if prep else
+               f"For new work, rebase on current {main}. For an existing PR verify the exact reviewed head against current {main} without rewriting it. In both cases run the tests for what changed on a box when the repo allows it (boxrun DIR 'CMD', ssh box first; here only for money/trading/private repos; a branch marked tested train needs no rerun only when the rebase leaves it on the base the train tested).\n")+
+            f"New GitHub PR: push the reviewed branch, use `gh pr create` with the test result and a body ending '— Written by <your model> (as swarm lander){behalf}.', report the PR URL and head SHA for the next land pass and end the job immediately. Leave the branch and worktree intact.\n"
+            "PR already open at job start: verify the head matches the reviewed and tested commit, then check once with `gh pr checks <n>`. Unless all expected checks are present and every check passes, report the status, leave the PR for the next land pass and end the job. Otherwise merge visibly with `gh pr merge <n> --merge --match-head-commit <sha> --body \"Tested: <command> pass\"` and pull.\n"
+            "Local-only repo: merge visibly with `git merge --no-ff` and include `Tested: <command> pass` in the merge message.\n"
+            f"After a verified merge only, update the local checkout, check the change live where deployed, remove the job's worktree (`git worktree remove`, never --force), and have the merged branch archived{archive}.\n"
+            "Report in your final message, not in a file or commit: opened PR and head SHA, merged branch and sha per line, dropped with reason, left with what it waits for.\n")
 _clean_merge = lambda repo, main, branch: git(repo, "merge-tree", "--write-tree", main, branch) is not None   # merge-tree --write-tree exits 0
 _real = lambda xs: {os.path.realpath(os.path.expanduser(str(x))) for x in xs or []}
 def _auto_repo(repo, landing):
@@ -279,17 +304,37 @@ def owners(root, table, mains, now, add):
         rule = policy(row["repo"], landing, raw, now); urgent = any(u.get("tested") for u in row["wait"])
         if rule in ("land_skip", "hold", "no-merge", "no-rule") or not urgent and not stalled(row, now): continue
         r = {**row, "rule": rule, "public": _visibility(row["repo"], raw) == "public"}; main = mains[r["repo"]]
+        hooks = merge_train._hook_files(r["repo"])
+        r["wait"] = [u for u in r["wait"] if not merge_train._live_hook_hold(
+            root, r["repo"], u.get("branch") or u["info"], main, u.get("train"), hooks)]
+        if not r["wait"]: continue
         if not urgent and rule == "auto":
             if not (need := [u for u in r["wait"] if now - (u["at"] or 0) >= CODE_MERGE_H * 3600 or not _clean_merge(r["repo"], main, u["info"])]): continue
             r = {**r, "wait": need}
         if os.path.realpath(r["repo"]) in active: continue
-        stem = "land-" + re.sub(r"[^\w.-]", "-", r["name"]); old = list((root / "done").glob(stem + "-[0-9]*.md"))
+        name = re.sub(r"[^\w.-]", "-", r["name"]); old = list((root / "done").glob(f"{HOST}-{name}-[0-9]*.md")) + list((root / "done").glob(f"land-{name}-[0-9]*.md"))
         if any(now - p.stat().st_mtime < STALL_H * 3600 and (not urgent or all(f"- {u['info']} " in p.read_text(errors="replace") for u in r["wait"])) for p in old): continue   # the same tested list is not handed out twice in STALL_H
         url = git(r["repo"], "remote", "get-url", "origin") or ""
         if "/scratchpad/" in r["repo"] or not urgent and not url and r["since_h"] is None: continue   # a session's throwaway, or a job directory that has no landing at all
-        bid = f"{stem}-{dt.datetime.fromtimestamp(now, dt.timezone.utc):%m%d%H%M}"
-        if (text := brief(r, mains[r["repo"]])) and add(bid, text): made.append(bid)
+        stamp, main = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%m%d%H%M"), mains[r["repo"]]
+        cyc = _cycle(root, name); kind, pid = (cyc[-1][1], cyc[-1][2]) if cyc else ("", "")
+        if kind == PREP and _prep_ok(root, pid) and all(git(r["repo"], "merge-base", "--is-ancestor", main, u["info"]) is not None for u in r["wait"]):
+            bid, text = f"{HOST}-{name}-{stamp}", brief(r, main, prep=pid)   # prep rebased and tested them: the host phase verifies, merges and cleans up
+        elif kind == PREP or rule == "pr_only":   # prep failed or did not finish, or the PR flow keeps the reviewed head: the whole landing on the host
+            bid, text = f"{HOST}-{name}-{stamp}", brief(r, main)
+        else: bid, text = f"{PREP}-{name}-{stamp}", brief_prep(r, main)
+        if text and add(bid, text): made.append(bid)
     return made
+def _cycle(root, name):
+    """This repo's prep and host briefs, oldest first: (stamp, kind, job id) for each one queued, taken or done."""
+    out = []
+    for kind in (PREP, HOST):
+        for d in ("queue", "taken", "done"):
+            for p in (root / d).glob(f"{kind}-{name}-*.md"):
+                if re.fullmatch(r"\d{8}", p.stem[len(kind) + len(name) + 2:]): out.append((p.stem[-8:], kind, p.stem))
+    return sorted(out)
+def _prep_ok(root, pid):
+    return (row := history.latest_for_ids(history.status_file(root), [pid]).get(pid)) is not None and row.status == "ok"
 def lanes(attempts, repos, now):
     """{lane: why} for lanes behind the fleet over the last day: success 25 points lower, landed share under half, or twice as slow."""
     ok, dur = collections.defaultdict(list), collections.defaultdict(list)
@@ -319,7 +364,7 @@ def report(table, slow, made, now, standard="", scan=None):
         since = f"{r['since_h']:.0f}h ago" if r["since_h"] is not None else "never"
         lines.append(f"{r['name']} | {pct(r['now'])} | {pct(r['before'])} | {len(r['wait'])} | {old} | {since} | {r['lost']} | {_tok(r.get('discarded'))}")
     if scan:
-        counts = scan.get("counts", {}); order = ("owner needed", "owner active", "train turn", "drop verdict", "awaiting review", "already merged", "land_skip", "hold", "no-merge", "no-rule", "operational report", "no main", "branch missing", "repo missing", "dropped")
+        counts = scan.get("counts", {}); order = ("owner needed", "owner active", "train turn", "drop verdict", "waits for its owner", "awaiting review", "already merged", "land_skip", "hold", "no-merge", "no-rule", "operational report", "no main", "branch missing", "repo missing", "dropped")
         lines += ["", "Tested owner-PR rows: " + (", ".join(f"{k} {counts[k]}" for k in order if counts.get(k)) or "none")]
         if scan.get("unruled"): lines.append("No landing rule: " + ", ".join(f"{repo} ({n})" for repo, n in sorted(scan["unruled"].items(), key=lambda x: (-x[1], x[0]))))
     lines += ["", "Owners assigned this pass: " + (", ".join(made) or "none"), "Lanes behind: " + ("; ".join(f"{k}: {v}" for k, v in slow.items()) or "none")]

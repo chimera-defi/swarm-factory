@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime, fcntl, hashlib, itertools, os, pathlib, re, statistics, subprocess, sys, time
 
 from swarm.boxes.hamster import git
-from swarm.core import config, history, secrets
+from swarm.core import config, derived as _derived, history, secrets, telemetry_parse as _tp
 from swarm.core import paths as _paths
 from swarm.core.landing import proof
 from swarm.core.paths import ROOT as _ROOT   # private: ops_loop forwards this module, and a public ROOT would shadow its own
@@ -201,12 +201,10 @@ def fb_stems(root, *, env):
 
 
 def fb_brief_keys(root, *, env):
-    """{feedback key: brief stem} for bf-fb<key>-* briefs."""
-    out = {}
-    for s in env.fb_stems(root):
-        m = re.match(r"bf-fb([0-9a-f]{6})-", s)
-        if m:
-            out.setdefault(m.group(1), s)
+    """{feedback key: newest brief stem} for bf-fb<key>-<MMDDHHMM>* briefs."""
+    out, soon = {}, time.strftime("%m%d", time.gmtime(time.time() + 86400))
+    for s in sorted((_paths.CHAIN.sub("", s) for s in env.fb_stems(root)), key=lambda s: (s[12:16] <= soon, s)):   # the id has no year: a later date than tomorrow is last year's
+        if m := re.match(r"bf-fb([0-9a-f]{6})-", s): out[m.group(1)] = s
     return out
 
 
@@ -277,7 +275,7 @@ def fb_set(root, key, status=None, brief=None, landed_ts=None, reason=None, merg
     with env.fb.fb_lock(root):
         rows = env.fb.read_rows(root)
         for r in rows:
-            if r[0] == key:
+            if r[0] == key and r[4] not in TERMINAL:
                 if status is not None: r[4] = status
                 if brief is not None: r[5] = brief
                 if landed_ts is not None: r[6] = landed_ts
@@ -348,13 +346,13 @@ def feedback(st, *, env):
     briefed_now = landed_now = human_now = drafting_now = 0
     status = history.raw_cells(env.status_file(root))
     fail_keys, drop_keys = set(), set()
-    for c in status:
-        if len(c) > 3 and (m := re.match(r"bf-fb([0-9a-f]{6})-", c[2] or "")):
+    all_briefs = env.fb_brief_keys(root)
+    for c in status:   # only the newest brief of a key speaks for it: an older dropped one does not hold its successor
+        if len(c) > 3 and (m := re.match(r"bf-fb([0-9a-f]{6})-", c[2] or "")) and _paths.CHAIN.sub("", c[2]) == all_briefs.get(m.group(1)):
             if c[3] == "dropped":
                 drop_keys.add(m.group(1))
             elif (c[3].startswith("fail") and not re.search(r"rc=-(9|15)\b", c[3])) or c[3] == "bad brief":
                 fail_keys.add(m.group(1))
-    all_briefs = env.fb_brief_keys(root)
     briefs = {k: s for k, s in all_briefs.items() if k not in fail_keys | drop_keys}
     # fb drafts the drafting job wrote: lint and queue as bf-fb<key>-MMDDHHMM (intake() does this first in backfill)
     for f in sorted(DRAFTS.glob("fb-*.md")):
@@ -389,14 +387,15 @@ def feedback(st, *, env):
     # (4) the drafting job's human list, and keys it never drafted
     final = {c[2] for c in status if len(c) > 3 and c[2].startswith("draft-rows-fb-") and (c[3] == "ok" or c[3].startswith("fail") or c[3] == "dropped")}
     humans = {}
+    alarm_rows = {r[0] for r in env.fb.read_rows(root) if "swarm-ops" in r[2].split(", ") and r[3] == "bug" and re.fullmatch(r"[a-z0-9_]+ (?:swarm|host|lane|self|provider|restart)", r[8] or "")}
     for stem in final:
-        log = read(root / "out" / f"{stem}.deepseek.log")
+        log = _tp.oc2_plain(read(root / "out" / f"{stem}.deepseek.log"))
         for m in re.finditer(r"human:\s*([0-9a-f]{6})\b([^\n]*)", log):
-            humans.setdefault(m.group(1), m.group(2).strip()[:80])
+            if m.group(1) not in alarm_rows: humans.setdefault(m.group(1), m.group(2).strip()[:80])
         listed = read(DRAFTS / f"rows-{stem}.md")
         for m in re.finditer(r"([0-9a-f]{6}): ", listed):
             k = m.group(1)
-            if k not in humans and not any((DRAFTS / d / f"fb-{k}.md").exists() for d in (".", "queued", "rejected")):
+            if k not in humans and k not in alarm_rows and not any((DRAFTS / d / f"fb-{k}.md").exists() for d in (".", "queued", "rejected")):
                 humans.setdefault(k, "unclear or non-code")
     # (2)-(5) single pass over rows:
     # (2) queued/taken/done brief stems back to keys
@@ -495,7 +494,7 @@ def _fixf_groups(tm, now, hours=24, *, env):
 def _fixf_log_lines(job, lane, bid="", *, env):
     names = dict.fromkeys(n for stem in (job, bid) if stem for n in (f"{stem}.{lane}.log", f"{stem}.log"))
     for n in names:
-        try: text = (env.ROOT / "out" / n).read_text(errors="replace")
+        try: text = _tp.oc2_plain((env.ROOT / "out" / n).read_text(errors="replace"))
         except OSError: continue
         return text.splitlines()[-15:]
     return []
@@ -755,6 +754,75 @@ def failures_digest(st, now=None, *, env):
     return f"posted failures digest ({len(rows)} cause(s)) to bus" + (" + common causes" if common else "") + (f"; {fix_line}" if fix_line else "")
 
 
+# ---- silent lanes: a build lane with finished jobs and zero lands, or a review lane with jobs and zero verdicts, files one owned bug row
+LANE_SILENT_MIN_JOBS = 2
+
+def _lane_off(L):
+    if not isinstance(L, dict): return True
+    try: cap = int(L.get("cap") or 0)
+    except (TypeError, ValueError): cap = 0
+    return cap <= 0 or any(bool(L.get(k)) for k in ("off", "held", "parked", "spent"))
+
+def _lane_recovered(con, lane, kind, opened):
+    if kind == "build":
+        try:
+            if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND l.ts>=? LIMIT 1", (lane, opened)).fetchone(): return True
+        except Exception: pass
+        return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
+    return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='review' AND coalesce(success,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
+
+def lane_silent(st, now=None, *, env):
+    """Per lane over 24 h from telemetry: build jobs with zero lands, or review jobs with zero verdicts, files one bug row with an owner.
+    Rows stay open until a job from that lane lands (build) or gives a verdict (review) again; off and held lanes are ignored."""
+    now = time.time() if now is None else now
+    tm, since = env.tele(), env._fixf_iso(now, 24)
+    try: lanes = (env.sw.load() or {}).get("lanes") or {}
+    except Exception: lanes = {}
+    holds = env.jload(env.ROOT / "pauses.json", {}).get("holds", {})
+    build, review, landed_now = {}, {}, {}
+    db = env.telemetry_file(env.ROOT)
+    if not db.exists(): return ""
+    con = tm.connect(ro=True)
+    try:
+        for lane, n, lands in con.execute("SELECT lane, count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='build' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
+            build[lane] = (n, lands)
+        try:
+            for lane, n in con.execute("SELECT j.lane, count(DISTINCT l.brief_id) FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.ts>=? GROUP BY j.lane", (since,)):
+                landed_now[lane] = n
+        except Exception: pass
+        for lane, n, ok in con.execute("SELECT lane, count(*), coalesce(sum(success),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='review' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
+            review[lane] = (n, ok)
+        tracked = st.get("lane_silent") if isinstance(st.get("lane_silent"), dict) else {}
+        fb = getattr(env, "fb", None) or sys.modules[__name__]
+        out, owner = [], config.role("swarm") or "swarm-ops"
+        for k, rec in sorted(tracked.items()):
+            lane, kind = rec.get("lane"), rec.get("kind"); L = lanes.get(lane)
+            if _lane_off(L) or env.routing.lane_held(holds, lane, L or {}, now): continue
+            opened = rec.get("opened_at", since)
+            if not isinstance(opened, str): opened = env._fixf_iso(opened, 0)
+            if not _lane_recovered(con, lane, kind, opened): continue
+            if not env.DRY:
+                try: fb.fb_close_row(env.ROOT, rec["key"], stale_reason=f"lane {lane} {kind} {'landed' if kind == 'build' else 'gave a verdict'} again")
+                except (ValueError, KeyError): pass
+                tracked.pop(k, None)
+            out.append(f"closed {rec.get('key')} {lane} {kind}")
+        targets = {f"{lane}|build": (lane, "build", f"lane {lane}: build jobs finished with zero lands in 24h")
+                   for lane, (n, lands) in build.items() if n >= LANE_SILENT_MIN_JOBS and not lands and not landed_now.get(lane)}
+        targets |= {f"{lane}|review": (lane, "review", f"lane {lane}: review jobs with zero verdicts in 24h")
+                    for lane, (n, ok) in review.items() if n >= LANE_SILENT_MIN_JOBS and not ok}
+        for k, (lane, kind, title) in sorted(targets.items()):
+            L = lanes.get(lane)
+            if _lane_off(L) or env.routing.lane_held(holds, lane, L or {}, now) or k in tracked: continue
+            if env.DRY: out.append(f"dry: would file {title}"); continue
+            key, _ = fb.fb_file(title, "bug", owner, root=env.ROOT)
+            tracked[k] = {"key": key, "lane": lane, "kind": kind, "opened_at": now}
+            out.append(f"opened fb-{key} {title}")
+        if not env.DRY and (tracked or "lane_silent" in st): st["lane_silent"] = tracked
+        return "; ".join(out)
+    finally:
+        con.close()
+
+
 # ---- hamster lane feed: up to 6 small text-only review briefs per run into the queue (none when 6 hamster-* are queued),
 # each a recent landed commit with its diff pasted in, defects only. Seen keys: hamster_seen.txt; makes no model call.
 HAMSTER_MAX_LINES, HAMSTER_MAX_DIFF, HAMSTER_CAP = 300, 12000, 6
@@ -785,7 +853,10 @@ def hamster_reviews(seen, root):
                 if p.exists():
                     try: src = p.read_text(errors="replace"); break
                     except OSError: pass
-            yield f"rev:{sha}", f"hamster-rv-{pathlib.Path(repo).name}-{sha[:8]}", history.with_by(body, f"hamster_feed:{history.brief_owner(tid, src)}")
+            stem = f"hamster-rv-{pathlib.Path(repo).name}-{sha[:8]}"
+            text = _derived.mark_derived(root, stem, history.with_by(body, f"hamster_feed:{history.brief_owner(tid, src)}"), config.load())
+            if "privacy: private" in text[:400]: text = text.replace("lane: hamster\n", "lane: any\n", 1)   # a private review must not pin itself onto a public-only lane
+            yield f"rev:{sha}", stem, text
             break
 
 

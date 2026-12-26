@@ -22,4 +22,5 @@ exclude = ["/test_*.py"]
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
 ]

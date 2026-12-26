@@ -72,6 +72,28 @@ def test_merge_train_refuses_undo_blocklisted_branch(swarm_stack, tmp_path):
     assert not (repo / "u.txt").exists(), "a blocked branch must not merge"
 
 
+def test_merge_train_refuses_listed_ref_and_lands_unlisted(swarm_stack, tmp_path):
+    st = _stack(swarm_stack)
+    root = st.root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    make_branch(repo, "undo", [("u.txt", "damaged work\n")])
+    make_branch(repo, "good", [("g.txt", "fine work\n")])
+    for name in ("undo", "good"):
+        add_worktree(root, repo, name)
+        ready(root, name, "land")
+    (root / "reports").mkdir(parents=True, exist_ok=True)
+    (root / "reports" / "UNDO_BRANCHES_1223.txt").write_text("# operator undo list\norigin/lane/undo-swarm\n")
+
+    out = ""
+    for _ in range(3):
+        out += merge_train.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "refused (undo-839)" in out and "lane/good-swarm" in out, out
+    assert (repo / "g.txt").exists(), "an unlisted branch must land"
+    assert not (repo / "u.txt").exists(), "a listed branch must not land"
+
+
 def test_successful_merge_records_landing_in_task_table(swarm_stack, tmp_path):
     st = _stack(swarm_stack)
     root = st.root

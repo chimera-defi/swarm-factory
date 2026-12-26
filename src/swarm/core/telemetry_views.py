@@ -31,7 +31,7 @@ WAIT_CAUSES = ("quota", "rate_limit", "timeout", "provider_error")
 
 TOKEN_CLASSES = ("build", "rebase", "review")
 
-REQUIRED = ("provider_key", "success", "effort", "head_sha", "tok_output", "gen_s", "cost_usd")
+REQUIRED = ("provider_key", "success", "effort", "head_sha", "tok_in_fresh", "tok_cache_read", "tok_cache_write", "tok_output", "tok_reasoning", "gen_s", "cost_usd")
 
 def success_sql(a="jobs"):
     """SQL expression for the shared success definition (success column, or legacy ok rows in direct inserts)."""
@@ -196,6 +196,52 @@ def lane_times_outcome(con, lane, now=None, hours=7 * 24):
               f"tok/landed {toks / max(1, landed_b):.0f}" if landed_b else "tok/landed -",
               f"no-token {sum(1 for r in rows if r[9] is None and r[10] is None)}"]
     return " | ".join(parts)
+
+
+def live_success(con, now=None, days=7, lane=None):
+    """Per UTC day, lane, effort and frame arm: job success and landed share, flagged when a day is >=5 pt below its prior 7 days with the 95% diff range below zero."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if not isinstance(now, dt.datetime): now = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+    today = now.astimezone(dt.timezone.utc).date()
+    shown = [(today - dt.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    start = (today - dt.timedelta(days=days + 6)).isoformat()
+    where, args = "j.ended>=? AND coalesce(j.fail_cause,'')<>'restart'", [start]
+    if lane: where += " AND j.lane=?"; args.append(lane)
+    has_frame = any(r[0] == "job_settings" for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    join = " LEFT JOIN job_settings s ON s.id=j.id" if has_frame else ""
+    frame_expr = "coalesce(nullif(s.frame,''),'off')" if has_frame else "'off'"
+    rows = con.execute(f"SELECT substr(j.ended,1,10), j.lane, coalesce(nullif(j.effort,''),'default'), {frame_expr}, "
+                       f"{success_sql('j')}, coalesce(j.landed,0) FROM jobs j{join} WHERE {where}", args).fetchall()
+    by = collections.defaultdict(lambda: [0, 0, 0])
+    for day, ln, eff, frame, sx, landed in rows:
+        c = by[(day, ln, eff, frame)]
+        c[0] += 1; c[1] += 1 if sx == 1 else 0; c[2] += 1 if landed == 1 else 0
+    keys = sorted({(ln, eff, frame) for _d, ln, eff, frame in by})
+    z = 1.959963984540054
+    out = []
+    for ln, eff, frame in keys:
+        for day in shown:
+            n, ok, landed = by.get((day, ln, eff, frame), (0, 0, 0))
+            pn = pok = 0
+            d0 = dt.date.fromisoformat(day)
+            for back in range(1, 8):
+                c = by.get(((d0 - dt.timedelta(days=back)).isoformat(), ln, eff, frame))
+                if c: pn += c[0]; pok += c[1]
+            p, pp = (ok / n if n else None), (pok / pn if pn else None)
+            delta = lo = hi = None; flag = False
+            if p is not None and pp is not None:
+                delta = 100.0 * (p - pp)
+                se = (p * (1 - p) / n + pp * (1 - pp) / pn) ** 0.5
+                lo, hi = 100.0 * (p - pp - z * se), 100.0 * (p - pp + z * se)
+                flag = delta <= -5.0 and hi < 0.0
+            out.append(dict(day=day, lane=ln, effort=eff, frame=frame, n=n, success=ok,
+                            success_pct=round(100.0 * p, 1) if p is not None else None,
+                            landed=landed, landed_pct=round(100.0 * landed / n, 1) if n else None,
+                            prior_n=pn, prior_success_pct=round(100.0 * pp, 1) if pp is not None else None,
+                            delta_pt=round(delta, 1) if delta is not None else None,
+                            ci95_lo_pt=round(lo, 1) if lo is not None else None,
+                            ci95_hi_pt=round(hi, 1) if hi is not None else None, flag=flag))
+    return out
 
 _BLAMES = ("provider", "swarm", "brief", "host", "lane")
 

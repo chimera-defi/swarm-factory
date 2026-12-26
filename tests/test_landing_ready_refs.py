@@ -50,6 +50,28 @@ def test_rows_reads_worktrees_and_refs_in_one_call_per_repo(tmp_path, monkeypatc
     assert cmds["for-each-ref"] <= 2, cmds   # one pass ref snapshot plus the tidied-branches query
 
 
+def test_report_only_and_empty_branches_are_not_landing_rows(tmp_path, monkeypatch):
+    repo, root = _repo_with_lanes(tmp_path)
+    for tid, path, text, extra in (("rpt", "reports/rpt.md", "report\n", ()), ("empty", None, None, ("--allow-empty",))):
+        git(repo, "checkout", "-q", "-b", f"lane/{tid}-swarm", "main")
+        if path:
+            (repo / path).parent.mkdir(exist_ok=True)
+            (repo / path).write_text(text)
+            git(repo, "add", path)
+        git(repo, "commit", "-qm", tid, *extra)
+        git(repo, "checkout", "-q", "main")
+        git(repo, "worktree", "add", "-q", str(root / "work" / tid), f"lane/{tid}-swarm")
+    monkeypatch.setattr(ready, "ROOT", root)
+    monkeypatch.setattr(ready, "LANDED", set())
+    monkeypatch.setattr(ready.config, "unowned", lambda: set())
+
+    rows = ready.rows([str(repo)])
+
+    assert "lane/aa-swarm" in {r[1] for r in rows}
+    assert "lane/rpt-swarm" not in {r[1] for r in rows}
+    assert "lane/empty-swarm" not in {r[1] for r in rows}
+
+
 def test_ref_cache_is_one_call_per_repo_and_never_outlives_the_pass(tmp_path, monkeypatch):
     repo, _ = _repo_with_lanes(tmp_path)
     calls = _counting(monkeypatch)
@@ -111,3 +133,17 @@ def test_a_lockfile_only_branch_is_not_ready(tmp_path, monkeypatch):
     monkeypatch.setattr(ready.config, "unowned", lambda: set())
     row = next(r for r in ready.rows([str(repo)]) if r[1] == "lane/lock-swarm")
     assert row[5] == "" and row[6] == ready.LOCKFILE_ONLY, row
+
+
+def test_a_branch_renamed_out_of_lane_is_not_a_landing_row(tmp_path, monkeypatch):
+    repo, root = _repo_with_lanes(tmp_path)
+    git(repo, "checkout", "-q", "-b", "feature/zz", "main")
+    (repo / "zz.txt").write_text("zz\n")
+    git(repo, "add", "zz.txt"); git(repo, "commit", "-qm", "zz")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "worktree", "add", "-q", str(root / "work" / "zz"), "feature/zz")
+    monkeypatch.setattr(ready, "ROOT", root)
+    monkeypatch.setattr(ready, "LANDED", set())
+    monkeypatch.setattr(ready.config, "unowned", lambda: set())
+    names = {r[1] for r in ready.rows([str(repo)])}
+    assert "feature/zz" not in names

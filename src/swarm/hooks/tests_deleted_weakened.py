@@ -7,14 +7,15 @@ MEASURE = "should predict merges that drop or weaken behaviour tests"
 TEST_FILE = re.compile(r"(?:^|/)(?:tests?/.*\.py|test_[^/]*\.py)$")
 DEF = re.compile(r"^[+-]\s*(?:async\s+)?def\s+(test_\w+)")
 ASSERT = re.compile(r"^[+-].*\b(?:assert\b|self\.assert\w+)")
-SKIP = re.compile(r"^\+.*(?:@[\w.]*(?:mark\.(?:skip|skipif|xfail))|@(?:unittest\.)?(?:skip|skipIf|skipUnless|expectedFailure)\b|"
+SKIP = re.compile(r"^\+.*(?:\b(?:pytest\.)?mark\.(?:skip|skipif|xfail)\b|"
+                  r"(?:unittest\.)?(?:skipIf|skipUnless)\b|@(?:unittest\.)?(?:skip|expectedFailure)\b|"
                   r"pytest\.(?:skip|xfail)\s*\(|self\.skipTest\s*\()")
 
 
-def check(diff, final_text):
-    removed_defs, added_defs, findings = set(), set(), []
-    asserts_removed = asserts_added = 0
-    skips = 0
+def scan(diff):
+    """Net removed test function names, assert counts (removed, added) and skip/xfail additions."""
+    removed_defs, added_defs = set(), set()
+    asserts_removed = asserts_added = skips = 0
     current = ""
     old_path = ""
     test_file = False
@@ -35,7 +36,17 @@ def check(diff, final_text):
             else: asserts_removed += 1
         if SKIP.match(line):
             skips += 1
-    gone = sorted(removed_defs - added_defs)
+    return sorted(removed_defs - added_defs), asserts_removed, asserts_added, skips
+
+
+def removed_test_names(diff):
+    """Test functions whose definition the diff removes and does not add back."""
+    return scan(diff)[0]
+
+
+def check(diff, final_text):
+    gone, asserts_removed, asserts_added, skips = scan(diff)
+    findings = []
     if gone:
         findings.append("removed test function(s): " + ", ".join(gone[:3]))
     if asserts_removed > asserts_added:

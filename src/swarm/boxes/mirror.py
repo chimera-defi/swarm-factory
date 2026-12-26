@@ -1,6 +1,6 @@
 """The box's same-path mirror (box/mirror_sync.py writes it, box/samepaths.sh links it into each job's private home):
 whether one host path reads the same on the box. Nothing is assumed: no manifest read from the box means nothing is mirrored."""
-import hashlib, json, pathlib, re, shlex, subprocess, time
+import contextlib, fcntl, hashlib, json, os, pathlib, re, shlex, subprocess, sys, time
 from swarm.core import pools
 
 ROOT, HOOK, CONF = "/srv/swarm-mirror", "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
@@ -79,3 +79,113 @@ def prelude(ssh, top, home):
     q = shlex.quote(str(top.relative_to(home)))
     return (f'for h in {shlex.quote(str(home))}/{q} "$HOME"/{q}; do if [ -L "$h" ] || [ ! -e "$h" ]; then '
             'mkdir -p "$(dirname "$h")" && ln -sfn "$PWD" "$h"; fi; done 2>/dev/null; ')
+
+
+def entries(text):
+    """Listed (kind, rel) pairs from box/mirror.list; bad, nested or non-relative entries are refused."""
+    out = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"): continue
+        kind, rel = line.split(maxsplit=1)
+        if kind not in ("repo", "file") or rel.startswith("/") or ".." in rel.split("/") or "'" in rel: raise SystemExit(f"bad mirror entry: {line}")
+        out.append((kind, rel.strip()))
+    rels = [r for _, r in out]
+    if any(a != b and b.startswith(a + "/") for a in rels for b in rels): raise SystemExit("mirror entries may not nest")
+    return out
+
+
+def _refs(repo):
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sorted(r.stdout.splitlines()) if r.returncode == 0 else None
+
+
+def _head(repo):
+    try: r = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError): return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def sync_signature(list_path, home):
+    """What a sync would send: each listed repo's branches and each listed file's content, None when unreadable."""
+    out = {}
+    for kind, rel in entries(pathlib.Path(list_path).read_text()):
+        p = pathlib.Path(home) / rel
+        if kind == "repo":
+            out[f"repo:{rel}"] = {"refs": _refs(p), "head": _head(p)} if p.is_dir() and not p.is_symlink() else None
+        else:
+            try:
+                if p.is_symlink(): v = "symlink:" + os.readlink(p)
+                elif p.is_file():
+                    with open(p, "rb") as fh: v = "sha256:" + hashlib.file_digest(fh, "sha256").hexdigest()
+                elif p.exists(): v = "other"
+                else: v = "missing"
+            except OSError: v = None
+            out[f"file:{rel}"] = v
+    return out
+
+
+def sync_needed(state_path, signature):
+    """True when signature differs from the last recorded successful send (missing or corrupt state counts as changed)."""
+    try:
+        saved = json.loads(pathlib.Path(state_path).read_text())
+    except (OSError, ValueError):
+        return True
+    return not isinstance(saved, dict) or saved.get("signature") != signature
+
+
+def sync_record(state_path, signature, now=None):
+    """Atomically record a successful send's signature."""
+    p = pathlib.Path(state_path); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"at": int(time.time() if now is None else now), "signature": signature}, sort_keys=True) + "\n")
+    os.replace(tmp, p)
+
+COOLDOWN_S = 1800
+
+def sync_recent(state_path, now=None):
+    """True when a successful send was recorded less than COOLDOWN_S ago."""
+    try: saved = json.loads(pathlib.Path(state_path).read_text()); at = saved.get("at") if isinstance(saved, dict) else None
+    except (OSError, ValueError): return False
+    return isinstance(at, (int, float)) and (time.time() if now is None else now) - at < COOLDOWN_S
+
+
+@contextlib.contextmanager
+def sync_lock(root):
+    """Non-blocking exclusive lock so two syncs never overlap; yields whether this caller got it."""
+    p = pathlib.Path(root) / "mirror_sync.lock"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+SYNC_TIMEOUT_S = 1200
+
+def tick_sync(root, script, home=None):
+    """Send the box mirror from its own transient unit when listed sources changed; the sync outlives the tick, records the signature itself; never raise."""
+    try:
+        script = pathlib.Path(script); root = pathlib.Path(root)
+        sig = sync_signature(script.parent / "mirror.list", pathlib.Path(home) if home else pathlib.Path.home())
+        state = root / "mirror_sync.json"
+        with contextlib.suppress(OSError): print(f"mirror sync failed: {(root / 'mirror_sync.failed').read_text().strip()}", file=sys.stderr)
+        if not sync_needed(state, sig) or sync_recent(state): return
+        with sync_lock(root) as got:
+            if not got or not sync_needed(state, sig) or sync_recent(state): return
+            cmd = ["systemd-run", "--user", "--property", f"TimeoutStartSec={SYNC_TIMEOUT_S}", "--property", f"RuntimeMaxSec={SYNC_TIMEOUT_S}", "--", sys.executable, str(script), "--from-tick", "--state-root", str(root)]
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            if getattr(r, "returncode", 1) != 0:
+                tail = (getattr(r, "stderr", "") or getattr(r, "stdout", "") or "").strip().splitlines()
+                print(f"mirror sync failed: {(' '.join(tail[-1].split()) if tail else 'launch failed')[:300]}", file=sys.stderr)
+    except (Exception, SystemExit) as e:
+        print(f"mirror sync failed: {' '.join(f'{type(e).__name__}: {e}'.split())[:300]}", file=sys.stderr)

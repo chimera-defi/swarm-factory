@@ -1,7 +1,7 @@
 """Sweep line, insights and batching for ops_loop; env is ops_loop's live view."""
-from swarm.core import config as _config
+from swarm.core import config as _config, derived as _derived
 from swarm.core import paths as _paths
-import datetime, os, re, sqlite3, time
+import datetime, os, re, time
 SWEEP_INTERVAL_S = 15 * 60
 SWEEP_WORK_CACHE_S = 3600
 SWEEP_WORK_FLAG_BYTES = 150 * 1024 ** 3
@@ -28,7 +28,7 @@ def sweep_restart(*, env):
     return stamp if rc == 0 and stamp else "-"
 
 def sweep_offload_count(now, *, env):
-    return sum(1 for r in env.sr.status_rows(env.ROOT, max(0.001, (now % 86400) / 3600), at=now) if len(r) > 3 and r[3] == "offloaded to agent37")
+    return sum(1 for r in env.sr.status_rows(env.ROOT, max(0.001, (now % 86400) / 3600), at=now) if len(r) > 3 and r[3] in ("offloaded to agent37", "offloaded to ssh"))
 
 def sweep_merges_per_hour(now, *, env):
     cutoff = now - 3600
@@ -60,13 +60,16 @@ def sweep_work_fmt(n, *, env):
 
 def sweep_queue_briefs(*, env):
     out = []
+    try: cfg = env.sw.load()
+    except (Exception, SystemExit): cfg = None
     for p in (env.ROOT / "queue").glob("*.md"):
         try: lines = p.read_text(errors="replace").splitlines()
         except OSError: continue
         if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): continue
         text = "\n".join(lines)
+        priv = bool(env.routing.privacy_scan(text, cfg)) or "privacy: private" in text[:400] or _derived.inherited_private(env.ROOT, p.stem, text, cfg)
         out.append({"id": p.stem, "cwd": lines[0].split(":", 1)[1].strip(), "want": lines[1].split(":", 1)[1].strip() or "any",
-                    "rv": p.name.startswith("rv"), "priv": bool(env.routing.privacy_scan(text)) or "privacy: private" in text[:400]})
+                    "rv": p.name.startswith("rv"), "priv": priv})
     return out
 
 def sweep_public(cwd, cfg, cache, *, env):
@@ -75,7 +78,8 @@ def sweep_public(cwd, cfg, cache, *, env):
     repo = os.path.realpath(common.removesuffix("/.git")) if common else ""
     repos = cfg.get("repos") or {}; W = repos.get("workspace", "")
     allowed = {os.path.realpath(r if os.path.isabs(r) else os.path.join(W, r)) for r in list(repos.get("public") or []) + list(repos.get("safe") or [])}
-    cache[cwd] = bool(repo and repo in allowed)
+    private = {os.path.realpath(p) for p in env.routing.private_repo_paths(cfg)}   # a repo listed private is never public
+    cache[cwd] = bool(repo and repo in allowed and not any(repo == p or repo.startswith(p + "/") for p in private))
     return cache[cwd]
 
 def sweep_lane_match(lane, L, brief, cfg, is_public, *, env):
@@ -94,7 +98,8 @@ def sweep_lane_match(lane, L, brief, cfg, is_public, *, env):
 
 def sweep_idle_lane(cfg, run_counts, paid_lanes, now, load, *, env):
     if (env.ROOT / "STOP").exists() or (env.ROOT / "DRAIN").exists(): return ""
-    if load >= float((cfg.get("schedule") or {}).get("load_stop", 24)): return ""
+    _stop = float((cfg.get("schedule") or {}).get("load_stop", 10))
+    if load >= _stop: return ""
     if not (briefs := env.sweep_queue_briefs()): return ""
     holds, pubcache = env.jload(env.ROOT / "pauses.json", {}).get("holds", {}), {}
     def is_public(cwd): return env.sweep_public(cwd, cfg, pubcache)
@@ -132,13 +137,12 @@ def sweep_flag(st, text, *, env):
     if text not in st.setdefault("exceptions", []): env.flag(st, text)
 
 def north_star(now, *, env):
-    day = datetime.datetime.fromtimestamp(now - 86400, datetime.timezone.utc).strftime("%Y-%m-%d")
     try:
-        con = sqlite3.connect(f"file:{env.telemetry_file(env.ROOT)}?mode=ro", uri=True)
-        try: row = con.execute("SELECT tokens_per_landed_commit, commits_landed, jobs_landed FROM swarm_study WHERE day=?", (day,)).fetchone()
-        finally: con.close()
-    except sqlite3.Error: row = None
-    return f"north {day} {row[0] / 1e6:.2f}M tok/landed commit ({row[1]} commits, {row[2]} jobs landed)" if row and row[0] else f"north {day} no reading"
+        day = env.north_star_day(now) if hasattr(env, "north_star_day") else None
+        return env.north_star_line(now, day) if day else env.north_star_line(now)
+    except Exception as e:
+        day = datetime.datetime.fromtimestamp(now - 86400, datetime.timezone.utc).strftime("%Y-%m-%d")
+        return f"north {day} no reading ({type(e).__name__})"
 
 def sweep_line(st, now=None, *, env):
     """Append the read-only sweep line to OVERNIGHT.md and raise persistent flags."""
@@ -173,9 +177,6 @@ def sweep_line(st, now=None, *, env):
 def insight_since(now, hours=24, *, env=None):
     return datetime.datetime.fromtimestamp(now - hours * 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
-def family(model, *, env=None):
-    return (model or "").rsplit("/", 1)[-1]
-
 def insight(st, step, subject, value, threshold, text, now, *, env):
     """Append one finding to the INSIGHTS file; no Telegram."""
     ts = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
@@ -190,11 +191,6 @@ def rv_findings(con, since, *, env):
     total, waste = sum(r[3] or 0 for r in rows), sum(r[3] or 0 for r in rows if r[2] == 0)
     pct = 100.0 * waste / total if total else 0
     out = [("rv_waste", "rv", f"{waste} in ({pct:.0f}%)", "3M or 20%", f"rv waste: {waste} input tokens ({pct:.0f}% of rv) on never-landed parents; stop rv for no-commit parents")] if waste > 3_000_000 or pct > 20 else []
-    fam = [r for r in rows if r[1]]
-    same = sum(env.family(r[0]) == env.family(r[1]) for r in fam)
-    fpct = 100.0 * same / len(fam) if fam else 0
-    if fam and fpct > 50:
-        out.append(("rv_family", "rv", f"{same}/{len(fam)} ({fpct:.0f}%)", "50%", f"rv family: {fpct:.0f}% of rv reviewed by the author's model family; pin rv to another provider"))
     return out
 
 def lane_findings(con, since, *, env=None):
@@ -208,33 +204,56 @@ def wait_findings(con, since, *, env=None):
             if (n or 0) >= 3 or (mx or 0) > 7200]
 
 def frame_ab(st, con, since, *, env):
-    """The frames ab winner per lane: after 30+ jobs per arm in 24 h, the status session hears which arm won (once per lane per 12 h)."""
+    """The frames ab winner per lane and job kind: same-kind arms only, two distinct arms, and nothing when the arms are identical or the samples are not comparable.
+    Landed reads before ok, so a landed loss never crowns a frame arm; landed ties fall to ok.
+    When off beats every arm the status session hears the frames-lose outcome (turn frames off) instead of silence."""
     try:
-        rows = con.execute("SELECT j.lane, coalesce(nullif(s.frame,''),'off') arm, count(*) n, sum(j.ok) ok, sum(j.landed) landed, "
+        rows = con.execute("SELECT j.lane, coalesce(j.kind,'') kind, coalesce(nullif(s.frame,''),'off') arm, count(*) n, sum(j.ok) ok, sum(j.landed) landed, "
                            "sum(coalesce(j.fail_cause='restart',0)) rst, sum(coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0)) tok, median(j.dur_s) med_s "
-                           "FROM job_settings s JOIN jobs j ON j.id=s.id WHERE j.ended>=? GROUP BY 1, 2", (since,)).fetchall()
+                           "FROM job_settings s JOIN jobs j ON j.id=s.id WHERE j.ended>=? GROUP BY 1, 2, 3", (since,)).fetchall()
     except Exception: return ""
-    lanes = {}
-    for lane, arm, n, ok, landed, rst, tok, med in rows: lanes.setdefault(lane, {})[arm] = (n, ok, landed, rst, tok or 0, med)
+    groups = {}
+    for lane, kind, arm, n, ok, landed, rst, tok, med in rows:
+        groups.setdefault((lane, kind), {})[arm] = (n, ok, landed, rst, tok or 0, med)
+    def pct_ok(v):
+        n, ok, landed, rst, tok, med = v
+        return 100.0 * ok / max(1, n - rst)
+    def pct_landed(v):
+        n, ok, landed, rst, tok, med = v
+        return 100.0 * landed / n
     def score(v):
         n, ok, landed, rst, tok, med = v
-        return (100.0 * ok / max(1, n - rst), 100.0 * landed / n, -(tok or 0) / max(1, n), -(med or 0))
-    out = []
-    for lane, arms in lanes.items():
+        return (pct_landed(v), pct_ok(v), -(tok or 0) / max(1, n), -(med or 0))
+    out = []; loses = []
+    for (lane, kind), arms in sorted(groups.items()):
         off = arms.get("off")
         if not off or off[0] < 30: continue
-        cands = [(arm, score(v)) for arm, v in arms.items() if arm != "off" and v[0] >= 30]
+        cands = [(arm, v) for arm, v in arms.items() if arm != "off" and v[0] >= 30]
         if not cands: continue
-        best, offc = max(cands, key=lambda x: x[1]), score(off)
-        win, wc = best if best[1] > offc else ("off", offc)
-        out.append((lane, win, wc, offc, arms.get(win, off)[0], off[0]))
-    for lane, win, wc, offc, nw, noff in out:
-        keep = "keep frames on" if win != "off" else "frames lose here, turn frames off for this lane"
-        text = f"frames ab {lane}: {win} beats off (ok {wc[0]:.0f}% vs {offc[0]:.0f}%, landed {wc[1]:.0f}% vs {offc[1]:.0f}%, {nw} vs {noff} jobs 24h); {keep}"
-        sent = st.setdefault("frame_ab", {}); now = time.time()
-        if now - sent.get(lane, 0) < 12 * 3600: continue
-        if env.post(st, _config.site("status"), text): sent[lane] = now
-    return "; ".join(f"{l}:{w}" for l, w, *_ in out)
+        offc = score(off)
+        best = max(((arm, score(v), v) for arm, v in cands), key=lambda x: x[1])
+        if best[1] < offc:
+            loses.append((lane, kind, best[0], best[2], off))
+            continue
+        if best[1] == offc: continue
+        win, wv = best[0], best[2]
+        out.append((lane, kind, win, wv, off))
+    sent = st.setdefault("frame_ab", {}); now = time.time()
+    def post(text, key, to):
+        old = sent.get(key, sent.get(key.rsplit("/", 1)[0]))
+        if now - (old or 0) < 12 * 3600: return False
+        if env.post(st, to, text): sent[key] = now; return True
+        return False
+    for lane, kind, win, wv, off in out:
+        text = (f"frames ab {lane} {kind}: {win} beats off (ok {pct_ok(wv):.0f}% vs {pct_ok(off):.0f}%, "
+                f"landed {pct_landed(wv):.0f}% vs {pct_landed(off):.0f}%, {wv[0]} vs {off[0]} jobs 24h); keep frames on")
+        post(text, f"{lane}/{kind}", _config.site("audit"))
+    for lane, kind, arm, v, off in loses:
+        text = (f"frames ab {lane} {kind}: off beats {arm} (ok {pct_ok(off):.0f}% vs {pct_ok(v):.0f}%, "
+                f"landed {pct_landed(off):.0f}% vs {pct_landed(v):.0f}%, {off[0]} vs {v[0]} jobs 24h); frames lose here, turn frames off for this lane")
+        post(text, f"{lane}/{kind}", _config.status_recipient())
+    wins = [f"{l}/{k}:{w}" for l, k, w, *_ in out] + [f"{l}/{k}:off" for l, k, *_ in loses]
+    return "; ".join(wins)
 
 def noop_finding(*, env):
     ok = [r for r in list(env.sw.status_rows(24))[-500:] if len(r) > 4 and not env.routing.noop_expected(r[2])

@@ -156,3 +156,18 @@ def test_a_review_that_could_not_see_the_commit_is_no_verdict():
     ("VERDICT: safe to land", "land"), ("**VERDICT:** land", "land"), ("VERDICT: land - no changes requested", "land")])
 def test_only_an_unconditional_land_verdict_merges(text, want):
     assert _ready().parse_verdict(text) == want
+
+
+def test_a_desks_arm_verdict_is_recorded_as_given(tmp_path):
+    ready = _ready()
+    assert ready.parse_verdict("Verdict: NOT ARM-OK\n") == "NOT ARM-OK"
+    assert ready.parse_verdict("**NOT ARM-OK.** Report committed at 225ff2f\n") == "NOT ARM-OK"
+    assert ready.parse_verdict("VERDICT: land | drop\n") is None
+    for v in ("land", "drop"):   # prose after the verdict never replaces it
+        assert ready.parse_verdict(f"VERDICT: {v}\nARM-OK is the desk's word for it.\n") == v
+    for yes in ("ARM-OK", "VERDICT: land"):   # a later no takes back a yes; prose about the yes never undoes a no
+        assert ready.parse_verdict(f"{yes}\n**NOT ARM-OK.**\nARM-OK needs a clean run.\n") == "NOT ARM-OK"
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "rv-kes.a.log").write_text("**NOT ARM-OK.** Report committed.\n")
+    ready._STATES.clear()
+    assert ready.verdict("rv", "kes", root=tmp_path) == "NOT ARM-OK"

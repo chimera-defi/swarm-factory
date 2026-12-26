@@ -138,14 +138,16 @@ def set_step(db_path, task_id, step, *, why=None, until=None, owner=None):
     return _update(db_path, task_id, sets, params)
 
 
-def land_task(db_path, task_id, *, source_sha, landed_sha):
-    """Land a task: state landed, step merged, both SHAs recorded."""
+def land_task(db_path, task_id, *, source_sha, landed_sha, branch=None):
+    """Land a task: state landed, step merged, source branch and both SHAs recorded in the same step."""
     task_id = canonical(task_id)
     if not _exists(db_path, task_id):
         return False
     now = _now()
-    return _update(db_path, task_id, ["state='landed'", "step='merged'", "source_sha=?", "landed_sha=?", "changed=?"],
-                   [source_sha, landed_sha, now])
+    sets, params = ["state='landed'", "step='merged'", "source_sha=?", "landed_sha=?", "changed=?"], [source_sha, landed_sha, now]
+    if branch:
+        sets.append("branch=coalesce(nullif(?,''), branch)"); params.append(branch)
+    return _update(db_path, task_id, sets, params)
 
 
 def archive_task(db_path, task_id, *, why, replaced_by=None):

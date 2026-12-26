@@ -10,7 +10,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 
 | Command | What it does |
 |---|---|
-| `python3 current/run.py` | The queue runner, in the foreground. Ctrl-C saves unfinished work and requeues it. |
+| `run` | The queue runner, in the foreground. Ctrl-C saves unfinished work and requeues it. |
 | `drain` | Start no new jobs. Running jobs finish. It stays on until you run `resume`. |
 | `resume` | Allow starts again. |
 | `doctor [LANE...]` | One real model call per lane, with the exact error if it fails. This spends model usage. |
@@ -23,11 +23,12 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | `lint-brief FILE` | Check a brief without queuing it. |
 | `add FILE [--id ID]` | Check and queue a brief. `--replace ID` cancels that job and queues the file instead. |
 | `status [ID...]` | Queue, lanes and recent results. With an ID, that job and its review verdict. `--json` for scripts, `--all` for detail. |
-| `queue`, `ls` | List queued or current jobs. |
+| `queue` | Count queued briefs by submitter, repo and lane. |
+| `ls` | List jobs in `queue/`, `taken/` and `done/`, plus dropped jobs. |
 | `show ID`, `edit ID`, `bump ID [N]` | Read, edit or reprioritise a queued brief. |
 | `peek ID [LINES]` | Tail a job's output. |
 | `wait ID... [--timeout S]` | Block until the jobs end. |
-| `search WORDS` | Search briefs and results. |
+| `search WORDS` | Search the web (not swarm jobs). |
 | `cancel ID --why TEXT` | Stop a job in any state, without requeuing it. |
 | `drop ID --why REASON` | Close a queued brief you no longer want. `drop --help` lists the accepted reasons. |
 
@@ -125,6 +126,7 @@ A lane is one way to run a model: a command line tool plus a model.
 | `repos.workspace` | The directory your repos live in. |
 | `repos.public`, `repos.safe`, `repos.private` | Repo names by privacy class. |
 | `repos.shared_dirs` | Directories that several jobs may use at once. |
+| `repos.shared_inputs` | Per project (repo top-level path): shared file and directory inputs staged once per box group, pristine between members; refused when private on a public lane, secret or escaping links. |
 | `repos.parallel` | `true` or a list of repos that may run several jobs at once. They branch from the default branch. |
 | `repos.unowned` | Repo names that are never built or landed. |
 | `schedule.total` | Jobs running at once, across all lanes. |

@@ -132,7 +132,7 @@ def test_reused_id_drop_keeps_old_done(tmp_path):
     routing = {"lanes": {"free": {"tool": "opencode", "model": "m", "gateway": "g", "privacy": "any", "cap": 1,
                                   "time_limit_s": 60, "cost": 0}},
                "kinds": {}, "repos": {"workspace": str(T), "public": [], "safe": [], "private": [], "shared_dirs": []},
-               "quota": {}, "schedule": {}}
+               "quota": {}, "schedule": {"total": 1}}
     (T / "routing.json").write_text(json.dumps(routing))
     env = {**{k: v for k, v in os.environ.items() if k not in ("CRSS_SESSION", "TMUX", "SWARM_BY")},
            "SWARM_UV_RUN": "1", "SWARM_ROUTING": str(T / "routing.json")}

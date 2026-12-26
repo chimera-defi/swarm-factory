@@ -2,7 +2,7 @@
 """swarm: one entry point for the swarm queue. `swarm status` is the hourly read; `swarm add` validates and queues a brief. Config lives in routing.json (routing.py)."""
 # The subcommands, argument parsing and formatting live in swarm.cli. This flat script wires the still-flat
 # helpers into that module as globals and re-homes its functions, so a monkeypatch on this module still reaches them.
-import importlib, os, pathlib, sys, time, types
+import importlib, os, pathlib, re, sys, time, types
 from swarm_paths import CODE, CRSS, ROOT, only_installed, tool
 CRSS_LEDGER = os.environ.get("CRSS_LEDGER") or os.path.expanduser("~/.local/bin/crss-ledger")
 PASSTHROUGH = {**dict.fromkeys(("tasks", "asks", "fleet", "repeats", "tool"), CRSS_LEDGER), **dict.fromkeys(("fable", "handoff"), CRSS)}   # `swarm asks ...` runs `crss-ledger asks ...`
@@ -221,7 +221,9 @@ def bounce(tid, errs, text="", root=None, post=None):
         return summary
     summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
-        (post or post_bus)(summary, f"brief-{tid}", to=submitter_for(tid, text), sender="swarm-intake")
+        to = submitter_for(tid, text)   # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
+        me = _history.current_session() or os.environ.get("CRSS_SESSION_NAME", "").strip()
+        if not me or recipient.mailbox_of(me) != recipient.mailbox_of(to): (post or post_bus)(summary, f"brief-{tid}", to=to, sender="swarm-intake")
         try:
             d = root / "queue-rejected"; d.mkdir(exist_ok=True)
             (d / f"{tid}.md").write_text(text or "\n".join(errs) + "\n")
@@ -267,12 +269,13 @@ def split_brief(text, tid, limit, root=None):
     ids = []
     for i, part in enumerate(parts, 1):
         pid = f"{tid}-p{i}"
-        (root / "queue" / f"{pid}.md").write_text(head + f"Part {i} of {len(parts)} of {tid}: {part.strip()}\n")
+        part_text = _derived.mark_derived(root, pid, head + f"Part {i} of {len(parts)} of {tid}: {part.strip()}\n", load())
+        (root / "queue" / f"{pid}.md").write_text(part_text)
         ids.append(pid)
     mid = f"{tid}-merge"
-    (root / "queue" / f"{mid}.md").write_text(
-        head + f"Final merge of {tid}: the work is in parts {', '.join(ids)} (branches lane/<part>-swarm). "
-        "Merge their commits into one change on this branch, run the check once, and report.\n")
+    merge_text = _derived.mark_derived(root, mid, head + f"Final merge of {tid}: the work is in parts {', '.join(ids)} (branches lane/<part>-swarm). "
+        "Merge their commits into one change on this branch, run the check once, and report.\n", load())
+    (root / "queue" / f"{mid}.md").write_text(merge_text)
     return ids + [mid]
 
 def brief_fix(text, tid, root=None, lanes=None):
@@ -281,10 +284,13 @@ def brief_fix(text, tid, root=None, lanes=None):
     root = pathlib.Path(root or ROOT)
     lanes = lanes if lanes is not None else load()["lanes"]
     notes = []
+    from swarm.core.telemetry import brief_type
+    review = brief_type(tid, text) == "review"
     h, _ = header(text)
     lane, cwd = h.get("lane", "any"), pathlib.Path((h.get("cwd") or "").strip())
     if not (cwd.is_absolute() and cwd.is_dir()) or (lane != "any" and lane not in lanes):
         return text, notes   # not a fixable brief: problems() reports it and add bounces it
+    text = _brief.with_deliverable_line(text, review)
     lim, size = brief_limit(lane, lanes), len(text.encode())
     if lim and size > lim and h.get("where") not in ("sandbox", "sandbox-or-local") and lane != "hamster":   # a box or a host without the repo cannot read a work/ path
         text, sn = splice_context(text, tid, root)
@@ -298,7 +304,7 @@ def brief_fix(text, tid, root=None, lanes=None):
             L = lanes.get(n, {})
             if (L.get("cap") or 0) <= 0 or L.get("tool") == "subq": return False
             if L.get("privacy", "any") == "any": return True
-            if routing.privacy_scan(text): return False
+            if routing.has_private_header(text) or routing.privacy_scan(text): return False
             if pub is None:
                 try:
                     from run import public
@@ -454,8 +460,8 @@ def dup_head(body):
         if len(out) == 3: break
     return "\n".join(out)
 
-def dup_of(cwd, body, root=None):
-    """Id of a brief already in queue/, taken/ or done/ (done/ only when younger than 24 h) with the same cwd and the same first 3 non-header lines, else None."""
+def dup_of(cwd, body, root=None, dirs=None):
+    """Id of a brief already in queue/, taken/ or done/ (done/ only when younger than 24 h) with the same cwd and the same first 3 non-header lines, else None. dirs limits the directories scanned (fill.py sweeps: a repeat its fresh() allows must not be refused by done/)."""
     root = pathlib.Path(root or ROOT)
     head = dup_head(body)
     if not head: return None
@@ -464,7 +470,7 @@ def dup_of(cwd, body, root=None):
         if p not in rcache: rcache[p] = os.path.realpath(p)
         return rcache[p]
     target = real((cwd or "").strip())
-    for d in ("queue", "taken", "done"):
+    for d in (dirs or ("queue", "taken", "done")):
         files = list((root / d).glob("*.md"))
         if d == "done":
             keep = []
@@ -509,7 +515,7 @@ def pane_session():
     return ""
 
 MIN_GAP = 7200   # a restart kills every running job: code restarts are at least this far apart unless --now
-DRAIN_LIMIT = 600   # drain restart: running jobs finish up to this many seconds (routing.json schedule.drain_limit_s overrides)
+DRAIN_LIMIT = 600   # drain restart: wait this many seconds per pass for running jobs; never kills them (schedule.drain_limit_s overrides)
 
 def service_age():
     """Seconds since swarm.service became active; a large number when it is not running."""
@@ -524,46 +530,119 @@ def drain_limit():
         return max(0, int(DRAIN_LIMIT if v is None else v))
     except (OSError, ValueError, TypeError): return DRAIN_LIMIT
 
+def restart_waits(since=None):
+    """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 only). A job started during the drain holds it too until its record exists, and a box job with no record (other provider, group, or still setting up) is never skipped."""
+    def cut(tid):
+        return not _cli.hooks.run.box_record(tid)
+    return [f.stem for f in (ROOT / "taken").glob("*.md") if cut(f.stem)]
+
+def drain_since():
+    try: return (ROOT / "DRAIN").stat().st_mtime
+    except OSError: return time.time()
+
+PEND_TTL = 1800   # a pending restart flag expires this long after its waiting process wrote it
+
+def pend_parse(pend):
+    """(mode, pid, expiry) of the pending flag: now or plain, the waiting process's pid, its deadline."""
+    try: text = pend.read_text()
+    except OSError: return ("", None, None)
+    lines = text.splitlines()
+    mode = "now" if lines and lines[0].split() and lines[0].split()[0] == "now" else ""
+    nums = re.findall(r"\d+(?:\.\d+)?", text)
+    pid = int(float(nums[0])) if nums else None
+    exp = float(nums[1]) if len(nums) > 1 else None
+    return mode, pid, exp
+
+def pid_alive(pid):
+    """True when a pid still names a process."""
+    try: return pid and pid > 1 and os.path.exists(f"/proc/{pid}")
+    except OSError: return False
+
+def pend_alive(pend):
+    """A pending flag still guards its restart: the waiting process lives and its expiry has not passed.
+    A flag without a pid keeps the old mtime freshness."""
+    mode, pid, exp = pend_parse(pend)
+    if pid: return pid_alive(pid) and (exp is None or time.time() < exp)
+    try: return time.time() - pend.stat().st_mtime < 900
+    except OSError: return False
+
+def pend_dead(pend):
+    """True when the pending flag is there but its restart no longer waits."""
+    try: return pend.exists() and not pend_alive(pend)
+    except OSError: return False
+
+def overtaken():
+    """A waiting restart is no longer wanted: `restart --now` came or already served it (pending file says now, or is gone), or `swarm resume` lifted DRAIN; a dead pending flag is ignored too."""
+    pend = ROOT / ".restart_pending"
+    if not pend.exists(): return True
+    try: mode = pend_parse(pend)[0]
+    except OSError: return True
+    return mode == "now" or not (ROOT / "DRAIN").exists() or pend_dead(pend)
+
 def drain_wait(limit=None):
-    """Stop taking new briefs (DRAIN) and wait until taken/ empties or the limit (default 10 min) passes."""
+    """DRAIN is up: wait up to the limit (default 10 min) for the jobs a restart would cut off; False means some still run."""
     lim = drain_limit() if limit is None else limit
-    if not (ROOT / "DRAIN").exists(): (ROOT / "DRAIN").write_text("restart\n")   # the tick clears a leftover of ours, never one the operator set
-    t0 = time.time()
+    t0, since = time.time(), drain_since()
     while time.time() - t0 < lim:
-        if not any((ROOT / "taken").glob("*.md")): return True
+        if overtaken(): break
+        if not restart_waits(since): return True
         if subprocess.run(["systemctl", "--user", "is-active", "swarm.service"], capture_output=True, text=True).stdout.strip() != "active": break   # service down: nothing will finish the jobs
         time.sleep(10)
-    return not any((ROOT / "taken").glob("*.md"))
+    return not restart_waits(since)
+
+RESTART_UNITS = ("swarm-restart-later", "swarm-restart-retry")   # a deferred restart runs as the first; its own retry needs a second name while that unit still exists
+
+def restart_later(secs, unit):
+    """Run `swarm restart` once in secs seconds as a transient timer; returns systemd's error, "" when scheduled."""
+    at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + secs))   # a clock time: every daemon-reload starts an --on-active countdown again, so it kept slipping (12-22)
+    keep = [f"--setenv={k}={os.environ[k]}" for k in ("SWARM_ROUTING", "CRSS_HOME") if os.environ.get(k)]
+    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--on-calendar={at}", "--timer-property=AccuracySec=1s", f"--unit={unit}", *keep, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)
+    return "" if r.returncode == 0 else r.stderr.strip() or f"systemd-run exit {r.returncode}"
+
+def restart_timers_stop():
+    for u in RESTART_UNITS: subprocess.run(["systemctl", "--user", "stop", f"{u}.timer"], capture_output=True)
 
 def restart(a):
     """One graceful restart, coalesced. Plain call drains: DRAIN on, running jobs finish up to drain_limit (10 min), then restart; --now keeps the old kill-and-requeue restart."""
     if a.no_restart: print("routing.json saved; takes effect at the next graceful restart (batch edits, then `swarm restart`)"); return
     pend = ROOT / ".restart_pending"   # coalesce: every request touches this; the first caller waits for 30 s of quiet, then ONE restart serves all edits saved before it
-    first = not (pend.exists() and time.time() - pend.stat().st_mtime < 900)
-    pend.touch()
-    if not first: print("a restart is already pending; your edits go live with it"); return
-    while time.time() - pend.stat().st_mtime < 30: time.sleep(5)
+    now = getattr(a, "now", False)
+    mode, pid, exp = pend_parse(pend) if pend.exists() else ("", None, None)
+    pending = pend.exists() and pend_alive(pend)
+    if pending and (not now or mode == "now"): pend.touch(); print("a restart is already pending; your edits go live with it"); return
+    pend.write_text(("now\n" if now else "\n") + f"{os.getpid()} {int(time.time() + PEND_TTL)}\n")
+    try:
+        while time.time() - pend.stat().st_mtime < 30: time.sleep(5)
+    except FileNotFoundError: print("another restart just served this one"); return
     wait = int(MIN_GAP - service_age())
     if wait > 0 and not getattr(a, "now", False):
-        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--on-calendar=" + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + wait)), "--timer-property=AccuracySec=1s", "--unit=swarm-restart-later"]   # a clock time: every daemon-reload starts an --on-active countdown again, so it kept slipping (12-22)
-        for k in ("SWARM_ROUTING", "CRSS_HOME"):
-            if os.environ.get(k): cmd.append(f"--setenv={k}={os.environ[k]}")
-        r = subprocess.run([*cmd, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)   # the deferred restart drains when it fires
+        err = restart_later(wait, RESTART_UNITS[0])   # the deferred restart drains when it fires
         pend.unlink(missing_ok=True)
-        err = "" if r.returncode == 0 else getattr(r, "stderr", "")
-        if err and "already" not in err: print("could not schedule the restart:", err.strip()[:200], "(--now to force)")
-        else: print(f"restart scheduled in {wait // 60} min" if r.returncode == 0 else "a restart is already scheduled; your edits go live with it", "(--now to force)")
+        if err and "already" not in err: print("could not schedule the restart:", err[:200], "(--now to force)")
+        else: print(f"restart scheduled in {wait // 60} min" if not err else "a restart is already scheduled; your edits go live with it", "(--now to force)")
         return
-    manual_drain = (ROOT / "DRAIN").exists()
+    manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"
     if getattr(a, "now", False):
         drained = True   # --now keeps the current behaviour: restart at once, jobs are saved and requeued
     else:
+        if not (ROOT / "DRAIN").exists(): (ROOT / "DRAIN").write_text("restart\n")   # the tick clears a leftover of ours, never one the operator set
         drained = drain_wait()
-        print("drained" if drained else f"drain limit reached with jobs still running; restarting anyway")
-    subprocess.run(["systemctl", "--user", "stop", "swarm-restart-later.timer"], capture_output=True)   # this restart serves it; a later one would kill jobs again
-    subprocess.run(["systemctl", "--user", "restart", "swarm.service"]); pend.unlink(missing_ok=True)
+        if overtaken():
+            if pend.exists() and pend_parse(pend)[0] != "now": pend.unlink(missing_ok=True)
+            print("DRAIN was lifted while this restart waited, or another restart served it; standing down"); return
+        if not drained:
+            left = len(restart_waits(drain_since()))
+            restart_timers_stop()
+            err = restart_later(60, RESTART_UNITS[0]) and restart_later(60, RESTART_UNITS[1])
+            pend.unlink(missing_ok=True)
+            print(f"{left} host job(s) still running; graceful restart deferred, DRAIN kept" + (f" (retry not scheduled: {err[:160]})" if err else ""))
+            return
+        print("drained")
+    restart_timers_stop()   # this restart serves it; a later one would kill jobs again
+    subprocess.run(["systemctl", "--user", "restart", "swarm.service"])
     if not manual_drain: (ROOT / "DRAIN").unlink(missing_ok=True)   # the new service takes briefs again at once; a manual `swarm drain` stays
-    print("swarm restarted (WIP saved, leftovers requeued, boxes adopted)" + ("" if drained else " after drain limit"))
+    pend.unlink(missing_ok=True)   # last: a restart still waiting reads either file and stands down
+    print("swarm restarted (WIP saved, leftovers requeued, boxes adopted)")
 
 def fill_bucket(now=None, hungry=True):
     """Fill round bucket in one format t<MMDD><HH>; non-hungry rounds the hour down to a 10-hour block."""

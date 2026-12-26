@@ -1,6 +1,6 @@
 """One chunking, overlap and bundle-text path for reviews, rebases and conflict fixes."""
 """One chunking, overlap and bundle path for reviews, rebases and conflict fixes: group queued briefs, fold or publish the batch, undo it."""
-import contextlib, io, os, pathlib, re, subprocess, tempfile, time, types
+import os, pathlib, re, subprocess, tempfile, time
 from swarm.core import brief as _cbrief
 from swarm.core import history
 from swarm.core.landing import state as lstate
@@ -36,12 +36,12 @@ def overlap_parts(items,keys):
     hit[0].append(it)
     for c in hit[1:]:hit[0].extend(c);parts.remove(c)
   return parts
-def rbb_text(cwd, chunk, ids=()):
+def rbb_text(cwd, chunk, ids=(), review="none"):
     """The rebase-bundle brief: the branches in order, each with its own commit and REPORT line."""
     repo = pathlib.Path(cwd).name
     lines = "\n".join(f"{k}. {b} onto {m}" for k, (b, m) in enumerate(chunk, 1))
     return (
-        f"cwd: {cwd}\nlane: any\nreview: none\n"
+        f"cwd: {cwd}\nlane: any\nreview: {review}\n"
         f"resolve {len(chunk)} branch conflicts in {repo} one after another, keep both intents, run the repo's tests after each\n"
         f"Members: {', '.join(ids)}.\nReceipts: originals in queue-merged/INDEX.tsv; one REPORT line per branch.\n"
         f"Branches, in order:\n{lines}\n"
@@ -77,7 +77,7 @@ def _prio(p, rm):
 
 
 def _is_owner(stem):
-    if stem.startswith(("rb-", "rbb-", "res-", "resb-", "rv-", "rv2-", "split-", "probe-", "surge-", "bundle-", "hamster-rv")):
+    if stem.startswith(("rb-", "rbb-", "res-", "resb-", "req-", "rv-", "rv2-", "split-", "probe-", "surge-", "bundle-", "hamster-rv")):
         return False
     return stem.split("-", 1)[0] not in FILL_KINDS
 

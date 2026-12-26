@@ -91,3 +91,44 @@ def test_session_receipt_checks_output_commit_and_keep(tmp_path):
     assert "no new commit" in (worker.session_receipt(task_git, (str(repo), str(repo), "lane/s-swarm", base), start) or "")
     (repo / "a.txt").write_text("changed\n"); git("add", "a.txt"); git("commit", "-qm", "work")
     assert worker.session_receipt(task_git, (str(repo), str(repo), "lane/s-swarm", base), start) is None
+
+
+def test_run_session_needs_a_receipt_reminds_once_reaps_before_wip_and_keeps_if_asked(swarm_stack, monkeypatch, tmp_path):
+    from conftest import lane
+    from swarm.core import worker
+    st = swarm_stack({"free": lane(model="m", gateway="g")})
+    st.load("run"); worker = st.load("swarm.core.worker")
+    events = []
+    class R:
+        returncode = 0; stdout = ""; stderr = ""
+    def crss(*a, **k):
+        events.append((a[0], a[1] if len(a) > 1 else ""))
+        if a[0] == "peek": return R()
+        return R()
+    monkeypatch.setattr(worker, "_crss", crss)
+    monkeypatch.setattr(worker, "_crss_has", lambda *a: False)
+    monkeypatch.setattr(worker._execute, "receipt", lambda *a, **k: "no-change")
+    dirty = ["dirty"]
+    monkeypatch.setattr(worker, "git", lambda *a: dirty[0])
+    tree = (str(tmp_path), str(tmp_path), "lane/sc1-swarm", "base")
+    monkeypatch.setattr(worker._execute, "save_wip", lambda *a, **k: events.append(("save_wip", a[1]["id"])))
+
+    # no receipt: one reminder, then fail no_receipt, session reaped before WIP is saved
+    task = {"id": "sc1", "cwd": str(tmp_path), "brief": "b\n", "t_start": 1.0, "opts": {"output": str(tmp_path / "missing.md")}}
+    state, _got, _log = worker.run_session("free", task, tree, "b\n", 30, "owner-sc1")
+    assert state == "fail no_receipt"
+    assert [e for e in events if e[0] == "send"] == [("send", "owner-sc1")]
+    assert [e[0] for e in events if e[0] in ("reap", "save_wip")] == ["reap", "save_wip"]
+
+    # a fresh output: is a receipt: ok, no reminder, no WIP
+    events.clear(); dirty[0] = ""; out = tmp_path / "report.md"; out.write_text("done\n")
+    task_ok = {"id": "sc2", "cwd": str(tmp_path), "brief": "b\n", "t_start": 1.0, "opts": {"output": str(out)}}
+    state, _got, _log = worker.run_session("free", task_ok, tree, "b\n", 30, "owner-sc2")
+    assert state == "ok" and not [e for e in events if e[0] in ("send", "save_wip")]
+
+    # keep: yes leaves the session up and saves no WIP beside it
+    events.clear(); dirty[0] = "dirty"
+    task_keep = {"id": "sc3", "cwd": str(tmp_path), "brief": "b\n", "t_start": 1.0, "opts": {"keep": "yes", "output": str(tmp_path / "missing2.md")}}
+    state, _got, _log = worker.run_session("free", task_keep, tree, "b\n", 30, "owner-sc3")
+    assert state == "fail no_receipt" and task_keep.get("kept") is True
+    assert not [e for e in events if e[0] in ("reap", "save_wip")]

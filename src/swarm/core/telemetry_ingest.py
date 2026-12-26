@@ -31,7 +31,7 @@ def success_of(kind, btype, ok, detail="", text="", log="", report=False, expect
 def _noop_ok(job, text="", ltext="", expect_noop=True):
     """True when a no-change/noop outcome is expected for this job (maintenance kind, report-only brief, completed rulings, or work already present)."""
     base, R = _tp._base(job or ""), _T["routing"]
-    return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext)
+    return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
 
 _SETTINGS_COLS = ("base_sha", "head_sha", "mem_peak_kb", "cpu_s")
 _CAUSE_RULES = (
@@ -39,7 +39,7 @@ _CAUSE_RULES = (
     (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
     (r"quota|insufficient|(?s:credit.*exhaust|exhaust.*credit)|credit balance is too low|out of credits|credit[_ ]depleted|balance is empty", "quota"),
     (r"rate limit|429", "rate_limit"),
-    (r"timeout", "timeout"),
+    (r"timed out|(?:gateway|request|connection|connect|read|idle|stream|upstream)[ _-]?timeout|timeout(?:error| exceeded| after)", "timeout"),   # a bare word may be the command's own `timeout 3600`
     (r"\b5\d\d\b|overload|provider|model_call|econn|unavailable|api error", "provider_error"),
     (r"no such file|errno 2|not a git|no-repo", "tool_error"),
 )
@@ -93,7 +93,12 @@ def status_success(row, root=None):
     btype = _T["brief_type"](job, text) if text else ("review" if kind == "rv" else "build")
     if kind != "rv" and btype not in ("build", "review", "scan"): return True
     rep = bool(_T["report_name"](text) and report_present(root, job, text))
-    return success_of(kind, btype, True, det, text, log, rep, btype == "build" and _noop_ok(job, text, log))
+    return success_of(kind, btype, True, det, text, log, rep, btype == "build" and (nochange_accepted(root, job, lane) or _noop_ok(job, text, log)))
+
+def nochange_accepted(root, job, lane):
+    """True when the runner itself took this run's no-change as the answer (worker._finish stamps the run's settings file)."""
+    try: return json.loads((pathlib.Path(root or _T["ROOT"]) / "out" / f"{job}.{lane}.json").read_text()).get("nochange_ok") == 1
+    except (OSError, ValueError, AttributeError): return False
 
 def status_nochange(row, root=None):
     """True for an ok/noop build row that changed nothing (its own no-change% column)."""
@@ -101,8 +106,9 @@ def status_nochange(row, root=None):
     job, ev, det = row[2], row[3], row[4] if len(row) > 4 else ""
     if job.startswith("rv") or ev not in ("ok", "noop", "no_work"): return False
     text = _T["brief_text_at"](root, job)
-    lg = _T["routing"].tail_bytes(pathlib.Path(root or _T["ROOT"]) / "out" / f"{job}.{row[1]}.log", 6000)
+    lg = _tp.oc2_plain(_T["routing"].tail_bytes(pathlib.Path(root or _T["ROOT"]) / "out" / f"{job}.{row[1]}.log", 6000))
     ltext = _ruling_log(root, job, row[1], fallback=lg, filename=row[6] if len(row) > 6 else None)   # rulings may sit only in the log
+    if ev == "ok" and nochange_accepted(root, job, row[1]): return False
     if _noop_ok(job, text, ltext) or (text and _T["brief_type"](job, text) != "build"): return False
     return ev in ("noop", "no_work") or det.startswith("no-change")
 
@@ -204,11 +210,11 @@ def ingest_failures(now=None, lanes=None, hours=72):
             carry.discard(b); continue
         text = btext_at(root, job) or (btext_at(root, b) if b != job else "")
         logp = root / "out" / f"{job}.{lane}.log"
-        lg = R.tail_bytes(logp, 6000)
+        lg = _tp.oc2_plain(R.tail_bytes(logp, 6000))
         cwd = re.match(r"cwd:\s*(\S+)", text); lm = re.search(r"^lane:\s*(\S+)", text, re.M)
         ltext = _ruling_log(root, job, lane, b, lg)   # the rulings may sit far above the log's end
         if e in ("noop", "no_work") and _noop_ok(b, text, ltext, expect_noop=(e == "noop")): continue   # its answer, not a lane no-op
-        ok_noop = e == "ok" and det.startswith("no-change") and ok_noop_row(job, text, cwd[1] if cwd else None, ltext)
+        ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext)
         if not _failed(e, det, job) and not ok_noop: continue
         model, nbytes = _model_of(det, lanes.get(lane)), len(text.encode())
         bhead = text[:400] if text and not _tp.KEY_RE.search(text) else ""
@@ -221,11 +227,11 @@ def ingest_failures(now=None, lanes=None, hours=72):
         if cause == "crash":   # the provider's refusal can sit far above the tail; only opencode's own error line counts
             try: full = logp.read_text(errors="replace")
             except OSError: full = ""
-            if line := _tp.concurrent_error(_tp.ANSI_RE.sub("", full), model):
+            if line := _tp.concurrent_error(_tp.ANSI_RE.sub("", _tp.oc2_plain(full)), model):
                 cause, blame, detail = "rate_limit_429", "provider", _tp.scrub(line)[:200]
         if cause == "job_timeout": detail = _tp.timeout_detail(lg, det)
         sub_c, log_tail = (_tp.noop_subcause(e, det, lg, text), _tp.ANSI_RE.sub("", lg or "")[-120:]) if cause == "noop" else (None, "")
-        pm = re.search(r"-(cont|retry|-rq)$", job or ""); att_n = att.get(b, 1)
+        pm = re.search(r"-(cont|retry|rq)$", job or ""); att_n = att.get(b, 1)
         recs[(job, lane, att_n)] = [job, lane, model, _tp.iso(t), cause, _tp.scrub(detail), b, submitter(job, text),
             _tp.scrub(pathlib.Path(cwd[1]).name) if cwd else "", nbytes, _T["brief_type"](job, text), "rv" if job.startswith("rv") else "work",
             int(bool(lm and lm[1] != "any")), att_n, job[:pm.start()] if pm else None, blame, bhead, sub_c, log_tail]
@@ -253,11 +259,22 @@ def ingest_failures(now=None, lanes=None, hours=72):
     con.commit()
     for rid, bid, job, lane in con.execute("SELECT rowid, brief_id, job, lane FROM failures WHERE cause='noop'").fetchall():
         con.commit(); bid = bid or ""
-        lg = R.tail_bytes(root / "out" / f"{job or bid}.{lane or ''}.log", 6000) if job and lane else ""
+        lg = _tp.oc2_plain(R.tail_bytes(root / "out" / f"{job or bid}.{lane or ''}.log", 6000)) if job and lane else ""
         if _noop_ok(bid, btext_at(root, bid), _ruling_log(root, job or "", lane or "", bid, lg)):
             con.execute("DELETE FROM failures WHERE rowid=?", (rid,))   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
     con.commit(); con.close()
     return n
+def _session_tool_calls(db, ids):
+    """Tool part count from opencode.db for the given session ids; None when the db/table is unavailable."""
+    if not ids: return None
+    try:
+        oc = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            if not oc.execute("select 1 from sqlite_master where name='part'").fetchone(): return None
+            return sum(n for (n,) in oc.execute(f"select count(*) from part where session_id in ({','.join('?' * len(ids))}) and json_extract(data,'$.type')='tool' group by session_id", tuple(ids)))
+        finally: oc.close()
+    except (sqlite3.Error, OSError): return None
+
 def session_vals(mm, db, since_ms):
     """jobs columns from the claimed sessions of one attempt."""
     if not mm: return {}
@@ -271,6 +288,8 @@ def session_vals(mm, db, since_ms):
         gt, gs, basis = _tp.gen_stats(ms)
         if gs: vals.update(gen_tokens=gt, gen_s=round(gs, 3), speed_basis=basis)
     except (sqlite3.Error, OSError, ValueError): pass
+    tc = _session_tool_calls(db, ids)   # local OpenCode sessions keep their tool parts in opencode.db
+    if tc is not None: vals["tool_calls"] = tc
     return vals
 
 def box_vals(d, tps=None):
@@ -288,12 +307,41 @@ def _box_sources(job, lane, st, t, require_line=False):
     d = _tp.box_line(job, lane, st, t, log=False, root=_T["ROOT"])
     tps = _tp.box_tps(job, lane, st, t, root=_T["ROOT"])
     bv = _merge_vals(box_vals(d, tps), _tp.box_res(job, lane, st, t, root=_T["ROOT"]) or {}) if d or not require_line else {}
+    if d and d.get("tool_calls") is not None: bv["tool_calls"] = d["tool_calls"]
     return d, tps, bv
 
 
 def _settings_vals(job, lane, st):
     rec = _tp.settings_of(job, lane, st, root=_T["ROOT"])
     return rec, {k: rec.get(k) for k in _SETTINGS_COLS} if rec else {}
+
+def lane_tool(con, lane, L=None):
+    """Tool for a lane from its config entry, else the latest lane_hist tool, else ''."""
+    if L and L.get("tool"): return L["tool"]
+    try:
+        r = con.execute("SELECT tool FROM lane_hist WHERE lane=? ORDER BY ts DESC LIMIT 1", (lane,)).fetchone()
+    except sqlite3.Error: r = None
+    return (r[0] if r else "") or ""
+
+def _tool_vals(con, job, lane, tool=None, L=None):
+    tool = tool or lane_tool(con, lane, L)
+    if tool not in ("hamster", "devin"): return {}
+    try: text = (_T["ROOT"] / "out" / f"{job}.{lane}.log").read_text(errors="replace")
+    except OSError: text = ""
+    return _tp.tool_log_vals(tool, text, lane)
+
+def _apply_tool_vals(vals, tv, ti=None, to=None, tps=None):
+    """(tokens_in, tokens_out, tps, columns) with an explicit usage_note marker and no invented zeros for absent fields."""
+    if not tv: return ti, to, tps, {}
+    cv = dict(tv); cost = cv.pop("cost_usd", None); csrc = cv.pop("cost_source", None)
+    if ti is None and cv.get("tokens_in") is not None: ti = cv.pop("tokens_in")
+    else: cv.pop("tokens_in", None)
+    if to is None and cv.get("tokens_out") is not None: to = cv.pop("tokens_out")
+    else: cv.pop("tokens_out", None)
+    if tps is None and cv.get("tps") is not None: tps = cv.pop("tps")
+    else: cv.pop("tps", None)
+    if cost is not None: cv["_reported_cost"] = cost; cv["_reported_src"] = csrc
+    return ti, to, tps, cv
 
 
 def caller_of(text):
@@ -310,20 +358,21 @@ def outcome(job, lane, e, det, t, st, seen):
         except OSError: pass
     base = _tp._base(job)
     logp = root / "out" / f"{job}.{lane}.log"
-    lg = _T["routing"].tail_bytes(logp, 6000) if e in ("ok", "noop", "no_work") else ""
+    lg = _tp.oc2_plain(_T["routing"].tail_bytes(logp, 6000)) if e in ("ok", "noop", "no_work") else ""
     ltext = _ruling_log(root, job, lane, base, lg)   # a residue job's rulings or an already-done answer may sit only in the log
     expected_noop = e in ("noop", "no_work") and _noop_ok(base, text, ltext, expect_noop=(e == "noop"))   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
     ok = int(e in ("ok", "reviewed") or expected_noop)
     wait = _valid_wait(st, q)
-    tail = _T["routing"].tail_bytes(logp, 1500) if not ok else ""
+    tail = _tp.oc2_plain(_T["routing"].tail_bytes(logp, 1500)) if not ok else ""
     cwd = re.match(r"cwd:\s*(\S+)", text); cwd_s = cwd[1] if cwd else None; btype = _T["brief_type"](job, text)
-    ok_noop = ok and (det or "").startswith("no-change") and ok_noop_row(job, text, cwd_s, ltext)
+    accepted = e == "ok" and (det or "").startswith("no-change") and nochange_accepted(root, job, lane)
+    ok_noop = ok and (det or "").startswith("no-change") and not accepted and ok_noop_row(job, text, cwd_s, ltext)
     if ok_noop: ok = 0
     fail_cause = None if expected_noop else ("noop" if ok_noop else (None if ok else cause(e, det, seen, tail)))
     kind = "rv" if job.startswith("rv") else "work"
     log_text = _log_text(root, job, lane) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
     rep = bool(_T["report_name"](text) and report_present(root, job, text, cwd_s))
-    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, btype == "build" and _noop_ok(base, text, ltext)) or e == "reviewed")
+    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, btype == "build" and (accepted or _noop_ok(base, text, ltext))) or e == "reviewed")
     return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text))
 
 def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
@@ -354,23 +403,28 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         def record(own, st, t, lane, job, e, det, dur, sn, nxt):
             mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
             ts = _tp.iso(t)
-            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
+            L0 = lanes.get(lane)
+            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
             row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
                 if any(v is None for v in row[1:]):
                     sv, d, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                    if row[-1] is None and row[1]:   # rows already claiming their sessions still get their tool count
+                        tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
+                        if tc is not None: sv["tool_calls"] = tc
                     oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
                     if oc:
                         bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
-                    if vals := _merge_vals(sv, bv, rv): enrich(con, row[0], vals, "late ingest")
+                    tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0)
+                    if vals := _merge_vals(sv, bv, rv, tv): enrich(con, row[0], vals, "late ingest")
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
                         con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
                 con.commit(); return
             sid = f"{job}|{lane}|{ts}"; used.add(sid)
             o = outcome(job, lane, e, det, t, st, sn)
-            L0 = lanes.get(lane); L = _tv._lane_cfg(lane, L0) or {}; model = _model_of(det, L)
+            L = _tv._lane_cfg(lane, L0) or {}; model = _model_of(det, L)
             text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
             if cwd: job_cwd.setdefault(job, cwd)
             cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(lane, L) and (cr := claude_recs()) else []
@@ -383,10 +437,22 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
             ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
             reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else (oc["cost"] or None if oc else None))
+            tv = _tool_vals(con, job, lane, L.get("tool"), L0)
+            ti, to, tv_tps, tvr = _apply_tool_vals({}, tv, ti, to, None)
+            tv_note = tvr.pop("usage_note", None)
+            if tvr.get("tokens_est") is not None and (ti is not None or to is not None):
+                tvr.pop("tokens_est")   # an estimate never shares a row with measured token totals
+                if tv_note and tv_note.startswith("estimated:"):
+                    tv_tool = L.get("tool") or lane_tool(con, lane, L0)
+                    tv_note = "estimated discarded: " + (f"{tv_tool}/{lane}" if lane and lane != tv_tool else tv_tool)
+            tv_cost = tvr.pop("_reported_cost", None)
+            if tv_cost is not None: reported = (reported or 0) + tv_cost
+            tvr.pop("_reported_src", None)
             if bt and mm and reported: reported += _tp.job_cost(L0, bt[0], bt[1])[0] or 0
             ccost = sum(r["cost_usd"] for r in cl)
             if ccost: reported = (reported or 0) + ccost   # Claude's list cost is kept even on a plan lane (list_usd)
             cost, csrc, lst = _tp.claude_job_cost(L, ti, to, reported, ccost, claude_only=bool(not mm and not bt and cl))
+            if tv_cost is not None: cost, csrc = round(float(tv_cost), 8), "reported"
             if mr := _tp.media_receipt(job, root=root):
                 charge = mr.get("settled_charge_usd") if mr.get("settled_charge_usd") is not None else mr.get("booked_usd")
                 if type(charge) in (int, float) and math.isfinite(charge) and charge > 0:
@@ -397,8 +463,9 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             sq_gen = bool(sq and sq[2] and sq[3])
             if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
             sub = submitter(job, text, lambda b: _known_submitter(con, b))
-            tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None)
-            insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst)
+            tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None) or tv_tps
+            tvr.setdefault("usage_note", tv_note)
+            insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst, **tvr)
             con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
             if rec:   # the effective model/settings run.py recorded at start (jobs.model is the lane's configured one)
                 js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason", "codemode", "spotlight")
@@ -413,8 +480,6 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         _finalize_jobs(con, lanes, now); con.commit()
         stamp = root / ".claude_usage_ts"   # the day/model table is rebuilt at most hourly: a scan reads recent multi-GB transcripts (~20 s)
         if has_claude and not (stamp.exists() and _time.time() - stamp.stat().st_mtime < 3600):
-            try: stamp.write_text("")
-            except OSError: pass
             cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
             con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3, root=root)])
             con.commit()
@@ -422,6 +487,9 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             cp_cols = ("day", "project", *cu_cols[1:])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
+            con.commit()
+            try: stamp.write_text("")
+            except OSError: pass
         gw = {v.get("gateway", k): k for k, v in lanes.items()}
         for line in _T["_lines"]("POOL_USAGE.tsv"):
             p = line.split()
@@ -446,6 +514,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         except Exception as e:   # the study's scripts live in another repo: without them swarm_day keeps its last rows and the jobs still count
             con.rollback()
             _tlog(now, "-", "-", f"swarm_day rollup skipped: {type(e).__name__}: {e}")
+        _T["box_fill"](con, now); _T["hamster_fill"](con)
         n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
         con.commit()
     finally: con.close()
@@ -559,6 +628,7 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
             src.close(); con = _T["connect"](path=path)
         changes = con.total_changes
         rep = dict(dry_run=dry, **_backfill(con, lanes, now, str(ocdb or _T["OCDB"])))
+        rep["lands_ts_filled"] = _T["lands_backfill_ts"](con, root=_T["ROOT"])
         rep["rows_changed"] = con.total_changes - changes
         n_after, after = _nulls(con)
         con.commit()
@@ -569,6 +639,7 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
         _T["ROOT"] = old
 def _backfill(con, lanes, now, ocdb):
     unknown, events, counts, nxts = [], {}, collections.Counter(), {}
+    _T["box_fill"](con, now); _T["hamster_fill"](con)
     for job, lane, _own, st, t, e, det, dur, sn, nxt in _terminals(status_events(now, 24 * 400, unknown)):
         nxts[job, lane, _tp.iso(t)] = nxt
         events.setdefault((job, lane), []).append((t, st, e, det, dur, sn))
@@ -603,7 +674,7 @@ def _backfill(con, lanes, now, ocdb):
     except (sqlite3.Error, OSError): sess = {}; counts["opencode_db_unreadable"] = 1
     claimed, matches = _claimed(con), collections.Counter()
     rows = con.execute("""SELECT id, job, lane, started, ended, session_ids,
-        (tokens_in IS NULL OR tokens_out IS NULL OR tok_in_fresh IS NULL OR tok_output IS NULL OR tok_cache_read IS NULL OR tok_cache_write IS NULL OR model_res IS NULL OR cost_usd IS NULL OR cost_source IS NULL)
+        (tokens_in IS NULL OR tokens_out IS NULL OR tok_in_fresh IS NULL OR tok_output IS NULL OR tok_cache_read IS NULL OR tok_cache_write IS NULL OR model_res IS NULL OR cost_usd IS NULL OR cost_source IS NULL OR usage_note IS NULL)
         FROM jobs WHERE started IS NOT NULL AND ended IS NOT NULL ORDER BY started, rowid""").fetchall()
     need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, miss in rows if miss and _tp.claude_lane(lane, lanes.get(lane) or {})}
     cl_rows = {}
@@ -623,7 +694,8 @@ def _backfill(con, lanes, now, ocdb):
         if mm: sv.update(tokens_in=sum(s[2] for s in mm) or None, tokens_out=sum(s[3] for s in mm) or None)
         if d: bv.update(tokens_in=d["in"] or None, tokens_out=d["out"] or None)   # cache never joins here: that rule stays with ingest
         cv = _tp.claude_job_vals(cl_rows[rid], lanes.get(lane) or {}) if cl_rows.get(rid) else {}
-        for ck, vals, src in (("rows_from_sessions", sv, "session backfill"), ("rows_from_box_logs", bv, "box log backfill"), ("rows_from_claude", cv, "claude backfill"), ("rows_from_settings", rv, "settings backfill")):
+        tv = _tool_vals(con, job, lane, (lanes.get(lane) or {}).get("tool"), lanes.get(lane))
+        for ck, vals, src in (("rows_from_sessions", sv, "session backfill"), ("rows_from_box_logs", bv, "box log backfill"), ("rows_from_claude", cv, "claude backfill"), ("rows_from_settings", rv, "settings backfill"), ("rows_from_tool_log", tv, "tool log backfill")):
             counts[ck] += bool(vals and enrich(con, rid, vals, src))
     counts["sessions_matching_two_rows"] = sum(v > 1 for v in matches.values())
     counts["repriced"] = _finalize_jobs(con, lanes, now, legacy=True)
@@ -642,6 +714,12 @@ def enrich(con, rid, vals, src=None):
     cur = con.execute(f"SELECT prov, {', '.join(vals)} FROM jobs WHERE id=?", (rid,)).fetchone()
     if cur is None: return 0
     new = {k: vals[k] for k, old in zip(vals, cur[1:]) if old is None}
+    if "tokens_est" in new:
+        have = con.execute("SELECT tokens_in IS NOT NULL, tokens_out IS NOT NULL FROM jobs WHERE id=?", (rid,)).fetchone()
+        if (have and (have[0] or have[1])) or vals.get("tokens_in") is not None or vals.get("tokens_out") is not None:
+            new.pop("tokens_est")   # an estimate never shares a row with measured token totals
+            note = new.get("usage_note")
+            if isinstance(note, str) and note.startswith("estimated:"): new.pop("usage_note")
     if not new: return 0
     prov = json.loads(cur[0] or "{}")
     if src: prov.update({k: src for k in new})
@@ -662,8 +740,7 @@ def fill(con, lanes, ids=None, rec=None, live=False):
         req = meff or model or (L.get("model") if live else L0.get("model"))
         pk = g("provider_key") or hg("provider_key") or _tv.provider_of(lane, L, prov, req)
         billing, usd = g("billing") or hg("billing") or _tv.LANE_DEFAULTS.get(lane, {}).get("billing"), g("plan_usd") or hg("plan_usd")
-        devin = re.search(r"-(minimal|low|medium|high|xhigh|max)$", req or "") if (hg("tool") or L.get("tool")) == "devin" else None
-        think = variant if variant not in (None, "", "-") else devin[1] if devin else L.get("effort") if L.get("effort") in _T["EFFORTS"] else _T["THINK_DEFAULT"] if known else None
+        think = _T["thinking_level"](L, variant, req, hg("tool") or L.get("tool")) if known else None
         fast_v = g("fast") if g("fast") is not None else int("fast" in (spd, variant) or str(req or "").endswith("-fast")) if known else None
         boost_v = g("boost") if rec else boost if boost is not None else (0 if live else None)
         vals = dict(brief_id=_tp._base(job), provider_key=pk, route=g("route") or hg("route"), billing=billing, plan_usd=usd, plan_name=g("plan_name") or _T["plan_name"](pk, billing, usd, hg("plan_period")), model_req=req, model_key=_tv.model_key(req), effort=g("effort") or think, fast=fast_v, boost=boost_v, where_run={"local": "host", "agent37": "box"}.get(where, where), **{k: g(k) for k in _SETTINGS_COLS})

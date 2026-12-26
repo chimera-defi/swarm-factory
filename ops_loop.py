@@ -13,7 +13,8 @@ from swarm.core.landing import restack as rebase, proof as lp
 from swarm.core import flat as _flat
 from swarm.core import allocator as _alloc
 from swarm.core import clean as _clean
-from swarm.core import queue as _queue
+from swarm.core import queue as _queue, supply as _supply
+from swarm.core import refill as _refill, requeue as _requeue
 from swarm.core import scheduler as _scheduler
 from swarm.core import state as _state
 from swarm.addons import operator as _operator
@@ -26,8 +27,11 @@ from swarm.core import claim as _claim, dropped as drops_audit, groom as _groom,
 from swarm.core.landing import state as _lstate
 from swarm.core import release as deploy
 HOME = pathlib.Path.home()
-LEDGER, WS = HOME / ".sessions/launcher-ledger", HOME / "workspace"
-DRAFTS = HOME / ".sessions/swarm-rsi/drafts"   # outside git, so a drafting job writes in place
+LEDGER = pathlib.Path(os.environ.get("SWARM_LEDGER") or routing.site("ledger") or ROOT.parent).expanduser()
+try: _WS = (routing.load().get("repos") or {}).get("workspace") or ""
+except (Exception, SystemExit): _WS = ""
+WS = pathlib.Path(os.environ.get("SWARM_WORKSPACE") or _WS or HOME / "workspace").expanduser()
+DRAFTS = pathlib.Path(os.environ.get("SWARM_DRAFTS") or routing.site("drafts") or LEDGER.parent / "swarm-rsi" / "drafts").expanduser()  # outside git, so a drafting job writes in place
 QUALITY = "No new docs, no review briefs, at most one test, small and clean; verify the real thing end to end.\n"
 WAITS = re.compile(r"rate limit|quota|paused \d+ min", re.I)
 DRY = "--dry" in sys.argv
@@ -69,12 +73,15 @@ def put(name, text):
 
 def post(st, to, text, key=None, limit=900):
     """One bus row per distinct message; True when posted or already posted."""
+    to = recipient.bus_recipient(to)
     key = key or "ops-loop-" + hashlib.sha1((to + text).encode()).hexdigest()[:16]
     if key in st.setdefault("posted", []): return True
     if DRY: return False
-    if recipient.notice_blocked(["python3", "bin/coordination_bus_cli.py"]): return False
-    rc, out = run("python3", "bin/coordination_bus_cli.py", "post", "--idempotency-key", key, "--sender", "swarm-ops-loop",
-                  "--recipient", to, "--kind", "report", "--summary", text[:limit], cwd=HOME / "agent-host-chat-control", timeout=5)
+    bus = getattr(land_ready, "BUS", None)
+    if not bus: return False
+    if recipient.notice_blocked([sys.executable, str(bus)]): return False
+    rc, out = run(sys.executable, str(bus), "post", "--idempotency-key", key, "--sender", "swarm-ops-loop",
+                  "--recipient", to, "--kind", "report", "--summary", text[:limit], cwd=pathlib.Path(bus).parents[1], timeout=5)
     # IDEMPOTENCY_CONFLICT: the key already posted, with other text, so a retry can never pass
     if rc == 0 or "IDEMPOTENCY_CONFLICT" in out: st["posted"] = (st["posted"] + [key])[-500:]; return True
     return False
@@ -107,6 +114,13 @@ class _Hooks:
     def landed_file(self, root): return lp.landed_file(root)
     def land_ready_file(self, root): return pathlib.Path(root) / "LAND_READY.tsv"
     def telemetry_file(self, root): return pathlib.Path(root) / ("telemetry" + ".db")
+    def north_star_day(self, now):
+        return (reports.as_utcnow(now).astimezone(reports.operator_tz()).date() - datetime.timedelta(days=1)).isoformat()
+    def north_star_line(self, now, day=None):
+        day = day or self.north_star_day(now)
+        rows = reports.daily_rows(root=ROOT, now=datetime.datetime.fromtimestamp(now, datetime.timezone.utc), days=3, tele=tele())
+        row = next((r for r in rows if r.get("day") == day), None)
+        return reports.north_star_line(row) if row else f"north {day} no reading"
     @property
     def done_push(self):
         return recipient
@@ -121,6 +135,22 @@ class _Hooks:
     @property
     def queue_groom(self): return _groom
     def load_routing(self): return sw.load()
+    # hooks of core/refill
+    def load1(self): return os.getloadavg()[0]
+    def live_sessions(self): return recipient.crss_live(crss=str(CRSS), run_notice=recipient.run_notice, timeout=20)[0] or set()
+    def wake(self, session, msg): return recipient.crss_send(str(CRSS), recipient.run_notice, session, msg, timeout=20)
+    def unowned_names(self): return _queue.unowned(sw.load())
+    def repo_name(self, cwd): return _queue.repo_name(cwd, env=self)
+    def base(self, tid): return _queue.base(tid)
+    def drop_rows(self): return _requeue.scan(root=ROOT, days=2)
+    def requeue_rows(self, rows):
+        def add(root, file, tid):   # lane: any, never a pin on a lane that is off
+            text, names = file.read_text(), self.unowned_names()
+            cwd = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", text)
+            if cwd and names and (names & set(pathlib.Path(cwd[1]).parts) or self.repo_name(cwd[1]) in names): return 1, "unowned repo"   # as queue.add_brief
+            file.write_text(re.sub(r"(?m)^lane:.*$", "lane: any", text, count=1))
+            return _requeue.default_add(root, file, tid)
+        return _requeue.requeue_needs(rows, root=ROOT, conf=sw.load(), dry=DRY, add=add)
     def landed_proof(self, repo, branch, base, status_file=None): return lp.landed_proof(repo, branch, base, status_file=status_file)
     def log_no_landed(self, root, branch, how): lp.log_no_landed(root, branch, how)
     def landed_lock(self, root): return lp.landed_lock(root)
@@ -170,7 +200,7 @@ def runway_flags(st, text):
     for w in _operator.runway_warnings(text, datetime.datetime.now(datetime.timezone.utc)):
         flag(st, "runway " + w)
 
-_flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _operator, fb, ctx=_ENV)
+_flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, _operator, fb, ctx=_ENV)
 
 _guard = guard_duty
 def guard_duty(st, duty, day=None):
@@ -234,7 +264,8 @@ def main():
         if (ROOT / "tune_state.json").exists(): st = {k: v for k, v in st.items() if k not in TUNE_KEYS}   # they live there now
         st["exceptions"] = []
         day = time.strftime("%F", time.gmtime())
-        for duty in (paid_guard, credit_todo_clear, config_check, health, requeue, pinned_watchdog, sweep_states, standing_fill, backfill, surge, supply, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, telemetry_tick, quota_probe_tick, brief_bounces, insights, drops_duty, drops_neverland, sweep_line, watch, pulse_snapshot, digest, failures_digest):
+        # Persist completed jobs before grooming, landing or tidy can exhaust the pass.
+        for duty in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, drops_duty, drops_neverland, sweep_line, watch, pulse_snapshot, lane_bench, digest, failures_digest, lane_silent):
             line = guard_duty(st, duty, day)
             already_logged = st.pop("_tidy_logged", False) if duty is tidy else False
             if line and not already_logged: log_line(duty.__name__, line)
@@ -242,6 +273,14 @@ def main():
         st["recent"] = st.get("recent", {}) | jload(ROOT / "train_state.json", {}).get("recent", {})
         keep_recent(st, jload(ROOT / "tune_state.json", {}).get("exceptions", []))
         put("OPS_EXCEPTIONS.md", "".join(f"- {x}\n" for x in st["recent"])); put("ops_state.json", json.dumps(st))
+
+def refill(st):
+    """Queue work from open ASKS rows and dropped jobs when the queue runs low (core/refill)."""
+    return _refill.run(env=refill_env())
+
+def refill_env():
+    """The live view of this module plus _ENV's hooks that core/refill takes as env."""
+    return _flat._Env(sys.modules[__name__], globals(), _ENV)
 
 def cli(argv):
     """Pick the pass from argv; unknown arguments stop before acting."""

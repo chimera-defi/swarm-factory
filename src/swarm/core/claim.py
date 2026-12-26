@@ -1,6 +1,6 @@
 """Queue choice for the runner: normalize, park, take, and the block reasons show reports; runner hooks arrive in _run."""
 import os, pathlib, re, subprocess, sys, time
-from swarm.core import brief as _brief
+from swarm.core import brief as _brief, config as _config, derived as _derived
 from swarm.core import history as _history
 from swarm.core import pools
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
@@ -22,7 +22,7 @@ def normalize_text(text):
         if k in h: h[k] = re.sub(r"[ \t]+#.*$", "", h[k]).strip("\"'`")
     cwd = h.get("cwd") or ((r := re.match(r"Repo:?[ \t]+(\S+)", body)) and r[1].rstrip(".,;:").strip("\"'`"))
     if not cwd: raise ValueError(f"{_brief.NO_CWD}: no cwd: key and no 'Repo <path>' first line")
-    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "after", "repo", "commit", "privacy", "media") if h.get(k))
+    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "campaign_from", "after", "repo", "commit", "privacy", "media") if h.get(k))
     return f"cwd: {os.path.expanduser(cwd)}\nlane: {h.get('lane') or 'any'}\n{keys}{body}"
 
 def normalize(f):
@@ -87,53 +87,10 @@ def parallel_task(task):
     """True when a build brief in this git repo runs in its own worktree by default; rv and parallel: no opt out."""
     if task["id"].startswith("rv") or task.get("opts", {}).get("parallel") == "no": return False
     return parallel_repo(task["cwd"])
-FILE_TOKEN = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?![\w/])")   # "~/.local/share/x" is no file "~/.local"
-WRITE_VERBS = re.compile(r"(?i)\b(?:edit\w*|chang\w+|modif\w*|add(?:s|ing)?\s+to|fix(?:es|ing)?\s+in|patch\w*|writ(?:e|es|ing|ten))\b(?![._\w])")
-READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?)\b(?![._\w])")
-# a verb after a negation: up to 3 words on, or a noun ("never carry a return across a seg change") up to the next comma
-NEGATED = re.compile(r"(?i)\b(?:no|not|never|without|avoid(?:s|ing)?|don'?t|doesn'?t|mustn'?t|cannot|can'?t)\b(?:(?:\W+\w+){0,3}\W*|[^,;:]*\b(?:an?|the|any|or|each|every)\s+(?:\w+\s+)?)$")
-HAS_NOUN = re.compile(r"(?i)\b(?:has|have|had|holds?|contains?|carr(?:y|ies)|includes?)\s+(?:an?|the|this|that|its|your)\s+$")   # "main already has the change" states a fact, "make the change" is a write
-
-def _file_tokens(text):
-    files = set()
-    for tok in FILE_TOKEN.findall(text or ""):
-        tok = tok.strip(".,;:()[]{}\"'`"); tok = tok[2:] if tok.startswith("./") else tok
-        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$", tok): files.add(tok)   # "1.day" and "127.0.0.1" are no files
-    return files
-
-def _intent_line_tokens(line):
-    """File tokens governed by a write verb on one non-fenced line; read/verify/test/see/cite phrases are ignored."""
-    files = set()
-    for clause in re.split(r";|\.(?=\s|$)", _brief.allowed_text(line)):
-        verbs = sorted([(m, True) for m in WRITE_VERBS.finditer(clause)] + [(m, False) for m in READ_VERBS.finditer(clause)], key=lambda x: x[0].start())
-        for i, (m, is_write) in enumerate(verbs):
-            before = clause[:m.start()].rsplit(";", 1)[-1][-60:]
-            if not is_write or NEGATED.search(before) or HAS_NOUN.search(before): continue
-            files.update(_file_tokens(clause[0 if i == 0 else m.end():verbs[i + 1][0].start() if i + 1 < len(verbs) else len(clause)]))
-    return files
-
-def _body_write_files(body):
-    files = set(); fence = fenced_files = files_heading = False
-    for line in (body or "").splitlines():
-        s = line.strip()
-        if s.startswith("```") or s.startswith("~~~"):
-            fence, fenced_files, files_heading = (True, files_heading, False) if not fence else (False, False, False); continue
-        if fence:
-            m = re.match(r"(?i)^\s*Files\s*:\s*(.*)$", line)
-            if m: fenced_files = True; files.update(_file_tokens(m[1]))
-            elif fenced_files:
-                if not s or re.match(r"^[A-Za-z][A-Za-z0-9 _-]*:", line): fenced_files = False
-                else: files.update(_file_tokens(line))
-            continue
-        if re.match(r"(?i)^\s*Files\s*:\s*$", line): files_heading = True; continue
-        if files_heading and s: files_heading = False
-        files.update(_intent_line_tokens(line))
-    return files
-
 def write_files(opts, body):
     """Files a brief names as its write set: paths: header if present, else write-intent lines and fenced Files: lists."""
     if (opts or {}).get("paths"): return {x for x in re.split(r"[,\s]+", opts["paths"].strip()) if x}
-    return _body_write_files(body)
+    return _brief.body_write_files(body)
 
 def _repo_top(cwd):
     return os.path.realpath(_run.repo_path(cwd, "--show-toplevel") or cwd)
@@ -261,14 +218,37 @@ def taken_slots(root=None):
         except (OSError, ValueError): continue
     return keys
 
+def draining(root=None):
+    """"" for no DRAIN; "restart" for a waiting restart (box jobs still start: the next runner adopts them); "manual" stops every start."""
+    r = pathlib.Path(root) if root else _run.ROOT
+    try: txt = (r / "DRAIN").read_text(errors="replace").strip()
+    except FileNotFoundError: return ""
+    except OSError: return "manual"
+    if txt != "restart": return "manual"
+    if _pend_dead(r): return ""   # the waiting restart died: its flag no longer guards the drain
+    return "restart"
+
+def _pend_dead(root):
+    """True when .restart_pending sits there but its waiting process is gone or its expiry passed."""
+    try: text = (root / ".restart_pending").read_text()
+    except OSError: return False
+    nums = re.findall(r"\d+(?:\.\d+)?", text)
+    pid = int(float(nums[0])) if nums else None
+    exp = float(nums[1]) if len(nums) > 1 else None
+    if not pid: return False   # a flag without a pid cannot prove its restart dead
+    try: gone = not os.path.exists(f"/proc/{pid}")
+    except OSError: gone = True
+    return gone or (exp is not None and time.time() >= exp)
+
 def _host_held(root=None):
     """Host-load hold latch with no STATUS side effect (for `swarm show`)."""
     try: load = float(open("/proc/loadavg").read().split()[0])
     except OSError: return False
     try: avail = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1))
     except Exception: avail = 1 << 30
-    if load > _run.S.get("load_stop", 24) or avail < 4_000_000: return True
-    if load > _run.S.get("load_resume", 18):
+    high, low = _run.load_limits()
+    if load > high or avail < 4_000_000: return True
+    if load > low:
         held = [r.status == "start hold: high load" for r in _history.rows(_history.status_file(pathlib.Path(root) if root else _run.ROOT))
                 if r.lane == "host" and r.status in ("start hold: high load", "load ok, starts resumed")]
         return bool(held) and held[-1]
@@ -283,7 +263,8 @@ def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     if cap := _cap_reason(cwd, rv, par, key, opts, keys, rv_cap=True): return cap
     if ov := _overlap_reason(cwd, rv, opts, body, tid + ".md", root / "taken"): return ov
     if why := _cooling_reason(tid, base_too=True): return why
-    if (root / "DRAIN").exists() or _host_held(root): return "hold"
+    if draining(root): return "hold"
+    if _host_held(root): return f"hold ({'host only' if _run.host_only(tid, opts, cwd, body) else 'box eligible'})"
     return ""
 
 def queued_block(path, root=None):
@@ -306,9 +287,10 @@ def _queue_files():
         except (OSError, ValueError) as e: park(f, str(e)[:200])
     return files
 
-def take(lane, sbx_only=False, box=False):
-    """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane."""
-    if (_run.ROOT / "DRAIN").exists() or time.time() < pools.lane_stops.get(lane, 0): return None
+def take(lane, sbx_only=False, box=False, floor=False):
+    """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane. floor: under a load hold, only a brief that no box can run."""
+    drain = draining()
+    if drain and not (box and drain == "restart") or time.time() < pools.lane_stops.get(lane, 0): return None
     yielding = pools.pool_yield(lane)
     with pools.lock: _run.skip_yields[lane] = yielding
     if yielding is True: return None
@@ -321,10 +303,16 @@ def take(lane, sbx_only=False, box=False):
     if yielding == "share":
         ready, counts, fair, starving = pools.pool_fair(lane, time.time())
         if lane not in ready or counts.get(lane, 0) >= fair.get(lane, 0): starved_targets = {k for k in starving - {lane} if not pools.over_quota_target(k)}
+    peer_share = {}
+    def peer_yields(q):
+        if q not in peer_share: peer_share[q] = bool(pools.pool_yield(q))
+        return peer_share[q]
     with pools.lock:
         files = _queue_files()
-        w0 = any(_run.tier_of(f) == 0 for f in files)
-        tiers = {f: _run.tier_of(f, w0) for f in files}
+        tiers = {f: _run.tier_of(f) for f in files}   # one pass: w0 only changes GENERIC (sweep) ids, re-tiered below
+        if any(t == 0 for t in tiers.values()):
+            for f, t in tiers.items():
+                if t == 1 and not f.stem.startswith("rv") and GENERIC.match(f.stem): tiers[f] = _run.tier_of(f, True)
         prios = {f: _run.aged_priority(f) for f in files}
         haiku_stuck = lane == "haiku" and _run.stuck_s() > 30
         files.sort(key=lambda f: (tiers[f], -prios[f], f.stat().st_mtime if f.exists() else 0))
@@ -374,19 +362,14 @@ def take(lane, sbx_only=False, box=False):
                         and (not pools.cap.get(want, 0) or pools.active.get(want, 0) < pools.cap[want]):
                     at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", "pinned over 10 min with free cap: any"); want = "any"
                 if (sess := opts.get("session")) and (why := _run.brief_reason.session_reason(sess)): park(f, why); continue
-                if opts.get("where") == "host" and os.path.isdir(cwd) and not _run.host_need(f.stem, cwd, body, opts):
+                if opts.get("where") == "host" and os.path.isdir(cwd) and not _run.host_need(f.stem, cwd, body, opts, lane):
                     del opts["where"]; _run.unpinned.add(f.stem)
                 try:
-                    if f.name.startswith("rv") and opts.get("repo") and opts.get("commit") and (not os.path.isdir(cwd) or os.path.realpath(cwd) == os.path.realpath(opts["repo"])):
-                        opts["at"] = _git(opts["repo"], "rev-parse", "-q", "--verify", opts["commit"] + "^{commit}")
-                        assert opts["at"], f"review commit {opts['commit']} is not in {opts['repo']}"
-                        cwd, body = opts["repo"], re.sub(r"(commits \w+\.\.)HEAD", rf"\g<1>{opts['at']}", body)
+                    cwd, body = rv_retarget(f.name, cwd, body, opts)
                     if found and not os.path.isdir(cwd): park(f, found[0][2]); continue
                     assert os.path.isdir(cwd), f"{_run.brief_reason.CWD_NOT_DIR}: {cwd}"
-                    if box and (opts.get("session") or opts.get("where") == "host"): refused(f, "host_only"); continue
-                    if box and not _git(cwd, "rev-parse", "--show-toplevel"): refused(f, "host_only"); continue
-                    if box and _run.BOX_FAILS.get(f.stem, 0) >= 2: refused(f, "host_only"); continue
-                    if box and _run.host_file_brief({"id": f.stem, "cwd": cwd, "brief": body}): refused(f, "host_only"); continue
+                    if box and _run.host_only(f.stem, opts, cwd, body): refused(f, "host_only"); continue
+                    if floor and not _run.host_only(f.stem, opts, cwd, body): refused(f, "host load"); continue
                     if sbx_only and not (opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run")): continue
                     if why := _after_skip(f, opts): refused(f, why); continue
                 except (OSError, ValueError, AssertionError) as e:
@@ -398,8 +381,9 @@ def take(lane, sbx_only=False, box=False):
                 same_pool = want in pools.R["lanes"] and pooled_lane and pools.R["lanes"][want].get("pool") == L.get("pool")
                 targets = yield_targets if age < 120 or payg_overflow or payg_self or over_target else starved_targets
                 if want == lane and age >= 600: targets = set()
-                if targets:
-                    able = {q for q in targets if not _run.lane_refuses_brief(q, f.stem, want, cwd, body, opts, rvf, tierf, age, check_host=age >= 120 and not payg_self)}
+                if targets and not box:   # a box job takes no host slot: never yield it to a peer that is load-held or otherwise cannot start it now
+                    able = {q for q in targets if not _run.lane_refuses_brief(q, f.stem, want, cwd, body, opts, rvf, tierf, age, check_host=age >= 120 and not payg_self)
+                             and _run.skip_yields.get(q) not in (True, "share") and not peer_yields(q)}
                     pool_pin = pooled_lane and not pinned_only and (want == lane or same_pool)
                     if able and (want == "any" or want in able or pool_pin):
                         if (f.name, "starved_peers") not in counted:
@@ -407,9 +391,13 @@ def take(lane, sbx_only=False, box=False):
                         refused(f, "yield"); continue
                 if pools.over_go(lane, f.stem, want, cwd, body, opts, rvf, tierf, age): refused(f, "quota"); continue
                 if want == "any" and L.get("pool") == "dsflash" and L.get("billing") != "free" and _run.feed.PRIME_WAIT_S < age < 1800 \
-                        and _run.public_brief(cwd, body, opts) and pools.prime_can_take(f.stem, want, cwd, body, opts, rvf, tierf, age):
+                        and _run.public_brief(cwd, body, opts, f.stem) and pools.prime_can_take(f.stem, want, cwd, body, opts, rvf, tierf, age):
                     refused(f, "defer"); continue
-                if lane == "subq" and (why := _run.skip_reason(f.stem, cwd, body)): move(f, _run.DONE); _run.note("-", f.stem, "skipped", why); continue
+                if lane == "subq" and rvf and _run.skip_reason(f.stem, cwd, body, fresh=False) and (why := _run.skip_reason(f.stem, cwd, body)):   # a scan answer alone never ends a job
+                    if why.startswith("review still running"): refused(f, why); continue
+                    move(f, _run.DONE); _run.note("-", f.stem, "skipped", why); continue
+                if why := _devin_box_first(lane, f.stem, want, cwd, body, opts, rvf, tierf, age): refused(f, why); continue
+                if _api_review_retry(L.get("tool"), f.stem, want): refused(f, "api review retry"); continue
                 mine, diff = lane_brief_mine(lane, want, f.stem, cwd, body, opts, rvf, tiers.get(f), age, pinned_only, haiku_stuck)
                 if lane == "haiku" and want != "haiku" and not mine: refused(f, "pinned"); continue
                 if lane == "subq" and diff is None and rvf and want == lane and (over := _run.subq_diff_over(cwd, body)):
@@ -422,11 +410,13 @@ def take(lane, sbx_only=False, box=False):
                 par, key = repo_slot(cwd, rv, opts, f.stem)
                 if why := repo_block_reason(cwd, rv, par, key, opts, body, f.name):
                     sk = "repo_cap" if why == "repo cap" else "overlap"; refused(f, sk, sk); continue
-                if pools.LANES[lane][2] and (pw := _run.public_reason(cwd, body, opts)):
-                    refused(f, "privacy", "priv_marker" if pw == "private marker" else "non_public"); continue
+                if pools.LANES[lane][2] and (pw := public_start_reason(f.stem, cwd, body, opts)):
+                    refused(f, "privacy", "priv_marker" if pw.startswith("private") else "non_public"); continue
                 if why := _cooling_reason(f.stem): refused(f, why, why); continue
-                if _run.host_wait(f.stem, opts, cwd, body): refused(f, "host_only"); continue
-                if (why := _run.skip_reason(f.stem, cwd, body)): move(f, _run.DONE); _run.note("-", f.stem, "skipped", why); continue
+                if _run.host_wait(f.stem, opts, cwd, body, lane): refused(f, "host_only"); continue
+                if (why := _run.skip_reason(f.stem, cwd, body)):
+                    if why.startswith("review still running"): refused(f, why); continue   # hold the retry until the running review ends
+                    move(f, _run.DONE); _run.note("-", f.stem, "skipped", why); continue
                 if lane == "hamster" and not rvf and not re.search(r"-cont\b", f.stem) and _run.hamster_edit_brief(cwd, body, opts): opts["edit"] = True
                 if lane == "devin" and not _git(cwd, "rev-parse", "--show-toplevel"):
                     want == "devin" and park(f, f"no-repo: cwd is not in a git work tree: {cwd}"); continue
@@ -435,7 +425,7 @@ def take(lane, sbx_only=False, box=False):
                 _run.running.append(key); pools.pool_count(lane)
                 if rvf: _run.reviews._review_lane[f.stem] = lane
                 _run.skip_yields[lane] = False; _run.refuse_why.pop(lane, None)
-                return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts}
+                return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts, **({"host_floor": True} if floor or _run.host_only(f.stem, opts, cwd, body) else {})}   # host_slot lets it in by the rule that claimed it
     if scan_why:
         counts = {}
         for r in scan_why.values(): counts[r] = counts.get(r, 0) + 1
@@ -444,7 +434,7 @@ def take(lane, sbx_only=False, box=False):
     return None
 
 API_TOOLS = ("subq", "hamster")   # one prompt to a remote API: no local agent, so no nice, cgroup scope or stall watchdog
-REVIEW = "\n\nYou are an independent reviewer and cannot run tests. List only real defects (wrong logic, data loss, leaks) with file and why; skip style. A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use. End with exactly: VERDICT: land | drop, then one reason."
+REVIEW = "\n\nYou are an independent reviewer and cannot run tests. List only real defects (wrong logic, data loss, leaks) with file and why; skip style. A missing report file is a note, not a reason to drop: the verdict is land, fix or drop on the logic the diff shows, under 20 lines, naming branch and sha. A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use. End with exactly: VERDICT: land | fix | drop, then one reason."
 GENERIC = re.compile(r"(hunt|gaps|audit|slim|sec|perf|edge|docs2?|lint|cover)-.+-(?:[rt]\d+|\d{8})(-cont)*$|rv\d*-")   # fill.py dated sweeps and reviews (reviews match too, but never drop to tier 2)
 NO_DIFF_OK = re.compile(r"^(hunt-|sec-|bundle-|oprepeat-|res-|resb-)")   # the sweeps whose brief says "none: stop and report none": a no-diff ending is their answer, not a stall
 NOCHANGE_OK = re.compile(r"(?i)\b(resolve (?:the )?conflicts?|rebase\b[^\n]*\bonto (?:the )?(?:current )?main)\b")   # brief text whose expected answer can be no-change (intent already on main)
@@ -462,34 +452,63 @@ def repo_path(cwd, *flags):
 
 def public(cwd):
     d = repo_path(cwd, "--path-format=absolute", "--git-common-dir")
-    listed = {(r if r.startswith("/") else _run.W + r) for r in _run.PUBLIC + _run.SAFE}
-    # the repo (a worktree's own repo, not where it is checked out) or, outside git, the folder: listed, or inside a listed folder (film crew repos)
+    # the repo (a worktree's own repo, not where it is checked out) or, outside git, the folder
     at = d.removesuffix("/.git") if d else os.path.realpath(cwd)
+    if any(at == p or at.startswith(p + "/") for p in _run.routing.private_repo_paths(pools.R)): return False   # a repo listed private is never public
+    listed = {(r if r.startswith("/") else _run.W + r) for r in _run.PUBLIC + _run.SAFE}
+    # listed, or inside a listed folder (film crew repos)
     return any(at == r or at.startswith(r + "/") for r in listed)
 
-def brief_private(body="", opts=None):
+def brief_private(body="", opts=None, tid=""):
     if opts and opts.get("privacy") == "private":
         return True
-    return bool(_run.routing.privacy_scan(body or "", pools.R))
+    inherited = bool(tid and _derived.inherited_private(_run.ROOT, tid, body or "", pools.R))
+    return inherited or bool(_run.routing.privacy_scan(body or "", pools.R))
 
-def public_brief(cwd, body="", opts=None):
-    return public(cwd) and not brief_private(body, opts)
+def public_brief(cwd, body="", opts=None, tid=""):
+    return public(cwd) and not brief_private(body, opts, tid)
 
 def public_reason(cwd, body="", opts=None):
     if brief_private(body, opts): return "private marker"
     if not public(cwd): return "non-public repo"
     return ""
 
-def queue_brief(f, text):
+def public_start_reason(tid, cwd, body="", opts=None):
+    """Why a public-only lane may not start this brief: its own privacy, its repo, or a private source job."""
+    return public_reason(cwd, body, opts) or _derived.private_reason(_run.ROOT, tid, body or "", pools.R)
+
+def queue_brief(f, text, hold_running=True):
     cwd = (re.search(r"(?m)^cwd:[ \t]*(\S+)", text) or [None, ""])[1]
     target = _run.rv_target(_run.base(f.stem)) or _run.base(f.stem)
     if cwd and _run.git(cwd, "rev-parse", "--git-dir") and (why := _run.skip_reason(target, cwd, text)) and why.startswith("branch already landed"):
         return False
+    stem = pathlib.Path(f).stem
+    if hold_running and stem.startswith(("rv", "rv2")) and _run.reviews._RETRY_ROUND.search(stem):
+        sibs = _run.reviews.running_review_siblings(stem, cwd or "")
+        if sibs:
+            _run.note("-", stem, "not queued", f"review still running: {', '.join(sibs[:3])}")
+            return False
     text = _run.routing.redact(text, pools.R)
+    text = _derived.mark_derived(_run.ROOT, pathlib.Path(f).stem, text, pools.R)
     if _run.routing.privacy_scan(text):
         text = _run.routing.mark_private(text)
     f.write_text(text)
     return True
+
+def _devin_box_first(lane, tid, want, cwd, body, opts, rv, tier, age):
+    """Devin is the host-only overflow for lane:any work a box-capable lane can start now; after 600 s waiting it takes the job."""
+    if want != "any" or age >= 600 or pools.R["lanes"].get(lane, {}).get("tool") != "devin": return ""
+    if opts.get("session") or opts.get("where") == "host" or _run.BOX_FAILS.get(tid, 0) >= 2 or not repo_path(cwd, "--show-toplevel"): return ""
+    if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}) or not _run.box_slot_free(): return ""
+    for q in pools.LANES:
+        if q == lane or pools.R["lanes"].get(q, {}).get("tool") == "devin" or _run.box_block_reason(q): continue
+        if not lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=False): return "box first"
+    return ""
+
+
+def _api_review_retry(tool, tid, want):
+    return want == "any" and tool in API_TOOLS and tid.startswith("rv") and bool(re.search(r"(?:-rq|-retry)+$", tid))
+
 
 def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True):
     if k not in pools.LANES: return "unknown lane"
@@ -499,44 +518,57 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if want in ("hamster", "haiku") and k != want: return f"pinned to {want}"
     pinned_only = bool(M.get("pinned_only"))
     if pinned_only and want != k: return "pinned_only lane"
-    if Lk[2] and (pw := public_reason(cwd, body, opts)): return pw
+    if Lk[2] and (pw := public_start_reason(tid, cwd, body, opts)): return pw
     if now < _run.cooling.get(tid, 0): return "cooling"
-    if _run.host_wait(tid, opts, cwd, body): return "host wait"
+    if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
     why = repo_block_reason(cwd, rv, *repo_slot(cwd, rv, opts, tid), opts, body, tid + ".md")
     if why: return why
     if pools.paid_halted(k): return "paid halt"
     if pools.used_up(M, k): return "quota used up"
     if pools.active.get(k, 0) >= pools.eff_cap(k): return "at cap"
+    if sum(pools.active.values()) >= _run.TOTAL: return "fleet full"
     if pools.over_go(k, tid, want, cwd, body, opts, rv, tier, age): return "over twice Go"
-    if pools.lane_hold_until(k) > now and not _run.live_ok(k): return "gateway held"
+    if pools.hold_active(k, now): return "gateway held"
     if check_host and _run.host_hold(k) and M.get("tool") not in API_TOOLS: return "host load"
     sbxbrief = bool(opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run"))
     go_lane_k = pools.go_plan_lane(k)
     if M.get("tool") == "devin" and not _run.devin_ok(k) and not (sbxbrief and _run.box_available()): return "devin quota"
     if go_lane_k and not pools.go_ok(): return "go gate"
     if k == "haiku" and _run.claude_meter() >= 98: return "haiku meter"
-    if k == "subq" and _run.skip_reason(tid, cwd, body): return "skipped"
+    if k == "subq" and rv and _run.skip_reason(tid, cwd, body, fresh=False): return "skipped"   # subq takes only reviews: a build is not worth the git calls
+    if why := _devin_box_first(k, tid, want, cwd, body, opts, rv, tier, age): return why
+    if _api_review_retry(M.get("tool"), tid, want): return "api review retry"
     mine = lane_brief_mine(k, want, tid, cwd, body, opts, rv, tier, age, pinned_only, _run.stuck_s() > 30)[0]
     if k == "grok" and rv: return "grok rv"
     if M.get("only") == "rv" and not rv: return "review-only lane"
     own_false = bool(Lk[0]) and not (pinned_only and want != k)
     if want == "devin" and not (sbxbrief and k != "devin" and Lk[0] and _run.box_available()): own_false = False
     if not mine and not own_false: return "not pinned to lane"
-    if want == "any" and M.get("pool") == "dsflash" and M.get("billing") != "free" and _run.feed.PRIME_WAIT_S < age < 1800 and public_brief(cwd, body, opts) and pools.prime_can_take(tid, want, cwd, body, opts, rv, tier, age): return "prime priority"
+    if want == "any" and M.get("pool") == "dsflash" and M.get("billing") != "free" and _run.feed.PRIME_WAIT_S < age < 1800 and public_brief(cwd, body, opts, tid) and pools.prime_can_take(tid, want, cwd, body, opts, rv, tier, age): return "prime priority"
     return ""
 
 def hamster_edit_brief(cwd, body, opts):
     return (not opts.get("where") and not opts.get("run") and cwd not in _run.SHARED and not HAMSTER_BAD_WORDS.search(body)
             and bool(_run.hamster.files(body, cwd)))
 
+_RV_RANGE = re.compile(r"commits (\w+\.\.(?:HEAD|[0-9a-f]{7,40})\b)")   # a review whose worktree is gone names the commit itself
+
+def rv_retarget(stem, cwd, body, opts):
+    """(cwd, body) of a review: when its worktree is gone it reads the named commit from the repo (sets opts['at'])."""
+    if stem.startswith("rv") and opts.get("repo") and opts.get("commit") and (not os.path.isdir(cwd) or os.path.realpath(cwd) == os.path.realpath(opts["repo"])):
+        opts["at"] = _git(opts["repo"], "rev-parse", "-q", "--verify", opts["commit"] + "^{commit}")
+        assert opts["at"], f"review commit {opts['commit']} is not in {opts['repo']}"
+        return opts["repo"], re.sub(r"(commits \w+\.\.)HEAD", rf"\g<1>{opts['at']}", body)
+    return cwd, body
+
 def subq_diff(cwd, body, most=None):
-    ms = re.findall(r"commits (\w+)\.\.HEAD", body)
-    d = _run.git(cwd, "diff", f"{ms[0]}..HEAD") if len(ms) == 1 else None
+    ms = _RV_RANGE.findall(body)
+    d = _run.git(cwd, "diff", ms[0]) if len(ms) == 1 else None
     return d if d and len(d) <= (most or _run.SUBQ_MAX) else None
 
 def subq_diff_over(cwd, body, most=None):
-    m = re.search(r"commits (\w+)\.\.HEAD", body)
-    d = m and _run.git(cwd, "diff", f"{m.group(1)}..HEAD")
+    m = _RV_RANGE.search(body)
+    d = m and _run.git(cwd, "diff", m.group(1))
     return len(d) if d and len(d) > (most or _run.SUBQ_MAX) else 0
 
 def box_branches(text, repo=None, extra=(), strict=True):
@@ -575,18 +607,18 @@ def local_refs_named(text, repo):
     return out + [s for s in shas if not any(_run.git(repo, "merge-base", s, r) == _run.git(repo, "rev-parse", s) for r in refs)]
 
 def rv_no_diff(cwd, body, ref="HEAD"):
-    ms = re.findall(r"commits (\w+)\.\.HEAD", body)
+    ms = [m.replace("..HEAD", f"..{ref}") for m in _RV_RANGE.findall(body)]
     if not (ms and os.path.isdir(cwd)): return False
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        return all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", f"{m}..{ref}"], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
+        return all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", m], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
     except subprocess.TimeoutExpired: return False
 
 def tier_of(f, waiting0=False, text=None):
     try: txt = (text if text is not None else _run._read_brief_cached(f)[0])[:700]
     except OSError: return 1
     if (m := re.search(r"^tier:[ \t]*([012])", txt, re.M)): return int(m[1])
-    site, first = _run.routing.site, txt.split("\n", 1)[0]   # tier 0: the operator's first-served desks
+    site, first = _config.site, txt.split("\n", 1)[0]   # tier 0: the operator's first-served desks
     if f.stem.startswith(tuple(site("first_jobs"))) or any(r in first for r in site("first_repos")): return 0
     if GENERIC.match(f.stem) and not f.stem.startswith("rv"): return 2 if waiting0 else 1
     return 1

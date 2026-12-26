@@ -2,7 +2,7 @@
 quota, pool siblings, holds, boosts and money state. Owns the runner's shared state (R, LANES, cap,
 active, paused, starts, METER*, lock, ...); run.py reads and writes it only as pools.NAME. The runner
 module itself (routing, feed, its callbacks and paths) arrives through configure(), never imported."""
-import base64, calendar, datetime as dt, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
+import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
 from swarm.core import config as _config, quota as _quota
 
@@ -20,6 +20,7 @@ lock = threading.RLock()
 
 _used = {}   # lane -> (read at, answer): used_up() caches for _run.USED_TTL s
 _PAUSES = "pauses.json"
+BOX_LIMIT_S = 3600
 _GO_WINS = _quota.GO_WINS
 _RATE_429 = re.compile(r"\b429\b|too many requests", re.I)
 _NUM = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -154,7 +155,8 @@ def tier_plan(L, task):
     Config: {"priority": N, "high": {...}, "normal": [{...}, ...]} (high/standard and normal/default are accepted).
     An attempt is {"model": id, "body": {request fields}, "fallback_on_429": bool}: pri >= priority uses high; else normal in order."""
     t = L.get("tiers")
-    if not isinstance(t, dict): return []
+    opts = task.get("opts") or {}
+    if not isinstance(t, dict) or (boost_of(L) and not opts.get("model") and not opts.get("speed")): return []   # a timed boost beats the price tiers
     try: cutoff = int(t.get("priority", t.get("min_priority", _run.DEFAULT_PRIORITY)))
     except (TypeError, ValueError): cutoff = _run.DEFAULT_PRIORITY
     raw = (t.get("high", t.get("standard"))) if task_priority(task) >= cutoff else t.get("normal", t.get("default"))
@@ -216,6 +218,56 @@ def boost_failure(lane, model, state, log):
 
 # Every opencode job, host or box: tool output past 16 kB goes to a file the job can read (the default 50 kB is re-sent on every later step).
 JOB_CONFIG = {"permission": {"websearch": "allow"}, "tool_output": {"max_bytes": 16000}, "instructions": ["CLAUDE.md"]}
+
+
+def _ancestor_chain(root, cwd=None):
+    """Directories from the job's cwd up to the repo root, inclusive of both."""
+    root = pathlib.Path(root).resolve(); d = pathlib.Path(cwd or root).resolve(); dirs = []
+    while True:
+        dirs.append(d)
+        if d == root: break
+        if root not in d.parents: break
+        d = d.parent
+    if root not in dirs: dirs.append(root)
+    return dirs
+
+
+def identical_pair_dirs(root, cwd=None):
+    """Ancestor dirs whose CLAUDE.md and AGENTS.md are byte-identical: opencode discovers AGENTS.md and the job config's
+    relative CLAUDE.md entry loads the same text again beside it, ~2.3k tokens every step."""
+    out = []
+    for d in _ancestor_chain(root, cwd):
+        try:
+            cl, ag = d / "CLAUDE.md", d / "AGENTS.md"
+            if cl.is_file() and ag.is_file() and cl.read_bytes() == ag.read_bytes(): out.append(d)
+        except OSError: pass
+    return out
+
+
+def claude_entries_without_identical(root, cwd=None):
+    """None when no identical pair sits in the job's ancestor chain: keep today's relative CLAUDE.md entry unchanged.
+    Otherwise absolute instructions entries for every chain CLAUDE.md except the identical-pair ones, so an identical pair
+    loads once through its AGENTS.md while a pair with any different text keeps both files (nothing hidden)."""
+    identical = set(identical_pair_dirs(root, cwd))
+    if not identical: return None
+    entries = []
+    for d in _ancestor_chain(root, cwd):
+        cl = d / "CLAUDE.md"
+        if not cl.is_file() or d in identical: continue
+        entries.append(str(cl))
+    return entries
+
+
+def pair_drop_all(root, cwd=None):
+    """True when every CLAUDE.md on the job's ancestor chain sits in a byte-identical pair, so the relative entry can be dropped
+    outright (no paths a box cannot see): the pair then loads once through its AGENTS.md. A standalone CLAUDE.md or a differing
+    pair anywhere on the chain keeps the entry."""
+    chain = _ancestor_chain(root, cwd)
+    identical = set(identical_pair_dirs(root, cwd))
+    for d in chain:
+        cl = d / "CLAUDE.md"
+        if cl.is_file() and d not in identical: return False
+    return any(cl.is_file() for d in chain)
 CODEMODE_BATCH = "Every call is a full model turn; batch everything a decision needs into one script."
 CODEMODE_EXPERIMENTAL = {"full_codemode": True, "codemode_repl": True, "codemode_shell_timeout": True}
 SPOTLIGHT_PLUGIN = pathlib.Path(__file__).resolve().parent / "spotlight.js"   # the OpenCode 1.x plugin, shipped with the swarm package
@@ -251,18 +303,40 @@ def spotlight_arm(L, tid, repo, jtype=None, box=False):
         if int(hashlib.md5((t + ":spotlight").encode()).hexdigest()[:8], 16) / 0xFFFFFFFF >= share: return None
     return True
 
+def model_limit(L):
+    """The lane's optional OpenCode model limit {context, output} (both positive ints), else None; absent is off so existing custom models keep OpenCode's zero limit."""
+    lim = L.get("limit")
+    if not isinstance(lim, dict): return None
+    vals = [lim.get(k) for k in ("context", "output")]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0 for v in vals): return None
+    return {k: int(v) for k, v in zip(("context", "output"), vals)}
+
+
+def model_options(L):
+    """Options for an opencode model entry: the lane's options, plus a lane effort variant as reasoningEffort on a custom openai-compatible provider (which ignores --variant); native providers use other fields."""
+    o = dict(L.get("options") or {})
+    v = L.get("variant")
+    if L.get("base_url") and not L.get("native") and "reasoningEffort" not in o and v in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        o["reasoningEffort"] = v
+    return o
+
 def pool_config(L, codemode=False):
-    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header. codemode adds only the OpenCode 2 Code Mode flags."""
+    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header. A lane `limit` {context, output} adds OpenCode's model limit so auto-compaction can fire; absent it is off. codemode adds only the OpenCode 2 Code Mode flags."""
     pid = L["model"].split("/", 1)[0]
-    models = {m.split("/", 1)[1]: {"options": L["options"]} if L.get("options") else {} for m in pool_models(L)}
-    if "base_url" not in L: cfg = {**JOB_CONFIG, "provider": {pid: {"models": models}}} if L.get("options") else dict(JOB_CONFIG)
+    lim, mo = model_limit(L), model_options(L)
+    def entry():
+        e = {"options": dict(mo)} if mo else {}
+        if lim: e["limit"] = dict(lim)
+        return e
+    models = {m.split("/", 1)[1]: entry() for m in pool_models(L)}
+    if "base_url" not in L: cfg = {**JOB_CONFIG, "provider": {pid: {"models": models}}} if (mo or lim) else dict(JOB_CONFIG)
     else:
         base = _run.gateway_conf()[0] if L.get("via_gateway") and not L.get("native") else L["base_url"]
         options = {"baseURL": base, "apiKey": "{env:OPENCODE_POOL_KEY}", **({"headers": _run.zdr_headers(L)} if _run.zdr_lane(L) else {})}
         prov = {"npm": "@ai-sdk/openai-compatible", "name": pid, "options": options, "models": models}
         if L.get("native"): prov["npm"] = "@ai-sdk/anthropic"   # native Messages path (anthropic_lane.py): caching and effort survive
         cfg = {**JOB_CONFIG, "enabled_providers": [pid], "small_model": L["model"], "provider": {pid: prov}}
-    if codemode: cfg["experimental"] = dict(CODEMODE_EXPERIMENTAL)
+    if codemode: cfg["experimental"] = dict(CODEMODE_EXPERIMENTAL); cfg["websearch"] = {"provider": "exa"}
     return cfg
 
 def pool_env(L, codemode=False):
@@ -300,10 +374,24 @@ def pool_hold(L, text):
     if rs is not None: return time.time() + rs + 10
     return _run.routing.reset_window(L["reset"], time.time())[1] if L.get("reset") else None
 
+def box_key(lane, box="ssh"):
+    return f"{lane}:{box}"
+
+def box_limited(lane, box="ssh", now=None):
+    """True while this lane is on cooldown from the named box (free-usage limit on the SSH box)."""
+    return paused.get(box_key(lane, box), 0) > (time.time() if now is None else now)
+
+def limit_box(lane, box="ssh", cooldown=None):
+    """Mark (lane, box) limited for a cooldown in the existing pause store; other lanes are untouched."""
+    key = box_key(lane, box)
+    paused[key] = max(paused.get(key, 0), time.time() + (BOX_LIMIT_S if cooldown is None else cooldown))
+    hold_causes[key] = "box-free-limit"
+    save_pauses()
+
 def save_pauses():
     """Pool gateways' and lanes' holds and window counts to pauses.json: a restart does not unpause a held gateway or lane."""
     gws = {l["gateway"] for l in R["lanes"].values() if l.get("gateway")}
-    keys_ok = gws | set(R["lanes"])
+    keys_ok = gws | set(R["lanes"]) | {box_key(n) for n in R["lanes"]}
     with lock:
         now = time.time()
         held = {g: t for g, t in paused.items() if g in keys_ok and t > now}
@@ -314,6 +402,19 @@ def save_pauses():
 def lane_hold_until(lane):
     """Latest hold epoch for a lane: its own lane hold or its provider/gateway hold."""
     return _run.routing.hold_until(paused, lane, R["lanes"].get(lane, {}))
+
+BALANCE_CAUSES = ("credit", "balance-lane")
+
+def balance_held(lane, now=None):
+    """True while a credit/empty-balance hold is active for this lane or its gateway; a live probe never lifts it."""
+    now = time.time() if now is None else now
+    gw = (R["lanes"].get(lane) or {}).get("gateway")
+    return any(k and hold_causes.get(k) in BALANCE_CAUSES and paused.get(k, 0) > now for k in (lane, gw))
+
+def hold_active(lane, now=None):
+    """True when a hold blocks this lane now: a balance/credit hold always holds until it expires, other holds yield to a live answer."""
+    now = time.time() if now is None else now
+    return balance_held(lane, now) or (lane_hold_until(lane) > now and not _run.live_ok(lane))
 
 def load_pauses():
     try: d = json.loads((_run.ROOT / _PAUSES).read_text())
@@ -518,9 +619,13 @@ def eff_cap(lane):
     return min(e, hi)
 
 def wants_slot(lane, now):
-    """True while this lane may start work: not held, stopped or halted, and it has not just looked and found nothing it may run."""
-    return (now >= gated.get(lane, ("", 0))[1] and now >= look_after.get(lane, 0) and now >= lane_stops.get(lane, 0) and (now >= paused.get(LANES[lane][1], 0) or _run.live_ok(lane))
-            and not paid_halted(lane))
+    """True while this lane may start work: not held, stopped or halted, and it has not just looked and found nothing it may run.
+    A lane whose provider is paused, whose quota is spent or that a host-load hold (or a full host, or a restart drain) stops from
+    starting host work wants no slot either: its spare share stays lent while it cannot start, and goes back the moment it can."""
+    L = R["lanes"].get(lane) or {}
+    host_stopped = bool(L.get("boxes_only")) or ((_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart") and str(L.get("tool")) not in _run.API_TOOLS) or (str(L.get("tool")) == "devin" and not _run.devin_ok(lane))
+    return (now >= gated.get(lane, ("", 0))[1] and now >= look_after.get(lane, 0) and now >= lane_stops.get(lane, 0) and not hold_active(lane, now)
+            and not paid_halted(lane) and not used_up(L, lane) and not host_stopped)
 
 def slot_cap(lane):
     """The lane's own share now, plus slots other lanes leave idle, up to the lane's top bound. The total stays fixed and every lane
@@ -608,7 +713,7 @@ def used_up(L, name=None):
 
 def _pool_open(k, M, now):
     """A pool lane that may take work now: unheld, under cap, not spent or paid-halted."""
-    return not (lane_hold_until(k) > now and not _run.live_ok(k)) and active.get(k, 0) < eff_cap(k) and not used_up(M, k) and not paid_halted(k)
+    return not hold_active(k, now) and active.get(k, 0) < eff_cap(k) and not used_up(M, k) and not paid_halted(k)
 
 
 def pool_fair(lane, now=None):
@@ -649,7 +754,7 @@ def over_go(lane, tid, want, *brief):
 def _lane_unavailable(lane, L, now, slots=False):
     """This lane cannot start now: held, at its effective (or borrowed-slot) cap, or spent."""
     cap_now = slot_cap(lane) if slots else eff_cap(lane)
-    return (lane_hold_until(lane) > now and not _run.live_ok(lane)) or active.get(lane, 0) >= cap_now or used_up(L, lane)
+    return hold_active(lane, now) or active.get(lane, 0) >= cap_now or used_up(L, lane)
 
 
 def pool_yield_targets(lane, now=None):

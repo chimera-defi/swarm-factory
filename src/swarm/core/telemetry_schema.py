@@ -40,17 +40,21 @@ def nochange_sql(a="jobs"):
     ex = " OR ".join(f"{a}.job LIKE '{k}%'" for k in NOOP_EXPECTED_KINDS)
     return f"CASE WHEN {a}.brief_type='build' AND NOT ({ex}) AND ({a}.fail_cause='noop' OR ({a}.ok=1 AND {a}.success=0)) THEN 1 ELSE 0 END"
 
-def agg(where="1", day="substr(ended,1,10)"):   # the lane_day aggregate; where narrows (the rolling 24 h row), day names the bucket
+def agg(where="1", day="substr(ended,1,10)", keys="lane", label="day", group="1, 2"):   # the lane metric aggregate; where narrows (the rolling 24 h row), day names the bucket, keys adds dimensions
     c = ",".join(f"coalesce(sum(fail_cause='{k}'),0) {k}" for k in CAUSES)
     t = ",".join(f"coalesce(sum(brief_type='{k}'),0) {k}" for k in ("build", "review", "scan", "plan"))
     sx, nc = success_sql(), nochange_sql()
     base = "max(1,count(*)-coalesce(sum(fail_cause='restart'),0))"
-    return (f"SELECT {day} day, lane, count(*) jobs, coalesce(sum(ok),0) ok, round(100.0*sum(ok)/{base},1) ok_pct, "
+    return (f"SELECT {day} {label}, {keys}, count(*) jobs, coalesce(sum(ok),0) ok, round(100.0*sum(ok)/{base},1) ok_pct, "
             f"coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0) success, round(100.0*coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0)/{base},1) success_pct, "
             f"coalesce(sum({nc}),0) nochange, round(100.0*coalesce(sum({nc}),0)/{base},1) nochange_pct, {c}, "
             f"sum(tokens_in) tokens_in, sum(tokens_out) tokens_out, round(sum(cost_usd),4) cost_usd, {t}, "
-            f"round(100.0*coalesce(sum(landed),0)/count(*),1) land_pct, round(avg(wait_s)) avg_wait_s FROM jobs WHERE {where} GROUP BY 1, 2")
+            f"round(100.0*coalesce(sum(landed),0)/count(*),1) land_pct, round(avg(wait_s)) avg_wait_s, "
+            f"round(avg(dur_s)) avg_run_s, coalesce(sum(landed),0) lands FROM jobs WHERE {where} GROUP BY {group}")
 VIEW = "CREATE VIEW IF NOT EXISTS lane_day AS " + agg()
+MODEL = "lane, coalesce(model_key, model, 'unknown') model"
+MODEL_DAY_VIEW = "CREATE VIEW IF NOT EXISTS lane_model_day AS " + agg(keys=MODEL, group="1, 2, 3")
+HOUR_VIEW = "CREATE VIEW IF NOT EXISTS lane_hour AS " + agg(day="substr(ended,1,13)", keys=MODEL, label="hour", group="1, 2, 3")
 
 # lane_conc: ok_parallel = highest parallel count with >=95% ok (3+ jobs); onset_parallel = fewest running when a 429 came in 24 h.
 # swarm_study: the token-usage study's daily series (tokens_excl_cache = input + output + reasoning; per landed commit = tokens_total/commits).
@@ -94,16 +98,17 @@ CREATE VIEW IF NOT EXISTS failure_by_submitter AS
   FROM job_submitters o GROUP BY o.submitter;
 """
 
-# settings_summary: lane x configured model x lever x value for 24 h and 7 d, over job_settings levers boost/speed/variant/model_pin/frame/surge.
+# settings_summary: lane x configured model x lever x value for 24 h and 7 d, over job_settings levers boost/speed/variant/model_pin/frame/surge plus the job's thinking level.
 # Grouped by jobs.model (stable across levers) so on vs off is one query; `models` lists each row's effective models.
 SETTINGS_VIEW = """
 CREATE VIEW IF NOT EXISTS settings_summary AS
-WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge' UNION ALL SELECT 'codemode' UNION ALL SELECT 'spotlight'),
+WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge' UNION ALL SELECT 'codemode' UNION ALL SELECT 'spotlight' UNION ALL SELECT 'thinking'),
 x AS (
   SELECT j.lane, j.model, j.ended, j.ok, j.fail_cause, j.tps, j.cost_usd, coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0) tokens, s.model_eff, l.lever,
     CASE l.lever WHEN 'boost' THEN CASE WHEN s.boost=1 THEN 'on' ELSE 'off' END
                  WHEN 'speed' THEN coalesce(nullif(s.speed,''),'off')
                  WHEN 'variant' THEN coalesce(nullif(s.variant,''),'off')
+                 WHEN 'thinking' THEN coalesce(nullif(j.effort,''),'provider default')
                  WHEN 'frame' THEN coalesce(nullif(s.frame,''),'off')
                  WHEN 'surge' THEN CASE WHEN s.surge=1 THEN 'on' ELSE 'off' END
                  WHEN 'codemode' THEN CASE WHEN s.codemode=1 THEN 'on' ELSE 'off' END
@@ -131,13 +136,13 @@ class _Median:   # SQLite has no median(); the settings_summary view and `swarm 
         v = sorted(self.v); n = len(v)
         return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else None
 
-NO_USAGE_TOOLS = ("devin", "claude", "subq", "hamster", "grok")
+NO_USAGE_TOOLS = ("devin", "claude", "subq", "hamster", "grok", "codex")
 
 # ---- views: plain SQL (window-function medians), so sqlite3 alone can read them
 _AGO = "strftime('%Y-%m-%dT%H:%MZ','now','-{}')"
 _WIN = f"(SELECT '24h' win, {_AGO.format('24 hours')} cut UNION ALL SELECT '48h', {_AGO.format('48 hours')} cut UNION ALL SELECT '7d', {_AGO.format('7 days')})"
-COVER = ("provider_key", "model_res", "effort", "tok_in_fresh", "tok_cache_read", "tok_output", "gen_s", "cost_usd", "success", "wait_s", "head_sha")
-_USAGE = ("model_res", "tok_in_fresh", "tok_cache_read", "tok_output", "gen_s")
+COVER = ("provider_key", "model_res", "effort", "tok_in_fresh", "tok_cache_read", "tok_cache_write", "tok_output", "tok_reasoning", "gen_s", "cost_usd", "success", "wait_s", "head_sha")
+_USAGE = ("model_res", "tok_in_fresh", "tok_cache_read", "tok_cache_write", "tok_output", "tok_reasoning", "gen_s")
 GAP_COVER = ("model", "thinking", "fast", "billing")
 
 def _grouped(name, keys, aggs, med=(), p90=()):
@@ -156,7 +161,7 @@ def _pct(x, alias): return f"round(100.0*sum({x})/nullif(count({x}),0),1) {alias
 V_ATTEMPTS_ALL = """SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan,
       coalesce(j.model_key,'unknown') model, coalesce(j.brief_type,'') brief_type, j.brief_id, j.attempt_no, j.effort, j.fast, j.boost, j.where_run, j.speed_basis,
       j.ended, j.fail_cause, j.landed, j.cost_usd, j.cost_source, j.list_usd, j.prov, j.tokens_in, j.tokens_out, j.wait_s, j.provider_key, j.model_res, j.billing,
-      j.tok_in_fresh, j.tok_cache_read, j.tok_output, j.gen_s, j.success, j.head_sha, CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END sx,
+      j.tok_in_fresh, j.tok_cache_read, j.tok_cache_write, j.tok_output, j.tok_reasoning, j.gen_s, j.success, j.head_sha, CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END sx,
       CASE WHEN j.gen_s>0 THEN j.gen_tokens/j.gen_s END tok_s, CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s, CASE WHEN j.dur_s>0 THEN j.tokens_out/j.dur_s END wall_tok_s,
       CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN j.dur_s END run_s,
       CASE WHEN coalesce(j.success,j.ok)=1 AND row_number() OVER (PARTITION BY coalesce(j.brief_id,j.id) ORDER BY coalesce(j.success,j.ok)=1 DESC, j.ended DESC, j.rowid DESC)=1
@@ -244,7 +249,7 @@ NEW_JOB_COLS = dict(brief_id="TEXT", attempt_no="INTEGER", provider_key="TEXT", 
 TABLES_2 = """
 CREATE TABLE IF NOT EXISTS lane_hist (lane TEXT, ts TEXT, provider_key TEXT, route TEXT, billing TEXT, model TEXT, plan_usd REAL, plan_period TEXT,
   tool TEXT, active INTEGER, source TEXT, PRIMARY KEY (lane, ts));
-CREATE TABLE IF NOT EXISTS lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, basis TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, basis TEXT, ts TEXT, proof_ts TEXT);
 CREATE INDEX IF NOT EXISTS jobs_brief ON jobs(brief_id);
 """
 
@@ -353,7 +358,54 @@ def _m12(con, T=None):
     _add_cols(con, "job_settings", dict(spotlight="INTEGER"))
     con.execute("DROP VIEW IF EXISTS settings_summary"); con.execute(SETTINGS_VIEW)
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12]
+def _m13(con, T=None):
+    """Per-hour and per-lane/model metrics from the same jobs rows; lane_day gains run time and land count."""
+    con.execute("DROP VIEW IF EXISTS lane_day"); con.execute(VIEW)
+    con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW)
+
+def _m14(con, T=None):
+    """Add jobs.tool_calls, the OpenCode 2 JSONL tool_use count."""
+    _add_cols(con, "jobs", dict(tool_calls="INTEGER"))
+
+def _m15(con, T=None):
+    """Cover every token column in v_coverage: cache write and reasoning rows join the projection and the alarm set."""
+    _drop_views(con); _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS, LANDED_VIEWS))
+    con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW)
+    con.execute("DROP VIEW IF EXISTS v_step")
+    con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
+                f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
+
+def _m16(con, T=None):
+    """Add the thinking level as a settings_summary lever."""
+    con.execute("DROP VIEW IF EXISTS settings_summary"); con.execute(SETTINGS_VIEW)
+
+def _m17(con, T=None):
+    """lands.proof_ts keeps the time landing was proven; lands.ts becomes the merge commit's time (old rows: backfill from merge_sha)."""
+    _add_cols(con, "lands", dict(proof_ts="TEXT"))
+    con.execute("UPDATE lands SET proof_ts=coalesce(proof_ts, ts) WHERE proof_ts IS NULL")
+
+def _m18(con, T=None):
+    """Add jobs.box_provider and jobs.box_id: which sandbox (agent37, ssh, devin) and which box id ran the job; NULL-only backfill from STATUS in ingest."""
+    _add_cols(con, "jobs", dict(box_provider="TEXT", box_id="TEXT"))
+
+def _m19(con, T=None):
+    """Add jobs.usage_note (explicit unsupported/no-data marker) and host_meter (sar load/cpu/mem/disk/slot history)."""
+    _add_cols(con, "jobs", dict(usage_note="TEXT"))
+    con.execute("CREATE TABLE IF NOT EXISTS host_meter (host TEXT, ts TEXT, load1 REAL, load5 REAL, load15 REAL, cpu_pct REAL, mem_pct REAL, disk_pct REAL, disk_io_pct REAL, slots_used INTEGER, source TEXT, PRIMARY KEY (host, ts))")
+
+def _m20(con, T=None):
+    con.execute("DROP VIEW IF EXISTS v_coverage"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_coverage ")))
+
+def _m21(con, T=None):
+    """Add jobs.tokens_est: brief/answer-byte token estimate for tools whose reply/balance API exposes no usage; never summed with measured tokens_in/tokens_out."""
+    _add_cols(con, "jobs", dict(tokens_est="INTEGER"))
+
+def _m22(con, T=None):
+    """Exclude both split landing phases from build no-change counts."""
+    for name in ("lane_model_day", "lane_hour"): con.execute(f"DROP VIEW IF EXISTS {name}")
+    _m13(con, T)
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

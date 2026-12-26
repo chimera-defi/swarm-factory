@@ -1,7 +1,12 @@
 """Wave 3: slot allocator (core.allocator)."""
+import json
 import pathlib
+import re
+
+import time
 import sqlite3
 import sys
+import time
 import types
 
 import pytest
@@ -126,9 +131,142 @@ def test_repeated_provider_failures_park_a_lane_but_an_empty_quota_never_does(tm
     assert bool(saved) is parked and (not parked or saved[0]["a"][:2] == (3, 0))
 
 
+def test_a_parked_lane_is_restored_after_30_min_and_old_failures_do_not_repark(tmp_path):
+    db = tmp_path / "t.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (lane TEXT, ok INT, ended TEXT)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT)")
+    con.executemany("INSERT INTO failures VALUES (?,?,?,?,?)",
+                    [(str(i), "a", "2026-01-01T00:00:00Z", "provider_down", "provider") for i in range(A.PROVIDER_PARK_N)])
+    con.commit()
+    con.close()
+    R = {"lanes": {"a": {"cap": 3}}, "bounds": {"a": [0, 5]}}
+    saved = []
+    def save_caps(changes, iso):
+        saved.append(changes)
+        for lane, (old, new, why) in changes.items(): R["lanes"][lane]["cap"] = new
+    env = types.SimpleNamespace(
+        sw=types.SimpleNamespace(load=lambda: R),
+        telemetry_file=lambda root: db,
+        tele=lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db)),
+        save_caps=save_caps, ROOT=tmp_path, DRY=False,
+    )
+    now, st = time.time(), {}
+    assert "3->0" in A.provider_park(st, now=now, env=env)
+    assert R["lanes"]["a"]["cap"] == 0 and st["provider_park"]["a"]["until"] == now + A.PROVIDER_PARK_S
+    assert A.provider_park(st, now=now + A.PROVIDER_PARK_S - 1, env=env) == "" and R["lanes"]["a"]["cap"] == 0, "still parked before 30 min"
+    out = A.provider_park(st, now=now + A.PROVIDER_PARK_S, env=env)
+    assert "0->3" in out and R["lanes"]["a"]["cap"] == 3 and "a" not in st.get("provider_park", {}), (out, R, st)
+    assert A.provider_park(st, now=now + A.PROVIDER_PARK_S + 1, env=env) == "" and R["lanes"]["a"]["cap"] == 3, "old failures must not re-park after restore"
+
+
+def test_lane_facts_cuts_a_spiking_lane_and_restores_its_bound_when_it_stops(tmp_path):
+    def rows(ok, fail):
+        return [("", "a", f"a-ok-{i}", "ok") for i in range(ok)] + [("", "a", f"a-f-{i}", "fail rc=1") for i in range(fail)]
+    R = {"lanes": {"a": {"cap": 6, "model": "a/m"}}, "bounds": {"a": [1, 8]},
+         "schedule": {"total": 8}, "tick": {"never_park": []}}
+    def facts(status):
+        env = types.SimpleNamespace(
+            swarm_run=types.SimpleNamespace(boost_of=lambda v, now: None, live_ok=lambda n: False,
+                                            used_up=lambda v, n: False, LANES={"a": (None, "a", False, 6)}),
+            sw=types.SimpleNamespace(status_rows=lambda h: list(status), lane_rate=lambda rs, l: (0, len(rs))),
+            sr=types.SimpleNamespace(row_stamp=lambda r: (0, None)),
+            tele=lambda: types.SimpleNamespace(classify=lambda *a: ("x", "brief"), degraded=lambda *a: None, limits=lambda l: (0, 2)),
+            router=None, routing=types.SimpleNamespace(lane_held=lambda *a: False, quota_windows=lambda *a: [], QWIN_S={}),
+            WAITS=re.compile(r"rate limit|quota"), is_paid=lambda n, v: False, jload=lambda p, d: d,
+            read=lambda p: "", telemetry_file=lambda root: tmp_path / "missing.db", ROOT=tmp_path,
+        )
+        return A.lane_facts({}, R, {**A.DEFAULTS, "ceiling": 8}, time.time(), False, False, env=env)
+    cut = facts(rows(1, 4))
+    assert cut["a"].hi == 4 and "4/5 bad in 20 min" in cut["a"].stay, cut
+    back = facts([])
+    assert back["a"].hi == 8 and not back["a"].stay, back
+
+
 def test_spiking_flags_a_failing_lane_but_ignores_a_three_lane_shared_outage():
     rows = lambda ln, ok, fail: [("", ln, f"{ln}-ok-{i}", "ok") for i in range(ok)] + [("", ln, f"{ln}-f-{i}", "fail rc=1") for i in range(fail)]
     env = types.SimpleNamespace(sw=types.SimpleNamespace(status_rows=lambda h: rows("a", 1, 4) + rows("b", 0, 3)))
     assert A.spiking(["a", "b"], env=env) == {"a": "4/5 bad in 20 min"}
     shared = types.SimpleNamespace(sw=types.SimpleNamespace(status_rows=lambda h: rows("a", 0, 5) + rows("b", 0, 5) + rows("c", 0, 5)))
     assert A.spiking(["a", "b", "c"], env=shared) == {}
+
+
+def _rebal_env(tmp_path, R, *, rates=None, rows1=(), rows2=(), rows6=(), taken=(), briefs=(), paid=()):
+    """Minimal ops_loop env for allocator.rebalance/lane_facts."""
+    import re
+    root = tmp_path / "root"; (root / "live").mkdir(parents=True, exist_ok=True)
+    (root / "queue").mkdir(exist_ok=True); (root / "taken").mkdir(exist_ok=True)
+    (root / "live" / "idle_lanes.json").write_text("{}")
+    (root / "POOL_TUNE.tsv").write_text("ts\tlane\told\tnew\treason\n")
+    for i, (txt, age) in enumerate(briefs):
+        p = root / "queue" / f"b{i}.md"; p.write_text(txt)
+        if age:
+            import os
+            t = time.time() - age; os.utime(p, (t, t))
+    for stem in taken: (root / "taken" / f"{stem}.md").write_text("cwd: /x\n")
+    rates = rates or {}
+    rows_by = {1: list(rows1), 2: list(rows2), 6: list(rows6)}
+    saved = []
+    def save(changes, *a):
+        saved.append(changes)
+        for n, (old, c, _w) in changes.items(): R["lanes"][n]["cap"] = c
+    env = types.SimpleNamespace(
+        ROOT=root, DRY=False, WAITS=re.compile(r"rate limit|quota|paused \d+ min", re.I),
+        sw=types.SimpleNamespace(load=lambda: R, status_rows=lambda h: rows_by.get(h, []),
+                                 lane_rate=lambda rows, n: rates.get(n, (10, 10))),
+        telemetry_file=lambda r: root / "no.db",
+        tele=lambda: types.SimpleNamespace(connect=lambda ro=False: pytest.fail("no telemetry expected")),
+        read=lambda p, default="": p.read_text() if p.exists() else default,
+        jload=lambda p, default: json.loads(p.read_text()) if p.exists() else default,
+        is_paid=lambda n, v: n in paid,
+        sr=types.SimpleNamespace(row_stamp=lambda r: (0, 0)),
+        routing=types.SimpleNamespace(lane_held=lambda holds, n, v, now: False, quota_windows=lambda v, n: [],
+                                      lane_quota=lambda R, n, root, now: None, QWIN_S={}),
+        swarm_run=types.SimpleNamespace(boost_of=lambda v, now: None, live_ok=lambda n: True,
+                                        used_up=lambda v, n: False, LANES={}, public_brief=lambda cwd, body="", opts=None: True),
+        save_caps=save,
+    )
+    return env, saved
+
+
+def test_rebalance_keeps_schedule_total_fixed_and_only_moves_provider_shares(tmp_path):
+    R = {"schedule": {"total": 10}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 2}, "b": {"cap": 2}, "paid": {"cap": 3, "billing": "payg"}},
+         "bounds": {"a": [1, 6], "b": [1, 6], "paid": [0, 3]}}
+    env, saved = _rebal_env(tmp_path, R, paid=("paid",))
+    A.rebalance({}, now=time.time(), env=env)
+    assert saved, "rebalance did not move shares"
+    new = saved[-1]
+    assert sum(R["lanes"][n]["cap"] for n in R["lanes"]) == 10, "the fixed total includes lanes the tuner does not move"
+    assert R["lanes"]["paid"]["cap"] == 3, "a payg lane's share is never moved"
+    assert "paid" not in new
+    R["schedule"]["total"] = 11
+    env2, saved2 = _rebal_env(tmp_path / "2", R, paid=("paid",))
+    A.rebalance({}, now=time.time(), env=env2)
+    assert sum(R["lanes"][n]["cap"] for n in R["lanes"]) == 11, "the new schedule.total is the fixed total"
+    assert "paid" not in saved2[-1]
+
+
+def test_caps_tune_within_bounds_by_success_rate_limits_and_queue(tmp_path):
+    R = {"schedule": {"total": 15}, "rebalance": {"live": True},
+         "lanes": {"bad": {"cap": 2}, "good": {"cap": 2}, "limited": {"cap": 2}, "narrow": {"cap": 9}, "low": {"cap": 1}},
+         "bounds": {"bad": [1, 6], "good": [1, 6], "limited": [1, 6], "narrow": [1, 5], "low": [2, 4]}}
+    env, saved = _rebal_env(tmp_path, R, rows1=[("", "limited", "limited-job1", "rate limit"), ("", "limited", "limited-job2", "quota")],
+                            rates={"bad": (1, 10), "good": (10, 10), "limited": (10, 10),
+                                   "narrow": (10, 10), "low": (10, 10)})
+    A.rebalance({}, now=time.time(), env=env)
+    caps = {n: R["lanes"][n]["cap"] for n in R["lanes"]}
+    assert caps["bad"] == 2, "a lane with poor success does not grow: %r" % (caps,)
+    assert caps["limited"] == 2, "a lane with quota/rate-limit holds does not grow: %r" % (caps,)
+    assert caps["narrow"] <= 5, "a cap above its bound is clamped: %r" % (caps,)
+    assert caps["low"] >= 2, "a cap below its lower bound is raised: %r" % (caps,)
+    assert caps["good"] > 2, "a healthy lane takes the freed slots: %r" % (caps,)
+    assert sum(caps.values()) == 15, "the moved caps keep the fixed total"
+
+    R2 = {"schedule": {"total": 4}, "rebalance": {"live": True},
+          "lanes": {"busy": {"cap": 2}, "idle": {"cap": 2}},
+          "bounds": {"busy": [1, 4], "idle": [1, 4]}}
+    env2, saved2 = _rebal_env(tmp_path / "q", R2, rows6=[("", "busy", "j1", "ok"), ("", "busy", "j2", "ok")],
+                              taken=("j1", "j2"), briefs=(("cwd: /x\nDo it.\n", 3600),))
+    A.rebalance({}, now=time.time(), env=env2)
+    assert saved2[-1]["busy"][1] == 3 and saved2[-1]["idle"][1] == 1, saved2

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
-# acquire <pool> <ttl_s> <token> [mirror] prints a free, wiped job user; release <user> <token> (a no-op unless the
-# token still holds the user); wipe <user> (admin override); reap (leases past their time).
+# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex] prints a free, wiped job user; release <user> <token> (a no-op unless the
+# token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (leases past their time).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 JOB_USERS="" MIRROR=/srv/swarm-mirror STATE=/run/jobctl
@@ -16,11 +16,69 @@ declare -A POOLS=([swarm]="$JOB_USERS")   # the swarm asks for the pool "swarm";
 # (The swarm looks for the string above in this file before it uses a mirror.)
 M=$MIRROR
 valid() { [[ "$1" =~ ^job[0-9]+$ ]] && [[ " ${POOLS[*]} " == *" $1 "* ]]; }
+# Keep both ends of a login transfer unprivileged. Never send login bytes over ssh.
+as_user() { local user=$1; shift; timeout -k 2s 12s setpriv --reuid="$user" --regid="$user" --clear-groups "$@"; }
+admin_user=${ADMIN_USER:-agents}
+admin_home=${ADMIN_HOME:-/home/$admin_user}
+login_path() {
+  case "$1" in
+    devin) rel=.local/share/devin/credentials.toml ;;
+    codex) rel=.codex/auth.json ;;
+    *) return 2 ;;
+  esac
+  admin_file=$admin_home/$rel
+}
+login_status() (
+  set -o pipefail
+  cd "$3" || exit 1
+  export HOME=$PWD PATH=/usr/local/bin:$PATH NO_COLOR=1
+  case "$1" in
+    # Devin also exits zero for "Not logged in."
+    devin) as_user "$2" devin auth status | grep -Ei '^[[:space:]]*Logged in([ .]|$)' ;;
+    codex) as_user "$2" codex login status ;;
+  esac
+)
+signed_in() (
+  login_path "$1" && [ -s "$admin_file" ] || exit 1
+  login_status "$1" "$admin_user" "$admin_home"
+)
+stamp() { stat -c '%d:%i:%z' "$1"; }
+grant_login() (
+  set -o pipefail
+  local u=$1 tool=$2 dst
+  login_path "$tool" || exit 2
+  dst=/jobs/$u/home/$rel
+  printf '%s\n' "$tool" > "$S/$u.login" && stamp "$admin_file" >> "$S/$u.login" || exit 1
+  as_user "$u" mkdir -p "${dst%/*}" || exit 1
+  umask 077
+  as_user agents cat "$admin_file" | as_user "$u" dd of="$dst" status=none || exit 1
+  [ -s "$dst" ] && stamp "$dst" >> "$S/$u.login"
+)
+save_refresh() (
+  set -o pipefail
+  local u=$1 tool original issued src tmp
+  { read -r tool && read -r original && read -r issued; } < "$S/$u.login" || exit 1
+  login_path "$tool" || exit 1
+  src=/jobs/$u/home/$rel
+  # Ignore unchanged files and never clobber a newer login from another lease.
+  [[ -f $src && -s $src && $(realpath -e "$src") == "$src" && $(stamp "$src") != "$issued" ]] || exit 0
+  # A partial rewrite or signed-out lease must not destroy the shared sign-in.
+  login_status "$tool" "$u" "/jobs/$u/home" || exit 0
+  tmp=$(as_user agents mktemp "$admin_file.XXXXXXXX") || exit 1
+  trap 'as_user agents rm -f -- "$tmp"' EXIT
+  as_user "$u" cat "$src" | as_user agents dd of="$tmp" status=none || exit 1
+  [[ $(stamp "$admin_file") == "$original" ]] || exit 0
+  as_user agents mv -fT "$tmp" "$admin_file"
+)
 wipe() {
   local u=$1 i d k
   for i in 1 2 3 4 5 6 7 8 9 10; do pkill -KILL -U "$u"; pkill -KILL -u "$u"; pgrep -U "$u" >/dev/null || break; sleep 0.3; done
   loginctl terminate-user "$u" 2>/dev/null
   pgrep -U "$u" >/dev/null && { echo "jobctl: processes of $u survive" >&2; return 1; }
+  if [ -f "$S/$u.login" ]; then
+    save_refresh "$u" >/dev/null 2>&1 || echo "jobctl: login refresh failed for $u" >&2
+    rm -f "$S/$u.login" || return 1
+  fi
   for d in "/jobs/$u/home" "/jobs/$u/tmp-inst/$u" "/jobs/$u/vartmp-inst/$u"; do
     [ -d "$d" ] && find "$d" -xdev -mindepth 1 -delete
   done
@@ -38,9 +96,11 @@ clean() {   # nothing running and nothing left
 }
 lock() { exec 9>"$S/lock"; flock -w 60 9 || exit 1; }
 case "${1:-}" in
+  signed-in) signed_in "${2:-}" >/dev/null 2>&1 ;;
   acquire)
     pool=${2:-}; ttl=${3:-7200}; tok=${4:-}
     [[ "$pool" =~ ^[a-z]+$ ]] && [ -n "${POOLS[$pool]:-}" ] && [[ "$ttl" =~ ^[0-9]+$ ]] && [[ "$tok" =~ ^[0-9a-f]+$ ]] || exit 2
+    [ -z "${6:-}" ] || login_path "$6" || exit 2
     nft list table inet jobegress >/dev/null 2>&1 || { echo "jobctl: egress rules not loaded" >&2; exit 4; }
     lock
     for u in ${POOLS[$pool]}; do
@@ -48,9 +108,18 @@ case "${1:-}" in
       wipe "$u" || continue
       [ "${5:-}" != mirror ] || [ ! -d "$M" ] || setfacl -m "u:$u:x" "$M" || exit 1
       echo "$(( $(date +%s) + ttl )) $tok" > "$S/$u.lease" || exit 1
+      if [ -n "${6:-}" ] && ! grant_login "$u" "$6" >/dev/null 2>&1; then
+        wipe "$u" && rm -f "$S/$u.lease"
+        exit 1
+      fi
       echo "$u"; exit 0
     done
     echo "jobctl: no free user in $pool" >&2; exit 3 ;;
+  check)
+    u=${2:-}; tok=${3:-}; valid "$u" || exit 2
+    [[ "$tok" =~ ^[0-9a-f]+$ ]] || exit 2
+    read -r _ held 2>/dev/null < "$S/$u.lease" || exit 1
+    [ "$held" = "$tok" ] || exit 1 ;;
   release|wipe)
     u=${2:-}; valid "$u" || exit 2; lock
     if [ "$1" = release ]; then
@@ -68,5 +137,5 @@ case "${1:-}" in
     # a reboot drops the leases but not the disk: an unleased user must hold nothing
     # shellcheck disable=SC2048   # each pool is a space-separated list
     for u in ${POOLS[*]}; do [ -e "$S/$u.lease" ] || clean "$u" || wipe "$u"; done ;;
-  *) echo "usage: jobctl acquire <pool> <ttl_s> <token> [mirror] | release <user> <token> | wipe <user> | reap" >&2; exit 2 ;;
+  *) echo "usage: jobctl acquire <pool> <ttl_s> <token> [mirror] | release <user> <token> | check <user> <token> | wipe <user> | reap" >&2; exit 2 ;;
 esac

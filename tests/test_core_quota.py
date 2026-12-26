@@ -87,13 +87,10 @@ def test_lane_windows_explicit_defaults_and_reset_fallback():
     assert Q.lane_windows("omp", {"windows": [{"kind": "daily"}]}) == [{"kind": "daily", "resets": "rolling"}]
 
 
-def test_quota_windows_and_meter_cadence():
+def test_quota_windows():
     assert Q.quota_windows({"model": "x/m"}, "commandcode") == [
         {"kind": "5h", "resets": "rolling"}, {"kind": "monthly", "resets": "rolling"}]
     assert [w["kind"] for w in Q.quota_windows({"model": "go/m"}, "go")] == ["5h", "weekly", "monthly"]
-    assert Q.meter_cadence([{"kind": "5h", "resets": "rolling"}]) == 5 * 3600
-    assert Q.meter_cadence([{"kind": "weekly", "resets": "rolling"}]) == 7 * 86400
-    assert Q.meter_cadence({"reset": "rolling:18000"}) == 5 * 3600
 
 
 def test_go_meter_fresh_stale_held_and_relative_resets():
@@ -150,6 +147,11 @@ def test_reset_s_parses_banners_and_iso_timestamps(swarm_stack):
     assert run.reset_s("resets at not-a-date") is None
     assert run.reset_s("log in to continue") is None
     assert run.reset_s("") is None
+    two = ("Reached free model rate limit. Your limit will reset in 4 minutes (at 02:01 UTC).\n"
+           "Reached free model rate limit. Your limit will reset in 23 minutes (at 03:01 UTC).")
+    assert run.reset_s(two) == 1380, run.reset_s(two)
+    later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+    assert 3500 < run.reset_s(f"resets at {iso}. resets at {later}.") <= 3600, run.reset_s(f"resets at {iso}. resets at {later}.")
 
 
 def test_vercel_used_windows_pass_share_and_paid(swarm_stack, monkeypatch):
@@ -201,3 +203,39 @@ def test_costbench_usage_rows_and_latest():
     )
     assert operator.latest(prov, "agent37", "spend_today_usd", now) == 4.25
     assert operator.latest(prov, "hamster", "balance_usd", now) is None   # older than 3 h
+
+
+def test_write_meter_line_concurrent_calls_keep_every_lane(tmp_path, monkeypatch):
+    import pathlib
+    import threading
+    import time
+    real_read = pathlib.Path.read_text
+
+    def slow_read(self, *a, **k):
+        text = real_read(self, *a, **k)
+        if self.name == "METERS.md":
+            time.sleep(0.2)
+        return text
+
+    monkeypatch.setattr(pathlib.Path, "read_text", slow_read)
+    start, errors = threading.Barrier(2), []
+
+    def go(lane):
+        try:
+            start.wait()
+            Q.write_meter_line(tmp_path, lane, {"daily": 10}, now=NOW)
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=go, args=(lane,)) for lane in ("alpha", "beta")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    text = (tmp_path / "METERS.md").read_text()
+    assert "alpha daily=10" in text and "beta daily=10" in text
+
+
+def test_pay_as_you_go_lane_key_still_marks_a_payg_lane():
+    assert Q.is_payg_lane({"pay_as_you_go": True})

@@ -12,8 +12,11 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
+from . import brief as _brief
 from .config import OPTIONAL_KEYS
+from .landing import state as landing_state
 from .paths import json_load
+from .state import NOT_CODE as _NOT_CODE
 
 OLD_TS = re.compile(r"^(\d{1,2}):(\d{2})Z$")
 ISO_TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z?$")
@@ -83,12 +86,11 @@ _CACHE: dict[str, tuple[tuple[int, int], list[Row]]] = {}
 # What a line says depends on its text alone, so these never go stale: after an append only the new lines are read.
 # The tick asks status_rows over a hundred times and the ledger has 48,000 rows.
 _LINES: dict[str, Row | None] = {}
-_STAMPS: dict[str, tuple] = {}
 
 
 def _line(text):
     if (row := _LINES.get(text, False)) is False:
-        if len(_LINES) > 200_000: _LINES.clear(); _STAMPS.clear()
+        if len(_LINES) > 200_000: _LINES.clear()
         row = _LINES[text] = parse_line(text)
     return row
 
@@ -240,10 +242,13 @@ OPTION_RE = option_re()
 # What snapshot() and work_disk_line() need from modules this one may not import (landing, notify): the \`swarm\` script sets it.
 HOOKS: dict = {}
 
-RV_ASK = ("Read the diff and run the tests it touches. Fix real defects only (wrong logic, data loss, leaks); skip style and extra tests. "
-          "End with: VERDICT: land | drop, one reason, and the commands you ran.\n")
-REQ_FLAG = "FLAG (not a reason to drop or hold): this diff changes behaviour and leaves REQUIREMENTS.md untouched; name the row it needs. "
-_NOT_CODE = re.compile(r"(?:^|/)(?:docs/|test_[^/]*\.py$|[^/]*\.(?:md|tsv)$)")
+VERDICT_LINE = "End with a final line: VERDICT: land | fix | drop, one reason, and the commands you ran.\n"
+RV_ASK = ("First answer: was the asked thing done? "
+          "Read the diff and run the tests it touches. If you commit code, run the whole suite before land. Fix real defects only (wrong logic, data loss, leaks); skip style and extra tests. "
+          "If the diff changes a check, limit or validator, run the old and the new version on the same generated grid of cases and explain every case whose answer changed. "
+          "A missing report file is a note, not a reason to drop: the verdict is land (also when you fixed the defect here), fix (a defect you leave) or drop on the logic the diff shows, under 20 lines, naming branch and sha. "
+          + VERDICT_LINE)
+REQ_FLAG = "REQUIRED (refuse until fixed): this diff changes behaviour and leaves REQUIREMENTS.md untouched; name the row it needs and VERDICT: drop until the branch updates it. "
 
 
 def _run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
@@ -252,15 +257,20 @@ def _run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
     return runner(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors=errors, stdin=subprocess.DEVNULL, timeout=timeout)
 
 
-def requirements_flag(repo, base, ref, *, run_git=None, run=None, not_code=None):
-    """REQ_FLAG when base...ref changes code and not REQUIREMENTS.md, else ''."""
+def requirements_stale(repo, base, ref, *, run_git=None, run=None, not_code=None):
+    """True when base...ref changes code and not REQUIREMENTS.md, and the repo keeps REQUIREMENTS.md."""
     run_git, not_code = run_git or _run_git, not_code or _NOT_CODE
     def git(*a): return run_git(repo, a, timeout=10, run=run, errors="replace")
     try:
         files = git("diff", "--name-only", f"{base}...{ref}").stdout.splitlines()
-        if "REQUIREMENTS.md" in files or not any(not not_code.search(f) for f in files): return ""
-        return REQ_FLAG if any(git("cat-file", "-e", f"{r}:REQUIREMENTS.md").returncode == 0 for r in (ref, base, "main", "master")) else ""
-    except (OSError, subprocess.SubprocessError): return ""
+        if "REQUIREMENTS.md" in files or not any(not not_code.search(f) for f in files): return False
+        return any(git("cat-file", "-e", f"{r}:REQUIREMENTS.md").returncode == 0 for r in (ref, base, "main", "master"))
+    except (OSError, subprocess.SubprocessError): return False
+
+
+def requirements_flag(repo, base, ref, *, run_git=None, run=None, not_code=None):
+    """REQ_FLAG when base...ref changes code and not REQUIREMENTS.md, else ''."""
+    return REQ_FLAG if requirements_stale(repo, base, ref, run_git=run_git, run=run, not_code=not_code) else ""
 
 
 def by_value(text):
@@ -292,6 +302,28 @@ def with_by(text, value, *, option_re=None):
         if not re.match(r"by[ \t]*:", rest[i], re.I): hdr.append(rest[i])
         i += 1
     return "\n".join(lines[:2] + [f"by: {(value or '').strip()}"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+
+
+def with_campaign(text, value):
+    """Insert or replace campaign: (marked campaign_from: text) in the optional header block of a cwd:/lane: brief; malformed text unchanged."""
+    lines = (text or "").splitlines()
+    if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): return text
+    rest, hdr, i = lines[2:], [], 0
+    while i < len(rest) and OPTION_RE.match(rest[i]):
+        if not re.match(r"campaign(?:_from)?[ \t]*:", rest[i], re.I): hdr.append(rest[i])
+        i += 1
+    return "\n".join(lines[:2] + [f"campaign: {(value or '').strip()}", "campaign_from: text"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+
+
+def with_priority(text, value):
+    """Insert or replace priority: after lane: of a cwd:/lane: brief; malformed text unchanged."""
+    lines = (text or "").splitlines()
+    if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): return text
+    rest, hdr, i = lines[2:], [], 0
+    while i < len(rest) and OPTION_RE.match(rest[i]):
+        if not re.match(r"(?:priority|pri)[ \t]*:", rest[i], re.I): hdr.append(rest[i])
+        i += 1
+    return "\n".join(lines[:2] + [f"priority: {value}"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
 
 
 def current_session(run=None):
@@ -328,6 +360,11 @@ def _lines_rev(path, chunk=1 << 18):
             yield carry.rstrip(b"\r").decode("utf-8", "replace")
 
 
+def newest_rows(root):
+    """STATUS rows of four cells or more, newest first and read only as far as the caller goes."""
+    return (row for line in _lines_rev(status_file(root)) if (row := _line(line)) is not None and row.raw.count("\t") >= 3)
+
+
 def status_rows(root, hours=2, since_restart=False, at=None):
     """STATUS rows (lists) in the last hours; since_restart narrows to this service."""
     now = time.time() if at is None else at
@@ -338,19 +375,13 @@ def status_rows(root, hours=2, since_restart=False, at=None):
             if ep: hours = min(hours, max(0.0, (now - int(ep[0])) / 3600))
         except (OSError, ValueError, IndexError, subprocess.SubprocessError): pass
     cutoff, found, older = now - hours * 3600, [], 0
-    for line in _lines_rev(status_file(root)):   # newest first; 200 rows an hour past the window is more than 11,000 rows
-        row = _line(line)
-        if row is None: continue
-        if (got := _STAMPS.get(row.raw)) is None:
-            f = row.raw.split("\t")
-            got = _STAMPS[row.raw] = (*row_stamp(f)[:2], f)
-        ep, md, f = got
-        if len(f) <= 3: continue
+    for row in newest_rows(root):   # 200 rows an hour past the window is more than 11,000 rows
+        ep = ts_epoch(row.ts)
         if ep is not None:
             older = older + 1 if ep < cutoff - 3600 else 0
             if older > 200: break
-            if cutoff <= ep <= now + 60: found.append(f[:])
-        elif md is not None and hours > 24: found.append(f[:])
+            if cutoff <= ep <= now + 60: found.append(row.raw.split("\t"))   # the line's own cells, a fresh list per caller
+        elif hours > 24 and ts_minute(row.ts) is not None: found.append(row.raw.split("\t"))
     yield from reversed(found)
 
 
@@ -526,13 +557,9 @@ def _repo_from_gitfile(path):
 
 
 def _brief_cwd(root, name):
-    for d in [root / "taken", root / "done", root / "queue", *[x for x in root.glob("queue-*") if x.is_dir()]]:
-        p = d / f"{name}.md"
-        try:
-            if not p.is_file(): continue
-            for line in p.read_text(errors="replace").splitlines()[:4]:
-                if line.startswith("cwd:"): return line.split(":", 1)[1].strip()
-        except OSError: pass
+    for d in ["taken", "done", "queue", *[x.name for x in root.glob("queue-*") if x.is_dir()]]:
+        for line in landing_state.brief_text(root, name, dirs=(d,)).splitlines()[:4]:
+            if line.startswith("cwd:"): return line.split(":", 1)[1].strip()
     return ""
 
 
@@ -608,7 +635,7 @@ def news_display(root=".", n=10):
 
 
 REJECT_REASONS = ("wrong", "incomplete", "tests-fail", "off-brief", "bloat", "bad-brief")
-WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})|(superseded-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(operator)\b(?:[ \t]*:[ \t]*(.*))?|(void)\b(?:[ \t]*:[ \t]*(.*))?|(rejected):(" + "|".join(REJECT_REASONS) + r")\b)")
+WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})(?:@[\w.-]+)?|(superseded-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(operator)\b(?:[ \t]*:[ \t]*(.*))?|(void)\b[ \t]*:?[ \t]*(.*)|(rejected):(" + "|".join(REJECT_REASONS) + r")\b)")
 
 
 def _git(repo, *args, timeout=15):
@@ -644,16 +671,22 @@ def repo_of(cwd):
     return os.path.realpath(out) if rc == 0 and out else ""
 
 
-def verify_landed_sha(cwd, sha):
-    repo = repo_of(cwd)
-    if not repo: return ""
-    rc, full = _git(repo, "rev-parse", "--verify", "-q", str(sha) + "^{commit}")
-    if rc or not full: return ""
+def _on_default(repo, full):
     main = default_branch(repo)
     for ref in ([main, "origin/" + (main.split("/", 1)[1] if main.startswith("origin/") else main)] if main else []):
         if _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")[0] == 0 and _git(repo, "merge-base", "--is-ancestor", full, ref)[0] == 0:
-            return full
-    return ""
+            return True
+    return False
+
+
+def verify_landed_sha(cwd, sha, repos=(), equivalent=None):
+    """(full sha, repo label) when sha is on a default branch, or equivalent(repo, sha) says its work is."""
+    for repo in dict.fromkeys([repo_of(cwd), *(os.path.realpath(r) for r in repos if os.path.isdir(r))]):
+        if not repo: continue
+        rc, full = _git(repo, "rev-parse", "--verify", "-q", str(sha) + "^{commit}")
+        if rc == 0 and full and (_on_default(repo, full) or (equivalent and equivalent(repo, full))):
+            return full, "" if repo == repo_of(cwd) else os.path.basename(repo)
+    return "", ""
 
 
 def _ignorable(path):
@@ -673,19 +706,22 @@ def lacks(cwd, sha, branch):
     return not all(_ignorable(f) for f in _git(cwd, "diff", "--name-only", sha, ref, "--", *touched)[1].splitlines() if f)
 
 
-def validate_why(text, cwd="", own=()):
+def validate_why(text, cwd="", own=(), repos=(), equivalent=None):
     kind, target = parse_why(text)
     if not kind:
-        return False, "--why must carry dup-of:<id>, landed:<sha>, superseded-by:<id>, operator: <reason>, void or rejected:<" + "|".join(REJECT_REASONS) + ">", "", ""
+        return False, "--why must carry dup-of:<id>, landed:<sha>, superseded-by:<id>, operator: <reason>, void: <reason> or rejected:<" + "|".join(REJECT_REASONS) + ">", "", ""
     if kind == "operator" and not target:
         return False, "operator needs a reason: --why 'operator: <what was said>'", kind, target
+    if kind == "void" and not target:
+        return False, "void needs a reason: --why 'void: <why this brief is void>'", kind, target
     if kind == "landed":
-        full = verify_landed_sha(cwd or ".", target)
+        full, where = verify_landed_sha(cwd or ".", target, repos, equivalent)
         if not full:
-            return False, f"landed:{target} is not a commit on the default branch or its origin counterpart (checked both, no fetch)", kind, target
-        if missing := [b for b in own if lacks(cwd or ".", full, b)]:
-            return False, f"landed:{target} does not hold the work on {', '.join(missing)} (checked commits, cherry-pick and touched files)", kind, target
-        target = full
+            return False, f"landed:{target} is not a commit on the default branch or its origin counterpart in this or any configured repo (no fetch)", kind, target
+        check = next((r for r in repos if os.path.basename(r) == where), cwd or ".") if where else (cwd or ".")
+        if missing := [b for b in own if lacks(check, full, b)]:
+            return False, f"landed:{target} does not hold the work on {', '.join(missing)} (checked commits, cherry-pick and touched files in {where or 'this repo'})", kind, target
+        target = f"{full}@{where}" if where else full
     return True, "", kind, target
 
 
@@ -720,12 +756,47 @@ def rejected_branches(root):
     return {c[0].strip(): c[1] for c in (l.split("\t") for l in lines) if len(c) > 1 and parse_why(c[1])[0] == "rejected"}
 
 
+def dropped_branches(root):
+    """Branch names with a deliberate row in dropped.tsv (first column); the '-' placeholder is ignored."""
+    try: lines = (pathlib.Path(root) / "dropped.tsv").read_text(errors="replace").splitlines()
+    except OSError: return set()
+    out = set()
+    for line in lines:
+        cells = line.split("\t")
+        if cells and cells[0].strip() and cells[0].strip() != "-": out.add(cells[0].strip())
+    return out
+
+
 def append_dropped(root, branches, why, successor=None):
     root, branches = pathlib.Path(root), [str(b) for b in branches if b] or ["-"]
     succ = successor_id(why) if successor is None else str(successor or "")
     clean = lambda x: re.sub(r"\s+", " ", str(x)).strip()
     with open(root / "dropped.tsv", "a") as f:
         for br in branches: f.write("\t".join((clean(br), clean(why), clean(succ))) + "\n")
+
+
+def _review_brief_sha(root, stem):
+    """The commit one review brief names, following a continuation or retry to the brief it continues."""
+    while stem:
+        for d in ("done", "queue-merged", "taken", "queue"):
+            try: text = (pathlib.Path(root) / d / f"{stem}.md").read_text(errors="replace")
+            except OSError: continue
+            if sha := _brief.review_sha(text): return sha
+        up = re.sub(r"-(cont|retry|nodiff)$", "", stem)
+        stem = "" if up == stem else up
+    return ""
+
+
+def review_verdict_shas(path, tid, prefix="") -> tuple[bool, list[str]]:
+    """(a reviewed row exists, shas named in its detail or brief) for rv/rv2 reviews of one logical target."""
+    found = []
+    for r in rows(path):
+        if r.status != "reviewed" or (prefix and not r.job_id.startswith(prefix + "-")) or not (m := re.match(r"rv\d*-(.+)$", r.job_id or "")): continue
+        if CHAIN_RE.sub("", m[1].removesuffix("-nodiff")) == tid: found.append(r)
+    root = pathlib.Path(path).parent
+    shas = [x for r in found for x in re.findall(r"\b[0-9a-f]{7,40}\b", r.detail or "")]
+    shas += [s for r in found if (s := _review_brief_sha(root, r.job_id))]
+    return bool(found), list(dict.fromkeys(shas))
 
 
 CHAIN_RE = re.compile(r"(-cont|-retry|-rq\d*)+$")

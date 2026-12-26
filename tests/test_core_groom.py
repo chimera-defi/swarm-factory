@@ -88,3 +88,40 @@ def test_resolve_briefs_are_dropped_only_with_landing_proof_and_unmerge_restores
     (root / "taken" / f"{bid}.md").rename(root / "queue" / f"{bid}.md")
     assert groom.unmerge(root, bid).startswith("unmerged")
     assert _queued(root) == [f"rb-repo-{n}" for n in ("a1", "a2", "a3", "gone")]
+
+
+def test_dead_dupes_and_parked_briefs_are_moved_not_deleted_and_restorable(swarm_stack, tmp_path, monkeypatch):
+    groom, _, root, repo = _setup(swarm_stack, tmp_path, monkeypatch)
+    git(repo, "checkout", "-qb", "lane/hunt-dead-20251225-swarm", "main")
+    (repo / "d").write_text("d")
+    git(repo, "add", "d")
+    git(repo, "commit", "-qm", "dead")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "-q", "--no-ff", "-m", "land dead", "lane/hunt-dead-20251225-swarm")
+    _brief(root, "hunt-dead-20251225", repo, "dead sweep")
+    _brief(root, "hunt-dup-a-20251225", repo, "same sweep; REPORT: result.")
+    _brief(root, "hunt-dup-b-20251225", repo, "same sweep; REPORT: result.")
+    parked = _brief(root, "hunt-park-20251225-cont-cont-cont", repo, "park me")
+    os.utime(parked, (time.time() - 100 * 3600,) * 2)
+    groom.groom(root, False, {"auto": ["park"]})
+    got = _queued(root)
+    assert "hunt-dead-20251225" not in got and (root / "done" / "hunt-dead-20251225.md").exists()
+    dups = [t for t in got if t.startswith("hunt-dup-")]
+    assert dups == ["hunt-dup-a-20251225"]
+    assert (root / "queue-merged" / "hunt-dup-b-20251225.md").exists()
+    assert "hunt-dup-a-20251225\thunt-dup-b-20251225" in (root / "queue-merged" / "DUPS.tsv").read_text()
+    assert (root / "queue-parked" / parked.name).exists()
+    assert parked.stem in (root / "queue-parked" / "REASONS.tsv").read_text()
+    assert not (root / "queue" / parked.name).exists()
+
+
+def test_ready_priority_preserves_task_example(tmp_path):
+    from swarm.core import groom, claim, brief
+    job = groom._Groom(tmp_path, False, {}, time.time(), None, None, claim)
+    (tmp_path / "LAND_READY.tsv").write_text("repo\ta\tb\tc\td\tREADY\n")
+    body = "Check this example:\npriority: 2"
+    p = _brief(tmp_path, "rbb-repo", tmp_path / "repo", body)
+    job.pri()
+    headers, remaining = brief.parse_headers(p.read_text())
+    assert remaining.strip() == body
+    assert headers.get("priority", headers.get("pri")) == "7"

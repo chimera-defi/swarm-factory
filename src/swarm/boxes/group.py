@@ -2,6 +2,7 @@
 The runner module arrives through configure(); the queue scan only claims briefs this lane could take itself."""
 import os, re, subprocess, time
 from swarm.core import brief as _brief, pools, queue as _queue
+from swarm.core.execute import CommitError
 _run = None
 
 
@@ -50,8 +51,7 @@ def _eligible(lane, f, key0, haiku_stuck=False):
     if want not in ("any", lane) or not _plain(f.stem, opts) or not os.path.isdir(cwd): return None
     if group_key(cwd, body, opts) != key0: return None
     if pools.LANES.get(lane, (None, None, False))[2] and _run.public_reason(cwd, body, opts): return None
-    probe = {"id": f.stem, "cwd": cwd, "brief": body}
-    if _run.BOX_FAILS.get(f.stem, 0) >= 2 or _run.host_file_brief(probe) or _run.host_wait(f.stem, opts, cwd, body): return None
+    if _run.host_only(f.stem, opts, cwd, body): return None   # no box can run it, so it joins no box group
     if time.time() < _run.cooling.get(f.stem, 0) or _run.skip_reason(f.stem, cwd, body): return None
     if lane in _run.tried.get(_run.base(f.stem), ()): return None
     try:
@@ -65,7 +65,7 @@ def _eligible(lane, f, key0, haiku_stuck=False):
 def group_claim(lane, primary, most=None):
     """Atomically move up to most-1 compatible queued briefs into taken/ beside primary; [] when grouping is off or unsafe."""
     most = group_max_jobs() if most is None else most
-    if most <= 1 or not _plain(primary.get("id"), primary.get("opts") or {}): return []
+    if most <= 1 or _run.draining() or not _plain(primary.get("id"), primary.get("opts") or {}): return []
     try: key0 = group_key(primary["cwd"], primary.get("brief", ""), primary.get("opts") or {})
     except Exception: return []
     out = []
@@ -116,6 +116,7 @@ def group_open(lane, tasks):
             shared = task["shared"] = _run.main_worktree(path)
             if shared and os.path.realpath(shared) == os.path.realpath(path): task["shared"] = shared = None
             task["shared_head"] = _run.git(shared, "rev-parse", "HEAD") if shared else None
+            task["shared_state"] = _run.shared_snapshot(shared) if shared else None
             start = time.time(); task["t_start"] = start
             _run.note(lane, task["id"], "start"); _run._task_open(lane, task)
             try: (_run.ROOT / "live" / f"{task['id']}.start").write_text(f"{start}\n")
@@ -135,11 +136,13 @@ def _apply_patch(path, patch):
     return err or "patch did not apply"
 
 
-def group_finish(lane, specs, results, provider, did):
-    """Apply each non-primary result to its own worktree and send it through the normal job finish path."""
+def group_finish(lane, specs, results, provider, did, skip=()):
+    """Apply each non-primary result to its own worktree and send it through the normal job finish path.
+    skip: member ids whose result already landed through on_result; they are never finished twice nor released."""
     byid = {str(r.get("id")): r for r in results or ()}
     closed = []
     for spec in (specs or ())[1:]:
+        if str(spec.get("id")) in skip: continue
         task, res = spec.get("task"), byid.get(str(spec.get("id")))
         if not task: continue
         if res is None:
@@ -150,6 +153,7 @@ def group_finish(lane, specs, results, provider, did):
             log = _run.OUT / f"{tid}.{lane}.log"
             log.write_text(f"sandbox {provider} {did} rc={rc}\n{text}")
             task["box_id"] = did
+            _run.note(lane, tid, "sandbox", provider, did, f"rc={rc}")
             task["model_eff"], task["variant_eff"] = spec.get("model"), spec.get("variant")
             _run.write_settings(lane, task, spec.get("model"), spec.get("variant"), "agent37" if provider == "ssh" else provider)
             if files:
@@ -160,7 +164,9 @@ def group_finish(lane, specs, results, provider, did):
                 (_run.OUT / f"{tid}.patch").write_bytes(patch)
                 patch_err = _apply_patch(tree[1], patch)
                 if patch_err: _run.note(lane, tid, "group patch apply failed", patch_err)
-            if tree and _run.git(tree[1], "status", "--porcelain"): _run.commit_all(tree[1], task, f"sandbox result of {tid}")
+            if tree and _run.git(tree[1], "status", "--porcelain"):
+                own_msg = (((res.get("refs") or {}).get("own") or {}).get("message")) or ""
+                _run.commit_all(tree[1], task, own_msg or f"sandbox result of {tid}")
             changed = bool(tree and _run.git(tree[1], "rev-parse", "HEAD") != task.get("start"))
             blocked, bline = ("", "")
             if rc == 0 and not _run.base(tid).startswith(("rv", "split-")) and not ((res.get("refs") or {}).get("moved")):
@@ -182,6 +188,14 @@ def group_finish(lane, specs, results, provider, did):
             detail = patch_err if patch_err else _run.receipt(task, tree, lane, state)
             _run._finish(lane, task, state, detail, log.name, start, slot_release=False)
             closed.append(tid)
+        except CommitError as e:
+            try:
+                _run.note(lane, task.get("id", "-"), "commit failed, work left in worktree", str(e)[:160])
+                _run._finish(lane, task, "fail commit", str(e)[:160], log.name, task.get("t_start") or time.time(), slot_release=False)
+                closed.append(task.get("id"))
+            except Exception as e2:
+                _run.note(lane, task.get("id", "-"), "box group commit failure close failed", str(e2)[:120])
+            group_release([task])
         except Exception as e:
             try: _run.note(lane, task.get("id", "-"), "box group finish failed", str(e)[:120])
             except Exception: pass

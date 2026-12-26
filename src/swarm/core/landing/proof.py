@@ -3,13 +3,13 @@ landed_proof(repo, branch, main) -> (ok, how): the tip must be an ancestor of ma
 second parent, an ok status row with commits>0, or commits past its reflog creation base). `landed.txt` is never evidence."""
 import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time
 
-from swarm.core import history
+from swarm.core import history, state as _state
+from swarm.core import config as _config
 from swarm.core.landing import state as landing_state
 from swarm.core.paths import CODE, ROOT   # noqa: F401  (CODE kept for parity with the old flat import)
 
 
-_status_file = history.status_file
-STATUS_F = _status_file(ROOT)
+STATUS_F = history.status_file(ROOT)
 
 
 def _run(repo, *a):
@@ -206,9 +206,14 @@ def _status_scan(path, mtime_ns, size):
 
 def _status_proves(status_file, tid):
     if not tid or not status_file: return False
+    return tid in status_commits(status_file)
+
+
+def status_commits(status_file):
+    """{job ids whose newest ok status row reports commits>0} as a frozenset."""
     try: st = pathlib.Path(status_file).stat()
-    except OSError: return False
-    return tid in _status_scan(str(status_file), st.st_mtime_ns, st.st_size)[0]
+    except OSError: return frozenset()
+    return _status_scan(str(status_file), st.st_mtime_ns, st.st_size)[0]
 
 
 def status_shas(status_file):
@@ -216,6 +221,16 @@ def status_shas(status_file):
     try: st = pathlib.Path(status_file).stat()
     except OSError: return {}
     return _status_scan(str(status_file), st.st_mtime_ns, st.st_size)[1]
+
+
+def done_found(rows, status_file):
+    """(job, sha, landed) for build rows whose head (or ok commits>0 STATUS sha) is a commit past base."""
+    ssha, sok = status_shas(status_file), status_commits(status_file)
+    out = []
+    for job, head, base, landed in rows:
+        sha = head if head else (ssha.get(job, "") if job in sok else "")
+        if sha and sha != base: out.append((job, sha, landed))
+    return out
 
 
 def _creation_base(repo, branch_ref):
@@ -382,6 +397,14 @@ def _ledger_at(path, mtime_ns, size):
 
 
 @functools.lru_cache(maxsize=16)
+def _ledger_tips(path, mtime_ns, size):
+    """{archived tip: its ledger rows}: landing() asks for one tip at a time, thousands of times a pass."""
+    out = collections.defaultdict(list)
+    for r in _ledger_at(path, mtime_ns, size): out[r[3]].append(r)
+    return dict(out)
+
+
+@functools.lru_cache(maxsize=16)
 def _train_at(path, mtime_ns, size):
     """{the lane's own tip: [(merge, repo)]} of the merged train rows, also when a resolver's branch carried the work."""
     try:
@@ -424,6 +447,28 @@ def _on(repo, sha, main):
     return bool(sha) and _run(repo, "merge-base", "--is-ancestor", sha, main)[0] == 0
 
 
+def landed_trio(root, repo, branch, tip, main):
+    """(source branch, source commit, commit on main, evidence) for one proof landing: the ledger or train record first,
+    then git proof alone (a merge commit whose second parent is tip, tip itself on main, or main's copy of tip's commits).
+    All three come from one call, so a proof landing records them in the same step."""
+    branch, tip = str(branch or ""), str(tip or "")
+    got, how = landing(root, repo, branch, tip, main)
+    if not got and tip:
+        msha = _rev(repo, main)
+        if msha:
+            rc, out = _run(repo, "rev-list", "--merges", "--parents", msha)
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and tip in parts[2:]:
+                    got, how = parts[0], "merge-parent"; break
+            if not got and _on(repo, tip, msha):
+                got, how = tip, "on-main"
+            if not got:
+                c = copied(str(repo), tip, msha)
+                if c: got, how = c, "copied"
+    return branch, tip, got or "", how
+
+
 def landing(root, repo, branch, tip, main):
     """(commit on main, evidence) when the archive ledger or a merged train row whose src is exactly tip says tip landed, else ('', '').
     A rebased landing leaves tip off main: the row is what ties the two together."""
@@ -431,7 +476,7 @@ def landing(root, repo, branch, tip, main):
         return "", ""
     main = _rev(repo, main)
     name = lane_name(branch)
-    rows = [r for r in ledger(root) if r[2] == name and r[3] == tip and r[6] and r[1] == repo_key(repo) and _on(repo, r[6], main)]
+    rows = [r for r in _cached(_ledger_tips, pathlib.Path(root) / LEDGER, {}).get(tip, ()) if r[2] == name and r[6] and r[1] == repo_key(repo) and _on(repo, r[6], main)]
     if rows:
         return rows[-1][6], rows[-1][5]
     for sha, where in _cached(_train_at, pathlib.Path(root) / "train.json", {}).get(tip, []):
@@ -539,8 +584,8 @@ def log_no_landed(root, branch, how):
 
 # ---- done = merged, tested, live where deployed, branch and worktree gone. Counted and reported, never a hold.
 DONE_CHECKS = ("merge", "test", "live", "branch", "worktree")
-DEPLOYED = ("claude-remote-session-skill",)   # plus the swarm's own checkout and any repo with a refs/swarm-live/ ref
-NOT_CODE = re.compile(r"(?:^|/)(?:docs/|test_[^/]*\.py$|[^/]*\.(?:md|tsv)$)")
+def deployed_live():
+    return (_config.site("crss_repo"),)   # plus the swarm's own checkout and any repo with a refs/swarm-live/ ref
 TESTED = re.compile(r"(?mi)^Tested:[ \t]*\S.*\bpass[ \t.]*$")
 NOT_PASSED = re.compile(r"(?i)\b[1-9]\d* (?:tests? )?(?:failed|failing|failures?|errors?)\b|(?<![\w./=-])(?<!\b0 )(?<!\b0 test )(?<!\b0 tests )failed(?![\w/=-]|\.\w)|(?:\bnot|\bnever|n't)\s+pass")   # a result, not a command's "-k 'not slow'"
 
@@ -571,7 +616,7 @@ def done_facts(repo, main, root):
             if (c := todo.pop()) in parents and c not in land: land[c] = on_main; todo += parents[c]
     return {"repo": str(repo), "main": line[0] if line else main, "root": pathlib.Path(root), "train": train, "live": live[0] if live else "",
             "archived": archived(repo), "parents": parents, "live_has": _reach(repo, parents, live[0]) if live else frozenset(), "code": {},
-            "deployed": bool(live) or os.path.basename(repo) in DEPLOYED or os.path.realpath(repo) == os.path.realpath(root),
+            "deployed": bool(live) or os.path.basename(repo) in deployed_live() or os.path.realpath(repo) == os.path.realpath(root),
             "land": land, "message": message, "reverted": reverted(message.items()),
             "heads": {ref for ref, _ in refs if ref.startswith("refs/heads/")},
             "checked_out": {l[7:] for l in out("worktree", "list", "--porcelain").splitlines() if l.startswith("branch ")}}
@@ -592,7 +637,7 @@ def _brings_code(f, land):
     if land not in f["code"]:
         merge = len(f["parents"][land]) > 1
         # a fast-forward or direct landing has no merge commit: everything not yet live counts, and with no live ref nothing bounds it
-        f["code"][land] = not merge and not f["live"] or any(not NOT_CODE.search(x) for x in _run(
+        f["code"][land] = not merge and not f["live"] or any(not _state.NOT_CODE.search(x) for x in _run(
             f["repo"], "diff", "--name-only", *([f"{land}^1", land] if merge else [f"{f['live']}...{land}"]))[1].splitlines())
     return f["code"][land]
 
@@ -662,6 +707,7 @@ def landed_proof(repo, branch, main, status_file=None):
     if not (how == "empty" and _creation_base(repo, branch_ref) == tip):
         got, why = landing(pathlib.Path(status_file or STATUS_F).parent, repo, branch, tip, main_sha)
         if got: return True, why
+    if how == "not-ancestor" and copied(str(repo), tip, main_sha): return True, "copied"
     return ok, how
 
 
