@@ -283,3 +283,24 @@ def test_the_review_only_lane_does_not_ask_git_about_builds_and_worked_bases_fol
     assert run.reviews.worked_bases() == {"a"}
     with ledger.open("a") as f: f.write("10:01Z\tplain\tb\tok\tcommits=2\n")
     assert run.reviews.worked_bases() == {"a", "b"}
+
+
+def test_superseded_first_review(swarm_stack, tmp_path, monkeypatch):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "old", "changes")
+    def skip(tid="rv-old", fresh=True):
+        return run.skip_reason(tid, str(repo), "review", fresh=fresh)
+    assert skip(fresh=False) is None
+    ledger = root / "dropped.tsv"
+    for successor in ("old-cont", "lane/old-retry-swarm@abcdef01", "rv-old"):
+        ledger.write_text(f"lane/old-swarm\tsuperseded-by:{successor}\n")
+        assert skip() is None
+    ledger.write_text("lane/old-swarm\tsuperseded-by:new\tnew\n")
+    assert skip(fresh=False) == skip() == "review target superseded"
+    assert skip("rv2-old") is None
+    monkeypatch.setitem(run.pools.R, "tuning", {"skip_superseded_reviews": False})
+    assert skip(fresh=False) is None
+    monkeypatch.setitem(run.pools.R["tuning"], "skip_superseded_reviews", True)
+    _branch(repo, "other", "changes")
+    git(repo, "checkout", "-q", "lane/other-swarm")
+    assert skip() is None

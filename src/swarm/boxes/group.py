@@ -79,7 +79,7 @@ def group_claim(lane, primary, most=None):
         if len(out) >= most - 1: break
         try: task = _eligible(lane, f, key0, haiku_stuck)
         except Exception: continue
-        if not task: continue
+        if not task or _run.write_targets(task): continue
         try: task_writes = _run.write_files(task["opts"], task["brief"])
         except Exception: continue
         if writes & task_writes: continue

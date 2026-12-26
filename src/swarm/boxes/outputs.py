@@ -1,11 +1,11 @@
 """Scrub box errors, check returned archives and restore named home outputs."""
-import io, os, pathlib, tarfile
+import io, os, pathlib, tarfile, tempfile
 from swarm.core import secrets as _secrets
 
 
 def scrub_box_error(task, err, scrub):
     """A box error for a note or STATUS row: keys and the task's env secret values are removed first."""
-    values = [str(v) for v in ((task.get("opts") or {}).get("env") or {}).values() if v]
+    values = _secrets.env_secret_values((task.get("opts") or {}).get("env"))
     try: return _secrets.scrub(scrub(str(err)), values=values)
     except Exception: return "box error"
 
@@ -42,6 +42,10 @@ def land_writes(lane, task, files, writes, write_ok, note):
         data = members.get(os.path.normpath(rel))
         if data is None: continue
         p = pathlib.Path(hp)
-        if p.exists() or not write_ok(p, home, None, False): note(lane, task["id"], "box output refused", f"{hp} changed or is not writable from the box"); continue
+        if p.resolve() != p or p.exists() or not write_ok(p, home, None, False): note(lane, task["id"], "box output refused", f"{hp} changed or is not writable from the box"); continue
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp"); tmp.write_bytes(data); os.replace(tmp, p)
+        with tempfile.NamedTemporaryFile(dir=p.parent) as tmp:
+            tmp.write(data)
+            tmp.flush()
+            try: os.link(tmp.name, p)
+            except FileExistsError: note(lane, task["id"], "box output refused", f"{hp} already exists")

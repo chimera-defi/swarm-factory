@@ -164,7 +164,7 @@ def test_host_phase_follows_a_prep_that_rebased_and_tested(tmp_path, monkeypatch
     _finish(root, prep)
     assert L.owners(root, table, {str(repo): "main"}, now + 7200, add) == [made[1]] and made[1].startswith("landhost-")
     host = (root / "queue" / f"{made[1]}.md").read_text()
-    assert "where: host" in host and f"Prep job {prep} rebased" in host and "git rebase" not in host.split("Review:")[0]
+    assert "where: host" in host and f"Prep job {prep} finished" in host and "pass and command for this branch at the exact current SHA" in host
 
 
 def test_failed_prep_falls_back_to_the_full_host_landing(tmp_path, monkeypatch):

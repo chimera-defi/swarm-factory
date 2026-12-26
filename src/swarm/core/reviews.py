@@ -7,7 +7,7 @@ from __future__ import annotations
 import functools, hashlib, json, os, pathlib, re, subprocess, time
 
 from swarm.core import brief as _brief, derived as _derived
-from swarm.core import history as _history
+from swarm.core import history as _history, config as _config
 
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
 HEADER_KEYS = _brief.KEYS   # one header-key list (routing.HEADER_KEYS); run.py re-exports it
@@ -547,6 +547,21 @@ def running_review_siblings(tid, cwd="", root=None):
 
 
 _SKIP = {}
+def _superseded_review(tid, target, branch):
+    """Match the actual branch. A retry or handoff to this review still needs it."""
+    if not tid.startswith("rv-") or not target or branch != f"lane/{target}-swarm":
+        return False
+    rows = _run.land_ready.landing_state.tsv_rows(pathlib.Path(_run.ROOT) / "dropped.tsv")
+    for row in reversed(rows):
+        if row[0] != branch: continue
+        if len(row) < 2 or not row[1].startswith("superseded-by:"): return False
+        successor = _history.successor_id(row[1]).split("@")[0]
+        if successor.startswith("lane/"):
+            successor = successor[5:].removesuffix("-swarm").removesuffix("-train")
+        return bool(successor) and _run.base(successor) not in (target, _run.base(tid))
+    return False
+
+
 def skip_reason(tid, cwd, body, fresh=True):
     """Why this brief must not start (the work is done or queued elsewhere), else None. fresh asks now; not fresh reuses the scan answer for up to a minute while HEAD, main and the ledgers are unchanged."""
     if not fresh:
@@ -561,7 +576,7 @@ def _skip_key(tid, cwd, body):
     for p in (root / "dropped.tsv", _history.status_file(root), root / "preflight.json"):
         try: s = p.stat(); st.append((s.st_mtime_ns, s.st_size))
         except OSError: st.append(None)
-    return (tid, cwd, hash(body), _run.git(cwd, "rev-parse", "HEAD", _run.rebase.default_branch(repo_root(cwd))), int(time.time() // 60), tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
+    return (_config.tuning(_run.pools.R, "skip_superseded_reviews"), tid, cwd, hash(body), _run.git(cwd, "rev-parse", "HEAD", _run.rebase.default_branch(repo_root(cwd))), int(time.time() // 60), tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
 def _skip_reason(tid, cwd, body):
     if tid.startswith("rv") and repo_unowned(cwd): return "unowned repo"
     if tid.startswith("rv") and _run.rv_no_diff(cwd, body, reviewed_branch(tid, cwd) or "HEAD"):
@@ -594,6 +609,8 @@ def _skip_reason(tid, cwd, body):
             return f"review still running: {', '.join(sibs[:3])}"
     if tid.startswith("rv"):
         target, branch = rv_target(tid), reviewed_branch(tid, cwd)
+        if _config.tuning(_run.pools.R, "skip_superseded_reviews") and _superseded_review(tid, target, branch):
+            return "review target superseded"
         repo = _run.git(cwd, "rev-parse", "--show-toplevel") or cwd
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"

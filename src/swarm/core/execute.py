@@ -248,12 +248,22 @@ def unstage_pins(path):
     pins = [l.split("\t", 1)[1] for l in raw.splitlines() if l.startswith(":160000 160000 ")]
     if pins: subprocess.run(["git", "-C", path, "reset", "-q", "HEAD", "--", *pins], capture_output=True)
 OOM_HINT = "The last run was killed at the job memory cap: stream or sample large inputs, never load a whole data set or transcript store, and run a narrow test selection.\n"
-def save_wip(lane, task, tree, why, rc=None):
+def park_brief(src):
+    if not src: return
+    src = pathlib.Path(src)
+    try:
+        parked = ROOT / "queue-parked"; parked.mkdir(exist_ok=True)
+        dest = parked / src.name
+        src.rename(dest if not dest.exists() else parked / f"{src.stem}.{time.time_ns()}.md")
+    except OSError as e: _run.note("-", src.stem, "park failed", str(e)[:160])
+
+
+def save_wip(lane, task, tree, why, rc=None, *, resume=True):
     """WIP-commit a dirty worktree and queue <id>-cont.md so the rerun builds on it; capped chains park instead."""
     tid = task["id"]; path, branch, base = tree[1], tree[2], tree[3]; b = _run.base(tid)
     dirty = _run.git(path, "status", "--porcelain"); ahead = _run.git(path, "rev-list", "--count", f"{base}..HEAD") or "0"
     if dirty: commit_all(path, task, f"WIP: {why}"); _run.note(lane, tid, "WIP committed", why)
-    if not (dirty or ahead != "0"): return None
+    if not resume or not (dirty or ahead != "0"): return None
     prio = tier_line(task); o = dict(task.get("opts", {})); rows = status_rows()
     if rc == 124 and any(len(c) > 3 and c[3] == "fail rc=124" and _run.base(c[2]) == b for c in rows): o["timeout"] = str(2 * pools.R["lanes"][lane]["time_limit_s"])
     par = f"parallel: {o['parallel']}\n" if o.get("parallel") in ("yes", "no") else ""
@@ -268,10 +278,7 @@ def save_wip(lane, task, tree, why, rc=None):
         current = ["", lane, tid, f"fail rc={rc}", f"commits={count} sha={sha}", "", f"{tid}.{lane}.log"]
     if cont_capped(task, current, rows):
         state = f"fail rc={rc}" if rc else (why or "fail"); src = pathlib.Path(task["file"]) if task.get("file") else None
-        try:
-            parked = ROOT / "queue-parked"; parked.mkdir(exist_ok=True)
-            if src: dest = parked / src.name; src.rename(dest if not dest.exists() else parked / f"{src.stem}.{time.time_ns()}.md")
-        except OSError: pass
+        park_brief(src)
         _run.stuck(task, lane, state, f"{tid}.{lane}.log")
         _post_stuck(task, f"contcap-{b}", f"swarm STUCK: {tid} continuation capped (last lane {lane}, {state}); see swarm/STUCK.md")
         task["parked_cont"] = True; return False

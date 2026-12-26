@@ -25,6 +25,7 @@ HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier
 OPTIONAL_KEYS = HEADER_KEYS - {"cwd", "lane"}   # header lines that may follow the cwd:/lane: pair
 # Scheduler/tool tuning knobs live in routing.json "tuning" (or the matching schedule/limits/tick key); these are only fallbacks for older configs.
 TUNING_DEFAULTS = {
+    "skip_superseded_reviews": True, "job_token_cap": 54_000_000,
     "max_attempts": 4, "rate_attempts": 4, "go_max_age_s": 5 * 3600, "meter_retry_s": 300,
     "mem_reserve_kb": 1_000_000, "heavy_bytes": 10_000_000, "hamster_max": 26000,
     "default_priority": 5, "provider_retry_s": 60, "after_grace_s": 120, "stream_quiet_s": 20,

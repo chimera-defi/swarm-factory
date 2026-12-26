@@ -7,7 +7,7 @@ from swarm.core import config as _config
 from swarm.core import execute as _execute
 from swarm.core.jobproc import ResSampler, _proc_stat, cgroup_dir, cgroup_stats, job_popen, scope_name, scope_oom, scope_rc, tree_stats  # noqa: F401
 from swarm.core import paths as _paths
-from swarm.core import pools
+from swarm.core import pools, prompt
 from swarm.core import receipt as _receipt_mod
 from swarm.core import telemetry_parse as _tp
 from swarm.core.landing import state as _landing_state
@@ -309,11 +309,33 @@ def _opencode_attempt(L, ta, env, task, cwd, brief):
                 cfg["plugin"] = [str(pools.SPOTLIGHT_PLUGIN)]
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
         except (ValueError, TypeError): pass
-    return model, variant, _execute.opencode_argv(model, variant, cwd, brief, codemode=cm), env
+    cmd = _execute.opencode_argv(model, variant, cwd, brief, codemode=cm)
+    if task.get("token_cap") and "--format" not in cmd:
+        cmd[2:2] = ["--format", "json"]
+    return model, variant, cmd, env
 def _job_tmp(task):
     d = task.get("_job_tmp")
     if d and os.path.isdir(d): return d
     d = task["_job_tmp"] = tempfile.mkdtemp(prefix="swarm-j-", dir=_clean.TMP or "/tmp"); return d
+
+def _token_cap(tid):
+    cap = _config.tuning(pools.R, "job_token_cap")
+    if tid.startswith("rv2-") or type(cap) is not int or cap <= 0: return 0
+    return cap if prompt._hash_arm(tid, 0.5, ":974-cap") else 0
+
+
+def _step_tokens(log, offset):
+    """Consume complete JSONL events once. Leave an unfinished line for the next poll."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            data = stream.read()
+    except OSError: return offset, 0
+    end = data.rfind(b"\n") + 1
+    try: usage = _tp.oc2_usage(data[:end].decode(errors="replace"))
+    except (ValueError, TypeError, AttributeError, OverflowError): usage = None
+    return offset + end, sum(usage[k] for k in ("inp", "out", "reason", "cache")) if usage else 0
+
 
 def _command(lane, task, cwd, brief, limit):
     env = dict(os.environ, DEVIN_DELEGATE_TIMEOUT=str(limit)); model, _, public_only, _ = pools.LANES[lane]; L = _lane_conf(lane); tool = L["tool"]; tid = task["id"]; opts = task.get("opts") or {}
@@ -324,6 +346,7 @@ def _command(lane, task, cwd, brief, limit):
     variant = None; base_env = None; tier_plans = pools.tier_plan(L, task) if tool == "opencode" else []
     brief += _execute.search_hint(L)
     if tool == "opencode":
+        task["token_cap"] = _token_cap(tid)
         ta0 = tier_plans[0] if tier_plans else None
         if public_only: env = _run.clean_env(); env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)   # clean_env drops the job tmp; keep it for a public-only host job
         base_env = dict(env)
@@ -358,6 +381,8 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
     cmd, unit, mem, tier_plans, base_env, log = spec["cmd"], spec["unit"], spec["mem"], spec["tier_plans"], spec["base_env"], spec["log"]
     tid = task["id"]; tpath = tree[1] if tree else None; base = tree[3] if tree else None; provider = pools.LANES[lane][1]
     key_leaked = rate_waited = priv_reported = False; attempt = tier_i = 0; text = ""; errs = ""
+    cap = task.get("token_cap") if tool == "opencode" else 0
+    offset = used = 0
     while attempt < _run.RATE_ATTEMPTS:
         if cancel_requested(tid): return None, ("cancelled", "-", log.name)
         start = time.time(); deadline, hard = start + limit, start + _run.HARD_LIMIT
@@ -377,6 +402,12 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                 try: lsz = log.stat().st_size
                 except OSError: lsz = 0
                 if lsz != last_sz: last_sz, last_grow = lsz, now
+                if cap and lsz != last_cost_sz:
+                    offset, delta = _step_tokens(log, offset)
+                    used += delta
+                    if used >= cap:
+                        note(lane, tid, "token_cap", f"{used} >= {cap} tokens")
+                        rc = 1; break
                 if tool == "opencode" and _run.stream_error(log, lsz, model, last_grow): rc = 1; break
                 if lsz != last_cost_sz and (over := pools.job_over_cap(lane, log)):
                     cost_cap = True; note(lane, tid, "cost_cap", f"${over[0]:.2f} > job_usd ${over[1]:g}"); rc = 1; break
@@ -400,6 +431,15 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
             if label:
                 _execute.reset_tree(tpath, base); note(lane, tid, label, "branch reset to base")
                 key_leaked |= label == "fail key-in-diff"; priv_reported |= label == "fail priv-report-in-diff"   # a retry never clears an earlier leak
+        if cap and used >= cap:
+            task["token_capped"] = True
+            reason = f"{used} >= {cap} tokens"
+            if key_leaked or priv_reported:
+                return None, ("fail key-in-diff" if key_leaked else "fail priv-report-in-diff", reason, log.name)
+            if tree:
+                try: _execute.save_wip(lane, task, tree, reason, resume=False)
+                except _execute.CommitError as e: reason += f" (WIP uncommitted: {str(e)[:160]})"
+            return None, ("fail token_cap", reason, log.name)
         errs = tool_errors(text, lane, model)
         if not key_leaked and rc != 0 and (ni := _execute.tier_next(tier_plans, tier_i, errs)):
             tier_i = ni; model, variant, cmd, env = _opencode_attempt(L, tier_plans[tier_i], dict(base_env or {}), task, cwd, brief)
@@ -623,6 +663,10 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             if blocked == "all":
                 _execute.reset_tree(task["tree"][1], head)
                 (OUT / f"{tid}.patch").unlink(missing_ok=True)
+    if task.pop("token_capped", False):
+        _execute.close_job(lane, task, state, got, log, start=start, duration=True)
+        _execute.park_brief(file)
+        release(); return
     if task.get("kept"):
         why = _run.accept(lane, task, state)
         if why: _drop_reviews(tid)

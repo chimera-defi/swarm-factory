@@ -178,7 +178,7 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 EOF
-printf 'JOB_USERS="%s"\nMIRROR="%s"\nJOBRUN_STRICT=0\n' "$JOBS" "$MIRROR" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
+printf 'JOB_USERS="%s"\nMIRROR="%s"\nJOBRUN_STRICT=0\nADMIN_USER="%s"\n' "$JOBS" "$MIRROR" "$ADMIN_USER" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
 systemctl daemon-reload
 [ -z "$relogind" ] || systemctl restart systemd-logind
 systemctl enable --now jobegress.service jobctl-reap.timer
