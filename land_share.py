@@ -261,7 +261,7 @@ def brief_prep(r, main):
             f"Branches, oldest first:\n{listing}\n"
             f"For each branch: `git checkout -q BRANCH`, then `git rebase {main}`. If a conflict stops it, resolve it keeping both sides' intent, `git add` the files and `git rebase --continue`; a conflict you cannot resolve means `git rebase --abort` and listing the branch as conflicted. Do not rewrite commit messages or trailers.\n"
             "After each rebase run the tests for what changed (the touched test files with `python3 -m pytest FILE -q`, or the repo's test command from AGENTS.md or CLAUDE.md). A branch whose tests fail stays rebased and is listed as failed.\n"
-            "Final message, one line per branch: branch, rebased or conflicted, tests pass or fail with the command. Nothing else.\n")
+            "Final message, one line per branch: branch, rebased or conflicted, full tested HEAD SHA, tests pass or fail with the command. Nothing else.\n")
 def brief(r, main, prep=None):
     import archive_land   # it imports this module
     swarm = config.role("swarm")
@@ -281,7 +281,7 @@ def brief(r, main, prep=None):
             f"commit trailer (`swarm status rv-<job>` shows one already done). Without one, queue an rv brief with `swarm add` and leave that branch;\nif you are a Claude model, never review it yourself. Do not push or open PRs on SharedStake repos. Do not merge a branch under held/,\n"
             f"one marked do-not-land, or one whose review says drop or fix. Do not force-push or reset.\n"
             f"On GitHub a local merge does not count. First look for an open PR for this branch into {main}. Leave the branch if someone else's open PR touches the same files.\n"
-            + (f"Prep job {prep} rebased these branches onto {main} and ran their tests on a box (its STATUS row is ok). For each branch check `git merge-base --is-ancestor {main} BRANCH`; a branch that fails it gets the rebase and its tests here.\n" if prep else
+            + (f"Prep job {prep} finished. Check each branch with `git merge-base --is-ancestor {main} BRANCH` and compare its full HEAD SHA with the prep result. For an existing PR preserve the reviewed head. For new work rebase if behind {main}. Run the affected tests unless prep explicitly reports a pass and command for this branch at the exact current SHA on current {main}. Leave failing branches unmerged.\n" if prep else
                f"For new work, rebase on current {main}. For an existing PR verify the exact reviewed head against current {main} without rewriting it. In both cases run the tests for what changed on a box when the repo allows it (boxrun DIR 'CMD', ssh box first; here only for money/trading/private repos; a branch marked tested train needs no rerun only when the rebase leaves it on the base the train tested).\n")+
             f"New GitHub PR: push the reviewed branch, use `gh pr create` with the test result and a body ending '— Written by <your model> (as swarm lander){behalf}.', report the PR URL and head SHA for the next land pass and end the job immediately. Leave the branch and worktree intact.\n"
             "PR already open at job start: verify the head matches the reviewed and tested commit, then check once with `gh pr checks <n>`. Unless all expected checks are present and every check passes, report the status, leave the PR for the next land pass and end the job. Otherwise merge visibly with `gh pr merge <n> --merge --match-head-commit <sha> --body \"Tested: <command> pass\"` and pull.\n"
@@ -318,7 +318,7 @@ def owners(root, table, mains, now, add):
         if "/scratchpad/" in r["repo"] or not urgent and not url and r["since_h"] is None: continue   # a session's throwaway, or a job directory that has no landing at all
         stamp, main = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%m%d%H%M"), mains[r["repo"]]
         cyc = _cycle(root, name); kind, pid = (cyc[-1][1], cyc[-1][2]) if cyc else ("", "")
-        if kind == PREP and _prep_ok(root, pid) and all(git(r["repo"], "merge-base", "--is-ancestor", main, u["info"]) is not None for u in r["wait"]):
+        if rule != "pr_only" and kind == PREP and _prep_ok(root, pid) and all(git(r["repo"], "merge-base", "--is-ancestor", main, u["info"]) is not None for u in r["wait"]):
             bid, text = f"{HOST}-{name}-{stamp}", brief(r, main, prep=pid)   # prep rebased and tested them: the host phase verifies, merges and cleans up
         elif kind == PREP or rule == "pr_only":   # prep failed or did not finish, or the PR flow keeps the reviewed head: the whole landing on the host
             bid, text = f"{HOST}-{name}-{stamp}", brief(r, main)

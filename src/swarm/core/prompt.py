@@ -5,7 +5,7 @@ master switch `frames.enabled`, `frames.ab`). A brief header `frame: none` opts 
 Optional `next` is an A/B candidate ({head, tail, version, share}); jobs split by a salted job-id hash and the arm name carries the
 version. Top-level `templates` holds the same shape for non-frame prompt slots (job_tail, RV_ASK, rebuild_move). Injection happens
 at prompt-build time only; the queued brief file is never rewritten."""
-import hashlib, json, os, pathlib, re, subprocess
+import ast, hashlib, json, os, pathlib, re, subprocess
 
 from swarm.core import config as _config
 from swarm.core.paths import CHAIN, CODE, ROOT  # noqa: F401
@@ -42,11 +42,16 @@ def conf():
     if isinstance(dl, dict): dl = dl.get("text", "") if dl.get("enabled", True) else ""
     return {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
             "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
+            "context_pack": rt.get("context_pack", base.get("context_pack", True)),
             "deepseek_line": str(dl or "") if dl is not False and dl is not None else "",
             "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
 
 
 SALT = ":frame-version"
+PACK_SALT = ":974-pack"          # lever 5: salted arm for the DeepSeek build context pack
+PACK_SHARE = 0.5                 # half the DeepSeek build jobs get the pack
+PACK_TOKENS = 1500               # cap, at the usual ~4 characters per token
+PACK_CHARS = PACK_TOKENS * 4
 
 
 def _versioned(name, version):
@@ -202,6 +207,106 @@ def deepseek(L):
     return any("deepseek" in s for s in _lane_models(L))
 
 
+PACK_PATH = re.compile(r"[\w./-]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|go|rs|rb|java|kt|kts|cs|c|h|cc|cpp|hpp|sh|md|toml|json|yaml|yml|txt|sql|proto|css|html)\b")
+PACK_PY_SYMBOL = re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", re.M)
+PACK_JS_SYMBOL = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)", re.M)
+PACK_JS_EXT = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+
+def _pack_layout(cwd):
+    """The top-level entries of cwd, directories marked with a trailing slash, hidden entries skipped."""
+    try:
+        names = sorted(os.listdir(cwd))
+    except OSError:
+        return []
+    return [n + ("/" if os.path.isdir(os.path.join(cwd, n)) else "") for n in names if not n.startswith(".")][:40]
+
+
+def _pack_test_command(cwd):
+    """The repo's own test command when it states one: package.json scripts.test, a Makefile test target, or a pytest/uv project."""
+    pj = pathlib.Path(cwd) / "package.json"
+    if pj.is_file():
+        try:
+            t = (json.loads(pj.read_text()).get("scripts") or {}).get("test")
+            if t:
+                return f"npm test  ({t})"
+        except (OSError, ValueError):
+            pass
+    mk = pathlib.Path(cwd) / "Makefile"
+    if mk.is_file():
+        try:
+            if re.search(r"(?m)^test\s*:", mk.read_text(errors="replace")):
+                return "make test"
+        except OSError:
+            pass
+    if (pathlib.Path(cwd) / "pyproject.toml").is_file() or (pathlib.Path(cwd) / "tests").is_dir():
+        return "uv run -q pytest -q"
+    return ""
+
+
+def _pack_files(brief, cwd):
+    """Relative paths the brief names that exist inside cwd (never an absolute or escaping path), in first-seen order."""
+    out, root = [], os.path.realpath(cwd)
+    for raw in PACK_PATH.findall(brief or ""):
+        rel = raw.strip("`'\",;:()[]")
+        if not rel or os.path.isabs(rel) or ".." in pathlib.PurePath(rel).parts or rel in out:
+            continue
+        full = os.path.realpath(os.path.join(cwd, rel))
+        if (full == root or full.startswith(root + os.sep)) and os.path.isfile(full):
+            out.append(rel)
+    return out[:10]
+
+
+def _pack_symbols(cwd, rel):
+    """The file's main (top-level) symbols: def/class names for Python, function/class/const names for JS/TS."""
+    p = os.path.join(cwd, rel)
+    try:
+        text = pathlib.Path(p).read_text(errors="replace")
+    except OSError:
+        return []
+    if rel.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            return []
+        return [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))][:20]
+    rx = PACK_JS_SYMBOL if rel.endswith(PACK_JS_EXT) else PACK_PY_SYMBOL
+    return [m.group(1) for m in rx.finditer(text)][:20]
+
+
+def _pack_subjects(cwd, rels):
+    """The last five commit subjects touching rels, newest first."""
+    if not rels:
+        return []
+    try:
+        r = subprocess.run(["git", "-C", cwd, "log", "-5", "--format=%s", "--", *rels],
+                           capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [l.strip() for l in r.stdout.splitlines() if l.strip()][:5]
+
+
+def context_pack(brief, cwd):
+    """Lever 5: a bounded repo context pack for a DeepSeek build job, built from cwd with no model call: the top-level
+    layout, the repo's test command, files the brief names with their main symbols, and the last five commit subjects
+    touching them. '' when cwd is unusable; content never leaves the job's own repo."""
+    if not cwd or not os.path.isdir(cwd):
+        return ""
+    lines = ["REPO CONTEXT (read from the repo; the brief above is the task):"]
+    if layout := _pack_layout(cwd):
+        lines.append("Top level: " + "  ".join(layout))
+    if cmd := _pack_test_command(cwd):
+        lines.append(f"Test command: {cmd}")
+    rels = _pack_files(brief, cwd)
+    for rel in rels:
+        syms = _pack_symbols(cwd, rel)
+        lines.append(f"- {rel}: " + (", ".join(syms) if syms else "(no top-level symbols)"))
+    subs = _pack_subjects(cwd, rels)
+    if subs:
+        lines.append("Recent commits touching those files: " + " | ".join(subs))
+    return "\n".join(lines)[:PACK_CHARS]
+
+
 def good_arm(tid):
     """True when this job id hash puts a DeepSeek build job in the build-good arm; half and half, stable across -cont/-retry/-rq chains."""
     return _hash_arm(tid, 0.5, ":build-good")
@@ -305,4 +410,8 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     out = _with_requirements(out, brief, kind, cwd)
     if deepseek(L):
         out = _deepseek_line(c, out)
+    if kind == "build" and c.get("context_pack", True) and deepseek(L) and _hash_arm(task_id, PACK_SHARE, PACK_SALT):
+        pack = context_pack(brief, cwd)
+        if pack and pack not in out:
+            out = out.rstrip("\n") + "\n\n" + pack + "\n"   # after the brief, so the cached prefix stays stable
     return out, name

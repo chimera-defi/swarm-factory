@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "ab": 0.5,
+  "context_pack": true,
   "deepseek_line": "Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification over endless deliberation. Be concise in both thinking and final response.",
   "off_lanes": ["godeepseek", "vercel", "subq", "fireworks"],
   "build": {
