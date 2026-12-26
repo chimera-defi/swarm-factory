@@ -68,7 +68,7 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | core/privacy.py | what a brief may be shown to | `scan(brief), allowed(brief, lane)` | core/config, core/secrets, core/state, core/brief | 270 |
 | core/derived.py | the job a brief derives from, for privacy inheritance | `source_ids, mark_derived, private_reason` | core/brief, core/privacy | 220 |
 | core/queue.py | every change to a brief's place, plus the repo/privacy key used for compatible box groups | `add, take, complete, requeue, drop, list, cancel, id_holder, review_id_collision` | core/brief, core/paths, core/config, core/state, core/privacy, core/history, core/task, core/landing/proof, core/landing/state | 1040 |
-| core/refill.py | read-only check briefs from open ASKS rows, and requeue of dropped jobs, when the queue is low or slots idle; a load-held queue is not empty | `run` | core/queue | 190 |
+| core/refill.py | read-only check briefs from open ASKS rows, and requeue of dropped jobs, when the queue is low or slots idle; a load-held queue is not empty | `run` | core/queue, core/config | 190 |
 | core/supply.py | module passes queued while a paid plan is under half its month | `supply, supply_repo, supply_lanes, vendored, marked` | core/config, core/queue | 183 |
 | core/campaign.py | jobs grouped by `campaign:`: report, landing plan, reconcile | `report, plan, reconcile` | core/paths, core/queue | 460 |
 | core/notify.py | one filter and one digest for every outgoing message | `notify_once` | core/paths, core/config, core/secrets, core/state, core/task, core/history, core/brief, core/notify_batch, core/landing/state | 951 |

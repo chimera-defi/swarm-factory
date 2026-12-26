@@ -406,7 +406,7 @@ def test_tier_of_priority_and_header_override(swarm_stack, tmp_path):
     assert run.tier_of(mk("foo-1217", "/w/o", "tier: 2\n")) == 2
 
 
-def test_paid_guard_counts_an_estimate_for_a_job_with_no_cost(tmp_path):
+def test_paid_guard_counts_an_estimate_for_a_job_with_no_cost(tmp_path, monkeypatch):
     import types
     from swarm.addons import operator as op
 
@@ -436,6 +436,19 @@ def test_paid_guard_counts_an_estimate_for_a_job_with_no_cost(tmp_path):
     env.day_spend = lambda c, d, lanes=None: op.day_spend(c, d, lanes, env=env)
     env.paid_stops = lambda lanes, s, tick, r: op.paid_stops(lanes, s, tick, r, env=env)
     assert op.paid_guard({}, env=env).startswith("STOPPED"), "6 reported + 6 estimated is over the $10 day"
+    conf["tick"]["daily_usd"] = 100
+    assert not op.paid_guard({}, env=env)
+    monkeypatch.setenv("SWARM_ROUTING", str(tmp_path / "routing.json"))
+    (tmp_path / "burn-tier").write_text(json.dumps({"tier": "low", "numbers": {"paid_usd_day": 10}}))
+    assert op.paid_guard({}, env=env).startswith("STOPPED"), "the burn tier lowers the day limit"
+    conf["lanes"]["paid"]["daily_usd"] = 100
+    assert op.paid_guard({}, env=env).startswith("STOPPED"), "and a lane's own"
+    (tmp_path / "burn-tier").unlink()
+    assert not op.paid_guard({}, env=env)
+    conf["tick"]["daily_usd"] = None; del conf["lanes"]["paid"]["daily_usd"]
+    (tmp_path / "burn-tier").write_text(json.dumps({"tier": "low", "numbers": {"paid_usd_day": 5}}))
+    op.paid_guard({}, env=env)
+    assert json.loads((tmp_path / "PAID_STOP.json").read_text())["limit"] == {"paid": 5}, "and the built-in $10"
 
 
 def test_hunt_and_sec_never_queue_on_a_private_repo_without_a_private_capable_lane(swarm_stack, monkeypatch, tmp_path):
