@@ -4,9 +4,9 @@ Unlike queue.backfill this waits on no model loop. A duty of the ops tick, run b
 An item is never queued while it has a live job, a row never after a job that passed, and refill.json caps the tries."""
 import calendar, json, re, time
 
-from swarm.core import queue as _queue
+from swarm.core import config as _config, queue as _queue
 
-LOW, FULL, HELD_MIN = 30, 60, 10   # queued briefs: below LOW refill; from FULL never; from HELD_MIN a load hold means "not empty"
+LOW, FULL, HELD_MIN = 40, 60, 10   # queued briefs: below LOW refill; from FULL never; from HELD_MIN a load hold means "not empty"
 ROW_CAP, LEFT_CAP = 10, 10
 MAX_TRIES, LEFT_TRIES, RETRY_S, WAKE_S = 3, 2, 6 * 3600, 6 * 3600
 BLOCKED_OWED = re.compile(r"\s*(operator\b|op\b)", re.I)
@@ -15,10 +15,12 @@ PARKED = re.compile(r"BLOCKED-OP|\bPARKED\b|\bSTANDING\b|\bHOLD\b|persistent|ope
 
 def need(queued, running, total, load, load_stop):
     """(refill?, why): a queue held back by host load is full of work, not empty, so nothing is added."""
-    state = f"queue {queued}, running {running}/{total}, load {load:.0f}"
-    if queued >= FULL: return False, f"full: {state}"
-    if queued >= HELD_MIN and load >= load_stop: return False, f"held, not empty: {state} (stop {load_stop:g})"
-    if queued < LOW or total - running > total / 2: return True, state
+    low = int(_config.burn("queue_target", LOW))   # the burn tier moves all three: max fills a held queue too, low stops at its target
+    full, held = max(FULL, low) if low >= LOW else low, max(HELD_MIN, low) if low > LOW else HELD_MIN
+    state = f"queue {queued}/{low}, running {running}/{total}, load {load:.0f}"
+    if queued >= full: return False, f"full: {state}"
+    if queued >= held and load >= load_stop: return False, f"held, not empty: {state} (stop {load_stop:g})"
+    if queued < low or total - running > total / 2: return True, state
     return False, f"no need: {state}"
 
 
@@ -91,16 +93,17 @@ def unowned_text(text, names):
 
 
 def rows(env, st, now, busy, stamp):
-    """Queue a read-only check for up to ROW_CAP open ASKS rows that have no job; -> ({session: [row]}, ids, skips)."""
+    """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ASKS rows that have no job; -> ({session: [row]}, ids, skips)."""
     live, live_rids, passed, done_rids = busy
     sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
     book, woke, ids, skips = st.setdefault("rows", {}), {}, [], {}
+    cap = int(_config.burn("row_cap", ROW_CAP))
     found = [r for r in env.open_rows() if not r[3].startswith("- [ ]")]
     for rid, words, check, line in sorted(found, key=lambda r: book.get(str(r[0]), {}).get("n", 0)):
         rid, cells, words = str(rid), line.split(" | "), str(words or "")
         why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
                or (spent(book.get(rid), now, MAX_TRIES) and "tried") or "")
-        if not why and len(ids) >= ROW_CAP: why = "over cap"
+        if not why and len(ids) >= cap: why = "over cap"
         if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"
         if why:
             skips[why] = skips.get(why, 0) + 1

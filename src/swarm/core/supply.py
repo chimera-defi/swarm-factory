@@ -83,7 +83,7 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
     hit = lambda b: any(_landed_passes(b, landed))
     # Below capacity, completed passes still reserve their paths but only live work consumes room.
     judged = sorted((t, b) for b, (t, open_, _) in passes.items() if not open_ and now - t >= SUPPLY_JUDGE_S)[-SUPPLY_DRY:]
-    room = SUPPLY_OPEN - sum(open_ or (not (refill or floor) and now - t < SUPPLY_JUDGE_S and not hit(b)) for b, (t, open_, _) in passes.items())
+    room = int(_config.burn("supply_open", SUPPLY_OPEN)) - sum(open_ or (not (refill or floor) and now - t < SUPPLY_JUDGE_S and not hit(b)) for b, (t, open_, _) in passes.items())
     base = env.tidy_base(repo)
     if not base: _gate("base", 1); return [], 0
     if room <= 0: _gate("room", 1); return [], 0
@@ -130,11 +130,11 @@ def supply(st, now=None, *, env):
     most = int((R.get("fill") or {}).get("surge_max", 6))
     queued = env.queued_count()
     slots = int((R.get("schedule") or {}).get("total", 20))
-    target = queue_target(R, env=env)
+    tier, most_queued = int(_config.burn("queue_target", 40)), int(_config.burn("supply_max", 60))   # the burn tier sets the floor and the most supply fills to
+    target = min(max(queue_target(R, env=env), tier), max(most_queued, tier) if most_queued < 60 else 10**6)
     floor = queued < target and bool(lanes_with_room(R, now, env=env))
     want = min(max(most, slots + 1 - queued), target - queued) if most > 0 else 0
-    if floor and most > 0:
-        want = max(want, min(60, target) - queued)
+    if floor and most > 0: want = max(want, min(most_queued, target) - queued)
     lanes = env.supply_lanes(R, now) if want > 0 else None
     if not lanes:
         _gate("lanes" if want > 0 else "want", sum(len(v or []) for v in [(R.get("landing") or {}).get("auto"), (R.get("landing") or {}).get("pr_only")] if v))

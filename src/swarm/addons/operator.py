@@ -777,7 +777,10 @@ def paid_guard(st, now=None, *, env):
     """Write PAID_STOP.json (a day limit holds for its UTC day, a floor until this duty clears it) listing the payg lanes stopped by their daily_usd or floor_usd and the promo lanes while the promo total passes tick.promo_usd; delete it when none are stopped. Plan and free lanes are never named."""
     now = time.time() if now is None else now
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
-    conf = env.sw.load(); lanes = conf["lanes"]; tick = conf.get("tick", {})
+    conf = env.sw.load(); lanes = conf["lanes"]; tick = dict(conf.get("tick") or {})
+    if (cap := config.burn("paid_usd_day", None)) is not None:   # a burn tier only lowers a day limit, the shared one and each lane's own
+        lower = lambda block: {**block, "daily_usd": min(env._usd(block["daily_usd"], 10), cap)} if block.get("daily_usd") is not None else block
+        tick, lanes = lower({**tick, "daily_usd": env._usd(tick.get("daily_usd"), 10)}), {name: lower(lane) for name, lane in lanes.items()}
     promo_limit = tick.get("promo_usd")
     if not env.telemetry_file(env.ROOT).exists(): return ""
     con = env.tele().connect(ro=True)

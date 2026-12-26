@@ -108,6 +108,16 @@ def _block(name):
     return block if isinstance(block, dict) else {}
 
 
+def burn(key, default):
+    """A number of the burn tier in force (burn-tier beside the config, written by the burn-tier tool); default when no tier is set or it has ended."""
+    try:
+        rec = json.loads(_env_path().with_name("burn-tier").read_text())
+        ended = rec.get("until") is not None and time.time() >= rec["until"]
+        value = None if ended else rec["numbers"].get(key)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError): return default   # a broken file is no tier
+    return value if _is_number(value) and abs(value) < float("inf") else default   # nan and inf are not numbers of a tier
+
+
 def site(key):
     """One installation setting: the config's site block, else neutral."""
     return _block("site").get(key, SITE_NEUTRAL[key])
