@@ -5,7 +5,7 @@ master switch `frames.enabled`, `frames.ab`). A brief header `frame: none` opts 
 Optional `next` is an A/B candidate ({head, tail, version, share}); jobs split by a salted job-id hash and the arm name carries the
 version. Top-level `templates` holds the same shape for non-frame prompt slots (job_tail, RV_ASK, rebuild_move). Injection happens
 at prompt-build time only; the queued brief file is never rewritten."""
-import hashlib, json, os, pathlib, re
+import hashlib, json, os, pathlib, re, subprocess
 
 from swarm.core import config as _config
 from swarm.core.paths import CHAIN, CODE, ROOT  # noqa: F401
@@ -38,8 +38,11 @@ def conf():
     tb = base.get("templates") if isinstance(base.get("templates"), dict) else {}
     tr = _merge(rt.get("templates") if isinstance(rt.get("templates"), dict) else {},
                 whole.get("templates") if isinstance(whole.get("templates"), dict) else {})
+    dl = rt.get("deepseek_line", base.get("deepseek_line"))
+    if isinstance(dl, dict): dl = dl.get("text", "") if dl.get("enabled", True) else ""
     return {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
             "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
+            "deepseek_line": str(dl or "") if dl is not False and dl is not None else "",
             "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
 
 
@@ -83,6 +86,8 @@ def template(task_id, slot, base_text, lane=None, kind=None):
         return base_text, None
     if not _eligible(t, lane, kind, task_id, base_text):
         return base_text, None
+    if t.get("head") or t.get("tail"):
+        base_text = apply(base_text, t)
     name = t.get("name") or slot
     nxt = t.get("next") if isinstance(t.get("next"), dict) else None
     if nxt and _eligible(nxt, lane, kind, task_id, base_text) and _hash_arm(task_id, nxt.get("share", t.get("share", 0.5)), SALT):
@@ -149,18 +154,52 @@ def already(brief, frame):
 DS41 = re.compile(r"v4(\.|-|p)1")
 
 
-def ds_flash(L):
-    """True when the lane serves DeepSeek V4.1 Flash: its model, fast model, models list or boost router names it (astra counts)."""
+def _tier_entries(L):
+    """All attempt entries in a lane's `tiers` config, high and normal, in order."""
+    t = L.get("tiers")
+    if not isinstance(t, dict):
+        return []
+    out = []
+    for key in ("high", "standard", "normal", "default"):
+        raw = t.get(key)
+        if isinstance(raw, dict):
+            raw = [raw]
+        if isinstance(raw, list):
+            out.extend(a for a in raw if isinstance(a, (str, dict)))
+    return out
+
+
+def _lane_models(L):
+    """Lower-cased model basenames a lane config names: every model-bearing key, so DeepSeek detection covers every model the lane may run."""
     if not isinstance(L, dict):
-        return False
-    ms = L.get("models")
-    cands = [L.get("model"), L.get("fast_model"), *(ms if isinstance(ms, (list, tuple)) else [ms]),
-             (L.get("boost") or {}).get("model") if isinstance(L.get("boost"), dict) else None]
+        return []
+    cands = []
+    for k, v in L.items():
+        if k == "model" or k.endswith("_model"):      # model, fast_model, light_model, <speed>_model, trailer_by_model ids
+            cands += list(v) if isinstance(v, dict) else ([*v] if isinstance(v, (list, tuple)) else [v])
+        elif k == "models":
+            cands += [*v] if isinstance(v, (list, tuple)) else [v]
+    b = L.get("boost")
+    if isinstance(b, dict) and b.get("model"):
+        cands.append(b["model"])
+    for a in _tier_entries(L):
+        cands.append(a if isinstance(a, str) else (a or {}).get("model"))
+    out = []
     for c in cands:
         s = str(c or "").rstrip("/").rsplit("/", 1)[-1].lower()
-        if s and s != "auto" and "deepseek" in s and DS41.search(s) and "flash" in s:
-            return True
-    return False
+        if s and s != "auto":
+            out.append(s)
+    return out
+
+
+def ds_flash(L):
+    """True when the lane serves DeepSeek V4.1 Flash: its model, fast model, models list or boost router names it (astra counts)."""
+    return any("deepseek" in s and DS41.search(s) and "flash" in s for s in _lane_models(L))
+
+
+def deepseek(L):
+    """True when the lane serves any DeepSeek model."""
+    return any("deepseek" in s for s in _lane_models(L))
 
 
 def good_arm(tid):
@@ -198,31 +237,72 @@ def apply(text, fr):
     return out
 
 
-def wrap(task_id, brief, kind, lane, L=None, opts=None):
+def _deepseek_line(c, text):
+    """Append the configured DeepSeek line once when the text does not already carry it."""
+    line = " ".join((c.get("deepseek_line") or "").split())
+    if not line: return text
+    if line in " ".join((text or "").split()): return text
+    return line + "\n\n" + str(text)
+
+
+REQ_UPDATE = "If this repo has REQUIREMENTS.md, update it in the same branch: add or change the row for this change (where, proof and state)."
+
+
+def _has_requirements(cwd):
+    """True when cwd, its worktree top or the owning checkout keeps REQUIREMENTS.md (a worktree may lack a doc main has)."""
+    if not cwd or not os.path.isdir(cwd): return False
+    seen = set()
+    def has(d):
+        if not d: return False
+        d = os.path.abspath(os.path.expanduser(str(d)))
+        if d in seen: return False
+        seen.add(d)
+        return os.path.isfile(os.path.join(d, "REQUIREMENTS.md"))
+    if has(cwd): return True
+    try:
+        run = lambda *a: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout.strip()
+        if has(run("rev-parse", "--show-toplevel")): return True
+        common = run("rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common and (has(common) or has(os.path.dirname(common))): return True
+    except (OSError, subprocess.SubprocessError): pass
+    return False
+
+
+def requirements_note(brief, cwd=None):
+    """The update-in-same-branch line for a build brief whose repo keeps REQUIREMENTS.md, else ''."""
+    if cwd is None:
+        m = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t]*$", brief or "")
+        if not m: return ""
+        cwd = os.path.expanduser(m[1].strip())
+    return REQ_UPDATE if _has_requirements(cwd) else ""
+
+
+def _with_requirements(out, brief, kind, cwd=None):
+    note = requirements_note(brief, cwd) if kind == "build" else ""
+    return out if not note or note in out else out.rstrip("\n") + "\n" + note + "\n"
+
+
+def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     """(framed brief, frame lever name or None) at prompt-build time. Never rewrites the brief file."""
     c = conf()
-    if not c.get("enabled", True):
-        return brief, None
     over = (opts or {}).get("frame")
-    if over == "none":
-        return brief, None
-    if not over and lane in c["off_lanes"]:
-        return brief, None
-    fr = frame_of(kind, over) if over else frame_of(kind)
-    if not fr:
-        return brief, None
-    k = KIND_OF.get(kind, kind)
-    if not over and k == "build" and ds_flash(L):
-        good = build_good_frame(c)
-        if good and good_arm(task_id) and not already(brief, (c.get("frames") or {}).get("build") or {}):
-            fr = (good, good.get("name") or "build-good")
-    frame, name = fr
-    if variant_set(L, opts):
-        return brief, None
-    frame = _pick_next(task_id, frame, lane, kind, brief, opts)
-    name = _versioned(frame.get("name") or name, frame.get("version"))
-    if already(brief, frame):
-        return brief, None
-    if not ab_on(task_id, c.get("ab")):
-        return brief, None
-    return apply(brief, frame), name
+    if not c.get("enabled", True) or over == "none":
+        return _with_requirements(brief, brief, kind, cwd), None
+    out, name = brief, None
+    fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
+    if fr:
+        k = KIND_OF.get(kind, kind)
+        if not over and k == "build" and ds_flash(L):
+            good = build_good_frame(c)
+            if good and good_arm(task_id) and not already(brief, (c.get("frames") or {}).get("build") or {}):
+                fr = (good, good.get("name") or "build-good")
+        frame, fname = fr
+        if not variant_set(L, opts):
+            frame = _pick_next(task_id, frame, lane, kind, brief, opts)
+            fname = _versioned(frame.get("name") or fname, frame.get("version"))
+            if not already(brief, frame) and ab_on(task_id, c.get("ab")):
+                out, name = apply(brief, frame), fname
+    out = _with_requirements(out, brief, kind, cwd)
+    if deepseek(L):
+        out = _deepseek_line(c, out)
+    return out, name

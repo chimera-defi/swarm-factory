@@ -25,7 +25,7 @@ from swarm.core import telemetry_ingest
 NOW = dt.datetime(2026, 12, 20, 12, 0, tzinfo=dt.timezone.utc)
 LANES = {"fw": {"model": "fireworks/x", "gateway": "fireworks", "cap": 3, "plan_usd": 30, "plan_period": "month"},
          "vc": {"model": "vercel/y", "gateway": "vercel", "cap": 2}}
-EXPECTED = json.loads(r'''{"step": [], "account_flag": [["2026-12-20T12:00Z", "vc", "pass_remaining", "0.9000"], ["2026-12-20T12:00Z", "vc", "vercel_balance", "12.50"]], "attempt": [], "claude_usage": [], "claude_usage_proj": [], "claude_usage_proj_sess": [], "failures": [["b2", "fw", "fireworks/x", "2026-12-20T11:15Z", "noop", "no change", "b2", "unknown", "w", "31", "build", "work", "1", "1", "None", "lane", "cwd: /w\nlane: fw\nfix the thing\n", "report_only", "no change\n"], ["f1", "fw", "fireworks/x", "2026-12-20T11:35Z", "server_5xx", "timestamp=t level=ERROR message=\"stream error\"", "f1", "unknown", "w", "31", "build", "work", "1", "1", "None", "provider", "cwd: /w\nlane: fw\nfix the thing\n", "None", ""]], "failures_dedup": [["1"]], "job_settings": [["b1|fw|2026-12-20T11:05Z", "b1", "fw", "2026-12-20T11:00Z", "fireworks/x", "0", "high", "", "3", "1", "1.0", "0.1", "host", "", "", "0", "0", "0", "None"]], "job_submitters": [["b1|fw|2026-12-20T11:05Z", "unknown", "b1"], ["b2|fw|2026-12-20T11:15Z", "unknown", "b2"], ["rv-b1|fw|2026-12-20T11:25Z", "unknown", "rv-b1"], ["f1|fw|2026-12-20T11:35Z", "unknown", "f1"], ["box1|fw|2026-12-20T11:50Z", "unknown", "box1"]], "jobs": [["b1|fw|2026-12-20T11:05Z", "b1", "fw", "fireworks", "fireworks/x", "work", "w", "build", "2026-12-20T10:55Z", "2026-12-20T11:00Z", "2026-12-20T11:05Z", "300.0", "300.0", "1", "None", "1", "300", "50", "None", "0.02", "0", "reported", "0.02", "b1", "1", "fireworks", "fireworks", "None", "unknown", "30.0", "fireworks/x", "None", "x", "high", "0", "0", "host", "300", "None", "None", "50", "0", "None", "None", "None", "None", "None", "None", "sess1", "None", "None", "None", "None", "None", "None"], ["b2|fw|2026-12-20T11:15Z", "b2", "fw", "fireworks", "fireworks/x", "work", "w", "build", "2026-12-20T10:55Z", "2026-12-20T11:10Z", "2026-12-20T11:15Z", "300.0", "900.0", "0", "noop", "0", "None", "None", "None", "0.0", "0", "plan", "None", "b2", "1", "fireworks", "fireworks", "None", "unknown", "30.0", "fireworks/x", "None", "x", "provider default", "0", "0", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}", "None", "None", "None", "None", "None"], ["rv-b1|fw|2026-12-20T11:25Z", "rv-b1", "fw", "fireworks", "fireworks/x", "rv", "w", "review", "2026-12-20T10:55Z", "2026-12-20T11:20Z", "2026-12-20T11:25Z", "300.0", "1500.0", "1", "None", "1", "None", "None", "None", "0.0", "0", "plan", "None", "rv-b1", "1", "fireworks", "fireworks", "None", "unknown", "30.0", "fireworks/x", "None", "x", "provider default", "0", "0", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}", "None", "None", "None", "None", "None"], ["f1|fw|2026-12-20T11:35Z", "f1", "fw", "fireworks", "fireworks/x", "work", "w", "build", "2026-12-20T10:55Z", "2026-12-20T11:30Z", "2026-12-20T11:35Z", "300.0", "2100.0", "0", "timeout", "0", "None", "None", "None", "0.0", "0", "plan", "None", "f1", "1", "fireworks", "fireworks", "None", "unknown", "30.0", "fireworks/x", "None", "x", "provider default", "0", "0", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}", "None", "None", "None", "None", "None"], ["box1|fw|2026-12-20T11:50Z", "box1", "fw", "fireworks", "fireworks/x", "work", "w", "build", "2026-12-20T10:55Z", "2026-12-20T11:40Z", "2026-12-20T11:50Z", "600.0", "2700.0", "1", "None", "1", "None", "None", "None", "0.0", "0", "plan", "None", "box1", "1", "fireworks", "fireworks", "None", "unknown", "30.0", "fireworks/x", "None", "x", "provider default", "0", "0", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "None", "{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}", "None", "None", "None", "None", "None"]], "lands": [], "lane_hist": [["fw", "2026-12-20T12:00Z", "fireworks", "fireworks", "None", "fireworks/x", "30.0", "month", "None", "1", "routing.json"], ["vc", "2026-12-20T12:00Z", "vercel", "vercel", "None", "vercel/y", "None", "None", "None", "1", "routing.json"]], "lane_obs": [], "message": [], "meter": [["2026-12-20T12:00Z", "vc", "window5h", "0.25", "0.75", "None"], ["2026-12-20T12:00Z", "vc", "pass", "0.1", "0.9", "None"]], "plan": [], "speed": [], "sqlite_sequence": [], "swarm_day": [], "task": [], "tune": [["2026-12-20T11:00Z", "fw", "1", "2", "test tune"]]}''')
+EXPECTED = json.loads(r'''{"account_flag":[["2026-12-20T12:00Z","vc","pass_remaining","0.9000"],["2026-12-20T12:00Z","vc","vercel_balance","12.50"]],"attempt":[],"claude_usage":[],"claude_usage_proj":[],"claude_usage_proj_sess":[],"failures":[["b2","fw","fireworks/x","2026-12-20T11:15Z","noop","no change","b2","unknown","w","31","build","work","1","1","None","lane","cwd: /w\nlane: fw\nfix the thing\n","report_only","no change\n"],["f1","fw","fireworks/x","2026-12-20T11:35Z","server_5xx","timestamp=t level=ERROR message=\"stream error\"","f1","unknown","w","31","build","work","1","1","None","provider","cwd: /w\nlane: fw\nfix the thing\n","None",""]],"failures_dedup":[["1"]],"host_meter":[],"job_settings":[["b1|fw|2026-12-20T11:05Z","b1","fw","2026-12-20T11:00Z","fireworks/x","0","high","","3","1","1.0","0.1","host","","","0","0","0","None"]],"job_submitters":[["b1|fw|2026-12-20T11:05Z","unknown","b1"],["b2|fw|2026-12-20T11:15Z","unknown","b2"],["rv-b1|fw|2026-12-20T11:25Z","unknown","rv-b1"],["f1|fw|2026-12-20T11:35Z","unknown","f1"],["box1|fw|2026-12-20T11:50Z","unknown","box1"]],"jobs":[["b1|fw|2026-12-20T11:05Z","b1","fw","fireworks","fireworks/x","work","w","build","2026-12-20T10:55Z","2026-12-20T11:00Z","2026-12-20T11:05Z","300.0","300.0","1","None","1","300","50","None","0.02","0","reported","0.02","b1","1","fireworks","fireworks","None","unknown","30.0","fireworks/x","None","x","high","0","0","host","300","None","None","50","0","None","None","None","None","None","None","sess1","None","None","None","None","None","None","None","None","None","None","None"],["b2|fw|2026-12-20T11:15Z","b2","fw","fireworks","fireworks/x","work","w","build","2026-12-20T10:55Z","2026-12-20T11:10Z","2026-12-20T11:15Z","300.0","900.0","0","noop","0","None","None","None","0.0","0","plan","None","b2","1","fireworks","fireworks","None","unknown","30.0","fireworks/x","None","x","provider default","0","0","None","None","None","None","None","None","None","None","None","None","None","None","None","{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}","None","None","None","None","None","None","None","None","None","None"],["rv-b1|fw|2026-12-20T11:25Z","rv-b1","fw","fireworks","fireworks/x","rv","w","review","2026-12-20T10:55Z","2026-12-20T11:20Z","2026-12-20T11:25Z","300.0","1500.0","1","None","1","None","None","None","0.0","0","plan","None","rv-b1","1","fireworks","fireworks","None","unknown","30.0","fireworks/x","None","x","provider default","0","0","None","None","None","None","None","None","None","None","None","None","None","None","None","{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}","None","None","None","None","None","None","None","None","None","None"],["f1|fw|2026-12-20T11:35Z","f1","fw","fireworks","fireworks/x","work","w","build","2026-12-20T10:55Z","2026-12-20T11:30Z","2026-12-20T11:35Z","300.0","2100.0","0","timeout","0","None","None","None","0.0","0","plan","None","f1","1","fireworks","fireworks","None","unknown","30.0","fireworks/x","None","x","provider default","0","0","None","None","None","None","None","None","None","None","None","None","None","None","None","{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}","None","None","None","None","None","None","None","None","None","None"],["box1|fw|2026-12-20T11:50Z","box1","fw","fireworks","fireworks/x","work","w","build","2026-12-20T10:55Z","2026-12-20T11:40Z","2026-12-20T11:50Z","600.0","2700.0","1","None","1","None","None","None","0.0","0","plan","None","box1","1","fireworks","fireworks","None","unknown","30.0","fireworks/x","None","x","provider default","0","0","None","None","None","None","None","None","None","None","None","None","None","None","None","{\"brief_id\": \"config\", \"provider_key\": \"config\", \"route\": \"config\", \"plan_usd\": \"config\", \"plan_name\": \"config\", \"model_req\": \"config\", \"model_key\": \"config\", \"effort\": \"config\", \"fast\": \"config\", \"boost\": \"config\"}","None","None","None","None","None","None","agent37","bx9","None","None"]],"lands":[],"lane_hist":[["fw","2026-12-20T12:00Z","fireworks","fireworks","None","fireworks/x","30.0","month","None","1","routing.json"],["vc","2026-12-20T12:00Z","vercel","vercel","None","vercel/y","None","None","None","1","routing.json"]],"lane_obs":[],"message":[],"meter":[["2026-12-20T12:00Z","vc","window5h","0.25","0.75","None"],["2026-12-20T12:00Z","vc","pass","0.1","0.9","None"]],"plan":[],"speed":[],"sqlite_sequence":[],"step":[],"swarm_day":[],"task":[],"tune":[["2026-12-20T11:00Z","fw","1","2","test tune"]]}''')
 
 
 def build(root):
@@ -51,6 +51,7 @@ def build(root):
         "2026-12-20T11:30Z\tfw\tf1\tstart",
         "2026-12-20T11:35Z\tfw\tf1\tfail rc=124\tno-change\t300s\tf1.fw.log",
         "2026-12-20T11:40Z\tfw\tbox1\tstart",
+        "2026-12-20T11:45Z\tfw\tbox1\tsandbox\tagent37\tbx9\trc=0",
         "2026-12-20T11:50Z\tfw\tbox1\tok\tcommits=1 sha=def\t600s\tbox1.fw.log",
     ]
     (root / "STATUS.tsv").write_text("\n".join(rows) + "\n")
@@ -85,6 +86,24 @@ def dump(db):
     finally:
         con.close()
     return out
+
+
+def test_fireworks_plan_list_price(tmp_path):
+    model = "fireworks/accounts/fireworks/models/deepseek-v4p1-flash"
+    lanes = {"fireworks": {"billing": "plan", "model": model}}
+    con = T.connect(path=tmp_path / "telemetry.db")
+    try:
+        con.executemany("""INSERT INTO jobs (id, lane, model, cost_source, cost_usd, list_usd,
+            tok_in_fresh, tok_cache_read, tok_output, tok_reasoning)
+            VALUES (?, 'fireworks', ?, 'plan', 0, ?, 100000, 900000, 8000, 2000)""",
+            [("a", model, None), ("b", model, 0.07), ("c", "unknown", None)])
+        assert T.backfill_costs(con, lanes) == 1
+        assert T.backfill_costs(con, lanes) == 0
+        assert con.execute("""SELECT cost_usd, cost_source, list_usd, json_extract(prov, '$.list_usd')
+            FROM jobs ORDER BY id""").fetchall() == [
+            (0, "plan", 0.0474, "computed"), (0, "plan", 0.07, None), (0, "plan", None, None)]
+    finally:
+        con.close()
 
 
 def test_ingest_tables_match_main_golden(tmp_path, monkeypatch):
@@ -188,6 +207,13 @@ def test_success_needs_a_commit_or_a_verdict(tmp_path, monkeypatch):
     assert telemetry_ingest.status_success(row("rv-b", "commits=1 sha=x"), tmp_path) is False
 
 
+def test_has_verdict_accepts_the_forms_the_review_parser_accepts():
+    assert T.has_verdict("All read. VERDICT: land\n")
+    assert T.has_verdict("\x1b[0mVERDICT: drop\n")
+    assert T.has_verdict("## VERDICT: land\n")
+    assert not T.has_verdict("x = 'verdict: land'\n")
+
+
 def test_ingest_survives_a_missing_study_checkout(tmp_path, monkeypatch):
     root = build(tmp_path)
     monkeypatch.setattr(T, "ROOT", root)
@@ -251,3 +277,26 @@ def test_a_failed_attempt_does_not_take_the_next_attempts_session():
         got[lane] = [s[0] for s in telemetry_ingest._match_sessions(sess, job, lane, st, t, claimed, nxt)]
         claimed.update(got[lane])
     assert got == {"a": [], "b": ["s-win"]}
+
+
+def test_failure_rows_record_parent_for_rq_and_retry_attempts(tmp_path, monkeypatch):
+    root = tmp_path
+    for n in ("done", "out", "taken", "queue", "work"):
+        (root / n).mkdir()
+    (root / "routing.json").write_text(json.dumps({"lanes": LANES}))
+    for job in ("f1-rq", "f2-retry"):
+        (root / "done" / f"{job}.md").write_text("cwd: /w\nlane: fw\nfix the thing\n")
+        (root / "out" / f"{job}.fw.log").write_text("timeout\n")
+    (root / "STATUS.tsv").write_text(
+        "2026-12-20T11:30Z\tfw\tf1-rq\tstart\n"
+        "2026-12-20T11:35Z\tfw\tf1-rq\tfail rc=124\tno-change\t300s\tf1-rq.fw.log\n"
+        "2026-12-20T11:40Z\tfw\tf2-retry\tstart\n"
+        "2026-12-20T11:45Z\tfw\tf2-retry\tfail rc=124\tno-change\t300s\tf2-retry.fw.log\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    assert T.ingest_failures(NOW, LANES) == 2
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        assert con.execute("SELECT job, parent FROM failures ORDER BY job").fetchall() == [("f1-rq", "f1"), ("f2-retry", "f2")]
+    finally:
+        con.close()

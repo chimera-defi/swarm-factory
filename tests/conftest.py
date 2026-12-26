@@ -52,7 +52,7 @@ def write_routing(path, lanes, schedule=None, kinds=None, fill=None, repos=None,
     r = {
         "lanes": lanes,
         "kinds": kinds or {"build": list(lanes)},
-        "repos": {"workspace": "/tmp", "public": [], "safe": [], "private": [], "shared_dirs": []},
+        "repos": {"workspace": str(pathlib.Path(path).parent / "workspace"), "public": [], "safe": [], "private": [], "shared_dirs": []},
         "quota": {"go_stop_percent": {}},
         "schedule": {**SCHEDULE, **(schedule or {})},
         "tuning": {**TUNING, **(tuning or {})},
@@ -104,15 +104,30 @@ def git(cwd, *args, env=None, check=True, input=None):
                           text=True, input=input, env=e).stdout
 
 
+_mkrepo_template = None
+def _mkrepo_template_dir():
+    global _mkrepo_template
+    if _mkrepo_template is None:
+        d = pathlib.Path(tempfile.mkdtemp(prefix="swarm-repo-template-"))
+        atexit.register(shutil.rmtree, d, True)
+        git(d, "init", "-q", "-b", "main")
+        git(d, "config", "user.name", "t")
+        git(d, "config", "user.email", "t@t")
+        (d / "a.txt").write_text("base\n")
+        git(d, "add", "-A")
+        git(d, "commit", "-qm", "base")
+        _mkrepo_template = d
+    return _mkrepo_template
+
+
 def mkrepo(path):
     path = pathlib.Path(path)
-    path.mkdir(parents=True, exist_ok=True)
-    git(path, "init", "-q", "-b", "main")
-    git(path, "config", "user.name", "t")
-    git(path, "config", "user.email", "t@t")
-    (path / "a.txt").write_text("base\n")
-    git(path, "add", "-A")
-    git(path, "commit", "-qm", "base")
+    filled = path.is_dir() and any(path.iterdir())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_mkrepo_template_dir(), path, dirs_exist_ok=True)
+    if filled:   # files that were there first belong to the base commit
+        git(path, "add", "-A")
+        git(path, "commit", "-q", "--amend", "-m", "base")
     return path
 
 
@@ -134,6 +149,50 @@ def age_tree(root, when):
             except OSError:
                 pass
     os.utime(root, (when, when))
+
+
+@pytest.fixture(autouse=True)
+def _own_snapshot_cache(tmp_path, monkeypatch):
+    """Never write box snapshot bundles or slot locks into the live /var/tmp cache."""
+    from swarm.boxes import job
+    monkeypatch.setattr(job, "SNAP_CACHE", tmp_path / "cache")
+    monkeypatch.setattr(job, "SNAP_LOCKS", tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _own_clean_tmp(tmp_path_factory, monkeypatch):
+    """Never let a test's tidy() sweep the host's real /tmp: point clean.TMP (and the /tmp/opencode dir derived from it) at a per-test dir."""
+    from swarm.core import clean
+    monkeypatch.setattr(clean, "TMP", os.path.realpath(tmp_path_factory.mktemp("clean-tmp")))
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _run_tmp():
+    """Catch unpaired mkdtemp calls in standalone pytest runs and their children."""
+    parent = tempfile.gettempdir()
+    owned = pathlib.Path(parent).name.startswith(("swarm-j-", "swarm-check-"))   # the job removes its own folder
+    d = tempfile.mkdtemp(prefix="swarm-t-", dir=parent if owned else "/tmp")
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            for key in ("TMPDIR", "TEMP", "TMP"):
+                patch.setenv(key, d)
+            patch.setattr(tempfile, "tempdir", d)  # Python caches gettempdir() before fixtures start.
+            yield d
+    finally:
+        if not owned:   # a full run leaves enough files to take minutes: delete once pytest, which still tidies in here, has exited (tidy is the backstop)
+            atexit.register(subprocess.Popen, ["nice", "-n", "19", "rm", "-rf", "--", d], start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _own_box_tmp():
+    """Box jobs run on this host in tests keep their /tmp files in one temp dir for the run, removed at exit, so a detached job still finishing keeps its files."""
+    from swarm.boxes import job
+    d = pathlib.Path(tempfile.mkdtemp(prefix="swarm-box-test-"))
+    atexit.register(shutil.rmtree, d, True)
+    old = job.TMP; job.TMP = str(d)
+    try: yield
+    finally: job.TMP = old
 
 
 @pytest.fixture(autouse=True)
@@ -180,7 +239,7 @@ def healthy_host(monkeypatch, *mods):
     not the behaviour under test (the same assignment the older tests make directly)."""
     for m in mods:
         monkeypatch.setattr(m, "host_busy", lambda: False, raising=False)
-        monkeypatch.setattr(m, "mem_avail", lambda: 8_000_000, raising=False)
+        monkeypatch.setattr(m, "mem_avail", lambda: 64_000_000, raising=False)
 
 
 class Stack:
@@ -202,8 +261,9 @@ def _drop_runner_state():
     """Drop the package modules that hold runner state (pools, reviews, gates) and their attributes on the package, so a
     re-imported run.py reloads the test routing into them and re-points each module's configure() at the fresh runner."""
     for mod in ("core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
-                "core.telemetry", "core.telemetry_boxes", "core.telemetry_export", "core.telemetry_ingest",
-                "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload", "boxes.group", "boxes.pins"):
+                "core.telemetry", "core.telemetry_boxes", "core.telemetry_host", "core.telemetry_export", "core.telemetry_ingest",
+                "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload", "boxes.group", "boxes.pins",
+                "boxes.mirror", "boxes.shared"):
         pkg, name = mod.split(".")
         sys.modules.pop(f"swarm.{mod}", None)
         parent = sys.modules.get(f"swarm.{pkg}")
@@ -241,6 +301,7 @@ def swarm_stack(tmp_path, monkeypatch):
         _drop_runner_state()
         st = Stack(root, routing, cfg_dir, tmp_path)
         monkeypatch.setattr(st.load("swarm.boxes.agent37"), "available", lambda: False)   # no key read, no lookup: every brief runs on the host
+        monkeypatch.setattr(st.load("swarm.boxes.offload"), "mem_avail", lambda: 64_000_000)   # this machine's free memory must not decide a test
         monkeypatch.setattr(st.load("swarm.core.notify"), "completion_push", lambda *a, **k: None)   # its thread would outlive the test and read the live config
         made.append(st)
         return st
@@ -295,3 +356,21 @@ class FakeBin:
 @pytest.fixture
 def fake_bin(tmp_path, monkeypatch):
     return FakeBin(tmp_path / "bin", monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _operator_owner_restored():
+    """Flat modules forward attribute patches to their owner; a test patching ops_loop.guard_duty must not leave the
+    owner module pointing at ops_loop's wrapper, or the next fresh import of ops_loop NameErrors at its wiring line."""
+    from swarm.addons import operator as _operator
+    name = _operator.__name__
+    saved = dict(vars(_operator))
+    pkg = sys.modules.get("swarm.addons")
+    had_attr = pkg is not None and getattr(pkg, "operator", None) is _operator
+    try:
+        yield
+    finally:
+        vars(_operator).clear(); vars(_operator).update(saved)
+        sys.modules[name] = _operator
+        if pkg is not None and had_attr:
+            pkg.operator = _operator

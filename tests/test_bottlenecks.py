@@ -48,5 +48,5 @@ def test_landing_times_and_own_claude_use():
         INSERT INTO jobs VALUES ('a','2026-12-23T01:00Z','2026-12-23T02:00Z',0),('b','2026-12-23T01:00Z','2026-12-23T02:00Z',0),('c','2026-12-22T01:00Z','2026-12-22T02:00Z',1);
         INSERT INTO lands VALUES ('a','2026-12-23T03:00Z'),('b','2026-12-23T11:00Z');
         INSERT INTO claude_usage_proj VALUES ('2026-12-22','x-swarm-rearch',2),('2026-12-22','x-swarm-work-job',50);""")
-    within, wait, cents = B.landing_times(con, NOW, "2026-12-22T12:00Z")
-    assert within == 50 and abs(wait - 6) < .01 and cents == 200
+    within, wait, finished, cents = B.landing_times(con, NOW, "2026-12-22T12:00Z")
+    assert within == 50 and abs(wait - 6) < .01 and abs(finished - 5) < .01 and cents == 200

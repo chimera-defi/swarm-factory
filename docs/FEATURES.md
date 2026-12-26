@@ -21,7 +21,8 @@ Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swar
 | Campaigns | Groups jobs, with a combined report and landing plan. | header `campaign: ID`, `swarm campaign ID [--plan]` | optional |
 | Undo grooming | Restores the small jobs that grooming combined, if none has started. | `swarm queue-unmerge ID` | optional |
 | Edit the queue | Change, reorder, move or remove a job. | `swarm edit`, `bump`, `cancel ID --why ...`, `drop ID --why ...` | optional |
-| Look at the queue | List, show and search jobs. | `swarm status`, `queue`, `ls`, `show`, `search`, `peek`, `wait ID` | on |
+| Look at the queue | Count, list, show and follow jobs. | `swarm status`, `queue`, `ls`, `show`, `peek`, `wait ID` | on |
+| Web search | Searches the web through the configured OMP search key. | `swarm search WORDS` | optional |
 
 ## Lanes, plans and quota
 
@@ -56,7 +57,7 @@ A lane is one tool plus one model plus one plan.
 | Force sandbox or host | Chooses where one job runs. | header `where: sandbox` or `where: host` | optional |
 | Plain command in a sandbox | Runs a command and collects files. | headers `where: sandbox`, `run: CMD`, `collect:`, `paths:` | optional |
 | Offload when busy | Sends jobs to a configured sandbox when the host is loaded or the job is heavy. | `tick.offload_load`, `tick.offload_load_frac` (0.5), `tick.offload_jobs` (5) | on once a sandbox is set |
-| Host load hold | Stops starting jobs while the host is overloaded. | `schedule.load_stop`, `load_resume` | on |
+| Host load hold | Stops starting jobs while the host is overloaded; up to `tick.host_floor` (3) jobs that can only run there still start. | `schedule.load_stop`, `load_resume`, `tick.host_floor` | on |
 
 ## Review
 
@@ -113,7 +114,7 @@ A lane is one tool plus one model plus one plan.
 | Export | Backfill or export the data. | `swarm telemetry backfill\|export` | optional |
 | Feedback | Records what was good or bad about a result. | `swarm feedback` | optional |
 | Periodic housekeeping | One pass of all routine work: ready list, stuck jobs, landing step, standing jobs, grooming, clean up. | `swarm tick`; needs a release | optional |
-| Standing jobs | Queues useful work when lanes are idle. | queued by `swarm tick`; `fill` section; turn off with `tick.auto_briefs_off` | optional |
+| Standing jobs | Queues useful work when lanes are idle. | queued by `swarm tick`; `fill` section; `tick.auto_briefs_off` turns off `selfcheck` and `fixf` only | optional |
 
 ## Clean up
 

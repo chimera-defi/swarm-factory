@@ -141,6 +141,15 @@ These are our defaults. Each one is a setting.
 - **Every job, review and conflict fix uses your plans.** `limits.job_mem_max` and `schedule.total` keep it inside your hardware.
 - **Linux with systemd only**, for now.
 
+## 🧪 Run the tests
+
+```sh
+uv sync --frozen
+uv run --frozen pytest -q
+```
+
+Name one test file on the command line while you work, for example `uv run --frozen pytest -q tests/test_land_share.py`. The rest of the suite checks the landing, sandbox and CLI paths in temporary directories.
+
 ## 📚 Docs
 
 | Page | For |

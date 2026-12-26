@@ -6,6 +6,7 @@ import pathlib
 import re
 import subprocess
 import threading
+from swarm.core import brief as _brief
 
 __all__ = [
     "archive_branch",
@@ -16,13 +17,105 @@ __all__ = [
     "json_read",
     "json_write",
     "load_undo_blocklist",
+    "job_report_files",
+    "report_only_branch",
+    "REPORT_DIFF",
+    "report_only_or_empty",
+    "requested_files",
     "run_git",
     "sibling_branches",
     "UNDO_FILENAME",
 ]
 
 UNDO_FILENAME = "reports/UNDO_BRANCHES_1223.txt"
-OPERATIONAL = re.compile(r"(rv\d?|rvb|res|resb|rb|rbb|land|prep-land|train)-")   # jobs that review, rebase or land another job's work
+OPERATIONAL = re.compile(r"(rv\d?|rvb|res|resb|rb|rbb|req|land|prep-land|train)-")   # jobs that review, rebase or land another job's work
+
+REPORT_PATTERN = r"(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT-[^/]*|[^/]*AUDIT(?:[_-]\d[\d_-]*)?)\.md$|(^|/)review\.notes(\.md)?$|^reports/[^/]*\.md$|(^|/)docs/audit/FINDINGS[^/]*\.md$|(^|/)[^/]*audit[^/]*/.*\.(?:png|jpe?g|webp|gif|bmp|avif)$|^out/(log|[^/]*report[^/]*|rv\d?[-_][^/]*\.log|review[^/]*\.log)$|(^|/)priv_reports/"
+REPORT_FILE = re.compile(REPORT_PATTERN, re.I)   # a report unless the build changed the file
+REPORT_DIFF = re.compile(r"^(?:reports|out)/|^[^/]+\.(?:md|tsv|png|jpe?g|webp|gif|bmp|avif)$", re.I)   # where a report-only brief leaves its report; docs/ holds real pages
+_REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier
+
+# A job's own report at the repo root or in a dated folder: NAME_MMDD.md, REPORT.md, name-MMDD/ screenshots.
+# Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
+JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif))$"
+JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
+
+
+def _changed_files(repo, branch, main):
+    """Paths in the three-dot diff, or None when git cannot answer."""
+    rc, out = git_output(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}")
+    return None if rc else [f for f in out.splitlines() if f]
+
+
+def _rel(path):
+    path = str(path)
+    return path[2:] if path.startswith("./") else path
+
+
+def requested_files(text, include_paths=True):
+    """Files a brief explicitly asks to write or name as output/report: paths:/output:/report: headers or write-intent lines."""
+    files = set()
+    keys = "paths|" if include_paths else ""
+    for m in re.finditer(rf"(?im)^(?:{keys}output|outputs|artifact|report):[ \t]*(.*)$", text or ""):
+        files.update(_rel(x) for x in re.split(r"[,\s]+", m.group(1).strip().strip("`'\"")) if x)
+    files.update(_rel(x) for x in _brief.body_write_files(text or ""))
+    return files
+
+
+def _rel_in(cwd, top, tok):
+    """(repo-relative path, checkout path) of a file token inside the repo, else ()."""
+    p = pathlib.Path(os.path.expanduser(str(tok)))
+    base = pathlib.Path(os.path.realpath(cwd))
+    at = p if p.is_absolute() else base / p
+    try: rel = pathlib.Path(os.path.abspath(at)).relative_to(os.path.realpath(top))
+    except (OSError, ValueError): return ()
+    return (rel.as_posix(), at) if str(rel) not in ("", ".") else ()
+
+
+def input_file_warnings(cwd, text):
+    """Warnings for test files missing even in the brief's named commit, and existing untracked inputs."""
+    if not (top := git_text(cwd, "rev-parse", "--show-toplevel")): return []
+    tracked = set(git_text(top, "ls-files").splitlines())
+    requested = {pair[0] for x in requested_files(text, include_paths=False) if (pair := _rel_in(cwd, top, x))}
+    shas = [x for x in dict.fromkeys(re.findall(r"(?<![\w/])[0-9a-f]{7,40}(?!\w)", text or "")) if git_text(top, "cat-file", "-t", x) == "commit"]
+    out = []
+    for tok in sorted(_brief._file_tokens(text)):
+        if not (pair := _rel_in(cwd, top, tok)) or pair[0] in requested: continue
+        rel, at = pair
+        exists, bare = at.exists(), "/" not in str(tok)
+        name = rel.rsplit("/", 1)[-1]
+        tracked_hit = rel in tracked or bare and any(x.endswith("/" + name) for x in tracked)
+        def in_commit(sha):
+            if git_output(top, "cat-file", "-e", f"{sha}:{rel}")[0] == 0: return True
+            return bare and any(x.endswith("/" + name) for x in git_text(top, "ls-tree", "-r", "--name-only", sha).splitlines())
+        if re.search(r"(^|/)test_[^/]*\.py$", rel) and not exists and not tracked_hit and not any(in_commit(sha) for sha in shas):
+            out.append(f"warning: {rel} named in the brief does not exist in {cwd}")
+        elif exists and rel not in tracked:
+            out.append(f"warning: {rel} exists in the checkout but is untracked; a worktree will not have it")
+    return out
+
+
+def job_report_files(repo, branch, main, requested=()):
+    """Root-level or dated job report files the branch adds against main, none the brief explicitly asked for.
+    Only added paths: an existing report on main is never deleted by dropping the branch's copy."""
+    rc, out = git_output(repo, "diff", "--no-renames", "--name-only", "--diff-filter=A", f"{main}...{branch}")
+    files = [] if rc else [f for f in out.splitlines() if f]
+    req = {_rel(p) for p in requested}
+    return [f for f in files if JOB_REPORT.search(f) and f not in req]
+
+
+def report_only_branch(repo, branch, main, report_file=None, requested=()):
+    """True when the branch's diff against main changes only report/notes files, none of them explicitly requested by the brief."""
+    files = _changed_files(repo, branch, main)
+    req = {_rel(p) for p in requested}
+    return bool(files) and all((report_file or REPORT_FILE).search(f) for f in files) and not any(f in req for f in files)
+
+
+def report_only_or_empty(repo, branch, main, report_file=None, requested=()):
+    """True when the branch's diff against main is empty or changes only report/notes files, none explicitly requested by the brief."""
+    files = _changed_files(repo, branch, main)
+    req = {_rel(p) for p in requested}
+    return files is not None and (not files or (all((report_file or REPORT_FILE).search(f) for f in files) and not any(f in req for f in files)))
 
 
 def run_git(repo_dir, *args, input=None, env=None, timeout=None, text=True, errors=None, config=(), stdin=None):
@@ -52,6 +145,13 @@ def git_text(repo_dir, *args, timeout=None, errors=None, config=(), failure=""):
     if done is None or done.returncode != 0: return failure
     out = done.stdout.decode(errors="replace") if isinstance(done.stdout, bytes) else done.stdout
     return out.strip()
+
+
+def run_rc(repo_dir, *args, timeout=900, config=(), unavailable="git unavailable or timed out"):
+    """(returncode, stdout+stderr stripped) of one git command; (124, unavailable) when it cannot run."""
+    r = run_git(repo_dir, *args, timeout=timeout, config=config)
+    if r is None: return 124, unavailable
+    return r.returncode, (r.stdout + r.stderr).strip()
 
 
 def json_read(path, default=None):

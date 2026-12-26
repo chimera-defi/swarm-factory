@@ -1,5 +1,5 @@
 """Git worktree preparation and branch helpers for the runner; git calls go through the runner hook."""
-import os, pathlib, re
+import hashlib, os, pathlib, re
 from swarm.core import pools
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
 _git = lambda *a, **k: _run.git(*a, **k)
@@ -56,6 +56,58 @@ def stray_marker(task, log):
     except (OSError, TypeError): return ""
     sc = stray_shared_commit(task.get("shared"), task.get("shared_head"), said)
     return f"at={sc[0][:12]} n={sc[1]}" if sc else ""
+def rewrite_brief_paths(brief, shared, wt):
+    """Point host paths under a brief's main checkout at the job worktree; paths outside any repo stay unchanged."""
+    if not brief or not shared or not wt: return brief
+    done, shared, wt = brief, str(shared).rstrip("/"), str(wt).rstrip("/")
+    variants = {shared}
+    try:
+        rel = os.path.relpath(shared, os.path.expanduser("~"))
+        if not rel.startswith(".."): variants.add("~/" + rel)
+    except ValueError: pass
+    for v in sorted(variants, key=len, reverse=True):
+        done = re.sub(re.escape(v) + r"(?![A-Za-z0-9_.-])", lambda _m, w=wt: w, done)
+    return done
+def shared_snapshot(shared):
+    """{path: content hash} of the main checkout's dirty tracked files (None when unreadable), to find edits made during a job."""
+    if not shared: return None
+    raw = _git(shared, "diff", "HEAD", "--name-only", "-z")
+    if raw is None: return None
+    def digest(p):
+        try: return hashlib.sha1((pathlib.Path(shared) / p).read_bytes()).hexdigest()
+        except OSError: return ""
+    return {p: digest(p) for p in raw.split("\0") if p}
+WROTE = re.compile(r"(?i)\b(?:edit(?:ed)?|writ(?:e|ing|ten)|wrote|updated?|(?:add|delete) file|patched|sed\s+-\w*i|perl\s+-\w*i|tee|mv|rm|truncate|git\b[^\n]*?\b(?:add|apply|checkout|restore|reset|stash))\b|>\s*[\"']?$")
+def wrote_shared(said, shared, path, cwd=None):
+    """True when the job's log shows a write to this file of the shared checkout: a write word before the file's shared path on one line.
+    A bare file name or the checkout's path is no proof: the job's own worktree has the same names and other sessions edit the checkout."""
+    root = str(shared).rstrip("/"); roots = {root, re.sub(r"^" + re.escape(os.path.expanduser("~")) + r"(?=/)", "~", root)}
+    if cwd: roots.add(os.path.relpath(root, cwd))
+    names = "|".join(re.escape(r) for r in sorted(roots, key=len, reverse=True))
+    full = re.compile(rf"(?<![\w./~-])(?:{names})/$"); entered = re.compile(rf"(?:\bcd\s+|\bgit\s+-C\s+)[\"']?(?:{names})[\"']?(?=[\s;&])")
+    for m in re.finditer(re.escape(path) + r"(?![\w/-]|\.\w)", said):
+        line, after = said[max(said.rfind("\n", 0, m.start()) + 1, m.start() - 400):m.start()], said[m.end():m.end() + 60]
+        if at := full.search(line): line = line[:at.start()]
+        elif re.search(r"[\w./~-]$", line) or not entered.search(line): continue
+        if re.search(r"<\s*[\"']?$", line): continue   # read as input
+        if WROTE.search(line) or re.match(r"\\?\"\s*,\s*\\?\"kind\\?\":\s*\\?\"(?:update|add|delete)", after): return True
+        if re.search(r"\bcp\b[^\n;&|]*$", line) and re.match(r"[\"']?\s*(?:$|[\n;&|])", after): return True   # only the last name is written
+    return False
+def stray_shared_change(task, log):
+    """Detail of main-checkout tracked changes this job made during its run ("" when none): commits or dirty tracked files."""
+    try: said = _run.CHECK_ANSI.sub("", (_run.OUT / log).read_text(errors="replace"))
+    except (OSError, TypeError): return ""
+    shared = task.get("shared")
+    if not shared: return ""
+    sc = stray_shared_commit(shared, task.get("shared_head"), said)
+    if sc and not task["id"].startswith("land-"): return f"commits={sc[0][:12]} n={sc[1]}"
+    before = task.get("shared_state")
+    if before is None: return ""
+    after = shared_snapshot(shared)
+    if after is None or after == before: return ""
+    changed = sorted(p for p in {*before, *after} if before.get(p) != after.get(p))
+    hit = [p for p in changed if wrote_shared(said, shared, p, (task.get("tree") or (None, None))[1])]
+    return ("tracked=" + ",".join(hit[:8])) if hit else ""
 def pr_only_repo(top):
     """True when this repo is in the routing config landing.pr_only: a new lane branch is cut from fetched origin's default, never local main."""
     try: repos = (pools.R.get("landing") or {}).get("pr_only") or []

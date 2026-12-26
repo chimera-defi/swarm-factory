@@ -137,6 +137,33 @@ def test_deps_merge_merges_only_a_branch_touching_lock_files(tmp_path):
 
     assert out == "alpha deps merged"
     assert views == ["alpha"] and len(merges) == 1 and merges[0][0] == "alpha"
+    body = merges[0][1]
+    assert "--body" in body and body[body.index("--body") + 1].startswith("Tested:")
+
+
+def test_deps_merge_opens_a_pr_for_a_lock_only_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr(op.config, "role", lambda key: "Org")
+    pushed, created = [], []
+
+    def git(repo, *a):
+        if a[0] == "diff":
+            return "package-lock.json\n"
+        pushed.append(a)
+        return ""
+
+    def run(*a, **kw):
+        if a[:3] == ("gh", "pr", "view"):
+            return 0, ""   # no PR yet
+        if a[:3] == ("gh", "pr", "create"):
+            created.append((kw["cwd"].name, a))
+            return 0, ""
+        raise AssertionError(a)
+
+    env = types.SimpleNamespace(WS=tmp_path, git=git, LOCKS={"uv.lock", "package-lock.json"}, DRY=False, run=run)
+    assert op.deps_merge({"deps": {"alpha": 1_700_000_000}}, env=env) == "alpha PR opened"
+    assert created and created[0][0] == "alpha"
+    branch = created[0][1][created[0][1].index("--head") + 1]
+    assert ("push", "-q", "-u", "origin", branch) in pushed
 
 
 def test_fb_stems_reads_live_dirs_and_status_through_injected_path(tmp_path):
@@ -204,16 +231,21 @@ def test_an_empty_paid_balance_stops_the_lane_before_any_spend_but_never_a_plan_
     assert list(op.paid_stops(lanes, {}, {"daily_usd": 10}, tmp_path, env=env)) == ["pp"]
 
 
-def test_supply_lanes_picks_only_paid_plans_under_half_month(tmp_path):
-    from swarm.core import queue as Q
+def test_supply_lanes_picks_paid_plans_under_half_month_and_idle_lanes_with_room(tmp_path):
+    from swarm.core import supply as Q
     R = {"lanes": {
         "under": {"billing": "plan", "cap": 2},
         "over": {"billing": "plan", "cap": 2},
         "payg": {"billing": "payg", "cap": 2},
+        "noread": {"billing": "plan", "cap": 2},
+        "offline": {"billing": "free", "cap": 0},
     }}
     quotas = {
         "under": {"held": False, "windows": [{"kind": "monthly", "used_pct": 20.0}, {"kind": "5h", "used_pct": 10.0}]},
         "over": {"held": False, "windows": [{"kind": "monthly", "used_pct": 60.0}]},
+        "payg": {"held": False, "windows": []},
+        "noread": {"held": False, "windows": [{"kind": "monthly", "used_pct": None}, {"kind": "5h", "used_pct": 10.0}]},
+        "offline": {"held": False, "windows": []},
     }
     env = types.SimpleNamespace(
         sw=types.SimpleNamespace(status_rows=lambda h: []),
@@ -221,11 +253,12 @@ def test_supply_lanes_picks_only_paid_plans_under_half_month(tmp_path):
         routing=types.SimpleNamespace(lane_quota=lambda cfg, ln, root, now: quotas[ln]),
         ROOT=tmp_path,
     )
-    assert Q.supply_lanes(R, 1_700_000_000.0, env=env) == ["under"]
+    assert Q.supply_lanes(R, 1_700_000_000.0, env=env) == ["under", "over", "payg"]
 
 
 def test_reboot_is_log_only_unless_apt_reboot_is_true(tmp_path, monkeypatch):
     monkeypatch.setattr(pathlib.Path, "exists", lambda self: str(self) == "/var/run/reboot-required")
+    monkeypatch.setattr(op.config, "role", lambda key: "launcher" if key == "launcher" else "")
     calls = []
     conf = {"ops": {}}
     env = types.SimpleNamespace(
@@ -356,6 +389,22 @@ def test_loop_due_and_model_loop_backoff_and_upgrades_hold(tmp_path):
     assert "paused (NO_NUDGE)" in op.upgrades({}, env=uenv)
 
 
+def test_drops_audit_is_silent_when_clean_and_reports_lost_or_silently_failed_work(tmp_path, monkeypatch):
+    posted, rows = [], []
+    monkeypatch.setattr(op.config, "role", lambda key: "launcher")
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, drops_audit=types.SimpleNamespace(scan=lambda root, days: list(rows)),
+        post=lambda st, to, text, key=None: posted.append((to, text, key)) or True,
+    )
+    st, t0 = {}, 2_000_000_000.0
+    assert op.drops_duty(st, now=t0, env=env) == "drops audit clean" and not posted and st["drops_audit_at"] == t0
+    assert op.drops_duty(st, now=t0 + 3600, env=env) == "" and not posted
+    rows[:] = [{"brief": "lost-brief", "class": "fail", "disposition": "needs-requeue"},
+               {"brief": "silent-fail", "class": "stopped", "disposition": "needs-requeue"}]
+    assert op.drops_duty(st, now=t0 + 25 * 3600, env=env) == "posted drops audit (2 needs-requeue)"
+    assert posted and posted[0][0] == "launcher" and "lost-brief" in posted[0][1] and "silent-fail" in posted[0][1] and "2 needs-requeue" in posted[0][1], posted
+
+
 def test_feedback_queues_valid_draft_and_marks_new_row_drafting(tmp_path):
     import os, time
     drafts = tmp_path / "drafts"; drafts.mkdir()
@@ -381,6 +430,35 @@ def test_feedback_queues_valid_draft_and_marks_new_row_drafting(tmp_path):
     assert added and marked == [("dead01", {"status": "drafting"})]
 
 
+def test_fb_set_never_rewrites_a_closed_row_and_drafting_skips_swarm_ops_alarm_rows(tmp_path):
+    import contextlib, os, time
+    from swarm.addons import feedback as fb
+    tsv = tmp_path / "FEEDBACK.tsv"
+    tsv.write_text("ab12cd\t2026-12-23T00:00Z\tswarm-ops\tbug\tdropped\t\t\t1\tfoo swarm\tunder alarm threshold\n")
+    env = types.SimpleNamespace(DRY=False, fb=types.SimpleNamespace(
+        fb_lock=lambda r: contextlib.nullcontext(), read_rows=lambda r: fb.read_rows(r), write_rows=lambda r, rows: fb.write_rows(r, rows)))
+    fb.fb_set(tmp_path, "ab12cd", status="human", reason="reopen", env=env)
+    row = fb.read_rows(tmp_path)[0]
+    assert row[4] == "dropped" and row[9] == "under alarm threshold"
+    drafts = tmp_path / "drafts"; drafts.mkdir()
+    (drafts / "rows-draft-rows-fb-x1.md").write_text("ab12cd: alarm\n")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "draft-rows-fb-x1.deepseek.log").write_text("")
+    marked = []
+    env2 = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, DRAFTS=drafts, QUALITY="", GATED=fb.re.compile(r"$^"),
+        fb=types.SimpleNamespace(read_rows=lambda r: [["ab12cd", "2026-12-23T00:00Z", "swarm-ops", "bug", "new", "", "", "1", "foo swarm"]], TERMINAL=fb.TERMINAL, age_days=fb.age_days),
+        read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
+        status_file=lambda r: r / "STATUS.tsv", landed_file=lambda r: r / "landed.txt",
+        fb_brief_keys=lambda r: {}, swarm=lambda *a: (0, ""), fb_pick_rows=lambda r, b: [],
+        draft_slot=lambda: False, fb_draft_text=lambda p: "", add_brief=lambda name, text: True,
+        fb_set=lambda r, k, **kw: marked.append((k, kw)),
+        fb_landed=lambda r, k: (False, ""), fb_note=lambda *a: None,
+    )
+    fb.feedback({}, env=env2)
+    assert not [m for m in marked if m[0] == "ab12cd" and m[1].get("status") == "human"]
+
+
 def test_watch_alerts_on_401_credits_stopped_service_and_dedupes(tmp_path):
     from swarm.core import state as core_state
     (tmp_path / "queue").mkdir()
@@ -401,6 +479,20 @@ def test_watch_alerts_on_401_credits_stopped_service_and_dedupes(tmp_path):
     out = core_state.watch(st, env=env)
     assert {"key401:fw", "credits:zen", "service"} <= set(sent) and "notified:" in out
     assert core_state.watch(st, env=env) == ""
+
+
+def test_watch_credits_ignores_402_in_job_id_and_patch_path(tmp_path):
+    from swarm.core import state as core_state
+    (tmp_path / "queue").mkdir()
+    rows = [
+        ["00:43Z", "vercel", "res-fx-fail-402-stop-1226", "ok", "commits=1 sha=4a3a61d patch=/tmp/x/out/res-fx-fail-402-stop-1226.patch", "402s", "res-fx-fail-402-stop-1226.vercel.log"],
+        ["00:43Z", "vercel", "res-prose-1226", "ok", "fixes the 402 live-probe bypass", "402s", "res-prose-1226.vercel.log"],
+        ["00:43Z", "prime", "j8", "fail rc=1", "box-tokens in=9993 out=546 reason=402"],
+        ["00:44Z", "zen", "j9", "fail rc=1", "HTTP 402 insufficient credit"],
+    ]
+    env = types.SimpleNamespace(ROOT=tmp_path, sw=types.SimpleNamespace(status_rows=lambda h: rows), run=lambda *a: (0, "active"), jload=lambda p, d: d)
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env)
+    assert {k for k in out if k.startswith("credits:")} == {"credits:zen"} and out["credits:zen"].startswith("swarm: zen credits depleted")
 
 
 def test_failure_alarm_closes_a_preexisting_row_under_threshold(tmp_path):
@@ -425,9 +517,10 @@ def test_failure_alarm_closes_a_preexisting_row_under_threshold(tmp_path):
     assert rows["real note"][4] == "new", rows
 
 
-def test_failures_digest_and_fails_view_surface_recent_failures(tmp_path, capsys):
+def test_failures_digest_and_fails_view_surface_recent_failures(tmp_path, capsys, monkeypatch):
     import sqlite3
-    from swarm.addons import views
+    from swarm.addons import views, feedback
+    monkeypatch.setattr(feedback.config, "role", lambda key: "launcher" if key == "launcher" else "")
     (tmp_path / "FAILURES.tsv").write_text("cause\tn\nprovider_err\t5\n")
     posted = []
     env = types.SimpleNamespace(
@@ -492,8 +585,9 @@ def test_fb_landed_requires_the_branch_to_be_an_ancestor_of_main(tmp_path):
     assert feedback.fb_landed(tmp_path, "fb-job", env=env) == (False, "")
 
 
-def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path):
+def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path, monkeypatch):
     import threading
+    monkeypatch.setattr(op.config, "role", lambda key: "co-orch-1214" if key == "coordinator" else "")
     f = tmp_path / "ASKS.md"
     f.write_text("| 41 | 01-01 00:00Z | old ask | desk-1214 | us | OPEN: see swarm/OPS_LOOP.log | | |\n")
     threads = [threading.Thread(target=op._append_ask, args=(f, "", f"duty failed {i}")) for i in range(8)]
@@ -502,7 +596,7 @@ def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path):
     rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in f.read_text().splitlines() if line.startswith("|")]
     ids = [r[0] for r in rows]
     assert len(ids) == len(set(ids)) == 9, ids
-    assert all("RECEIPT owed" in r[-1] and r[-2] == r[2 + 1] for r in rows[1:]), rows[1:]
+    assert all("RECEIPT owed" in r[-1] and r[-2] == "co-orch-1214" for r in rows[1:]), rows[1:]
 
 
 def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tmp_path, monkeypatch):
@@ -545,3 +639,364 @@ def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tm
     assert not todos and not (tmp_path / "OPERATOR_TODO.md").exists()
     feedback.feedback({}, env=env)
     assert [p[1] for p in posted[2:]] == ["fb-human-ab12cd", "fb-human-ef3456"], posted
+
+
+def test_failure_fix_is_judged_by_the_24h_failure_count_falling(tmp_path):
+    import types
+    from swarm.addons import feedback
+    for d in ("queue", "taken", "done", "out"):
+        (tmp_path / d).mkdir()
+    now = 1_700_000_000
+    fix = {"crash": {"count": 4, "lanes": {"fw": 4}, "examples": []}}
+    added, stuck = [], []
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, FIXF_MAX_NEW=3,
+        _auto_brief_off=lambda kind: False,
+        tele=lambda: types.SimpleNamespace(),
+        _fixf_groups=lambda tm, n: (fix, {}),
+        _fixf_landed=lambda i: True,
+        _fixf_open=lambda cause: False,
+        _fixf_recent=lambda cause, n: False,
+        _fixf_item_id=lambda cause, n: feedback._fixf_item_id(cause, n, env=env),
+        _duplicate_reason=lambda item_id, root: None,
+        _fixf_brief=lambda cause, d, pri=8, prior=None: f"fix {cause} pri {pri} prior={prior}",
+        add_brief=lambda bid, text: added.append((bid, text)) or True,
+        _stuck_line=lambda *a: stuck.append(a),
+        insight=lambda *a: None,
+    )
+    env._fixf_iso = lambda n, h: feedback._fixf_iso(n, h, env=env)
+
+    # landed fix, count fell from 10 to 4 (<= half): marked fixed, no new brief
+    st = {"fixf": {"crash": {"id": "fixf-crash-20260101", "queued_at": now - 100000, "baseline": 10,
+                             "state": "open", "pri": 8}}}
+    out = feedback.failure_fixes(st, now=now, env=env)
+    assert st["fixf"]["crash"]["state"] == "fixed" and st["fixf"]["crash"]["low"] == 4, st
+    assert "fixf fixed crash (4/10)" in out and not added, (out, added)
+
+    # fixed and the count climbs off its low (4 -> 9): one pri 9 recur brief, baseline becomes the new count
+    fix["crash"]["count"] = 9
+    out = feedback.failure_fixes(st, now=now + 10, env=env)
+    assert len(added) == 1 and added[0][0].startswith("fixf-crash-") and "pri 9" in added[0][1], added
+    assert st["fixf"]["crash"]["state"] == "recurred" and st["fixf"]["crash"]["baseline"] == 9, st
+    assert stuck and "cause crash is back: 24h count 9 (was 10" in stuck[0][2], stuck
+
+
+def test_health_restarts_stopped_units_and_flags_the_one_that_will_not_start(tmp_path):
+    from swarm.core import state as core_state
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "LAND_READY.tsv").write_text("")
+    (tmp_path / "METERS.md").write_text("")
+    (tmp_path / "provider_costs.tsv").write_text("")
+    units = ["swarm.service", "swarm-tick.timer", "swarm-tune.timer", "swarm-train.timer", "swarm-land.timer", "swarm-nudge.timer", "costbench.timer"]
+    state = {u: "inactive" for u in units}
+    started, flags = [], []
+
+    def run(*a):
+        if a[:3] == ("systemctl", "--user", "is-active"):
+            u = a[3]
+            return (0 if state.get(u) == "active" else 3, state.get(u, "inactive"))
+        if a[:3] == ("systemctl", "--user", "start"):
+            u = a[3]; started.append(u)
+            if u != "costbench.timer": state[u] = "active"
+            return (0, "")
+        return (0, "")
+
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, HOME=tmp_path,
+        paused=lambda: False, run=run,
+        flag=lambda st, text, key=None: flags.append(text),
+        land_ready_file=lambda root: tmp_path / "LAND_READY.tsv",
+        swarm=lambda *a: None,
+        sw=types.SimpleNamespace(status_rows=lambda *a: [], load=lambda: {"tick": {}, "lanes": {}}),
+        read=lambda p: "",
+        runway_flags=lambda st, text: None,
+        invariants=lambda: {}, land_table=lambda: (0, 0, 0), land_rate_line=lambda land: "",
+    )
+    core_state.health({}, env=env)
+    assert "swarm.service" in started and "costbench.timer" in started
+    assert any("costbench.timer" in f and "would not start" in f for f in flags)
+
+
+def test_watch_causes_alert_on_full_disk_and_low_success(tmp_path, monkeypatch):
+    from swarm.core import state as core_state
+    (tmp_path / "queue").mkdir()
+    rows = [["t", "fw", f"j{i}", "fail rc=1", "x"] for i in range(10)]
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, sw=types.SimpleNamespace(status_rows=lambda *a: rows),
+        run=lambda *a: (0, "active"), jload=lambda p, d: d,
+    )
+    monkeypatch.setattr(core_state.shutil, "disk_usage", lambda p: types.SimpleNamespace(used=90, total=100))
+    st = {"queue_seen": 0}
+    out = core_state.watch_causes(st, now=1_700_000_000, env=env)
+    assert "disk" in out and "low_ok" not in out
+    assert "low_ok" in core_state.watch_causes(st, now=1_700_000_000 + 2 * 3600, env=env)
+
+
+def test_watch_alerts_when_the_health_owner_timer_or_session_is_gone(tmp_path, monkeypatch):
+    from swarm.core import state as core_state
+    (tmp_path / "queue").mkdir()
+    monkeypatch.setattr(core_state.shutil, "disk_usage", lambda p: types.SimpleNamespace(used=1, total=100))
+
+    def env_for(timer, sessions, crss="/usr/bin/crss"):
+        def run(*a):
+            if a[:3] == ("systemctl", "--user", "is-active"):
+                return (0, timer) if a[3] == "swarm-health-wake.timer" else (0, "active")
+            if a and a[0] == crss:
+                return (0, json.dumps([{"name": s} for s in sessions]))
+            return (0, "")
+        return types.SimpleNamespace(ROOT=tmp_path, CRSS=crss, sw=types.SimpleNamespace(status_rows=lambda *a: []), run=run, jload=lambda p, d: d)
+
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("inactive", ["swarm-health"]))
+    assert "health_timer" in out and "health_session" not in out
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("active", ["other"]))
+    assert "health_session" in out and "health_timer" not in out
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("active", ["swarm-health"]))
+    assert "health_timer" not in out and "health_session" not in out
+
+
+
+def test_sync_docs_rewrites_lane_lines_from_the_routing_file(tmp_path, monkeypatch):
+    from swarm.core import state as core_state, config as core_config
+    from swarm.addons import reports
+    from conftest import lane, write_routing
+    routing = write_routing(tmp_path / "routing.json", {"alpha": lane(cap=2), "beta": lane(tool="codex", privacy="public", cap=1)})
+    monkeypatch.setenv("SWARM_ROUTING", str(routing))
+    doc = tmp_path / "CLAUDE.md"
+    doc.write_text("head\n<!-- routing:begin -->\nSTALE\n<!-- routing:end -->\ntail\n")
+    monkeypatch.setattr(core_state._config, "site", lambda key: [str(doc)] if key == "routing_docs" else None)
+    env = types.SimpleNamespace(
+        HOME=tmp_path, DRY=False,
+        read=lambda p: pathlib.Path(p).read_text(),
+        routing=types.SimpleNamespace(PATH=routing, load=core_config.load),
+        reports=reports, flag=lambda st, t: None,
+    )
+    st = {}
+    core_state.sync_docs(st, env=env)
+    body = doc.read_text()
+    assert "STALE" not in body and "alpha(2)" in body and "beta(1)" in body
+    assert st["routing"] == routing.stat().st_mtime
+
+def test_self_improve_queues_one_check_brief_for_a_recurred_rule(monkeypatch, tmp_path):
+    monkeypatch.setattr(op.config, "role", lambda key: "operator" if key == "coordinator" else "")
+    monkeypatch.setattr(op.config, "site_path", lambda key: None)
+    queued = {}
+    env = types.SimpleNamespace(
+        ROOT=tmp_path,
+        _auto_brief_off=lambda kind: False,
+        repeats=lambda: [("7", "the operator keeps repeating this rule", "RECURRED after its fix", "-")],
+        read=lambda p, default="": default,
+        landed_file=lambda root: tmp_path / "landed.txt",
+        land_ready_file=lambda root: tmp_path / "land_ready.tsv",
+        post=lambda *a: None,
+        add_brief=lambda name, text: queued.setdefault(name, text) or True,
+        QUALITY="QUALITY",
+    )
+    out = op._self_improve({}, env=env)
+    assert len(queued) == 1, out
+    (name, text), = queued.items()
+    assert name.startswith("selfcheck-7-") and "queued" in out
+    assert "Add exactly one row to DUE.tsv" in text and "the operator keeps repeating this rule" in text
+
+def test_ops_loop_main_logs_a_receipt_for_each_duty(tmp_path, monkeypatch):
+    import ops_loop
+    monkeypatch.setattr(ops_loop, "ROOT", tmp_path)
+    monkeypatch.setattr(ops_loop, "jload", lambda path, default=None: {})
+    monkeypatch.setattr(ops_loop, "put", lambda *a: None)
+    ran, receipts, clock = [], [], [0.0]
+    def guard(st, duty, day=None):
+        ran.append(duty.__name__)
+        return f"receipt {duty.__name__}"
+    monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)
+    monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: receipts.append((duty, text)))
+    ops_loop.main()
+    assert len(ran) >= 30 and receipts == [(name, f"receipt {name}") for name in ran]
+
+def test_standing_fill_runs_fill_when_queue_is_low_and_records_due_sweeps(tmp_path):
+    from swarm.core import queue as Q
+    root = tmp_path / "root"
+    (root / "queue").mkdir(parents=True)
+    calls = []
+    fillmod = types.SimpleNamespace(KIND={"hunt": "x"}, skip_kinds=lambda R: set())
+
+    def run(*argv, env=None):
+        calls.append(argv)
+        (root / "queue" / "hunt-repo-20251225.md").write_text("cwd: /w/repo\nlane: any\nx\n")
+        return 0, "queued 1"
+
+    sw = types.SimpleNamespace(
+        load=lambda: {"tick": {"refill_below": 120}},
+        offpeak_backlog=lambda R, holds, now: False,
+        fill_bucket=lambda now: "r1",
+    )
+    env = types.SimpleNamespace(
+        ROOT=root, DRY=False, sw=sw,
+        queued_count=lambda supply=True: 3,
+        jload=lambda p, d: d,
+        fillmod=lambda: fillmod,
+        sweep_repos=lambda R: ["repo"],
+        loop_due=Q.loop_due, sweep_parts=Q.sweep_parts,
+        run=run, tool=lambda name, r: name,
+        _queued=[],
+    )
+    env._sweep_pending = lambda st, key, tid, now: Q._sweep_pending(st, key, tid, now, env=env)
+    st = {}
+    out = Q.standing_fill(st, env=env)
+    assert out == "queued 1: hunt-repo-20251225", out
+    assert calls and calls[0][1:] == ("fill.py", "r1")
+    assert st["loops"][Q.sweep_key("hunt", "repo")]["pending"] == ["hunt-repo-20251225"]
+    env.queued_count = lambda supply=True: 200
+    assert Q.standing_fill(st, env=env) == "queue 200 full; gates refused: queue_full=1 | refused hunt:repo: queue_full"
+    assert len(calls) == 1
+
+
+def test_feedback_closes_a_briefed_row_only_with_git_landing_evidence(tmp_path):
+    import time
+    drafts = tmp_path / "drafts"
+    drafts.mkdir()
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+    row = ["ab12cd", ts, "alice", "bug", "briefed", "bf-fbab12cd-010100", "", "1", "fix it", "", ""]
+    (tmp_path / "FEEDBACK.tsv").write_text("\t".join(row) + "\n")
+    (tmp_path / "landed.txt").write_text("lane/bf-fbab12cd-010100-swarm\n")
+    setcalls, posts, drops = [], [], []
+    landed = {"ok": False, "sha": "deadbeef"}
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, DRAFTS=drafts, QUALITY="", GATED=feedback.re.compile(r"$^"),
+        fb=feedback,
+        read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
+        status_file=lambda r: r / "STATUS.tsv",
+        landed_file=lambda r: r / "landed.txt",
+        fb_brief_keys=lambda r: {"ab12cd": "bf-fbab12cd-010100"},
+        swarm=lambda *a: (0, ""), fb_pick_rows=lambda r, b: [], draft_slot=lambda: False,
+        fb_draft_text=lambda p: "", add_brief=lambda name, text: True,
+        fb_set=lambda r, k, **kw: setcalls.append((k, kw)),
+        fb_landed=lambda r, k: (landed["ok"], landed["sha"] if landed["ok"] else ""),
+        fb_watch_add=lambda r, k, to: None,
+        fb_watch_drop=lambda r, k: drops.append(k),
+        recipient=types.SimpleNamespace(resolve=lambda who, a, b: who),
+        land_ready=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posts.append((summary, key, kw)) or True),
+        said_done=lambda tid: False, flag=lambda st, text: None,
+        fb_note=lambda *a: None,
+    )
+    feedback.feedback({}, env=env)
+    assert setcalls == [] and not posts and not drops, "a landed token without git proof must not close the row"
+    landed["ok"] = True
+    feedback.feedback({}, env=env)
+    assert setcalls == [("ab12cd", {"status": "landed", "landed_ts": setcalls[0][1]["landed_ts"], "merge_sha": "deadbeef"})], setcalls
+    assert drops == ["ab12cd"] and len(posts) == 1 and "deadbeef" in posts[0][0], (drops, posts)
+
+
+def test_fill_py_queues_due_templates_into_a_low_queue(swarm_stack, tmp_path):
+    import os
+    import subprocess
+    from conftest import lane
+    st = swarm_stack({"any": lane()}, repos={"workspace": str(tmp_path) + "/", "public": ["repo"], "extra_private": []})
+    (tmp_path / "repo").mkdir()
+    env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root),
+           "SWARM_ROUTING": str(st.routing), "SWARM_SWEEP_DUE": "hunt:repo"}
+    p = subprocess.run([sys.executable, str(REPO / "fill.py"), "r1", "hunt"],
+                       cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    q = list((st.root / "queue").glob("hunt-repo-*.md"))
+    assert len(q) == 1 and f"cwd: {tmp_path / 'repo'}" in q[0].read_text(), (q, p.stdout, p.stderr)
+
+
+
+def test_silent_lanes_file_one_owned_bug_row_and_close_when_the_lane_lands_or_votes(tmp_path):
+    import sqlite3, time
+    from swarm.addons import feedback
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, brief_type TEXT, ended TEXT, landed INTEGER DEFAULT 0, success INTEGER DEFAULT 0, fail_cause TEXT)")
+    con.execute("CREATE TABLE lands (brief_id TEXT, job_row_id TEXT, ts TEXT)")
+    now = 1_700_000_000
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    rows = [
+        ("b1", "buildlane", "build", iso(now - 3600), 0, 0, None),
+        ("b2", "buildlane", "build", iso(now - 1800), 0, 0, None),
+        ("r0", "reviewlane", "review", iso(now - 7200), 0, 0, None),
+        ("r1", "reviewlane", "review", iso(now - 3600), 0, 0, None),
+        ("o1", "offlane", "build", iso(now - 3600), 0, 0, None),
+        ("h1", "heldlane", "build", iso(now - 3600), 0, 0, None),
+        ("g1", "goodlane", "build", iso(now - 3600), 1, 0, None),
+    ]
+    for r in rows:
+        con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (r[0], r[0], r[1], r[2], r[3], r[4], r[5], r[6]))
+    con.commit()
+    tm = types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db))
+    pauses = {"holds": {"heldlane": now + 3600}}
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, fb=feedback,
+        sw=types.SimpleNamespace(load=lambda: {"lanes": {"buildlane": {"cap": 1}, "reviewlane": {"cap": 1},
+                                                         "offlane": {"cap": 0}, "heldlane": {"cap": 1}, "goodlane": {"cap": 1}}}),
+        tele=lambda: tm, telemetry_file=lambda root: db,
+        _fixf_iso=lambda n, h: iso(n - h * 3600),
+        jload=lambda p, d: pauses,
+        routing=types.SimpleNamespace(lane_held=lambda holds, lane, L, now=None: holds.get(lane, 0) > (now or time.time())),
+    )
+    st = {}
+    feedback.lane_silent(st, now=now, env=env)
+    rows = feedback.read_rows(tmp_path)
+    open_rows = [r for r in rows if r[4] not in feedback.TERMINAL]
+    titles = sorted(r[8] for r in open_rows)
+    assert len(open_rows) == 2, open_rows
+    assert titles == ["lane buildlane: build jobs finished with zero lands in 24h",
+                      "lane reviewlane: review jobs with zero verdicts in 24h"], titles
+    assert all(r[2] for r in open_rows), open_rows
+    # no jobs in the window any more: the row stays open until the lane actually lands/votes again
+    feedback.lane_silent(st, now=now + 25 * 3600, env=env)
+    assert len([r for r in feedback.read_rows(tmp_path) if r[4] not in feedback.TERMINAL]) == 2
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", ("b3", "b3", "buildlane", "build", iso(now + 25 * 3600), 1, 0, None))
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", ("r2", "r2", "reviewlane", "review", iso(now + 25 * 3600), 0, 1, None))
+    con.commit(); con.close()
+    feedback.lane_silent(st, now=now + 25 * 3600 + 60, env=env)
+    assert not [r for r in feedback.read_rows(tmp_path) if r[4] not in feedback.TERMINAL], feedback.read_rows(tmp_path)
+    assert st.get("lane_silent") == {}, st
+
+
+def _silent_env(tmp_path, jobs):
+    import sqlite3, time, types
+    from swarm.addons import feedback
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, brief_type TEXT, ended TEXT, landed INTEGER DEFAULT 0, success INTEGER DEFAULT 0, fail_cause TEXT)")
+    con.execute("CREATE TABLE lands (brief_id TEXT, job_row_id TEXT, ts TEXT)")
+    for r in jobs: con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (r[0], r[0], *r[1:]))
+    con.commit(); con.close()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    tm = types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db))
+    return types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, fb=feedback,
+        sw=types.SimpleNamespace(load=lambda: {"lanes": {"lane": {"cap": 1}}}),
+        tele=lambda: tm, telemetry_file=lambda root: db,
+        _fixf_iso=lambda n, h: iso(n - h * 3600),
+        jload=lambda p, d: {},
+        routing=types.SimpleNamespace(lane_held=lambda *a, **k: False),
+    )
+
+
+def test_silent_lane_with_one_finished_job_is_not_filed(tmp_path):
+    from swarm.addons import feedback
+    import time
+    now = 1_700_000_000
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    env = _silent_env(tmp_path, [("b1", "lane", "build", iso(now - 3600), 0, 0, "quota"),
+                                 ("r1", "lane", "review", iso(now - 3600), 0, 0, "quota")])
+    st = {}
+    assert feedback.lane_silent(st, now=now, env=env) == ""
+    assert feedback.read_rows(tmp_path) == []
+
+
+def test_silent_row_is_not_cleared_by_an_old_land_and_refiled_each_run(tmp_path):
+    from swarm.addons import feedback
+    import time
+    now = 1_700_000_000
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    env = _silent_env(tmp_path, [("old", "lane", "build", iso(now - 3 * 86400), 1, 1, None),
+                                 ("b1", "lane", "build", iso(now - 3600), 0, 0, "provider_error"),
+                                 ("b2", "lane", "build", iso(now - 1800), 0, 0, "other")])
+    st = {}
+    feedback.lane_silent(st, now=now, env=env)
+    feedback.lane_silent(st, now=now + 60, env=env)
+    rows = feedback.read_rows(tmp_path)
+    assert [r[4] for r in rows if r[4] in feedback.TERMINAL] == [], rows
+    assert len([r for r in rows if r[4] not in feedback.TERMINAL]) == 1, rows

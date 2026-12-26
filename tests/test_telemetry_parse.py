@@ -49,6 +49,21 @@ def test_parse_media_receipt_and_roots(tmp_path, monkeypatch):
     assert P.box_res("j", "fw", dt.datetime.fromtimestamp(3600, dt.timezone.utc)) is None
 
 
+def test_ssh_header_log_gives_tokens_speed_and_resources(tmp_path):
+    t0 = 1700000000
+    start = dt.datetime.fromtimestamp(t0 - 60, dt.timezone.utc)
+    end = dt.datetime.fromtimestamp(t0 + 60, dt.timezone.utc)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "j.fw.log").write_text(
+        "sandbox ssh box-1 rc=0\n"
+        f"box-speed tps=50.0 t0={t0}\n"
+        f"box-tokens in=100 out=20 cache=5 cr=4 cw=1 reason=3 model=fireworks/x variant=high gen_ms=400 gen_tok=20 t0={t0}\n"
+        f"box-resources mem_kb=2048 cpu_s=12.5 t0={t0}\n")
+    assert P.box_tokens("j", "fw", start, end, root=tmp_path) == (100, 20)
+    assert P.box_tps("j", "fw", start, end, root=tmp_path) == 50.0
+    assert P.box_res("j", "fw", start, end, root=tmp_path) == {"box_mem_peak_kb": 2048, "box_cpu_s": 12.5}
+
+
 def test_flat_module_patches_reach_moved_code(tmp_path, monkeypatch):
     from swarm.core import telemetry as T
     monkeypatch.setattr(T, "ROOT", tmp_path)
@@ -73,3 +88,32 @@ def test_job_cost_per_billing_class():
     assert P.job_cost(payg, 1_000_000, 0, 3.0) == (3.0, "reported", 3.0)
     assert P.job_cost(payg, 1_000_000, 1_000_000, None) == (0.6, "estimated", None)
     assert P.job_cost(None, 1, 1, 0) == (None, "unknown", None)
+
+
+def test_claude_records_streams_transcripts(tmp_path, monkeypatch):
+    pdir = tmp_path / "proj-a"
+    pdir.mkdir(parents=True)
+    line = P.json.dumps({
+        "type": "assistant", "timestamp": "2026-12-20T10:01:00Z", "sessionId": "s1",
+        "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "output_tokens": 20}},
+    })
+    (pdir / "s1.jsonl").write_text(line + "\n")
+    def boom(*a, **k):
+        raise AssertionError("Transcript must be streamed, not read whole")
+    monkeypatch.setattr(pathlib.Path, "read_text", boom)
+    recs = P._claude_records(projects=tmp_path, max_age_d=9999)
+    assert len(recs) == 1 and recs[0]["input_tokens"] == 10 and recs[0]["output_tokens"] == 20
+
+
+def test_claude_projects_checkout_root_falls_through(tmp_path, monkeypatch):
+    home = tmp_path / "home"; (home / ".claude" / "projects").mkdir(parents=True)
+    monkeypatch.setattr(P, "HOME", home)
+    root = tmp_path / "swarm"; (root / ".claude" / "worktrees").mkdir(parents=True)   # a checkout root, never the transcript store
+    assert P._claude_projects(root=root) == home / ".claude" / "projects"
+    plain = tmp_path / "plain"; plain.mkdir()
+    assert P._claude_projects(root=plain) == plain
+    withproj = tmp_path / "withproj"; (withproj / ".claude" / "projects").mkdir(parents=True)
+    assert P._claude_projects(root=withproj) == withproj / ".claude" / "projects"
+    (root / "projects").mkdir()
+    assert P._claude_projects(root=root) == root / "projects"

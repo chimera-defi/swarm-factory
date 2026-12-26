@@ -46,9 +46,20 @@ Then add this to your swarm config (see `docs/SANDBOXES.md`):
 
     sudo -n jobctl acquire swarm <lease_s> <hex_token> [mirror]   # prints the job user
     sudo -n jobctl release <user> <hex_token>                     # no-op unless the token holds it
+    sudo -n jobctl check <user> <hex_token>                       # exit 0 only while the token holds the user
     sudo -n jobctl wipe <user>                                    # admin override
 
 Exit codes of `acquire`: 2 bad arguments, 3 no free user, 4 egress rules not loaded.
+
+Job users log in through `/usr/local/sbin/jobrun`. By default (rollout mode) it treats the first word of a
+command as a lease token only when it is exactly 16 hex digits (the length the swarm generates), checks that
+token with `jobctl check`, and runs the rest; any other command runs unchanged so existing tokenless callers
+(such as `boxrun` over ssh, git push and rsync on the desk or swarm pools) keep working. That closes the old-box-id
+hole for token-carrying sessions while rollout completes.
+
+As the last rollout step, once every caller either carries a lease token or has been moved off tokenless use,
+set `JOBRUN_STRICT=1` in the root-owned `/etc/jobctl.conf` (keep mode 644). Strict mode rejects any command
+whose first word is not a valid lease token; `setup.sh` writes `JOBRUN_STRICT=0`.
 
 `mirror` opens a read-only copy of chosen repos to that one lease. The scripts that fill the mirror are not
 part of this folder; without them the argument does nothing.

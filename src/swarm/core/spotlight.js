@@ -27,6 +27,7 @@ function tokens(text) {
 }
 function inside(p, dir) {
   // p is absolute: every symlink along the way must stay inside the clone; a missing tail keeps its lexical place
+  if (/[*?\[\]{}]/.test(p)) return false; // glob components can expand through symlinks that realpath cannot see
   if (!(p === dir || p.startsWith(dir + "/"))) return false;
   const rel = path.relative(dir, p);
   if (!rel || rel === ".") return true;
@@ -47,7 +48,17 @@ function flagFree(text) {
 }
 function pathsInside(seg, dir) {
   for (const t of tokens(seg).slice(1)) {
-    if (t.startsWith("-")) continue;
+    if (t.startsWith("-")) {
+      if (t.includes("..")) return false;
+      if (!t.startsWith("--") && t.length > 2 && /[/\\]/.test(t.slice(1))) return false;
+      const eq = t.indexOf("=");
+      if (eq >= 0) {
+        const v = t.slice(eq + 1);
+        if (v.startsWith("/") || v.startsWith("~") || !inside(path.resolve(dir, v), dir)) return false;
+      }
+      continue;
+    }
+    if (/[*?\[\]{}]/.test(t)) return false;
     if (!inside(path.resolve(dir, t), dir)) return false;
   }
   for (const m of seg.matchAll(/(^|[\s'="(|&])\/([^\s"';&|<>]+)/g)) {
@@ -191,7 +202,10 @@ export async function shrink(opts) {
     const c = cut(lines, r.scores);
     if (c.text.length >= full.length * 0.8) return null;
     const saved = path.join(".spotlight", String(callID).replace(/[^\w-]/g, "_") + ".txt");
-    fs.mkdirSync(path.join(dir, ".spotlight"), { recursive: true });
+    const savedDir = path.join(dir, ".spotlight");
+    fs.mkdirSync(savedDir, { recursive: true });
+    const ignore = path.join(savedDir, ".gitignore");
+    if (!fs.existsSync(ignore)) fs.writeFileSync(ignore, "*\n"); // never let a job's git add -A commit full tool output
     fs.writeFileSync(path.join(dir, saved), full);
     const text = c.text + "\n[output cut to " + c.kept + " of " + lines.length + " lines; full output: " + saved + "]";
     log({ event: "cut", dir, tool, lines: lines.length, kept: c.kept, chars: full.length, outChars: text.length, ms: r.ms, billed: r.billed, inputTokens: r.inputTokens });
@@ -208,7 +222,7 @@ export const Spotlight = async (opts) => {
   const hooks = {
     "tool.execute.after": async (input, output) => {
       const text = await shrink({ directory, tool: input.tool, args: input.args ?? {}, full: output.output, callID: input.callID });
-      if (text !== null) output.output = text;
+      if (typeof text === "string") output.output = text;
     },
     config: async () => ({}),
     dispose: async () => {},

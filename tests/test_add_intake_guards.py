@@ -1,0 +1,188 @@
+"""`swarm add` catches briefs that would otherwise die or run against the wrong inputs."""
+import argparse
+
+import pytest
+
+from conftest import git, lane, mkrepo, point_root
+
+
+def _ns(f, tid):
+    return argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
+                              run=None, model=None, by=None, replace=None, priority=None)
+
+
+def _cli(swarm_stack, lanes=None, **kw):
+    st = swarm_stack(lanes or {"free": lane()}, **kw)
+    import swarm_cli
+    sw = swarm_cli.script()
+    sw.ROOT = st.root
+    return st, sw
+
+
+def _add(sw, tmp_path, tid, text):
+    f = tmp_path / f"{tid}.md"
+    f.write_text(text)
+    sw.cmd_add(_ns(f, tid))
+
+
+def _brief(repo, body, extra=""):
+    return f"cwd: {repo}\nlane: free\n{extra}{body}"
+
+
+def test_add_refuses_a_bare_output_word(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "badout", _brief(repo, "Review the change and report the verdict.\n", "output: report\n"))
+    assert "output: report" in str(e.value) and "path" in str(e.value)
+    assert not (st.root / "queue" / "badout.md").exists()
+
+
+def test_add_refuses_an_id_held_in_a_merged_brief_and_names_the_holder(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo1, repo2 = mkrepo(tmp_path / "repo1"), mkrepo(tmp_path / "repo2")
+    (st.root / "queue-merged").mkdir()
+    (st.root / "queue-merged" / "sameid.md").write_text(_brief(repo1, "The first task; run the narrow test.\n", "by: alice\n"))
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "sameid", _brief(repo2, "A different task; run the narrow test.\n", "by: bob\n"))
+    msg = str(e.value)
+    assert "sameid" in msg and "alice" in msg and str(repo1) in msg
+    assert not (st.root / "queue" / "sameid.md").exists()
+
+    # a brief parked as bad is sent again, corrected, under its own id
+    (st.root / "queue-parked").mkdir(exist_ok=True)
+    (st.root / "queue-parked" / "fixedid.md").write_text("cwd: /gone\n")
+    with open(st.root / "STATUS.tsv", "a") as f: f.write("01:00Z\t-\tfixedid\tbad brief\tcwd is not a directory: /gone\t2026-12-26T01:00Z\n")
+    _add(sw, tmp_path, "fixedid", _brief(repo2, "A corrected task; run the narrow test.\n", "by: bob\n"))
+    assert (st.root / "queue" / "fixedid.md").exists()
+
+
+def test_add_refuses_a_review_id_collision_across_repos(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo1, repo2 = mkrepo(tmp_path / "repo1"), mkrepo(tmp_path / "repo2")
+    (st.root / "done" / "jobx.md").write_text(_brief(repo1, "Build the change and run the narrow test.\n", "by: alice\n"))
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "rv-jobx", _brief(repo2, "Independent review of branch lane/jobx-swarm. Report the verdict.\n"))
+    assert "jobx" in str(e.value) and str(repo1) in str(e.value)
+    assert not (st.root / "queue" / "rv-jobx.md").exists()
+
+    git(repo1, "checkout", "-q", "-b", "lane/other-swarm")
+    with pytest.raises(SystemExit):
+        _add(sw, tmp_path, "rv-jobx", _brief(repo1, "Independent review of this branch. Report the verdict.\n"))
+    git(repo1, "checkout", "-q", "main")
+
+    (st.root / "done" / "jobok.md").write_text(_brief(repo1, "Build another change and run the narrow test.\n", "by: alice\n"))
+    _add(sw, tmp_path, "rv-jobok", _brief(repo1, "Independent review of branch lane/jobok-swarm. Report the verdict.\n"))
+    assert (st.root / "queue" / "rv-jobok.md").exists()
+
+
+def test_a_review_naming_a_new_sha_runs_and_one_naming_the_reviewed_sha_is_refused(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/build-swarm")
+    (repo / "a.txt").write_text("old\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "old")
+    oldsha = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "a.txt").write_text("new\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "new")
+    newsha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    (st.root / "out" / "rv-build.plain.log").write_text("VERDICT: fix\n")
+    (st.root / "STATUS.tsv").write_text("06:34Z\tplain\trv-build\treviewed\tfix\n")
+    (st.root / "done" / "rv-build.md").write_text(_brief(repo, f"Independent review of commit {oldsha[:8]}. Report the verdict.\n"))
+
+    import run
+    point_root(st.root, run)
+    body = f"Independent review of branch lane/build-swarm at head {newsha}. Report the verdict.\n"
+    assert run.skip_reason("rv2-build", str(repo), body) is None
+
+    _add(sw, tmp_path, "rv2-build", _brief(repo, body))
+    assert (st.root / "queue" / "rv2-build.md").exists()
+    same = f"Independent review of branch lane/build-swarm at head {oldsha}. Report the verdict.\n"
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "rv2-build-rq", _brief(repo, same))
+    assert "review verdict already exists" in str(e.value) and oldsha[:8] in str(e.value)
+    assert not (st.root / "queue" / "rv2-build-rq.md").exists()
+
+
+
+
+def test_a_second_review_of_the_same_sha_is_allowed_when_two_are_required(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack, review={"count": 2})
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/build-swarm")
+    (repo / "a.txt").write_text("change\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "change")
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    (st.root / "STATUS.tsv").write_text(f"06:34Z\tplain\trv-build\treviewed\tland {sha[:8]}\n")
+    (st.root / "done" / "rv-build.md").write_text(_brief(repo, f"Independent review of commit {sha[:8]}. Report the verdict.\n"))
+    body = f"Second independent review of branch lane/build-swarm at head {sha}. Report the verdict.\n"
+    _add(sw, tmp_path, "rv2-build", _brief(repo, body))
+    assert (st.root / "queue" / "rv2-build.md").exists()
+
+
+def test_add_checks_a_named_file_in_the_commit_the_brief_names(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "test_removed.py").write_text("def test_x():\n    assert True\n")
+    git(repo, "add", "test_removed.py")
+    git(repo, "commit", "-qm", "add test")
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "rm", "-q", "test_removed.py")
+    git(repo, "commit", "-qm", "remove test")
+    body = f"Review commit {sha}; run python3 -m pytest test_removed.py -q and report the verdict.\n"
+    _add(sw, tmp_path, "rv-removed", _brief(repo, body, f"commit: {sha}\n"))
+    assert "test_removed.py named in the brief does not exist" not in capsys.readouterr().out
+    assert (st.root / "queue" / "rv-removed.md").exists()
+
+
+def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "inputs").mkdir()
+    (repo / "inputs" / "data.csv").write_text("a,b\n1,2\n")
+    sub = repo / "jobcwd"; sub.mkdir()
+    _add(sw, tmp_path, "readcsv", _brief(sub, f"Read {repo}/inputs/data.csv, check its rows and write the verdict report.\n"))
+    out = capsys.readouterr().out
+    assert "warning: inputs/data.csv exists in" in out and "untracked" in out
+    assert (st.root / "queue" / "readcsv.md").exists()
+
+    (repo / "out").mkdir()
+    (repo / "out" / "result.csv").write_text("old\n")
+    _add(sw, tmp_path, "writecsv", _brief(repo, "Read a.txt, check it and write out/result.csv.\n"))
+    assert "out/result.csv exists in" not in capsys.readouterr().out, "a named write target is not an input"
+
+
+def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_removes(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack, {"pub": lane(privacy="public"), "free": lane(privacy="any")})
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "AGENTS.md").write_text("Commits need a Co-Authored-By trailer.\n")
+    git(repo, "add", "AGENTS.md")
+    git(repo, "commit", "-qm", "agent rules")
+    priv = "/home/" + "agents/x/priv_reports"
+    body = ("Write the report to " + priv + "/REPORT.md. End with Co-Authored-By: "
+            "Devin <devin-ai-integration@users.noreply.github.com> in the commit trailer.\n")
+    _add(sw, tmp_path, "pubreport", _brief(repo, body, "output: " + priv + "/REPORT.md\n"))
+    assert "privacy: private" not in (st.root / "queue" / "pubreport.md").read_text()
+
+    plain = mkrepo(tmp_path / "plainrepo")
+    _add(sw, tmp_path, "plaintrailer", _brief(plain, body, "output: REPORT.md\n"))
+    assert "privacy: private" in (st.root / "queue" / "plaintrailer.md").read_text(), "an unrequired email is still private"
+
+    _add(sw, tmp_path, "readreport", _brief(repo, "Read " + priv + "/OLD.md and report what it says.\n"))
+    assert "privacy: private" in (st.root / "queue" / "readreport.md").read_text(), "reading one is still private"
+
+    _add(sw, tmp_path, "extramail", _brief(repo, "Do the task and mention Co-Authored-By: Devin <devin-ai-integration@users.noreply.github.com>; contact " + "bob@" + "private.org.\n"))
+    assert "privacy: private" in (st.root / "queue" / "extramail.md").read_text(), "an extra email on the trailer line is still private"
+
+    _add(sw, tmp_path, "traversal", _brief(repo, "Write the report to the output path and finish.\n", "output: " + priv + "/../secrets/keys\n"))
+    assert "privacy: private" in (st.root / "queue" / "traversal.md").read_text(), "a traversing priv_reports output is still private"
+
+    _add(sw, tmp_path, "privatechat", _brief(repo, "Read the Telegram note, check it and report the verdict.\n"))
+    out = capsys.readouterr().out
+    assert "telegram" in out and "removes public-only lanes: pub" in out
+    assert "privacy: private" in (st.root / "queue" / "privatechat.md").read_text()

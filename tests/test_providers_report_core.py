@@ -183,6 +183,92 @@ def test_study_lines_from_jobs_table(tmp_path):
     assert any(l.startswith("2026-12-20") and "commits 0" in l for l in lines[1:])
 
 
+def test_north_star_partial_coverage_not_comparable_and_missing_never_zero(tmp_path):
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE jobs(id TEXT, job TEXT, lane TEXT, brief_id TEXT, brief_type TEXT, started TEXT, ended TEXT,"
+                      " ok INTEGER, success INTEGER, fail_cause TEXT, landed INTEGER, tokens_in INTEGER, tokens_out INTEGER,"
+                      " tok_in_fresh INTEGER, tok_output INTEGER, tok_cache_read INTEGER, tok_cache_write INTEGER);"
+                      "CREATE TABLE lands(brief_id TEXT, ts TEXT, job_row_id TEXT);")
+    rows = [
+        ("1", "j1", "b1", 1, 1000, 100), ("2", "rv-j1", "b2", 1, 400, 100),
+        ("3", "rb-j1", "b3", 1, None, None), ("4", "j2", "b4", 1, None, None),
+        ("5", "j3", "b5", 1, None, None), ("6", "j4", "b6", 1, None, None),
+    ]
+    for rid, job, brief, landed, fresh, out in rows:
+        con.execute("INSERT INTO jobs(id, job, lane, brief_id, brief_type, started, ended, ok, success, landed, tok_in_fresh, tok_output) "
+                    "VALUES(?,?,?,?,?,?,?,1,1,?,?,?)",
+                    (rid, job, "fw", brief, "build", "2026-12-20T09:00Z", "2026-12-20T10:00Z", landed, fresh, out))
+    con.commit(); con.close()
+    tele = types.SimpleNamespace(ROOT=tmp_path, db_path=lambda root: pathlib.Path(root) / "telemetry.db",
+                                 open_ro=lambda path=None: sqlite3.connect(path))
+    now = dt.datetime(2026, 12, 20, 18, 0, tzinfo=dt.timezone.utc)
+    row = R.daily_rows(tmp_path, now=now, days=1, tz="UTC", tele=tele)[0]
+    assert row["jobs"] == 6 and row["briefs_landed"] == 6
+    assert round(row["tokens_recorded_pct"], 1) == 33.3 and row["comparable"] is False
+    assert abs(row["work_tok_per_landed"] - 1100 / 6) < 1e-9 and abs(row["review_tok_per_landed"] - 500 / 6) < 1e-9
+    assert row["rebase_tok_per_landed"] is None, "missing tokens are missing, never zero"
+    line = R.north_star_lines(tmp_path, days=1, now=now, tz="UTC", tele=tele)[-1]
+    assert "n 6" in line and "coverage 33.3%" in line and "not comparable" in line and "tok/landed work" not in line
+
+
+def test_north_star_prints_accuracy_and_dropped_work_guards_with_coverage(tmp_path):
+    import os, time
+    repo = tmp_path / "repo"; repo.mkdir()
+    def git(*a, at=None):
+        env = {**os.environ}
+        if at is not None:
+            env.update(GIT_AUTHOR_DATE=f"@{at} +0000", GIT_COMMITTER_DATE=f"@{at} +0000")
+        return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True, env=env).stdout.strip()
+    git("init", "-q", "-b", "main"); git("config", "user.name", "t"); git("config", "user.email", "t@t")
+    t0 = int(time.time()) - 500
+    (repo / "a").write_text("base\n"); git("add", "a"); git("commit", "-qm", "base", at=t0)
+    (repo / "a").write_text("work1\n"); git("add", "a"); git("commit", "-qm", "work1", at=t0 + 100)
+    sha1 = git("rev-parse", "HEAD")
+    (repo / "b").write_text("work2\n"); git("add", "b"); git("commit", "-qm", "work2", at=t0 + 150)
+    sha2 = git("rev-parse", "HEAD")
+    (repo / "a").write_text("fixed\n"); git("add", "a"); git("commit", "-qm", "fix work1", at=t0 + 200)
+    db = tmp_path / "telemetry.db"; con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE jobs(id TEXT, job TEXT, lane TEXT, brief_id TEXT, brief_type TEXT, started TEXT, ended TEXT,"
+                      " ok INTEGER, success INTEGER, fail_cause TEXT, landed INTEGER, tok_in_fresh INTEGER, tok_output INTEGER,"
+                      " tok_cache_read INTEGER, tok_cache_write INTEGER);"
+                      "CREATE TABLE lands(brief_id TEXT, repo TEXT, merge_sha TEXT, ts TEXT, job_row_id TEXT);")
+    for rid, job, brief, ok, landed, fresh in [
+        ("1", "j1", "b1", 1, 1, 100), ("2", "j2", "b2", 1, 1, 100),
+        ("3", "j3", "b3", 0, 0, 100), ("4", "j4", "b4", 1, 1, 100)]:
+        con.execute("INSERT INTO jobs(id, job, lane, brief_id, brief_type, started, ended, ok, success, landed, tok_in_fresh, tok_output) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, job, "fw", brief, "build", "2026-12-20T09:00Z", "2026-12-20T10:00Z", ok, ok, landed, fresh, 0))
+    con.execute("INSERT INTO lands VALUES('b1',?,?,?, '1')", (str(repo), sha1, "2026-12-20T11:00Z"))
+    con.execute("INSERT INTO lands VALUES('b2',?,?,?, '2')", (str(repo), sha2, "2026-12-20T11:00Z"))
+    con.execute("INSERT INTO lands VALUES('b4','','',?, '4')", ("2026-12-20T11:00Z",))
+    con.commit(); con.close()
+    tele = types.SimpleNamespace(ROOT=tmp_path, db_path=lambda root: pathlib.Path(root) / "telemetry.db",
+                                 open_ro=lambda path=None: sqlite3.connect(path))
+    now = dt.datetime(2026, 12, 20, 18, 0, tzinfo=dt.timezone.utc)
+    row = R.daily_rows(tmp_path, now=now, days=1, tz="UTC", tele=tele)[0]
+    assert row["accuracy_pct"] == 50.0 and row["accuracy_cov_pct"] == 66.7
+    assert row["dropped_work"] == 1 and row["ended_briefs"] == 4
+    line = R.north_star_lines(tmp_path, days=1, now=now, tz="UTC", tele=tele)[-1]
+    assert "tok/landed work" in line and "coverage 100.0%" in line
+    assert "acc 50.0% cov 66.7%" in line and "drop 1/4 briefs" in line
+
+
+def test_north_star_sweep_at_0100z_picks_finished_operator_zone_day(monkeypatch):
+    import types
+    from swarm.core import scheduler
+    import ops_loop
+
+    monkeypatch.setenv("SWARM_TZ", "America/New_York")
+    now = dt.datetime(2026, 12, 25, 1, 0, tzinfo=dt.timezone.utc).timestamp()
+    day = ops_loop._Hooks().north_star_day(now)
+    seen = []
+    env = types.SimpleNamespace(north_star_day=ops_loop._Hooks().north_star_day,
+                                north_star_line=lambda n, d: seen.append(d) or f"north {d}")
+    assert scheduler.north_star(now, env=env) == "north 2026-12-23"
+    assert day == "2026-12-23" and seen == ["2026-12-23"], "01:00Z in New York is 12-24 20:00 local, so 12-23 is the finished day"
+
+
 def test_pulse_collect_and_render_hermetic(tmp_path, monkeypatch):
     import types
     from swarm.core import telemetry as T
@@ -215,6 +301,61 @@ def test_pulse_collect_and_render_hermetic(tmp_path, monkeypatch):
     text = P.render(d)
     assert "swarm pulse 2026-12-21 06:00Z" in text and "queue 1 (fw 1)" in text
     assert "fw" in text and "offload" in text
+
+
+def test_pulse_lists_each_active_hold_with_age_and_branches_behind_it(tmp_path, monkeypatch):
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse as P
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    (tmp_path / "queue").mkdir()
+    (tmp_path / "STATUS.tsv").write_text("")
+    (tmp_path / "LAND_READY.tsv").write_text(
+        "fw\tlane/j1-swarm\t1\tland\tnone\tREADY\textra\n"
+        "fw\tlane/j2-swarm\t1\tland\tnone\tREADY\textra\n")
+    con = T.connect(); con.commit(); con.close()
+    route = FakeRoute({"fw": ["monthly"]}, now=NOW.timestamp())
+    route.lane_quota = lambda *a: None; route.boost_line = lambda *a: ""; route.hold_until = lambda *a: 0
+    route.quota_window_cell = lambda *a: "-"; route.quota_readings = lambda *a: {}
+    monkeypatch.setitem(P.PULSE, "ROOT", tmp_path)
+    monkeypatch.setitem(P.PULSE, "telemetry", T)
+    monkeypatch.setitem(P.PULSE, "routing", route)
+    monkeypatch.setitem(P.PULSE, "ready_tsv", "LAND_READY.tsv")
+    monkeypatch.setitem(P.PULSE, "train_json", "merge_train.json")
+    monkeypatch.setitem(P.PULSE, "archive_land", types.SimpleNamespace(backlog=lambda *a, **k: {}))
+    monkeypatch.setattr(P.release, "behind", lambda *a: 0)
+    monkeypatch.setattr(P, "done_unlanded", lambda *a, **k: {"after_h": 6, "n": 0, "unread": 0})
+    cfg = {"lanes": {"fw": {"cap": 2, "gateway": "fw", "model": "fw/m"}}, "tick": {"offload_target_pct": 50},
+           "landing": {"hold": [{"repo": str(tmp_path / "fw"), "owner": "ops", "why": "main red",
+                                 "until": NOW.timestamp() + 3600, "since": NOW.timestamp() - 2 * 3600,
+                                 "branch": "lane/j1-swarm"}]}}
+    d = P.collect(root=tmp_path, cfg=cfg, now=NOW, load=0.5, cores=4)
+    line = next(l for l in P.render(d).splitlines() if l.startswith("hold "))
+    assert "by ops: main red" in line and "age 2.0h" in line and "branches: lane/j1-swarm" in line, line
+    assert "lane/j2-swarm" not in line, "a branch hold lists only the branches behind it"
+    assert d["landing"]["holds"][0]["branches"] == ["lane/j1-swarm"]
+
+def test_ab_view_compares_a_lever_on_and_off(tmp_path, monkeypatch, capsys):
+    """cmd_ab's report: the on arm's row is diffed against the off arm, not shown alone."""
+    import datetime as _dt
+    from swarm.core import telemetry as T
+    from swarm.addons import views
+
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    con = T.connect()
+    iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    arms = [("off", 1, 10.0, 0.5, 1000), ("off", 1, 12.0, 0.4, 900),
+            ("build-v1", 1, 20.0, 0.3, 800), ("build-v1", 0, 18.0, 0.2, 700)]
+    for i, (val, ok, tps, cost, tok) in enumerate(arms):
+        rid = f"r{i}"
+        con.execute("INSERT INTO jobs (id,job,lane,model,kind,brief_type,ended,ok,success,tps,cost_usd,tokens_in,tokens_out) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (rid, rid, "fw", "fw/m", "build", "build", iso, ok, ok, tps, cost, tok, 0))
+        con.execute("INSERT INTO job_settings (id,job,lane,started,model_eff,frame) VALUES (?,?,?,?,?,?)",
+                    (rid, rid, "fw", iso, "fw/m", val))
+    con.commit(); con.close()
+    views.ab_view(T, "fw", "frame")
+    out = capsys.readouterr().out
+    assert "value\tmodel\tmodels\tjobs" in out and "\noff\t" in out
+    assert "build-v1 vs off: ok -50.00 pt, tok/s +8.00, cost/ok +0.05" in out
 
 
 def test_reports_open_telemetry_db_read_only(swarm_stack, tmp_path, monkeypatch):
@@ -297,3 +438,41 @@ def test_rework_classes_kept_fixed_later_and_reverted(tmp_path):
     got = R.rework_counts(str(repo), [fixed, reverted, kept], days=3)
     assert (got["landed"], got["kept"], got["fixed"], got["reverted"]) == (3, 1, 1, 1), got
     assert got["reworked_pct"] == 66.7, got
+
+
+def test_pulse_summary_answer_line_counts_queue_run_cap_and_success():
+    """req-verify-8: a repeat question gets the pulse Answer line without a model call."""
+    from swarm.addons import operator as op
+    d = dict(queue={"fw": 1}, run={"fw": 2}, cap={"fw": 4},
+             lane_table={"fw": {"h24": {"jobs": 10, "ok_n": 8}}})
+    line = op.pulse_summary(d, env=None)
+    assert line == "queue 1; run/cap 2/4; 24h 10 jobs, 80% success", line
+
+def test_rework_line_and_study_report_reworked_share(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"; repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    (repo / "base").write_text("b\n")
+    subprocess.run(["git", "-C", str(repo), "add", "base"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    db = tmp_path / "telemetry.db"; con = sqlite3.connect(db)
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, basis TEXT, ts TEXT, proof_ts TEXT)")
+    con.execute("INSERT INTO lands (brief_id, repo, branch, merge_sha, job_row_id, basis, ts, proof_ts) VALUES('b1',?,'lane/x',?,'','proof',?,?)", (str(repo), sha, ts, ts))
+    con.commit(); con.close()
+    tele = FakeTele(tmp_path, None)
+    tele.db_path = lambda root: pathlib.Path(root) / "telemetry.db"
+    want = "rework: landed=1 kept=1 fixed=0 reverted=0 reworked=0.0%"
+    assert R.rework_line(days=3, root=tmp_path, now=NOW, tele=tele) == want
+    from swarm import cli
+    monkeypatch.setitem(R.PULSE, "telemetry", tele)
+    monkeypatch.setattr(cli.views, "study_view", lambda *a, **k: None)
+    monkeypatch.setattr(R, "north_star_lines", lambda **k: [])
+    monkeypatch.setitem(cli.hooks.__dict__, "telemetry", tele)
+    import contextlib, io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        cli.cmd_study(types.SimpleNamespace(days=3))
+    assert want in buf.getvalue(), buf.getvalue()

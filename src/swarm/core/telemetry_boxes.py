@@ -71,6 +71,31 @@ def _a37_overlap(a, b, lo, hi):
     hi2 = hi if b is None else min(b, hi)
     return max(0.0, (hi2 - lo2).total_seconds())
 
+def box_fill(con, now):
+    """Box provider and box id from STATUS 'sandbox <provider> <box id>' rows, NULL-only, onto the job row (same job and lane) that ended nearest the row, within 30 min."""
+    cand = {}
+    for rid, job, lane, ended in con.execute("SELECT id, job, lane, ended FROM jobs WHERE box_provider IS NULL AND ended IS NOT NULL").fetchall():
+        if (t := _a37_ts(ended)) is not None: cand.setdefault((job, lane), []).append((rid, t.timestamp()))
+    n, used = 0, set()
+    for ts, lane, job, ev, det, dur in _T["status_events"](now, 24 * 400):
+        if ev != "sandbox": continue
+        prov, bid = ("devin", det) if det.startswith("devin-") else (det, dur)
+        if prov not in ("agent37", "ssh", "devin"): continue
+        best = min(((abs(t - ts.timestamp()), rid) for rid, t in cand.get((job, lane), []) if rid not in used), default=None)
+        if best and best[0] <= 1800:
+            used.add(best[1]); n += con.execute("UPDATE jobs SET box_provider=?, box_id=? WHERE id=? AND box_provider IS NULL", (prov, bid, best[1])).rowcount
+    return n
+
+def hamster_fill(con):
+    """NULL-only: hamster lanes run on the Hamster service, not a sandbox box, so name their provider where no sandbox row did."""
+    lanes = {r[0] for r in con.execute("SELECT DISTINCT lane FROM jobs WHERE box_provider IS NULL").fetchall()}
+    n = 0
+    for lane in lanes:
+        tool = con.execute("SELECT tool FROM lane_hist WHERE lane=? ORDER BY ts DESC LIMIT 1", (lane,)).fetchone()
+        if (tool and tool[0] == "hamster") or lane == "hamster" or str(lane).startswith("hamster-"):
+            n += con.execute("UPDATE jobs SET box_provider='hamster', box_id='hamster' WHERE lane=? AND box_provider IS NULL", (lane,)).rowcount
+    return n
+
 def a37_busy_billed_rows(root=None, now=None):
     """One dict per UTC day: day, boxes, billed_box_hours, busy_box_hours, busy_pct, spend_usd, usd_per_busy_hour.
     Unknown strings ('unknown') wherever the recorded data cannot give the value; no silent estimates."""

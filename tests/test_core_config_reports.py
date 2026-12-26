@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import pathlib
+import re
 import sqlite3
 import sys
 
@@ -43,6 +44,30 @@ def test_validate_accepts_valid_config():
     assert config.repo(cfg, "missing") is None
 
 
+def _config_key_strings():
+    import ast
+    out = set()
+    for path in [*(ROOT / "src").rglob("*.py"), *(p for p in ROOT.glob("*.py") if not p.name.startswith("test_")), ROOT / "swarm"]:
+        if path.name == "config.py":
+            tree = ast.parse(path.read_text())
+            skip = {id(c) for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("SITE_NEUTRAL", "TUNING_DEFAULTS") for t in n.targets) for c in ast.walk(n)}
+            out |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip}
+        else:
+            out |= set(re.findall(r'["\']([A-Za-z0-9_]+)["\']', path.read_text()))
+    return out
+
+
+def test_every_example_and_default_key_is_read_by_a_module():
+    keys = set()
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items(): keys.add(k); walk(v)
+    walk(json.loads((ROOT / "examples" / "routing.example.json").read_text()))
+    keys |= set(config.SITE_NEUTRAL) | set(config.TUNING_DEFAULTS)
+    missing = sorted(k for k in keys if k not in _config_key_strings())
+    assert not missing, f"config keys read by no module: {missing}"
+
+
 def test_validate_rejects_schedule_total_over_30():
     cfg = valid_cfg()
     cfg["schedule"]["total"] = 31
@@ -75,6 +100,17 @@ def test_validate_rejects_malformed_holds():
     assert any("why" in e for e in errors)
     assert any("object" in e for e in errors)
     assert any("empty" in e for e in errors)
+
+
+def test_validate_accepts_branch_hold_and_rejects_bad_branch():
+    cfg = valid_cfg()
+    cfg["landing"]["hold"] = [{"repo": "workspace", "owner": "ops", "until": "2030-01-01T00:00:00Z", "why": "no land",
+                               "branch": "lane/cf2-driftband-1226-swarm"}]
+    assert config.validate(cfg) == []
+    for bad in ("", "   ", 42):
+        cfg["landing"]["hold"][0]["branch"] = bad
+        errors = config.validate(cfg)
+        assert any(".branch" in e for e in errors), errors
 
 
 def test_validate_rejects_bad_key_ref_prefix():
@@ -198,3 +234,13 @@ def test_reports_connection_is_read_only(tmp_path):
             pass
     finally:
         conn.close()
+
+
+def test_site_block_owns_the_hard_coded_host_paths(tmp_path, monkeypatch):
+    from swarm.core.landing import ready
+    r = tmp_path / "routing.json"
+    r.write_text(json.dumps({"site": {"local_state": str(tmp_path / "state")}}))
+    monkeypatch.setattr(config, "PATH", r)
+    (tmp_path / "state").mkdir()
+    assert ready.throwaway_repo(tmp_path / "state" / "repo")
+    assert not ready.throwaway_repo(tmp_path / "elsewhere")

@@ -60,6 +60,16 @@ def test_a_verdict_stands_unless_the_last_message_says_the_commit_could_not_be_r
     assert not run.review_unreadable(bundle, batched=True)
 
 
+def test_unreadable_diff_means_the_diff_itself_was_not_read():
+    readable = (
+        "diff text only and could not read the file",
+        "diff (no checkout was reachable from this session, so I could not run",
+        "diff as pasted. I ran no tests and could not read",
+    )
+    assert not any(map(run.review_unreadable, readable))
+    assert run.review_unreadable("I could not read the diff")
+
+
 def test_a_newer_reading_beats_an_older_operator_one(tmp_path):
     now = time.time()
     R = {"lanes": {"x": {"model": "a/b", "gateway": "gx", "windows": [{"kind": "weekly", "resets": "fixed mon 00:00Z"}]}}}
@@ -112,3 +122,14 @@ def test_a_lane_is_degraded_by_jobs_that_end_ok_without_success(tmp_path, monkey
                     (str(i), str(i), T.iso(now - dt.timedelta(hours=hours, minutes=5)), ok))
     assert T.degraded(con, "x", now) == "1h success 0% vs 24h 55%"
     con.close()
+
+
+def test_a_custom_provider_lane_passes_its_effort_variant_as_reasoning_effort(monkeypatch):
+    monkeypatch.setattr(run, "pool_key", lambda L: KEY)
+    mod = "PrimeIntellect/INTELLECT-4-free"
+    L = {"model": "prime/" + mod, "gateway": "prime", "key": "k", "base_url": "https://api.pinference.ai/api/v1", "variant": "low"}
+    cfg = lambda x: json.loads(pools.pool_env_attempt(x)["OPENCODE_CONFIG_CONTENT"])["provider"]["prime"]["models"]
+    assert cfg(L)[mod] == {"options": {"reasoningEffort": "low"}}
+    assert cfg({**L, "options": {"reasoningEffort": "high"}})[mod] == {"options": {"reasoningEffort": "high"}}
+    assert cfg({**L, "native": True})[mod] == {}   # native providers take effort, not reasoningEffort
+    assert cfg({**L, "variant": "unsafe"})[mod] == {}

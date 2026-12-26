@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import time
 
-from conftest import lane, mkrepo
+from conftest import git, lane, mkrepo
 
 SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
@@ -110,6 +110,50 @@ def test_a_proven_landing_by_any_route_closes_the_task(tmp_path):
     assert got == {"byhand": ("landed", "m1"), "tidied": ("landed", "m2"), "again": ("open", None), "busy": ("open", None), "review": ("closed", None), "ended": ("landed", "m5")}
 
 
+def test_a_proven_landing_records_source_branch_and_commit(tmp_path):
+    from swarm.core import telemetry
+    db = tmp_path / "telemetry.db"; con = telemetry.connect(path=db)
+    core.open_task(db, "byhand", project="p", branch="lane/byhand-swarm")
+    core.set_step(db, "byhand", "built")
+    con.execute("INSERT INTO jobs (id, job, brief_id, head_sha, ended) VALUES ('j1', 'byhand', 'byhand', 'src123', '2026-12-25T10:00Z')")
+    now = core.get_task(db, "byhand")["changed"]
+    con.execute("INSERT INTO lands (brief_id, repo, branch, merge_sha, job_row_id, basis, ts) VALUES (?,?,?,?,?,'proof',?)",
+                ("byhand", "/r", "lane/byhand-swarm", "land456", "j1", now))
+    telemetry._land_tasks(con); con.commit()
+    row = core.get_task(db, "byhand")
+    assert (row["state"], row["branch"], row["source_sha"], row["landed_sha"]) == ("landed", "lane/byhand-swarm", "src123", "land456"), row
+
+
+def test_a_proof_landing_uses_the_lane_tip_without_a_merge_commit(tmp_path):
+    """A branch fast-forwarded onto main leaves no merge commit: the tip on main is the landed commit."""
+    import datetime as dt
+    from swarm.core import telemetry
+
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/foo-swarm", "main")
+    (repo / "foo.txt").write_text("foo\n")
+    git(repo, "add", "foo.txt")
+    git(repo, "commit", "-qm", "foo")
+    git(repo, "checkout", "-q", "main")
+    base = git(repo, "rev-parse", "main").strip()
+    tip = git(repo, "rev-parse", "lane/foo-swarm").strip()
+    git(repo, "merge", "-q", "--ff-only", "lane/foo-swarm")
+    assert git(repo, "rev-parse", "main").strip() == tip
+
+    db = tmp_path / "telemetry.db"; con = telemetry.connect(path=db)
+    con.execute("INSERT INTO jobs (id, job, brief_id, success, base_sha, ended) VALUES ('j1','foo','foo',1,?,'2099-12-26T01:00Z')", (base,)); con.commit()   # it recorded no commit of its own
+    core.open_task(db, "foo", project="p"); core.set_step(db, "foo", "built")
+    now = dt.datetime(2099, 12, 26, 2, 0, tzinfo=dt.timezone.utc)
+    assert telemetry.credit_lands(con, root=tmp_path, now=now, briefs=["foo"], cwds={"foo": str(repo)}) == 1
+    con.commit(); land = lambda: tuple(con.execute("SELECT merge_sha, ts FROM lands WHERE brief_id='foo'").fetchone())
+    assert land() == (tip, "2099-12-26T02:00Z"), "dated by its proof, not by when the commit was written"
+    assert telemetry.lands_backfill_ts(con) == 0 and land()[1] == "2099-12-26T02:00Z"
+    git(repo, "update-ref", "refs/archive/lane/foo-swarm", tip); git(repo, "branch", "-D", "lane/foo-swarm")
+    assert telemetry.lands_backfill_ts(con) == 0 and land()[1] == "2099-12-26T02:00Z", "same once landing has archived the branch"
+    assert core.get_task(db, "foo")["source_sha"] == tip, core.get_task(db, "foo")
+    con.close()
+
+
 def test_dated_sweeps_stay_apart():
     assert core.canonical("sec-foo-t122321") == "sec-foo-t122321"
     assert core.canonical("sec-foo-t122321-rq-retry") == "sec-foo-t122321"
@@ -137,3 +181,41 @@ def test_only_accepted_work_is_built(swarm_stack, monkeypatch):
     core.open_task(db, "scan", project="p", kind="scan")
     run._task_end("any", {"id": "scan"}, "ok", "no branch, applied live", 1, 2)
     assert core.get_task(db, "scan")["state"] == "closed"
+
+
+def test_lands_ts_is_the_merge_commit_time_and_proof_ts_keeps_the_proof(tmp_path):
+    """fx-lands-ts: lands.ts records when the merge happened (the merge commit's own time), not when landing was proven."""
+    import subprocess
+    from swarm.core import telemetry
+
+    repo = mkrepo(tmp_path / "repo")
+    env = dict(os.environ, GIT_COMMITTER_DATE="2026-12-20T10:00:00+00:00", GIT_AUTHOR_DATE="2026-12-20T09:00:00+00:00")
+    (repo / "f.txt").write_text("x")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "merge me"], check=True, env=env)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    assert telemetry._commit_minute(str(repo), sha) == "2026-12-20T10:00Z"
+    assert telemetry._commit_minute(str(repo), "") is None
+    assert telemetry._commit_minute(str(repo), "0" * 40) is None
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, basis TEXT, ts TEXT, proof_ts TEXT)")
+    con.execute("INSERT INTO lands VALUES ('b1',?,NULL,?,NULL,'proof','2026-12-26T01:00Z','2026-12-26T01:00Z')", (str(repo), sha))
+    con.commit()
+    assert telemetry.lands_backfill_ts(con) == 1
+    row = con.execute("SELECT ts, proof_ts FROM lands WHERE brief_id='b1'").fetchone()
+    assert row == ("2026-12-20T10:00Z", "2026-12-26T01:00Z"), row   # merge time in ts, proof kept in proof_ts
+    assert telemetry.lands_backfill_ts(con) == 0                      # idempotent
+    con.close()
+
+    db = tmp_path / "telemetry.db"
+    con = telemetry.connect(path=db)
+    for tid in ("stale", "fresh"):
+        core.open_task(db, tid, project="p"); core.set_step(db, tid, "built")
+    now = core.get_task(db, "fresh")["changed"]
+    con.executemany("INSERT INTO lands (brief_id, merge_sha, basis, ts, proof_ts) VALUES (?,?,'proof',?,?)",
+                    [("stale", "m1", now, "2000-01-01T00:00Z"), ("fresh", "m2", now, now)])
+    telemetry._land_tasks(con); con.commit()
+    assert core.get_task(db, "stale")["state"] == "open"   # the proof gate reads proof_ts, not the merge time in ts
+    assert core.get_task(db, "fresh")["state"] == "landed"
+    con.close()

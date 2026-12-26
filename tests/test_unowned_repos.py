@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import sys
 import time
 
 from conftest import commit, git, lane, mkrepo, point_root
@@ -68,3 +69,57 @@ def test_done_but_not_landed_counts_only_open_builds_in_owned_repos(swarm_stack,
     git(app, "branch", "-q", "-D", "lane/shelved-swarm")
     got = pulse.done_unlanded(root, now)
     assert (got["n"], got["unread"]) == (1, 0)
+
+
+def test_fill_skips_unowned_repos(swarm_stack, tmp_path):
+    import os
+    import subprocess
+    from conftest import REPO, lane
+    st = swarm_stack({"any": lane()}, repos={"workspace": str(tmp_path) + "/", "public": ["repo", "old"],
+                                             "private": [], "extra_private": [], "unowned": ["old"]})
+    for name in ("repo", "old"):
+        (tmp_path / name).mkdir()
+    env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root),
+           "SWARM_ROUTING": str(st.routing)}
+    env.pop("SWARM_SWEEP_DUE", None)
+    p = subprocess.run([sys.executable, str(REPO / "fill.py"), "r1", "hunt"],
+                       cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    queued = sorted(f.name for f in (st.root / "queue").glob("hunt-*.md"))
+    assert len(queued) == 1 and queued[0].startswith("hunt-repo-"), queued
+
+
+def test_reviews_on_unowned_repo_are_not_queued_or_started(swarm_stack, tmp_path, monkeypatch):
+    from swarm.core import config
+    st = swarm_stack({"any": lane()}, repos={"unowned": ["old"]})
+    import run
+    point_root(st.root, run)
+    monkeypatch.setattr(config, "unowned", lambda: {"old"})
+    r = mkrepo(tmp_path / "old")
+    git(r, "checkout", "-q", "-b", "lane/x-swarm"); (r / "n.py").write_text("n = 1\n"); git(r, "add", "n.py"); git(r, "commit", "-qm", "n")
+    (st.root / "STATUS.tsv").write_text("12:00Z\ta\tx\tok\tcommits=1\t2026-12-23T12:00Z\n")
+    assert not run.queue_branch_review("x", str(r), "lane/x-swarm", str(r))
+    assert not list((st.root / "queue").glob("*.md"))
+    (st.root / "train.json").write_text(json.dumps({"branches": {"lane/x-swarm": {"state": "tested", "repo": str(r), "tid": "x"}}}))
+    assert run.queue_tested_reviews() == 0
+    f = st.root / "queue" / "rv-x.md"; f.write_text(f"cwd: {r}\nlane: any\nReview.\n")
+    assert run.skip_reason("rv-x", str(r), f.read_text()) == "unowned repo"
+
+
+def test_a_flat_guard_duty_patch_does_not_outlive_its_test(monkeypatch):
+    import ops_loop
+    fake = lambda st, duty, day=None: "patched"
+    monkeypatch.setattr(ops_loop, "guard_duty", fake)
+    assert ops_loop.guard_duty({}, lambda st: "") == "patched"
+
+
+def test_a_fresh_ops_loop_import_after_a_flat_patch_wires_the_owner_guard_duty():
+    saved = sys.modules.pop("ops_loop", None)
+    try:
+        import ops_loop
+        from swarm.addons import operator as op
+        assert callable(ops_loop.guard_duty) and callable(op.guard_duty) and op.guard_duty.__module__ == op.__name__
+    finally:
+        sys.modules.pop("ops_loop", None)
+        if saved is not None:
+            sys.modules["ops_loop"] = saved

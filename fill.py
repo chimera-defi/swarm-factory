@@ -3,10 +3,12 @@
 import importlib.machinery, importlib.util, os, pathlib, re, subprocess, sys, tempfile, time, types
 from swarm_paths import CODE, ROOT, only_installed
 from routing import load
+from swarm.core.landing.restack import _active_holds
 CONF = load()
 R = CONF["repos"]
 DOCS_LANE = (CONF["kinds"].get("docs") or ["any"])[0]
 W, PUBLIC, SAFE, PRIVATE = R["workspace"], R["public"], R["safe"], R["private"]
+UNOWNED = set(R.get("unowned") or [])
 KIND = {
     "hunt": "Bug hunt: take the single file with the most changes in the last day (git log --since=1.day --name-only; none changed: stop and report none). Find one real bug in it, reproduce it, fix it, commit. Report only what you reproduced. ONE module only, under 20 minutes. Run only the test file your diff touches, never the whole suite. Commit each fix at once.",
     "gaps": "Gaps: of the files changed in the last 3 days (git log --since=3.days), take the one touching money, deletes, parsing or concurrency (none: stop and report none). Find what is actually broken in it, fix it, commit. ONE module only, under 20 minutes. Run only the test file your diff touches, never the whole suite. Commit each fix at once.",
@@ -21,9 +23,9 @@ KIND = {
     "slim": "Slim: find dead code, duplicate logic and oversized files. Remove or merge only what the tests and a search for callers prove safe, keeping behaviour. Commit small steps; report lines removed.",
 }
 # one module pass, queued by ops_loop.supply while a paid plan is under half its month
-SUPPLY = ("Module pass on {path}: read it and its callers, then do the most useful one of these and commit: fix a real bug; make it simpler "
-          "or faster with the same behaviour (report what you measured or removed); test a real gap; or build a feature the repo's own docs "
-          "or issues ask for here. Confirm the problem first; if it does not reproduce, say so and change nothing. "
+FOCUS = {"hunt": "Bug hunt for incorrect behaviour", "sec": "Security pass on input validation and permissions"}
+SUPPLY = ("{focus} in {path}. Read the module and its callers. Reproduce one real defect, fix it and commit. "
+          "If it does not reproduce, say so and change nothing. "
           "Verify by running the tests that cover {path} and name the command. Under one hour, this module only.")
 DEFAULT_SKIP = set(KIND) - {"hunt", "sec"}   # 12-17: only the two kinds that need a reproduced defect; the rest mostly made work for reviewers
 DEFAULT_SURGE = ["lint", "cover", "docs2", "edge", "perf", "slim"]
@@ -83,6 +85,19 @@ def landing():
 
 
 LANDING = landing()
+_h = (CONF.get("landing") or {}).get("hold") or []
+if isinstance(_h, list): _h = [os.path.join(os.path.expanduser(W), e) if isinstance(e, str) else e for e in _h]
+HOLD = {k for k in _active_holds(_h, time.time()) if isinstance(k, str)}   # repo-wide live holds only: a branch or expired hold never stops fill
+
+
+def supply_repos(key):
+    """Check ownership before scanning and again on the canonical repo of a worktree."""
+    site = CONF.get("site") or {}
+    owners = {name for names in (site.get("owners") or {}).values() for name in names} - UNOWNED
+    excluded = re.compile("|".join(["execution", *(site.get("supply_words") or [])]), re.I)
+    repos = {key(p) for p in LANDING if os.path.basename(p) in owners and os.path.isdir(p)}
+    return {r for r in repos if os.path.basename(r) in owners and not excluded.search(os.path.basename(r))
+            and r not in HOLD and private_ok("hunt", r)}
 
 
 def _swarm():
@@ -100,19 +115,41 @@ def active_template(tid):
     return any(rx.fullmatch(f.stem) for d in ("queue", "taken") for f in (ROOT / d).glob("*.md"))
 
 
+REFUSED = {}
+WHY = []   # one "tid: gate" per refused candidate in this run; only the first REFUSED_LINES are logged
+
+
+def _ref(gate, tid):
+    REFUSED[gate] = REFUSED.get(gate, 0) + 1
+    WHY.append(f"{tid}: {gate}")
+    return 0
+
+
+REFUSED_LINES = 20
+
+
+def refusal_lines(): return [f"refused {w}" for w in WHY[:REFUSED_LINES]]
+
+
 def add(tid, cwd, lane, text):
-    if cwd in (OWNED if OWNED is not None else owned()): return 0
+    if os.path.realpath(os.path.normpath(cwd.rstrip("/") or "/")) in HOLD: return _ref("hold", tid)
+    if cwd in (OWNED if OWNED is not None else owned()): return _ref("owned", tid)
+    if os.path.basename(os.path.normpath(cwd.rstrip("/") or "/")) in UNOWNED: return _ref("unowned", tid)
     kind = tid.split("-")[0]
-    if DUE is not None and f"{kind}:{tid[len(kind) + 1:]}" not in set(DUE.split(",")): return 0
+    if DUE is not None and f"{kind}:{tid[len(kind) + 1:]}" not in set(DUE.split(",")): return _ref("due", tid)
     tid = tid.lower()   # `swarm add` takes lowercase ids only, and repo names may not be
-    if kind in skip_kinds() or (ONLY and kind not in ONLY) or not fresh(tid, cwd) or not private_ok(kind, cwd): return 0
-    if kind not in ("hunt", "sec") and kind in KIND and LANDING and os.path.realpath(cwd) not in LANDING: return 0
-    if not work_exists(kind, cwd) or active_template(tid): return 0
+    if kind in skip_kinds(): return _ref("skip", tid)
+    if ONLY and kind not in ONLY: return _ref("only", tid)
+    if not fresh(tid, cwd): return _ref("fresh", tid)
+    if not private_ok(kind, cwd): return _ref("private", tid)
+    if kind not in ("hunt", "sec") and kind in KIND and LANDING and os.path.realpath(cwd) not in LANDING: return _ref("landing", tid)
+    if not work_exists(kind, cwd): return _ref("work", tid)
+    if active_template(tid): return _ref("active", tid)
     # a due-gated sweep may repeat within a day (3 h step), so it is named by the round
     tid = f"{tid}-{sys.argv[1] if DUE is not None else time.strftime('%Y%m%d')}"
-    if any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")): return 0
+    if any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")): return _ref("id", tid)
     sw, brief = _swarm(), f"cwd: {cwd}\nlane: {lane}\n{text}{TAIL}"
-    if sw.dup_of(cwd, sw.header(brief)[1], ROOT): return 0
+    if sw.dup_of(cwd, sw.header(brief)[1], ROOT, dirs=("queue", "taken")): return _ref("dup", tid)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{tid}.md"; f.write_text(brief)
         try: sw.cmd_add(types.SimpleNamespace(file=str(f), id=tid)); return 1
@@ -128,11 +165,20 @@ if __name__ == "__main__":
     only_installed("fill.py")
     ONLY = set(sys.argv[2].split(",")) if len(sys.argv) > 2 else None
     OWNED = owned()
+    REFUSED.clear(); WHY.clear()
     rf = load().get("refill") or {}
     if rf.get("refill_below") is not None and sum(not f.name.startswith("supply-") for f in (ROOT / "queue").glob("*.md")) >= rf["refill_below"]:
-        print("queued 0: queue not below refill_below"); raise SystemExit(0)
+        cand = sum(1 for r in PUBLIC for k in KIND if k not in skip_kinds()) + sum(len(["hunt", "gaps", "audit", "slim", "sec", "perf", "edge"]) for _ in [*PRIVATE, *(R.get("extra_private") or [])])
+        print(f"queued 0: queue not below refill_below; gates refused: refill_below={cand}")
+        for line in [f"refused {k}-{r}: refill_below" for r in PUBLIC for k in KIND if k not in skip_kinds()][:REFUSED_LINES]: print(line)
+        raise SystemExit(0)
     n = sum(add(f"{k}-{r}", W + r, DOCS_LANE if k == "docs" else "any", KIND[k]) for r in PUBLIC for k in KIND if k not in skip_kinds())
     for paths in ([(r, W + r) for r in PRIVATE], [(os.path.basename(p), p) for p in R["extra_private"]]):
         for r, cwd in paths:
             n += sum(add(f"{k}-{r}", cwd, "any", KIND[k]) for k in ("hunt", "gaps", "audit", "slim", "sec", "perf", "edge"))
-    print("queued", n)
+    if n:
+        print("queued", n)
+    else:
+        body = ", ".join(f"{k}={v}" for k, v in sorted(REFUSED.items())) or "none"
+        print(f"queued 0; gates refused: {body}")
+        for line in refusal_lines(): print(line)

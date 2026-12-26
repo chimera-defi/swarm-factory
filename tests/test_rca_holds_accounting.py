@@ -71,6 +71,41 @@ def test_legacy_string_hold_still_blocks(swarm_stack, tmp_path):
     assert not (repo / "l.txt").exists(), "a legacy string hold still blocks"
 
 
+def test_branch_hold_blocks_only_that_branch_and_its_rv_branch(swarm_stack, tmp_path):
+    """A hold entry with branch leaves the repo's other branches landing; its line names the held branch and why."""
+    st = _stack(swarm_stack)
+    root = st.root
+    import merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "branchheld")
+    make_branch(repo, "held", [("held.txt", "held\n")])
+    make_branch(repo, "free", [("free.txt", "free\n")])
+    for tid in ("held", "free"):
+        add_worktree(root, repo, tid)
+        ready(root, tid, "land")
+    cfg = {**land_cfg(repo), "hold": [{"repo": str(repo), "owner": "owner", "until": "2999-01-01T00:00Z",
+                                       "why": "do not land", "branch": "lane/held-swarm"}]}
+
+    out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+
+    assert "lane/held-swarm" in out and "held branch" in out and "do not land" in out, out
+    assert not (repo / "held.txt").exists() and (repo / "free.txt").read_text() == "free\n", out
+    assert merge_train.git(str(repo), "rev-list", "--count", "main..lane/held-swarm") != "0"
+
+
+def test_branch_hold_matches_rv_and_leaves_repo_hold_unchanged():
+    import merge_train as mt
+    now = 1_000_000.0
+    holds = mt._active_holds([{"repo": "/tmp/r", "owner": "o", "until": now + 10, "why": "w",
+                               "branch": "lane/x-swarm"},
+                              {"repo": "/tmp/other", "owner": "o", "until": now + 10, "why": "whole repo"}], now)
+    assert set(holds) == {("/tmp/r", "lane/x-swarm"), "/tmp/other"}
+    assert mt._hold_for(holds, "/tmp/r", "lane/x-swarm")["branch"] == "lane/x-swarm"
+    assert mt._hold_for(holds, "/tmp/r", "lane/rv-x-swarm")["owner"] == "o"
+    assert mt._hold_for(holds, "/tmp/r", "lane/other-swarm") is None
+    assert mt._hold_for(holds, "/tmp/other", "lane/other-swarm")["why"] == "whole repo"
+
+
 def test_landed_set_returns_landed_branch_names(tmp_path):
     """landed_proof.landed_set reads the one ledger path cleanly and treats a missing file as empty."""
     from swarm.core.landing import proof as lp

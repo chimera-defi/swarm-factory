@@ -1,4 +1,7 @@
 """Grouped box runs: same-project briefs share one prepared box but finish as independent jobs."""
+import hashlib
+import re
+import pytest
 import os
 import pathlib
 import subprocess
@@ -82,6 +85,250 @@ def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack
     assert (st.root / "out" / "fx-two.free.log").exists()
 
 
+def _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=None, spy=None):
+    """The shared agent37 fakes for one grouped box run; spy sees every group_finish close list."""
+    def create(*a, **kw):
+        return "box-1"
+
+    def put(did, path, data):
+        data = data.read_bytes() if isinstance(data, pathlib.Path) else data
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(path).write_bytes(data)
+        return True
+
+    def plain(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("this short test run must stay attached")
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    real = r.group_finish
+
+    def wrapped(*a, **k):
+        closed = real(*a, **k)
+        if spy: spy(closed or ())
+        return closed
+
+    monkeypatch.setattr(agent37, "available", lambda: True)
+    monkeypatch.setattr(agent37, "create", create)
+    monkeypatch.setattr(agent37, "put", put)
+    monkeypatch.setattr(agent37, "get", lambda did, path: pathlib.Path(path).read_bytes())
+    monkeypatch.setattr(agent37, "drs", drs or plain)
+    monkeypatch.setattr(agent37, "delete", lambda did: True)
+    monkeypatch.setattr(agent37, "release", lambda did: True)
+    monkeypatch.setattr(agent37, "opencode_cmd", opencode_cmd)
+    monkeypatch.setattr(agent37, "watch", lambda *a, **kw: None)
+    monkeypatch.setattr(r, "group_finish", wrapped)
+    monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r, "api_key", lambda *a, **kw: "testkey")
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    monkeypatch.setattr(worker, "_command", lambda *a, **kw: (None, ("fail host-fallback", "-", "-")))
+
+
+def _drive(st, r, worker, first_id):
+    task = r.take("free")
+    assert task and task["id"] == first_id
+    r.pools.active["free"] += 1
+    start = worker._launch("free", task)
+    state, detail, logname = worker.run("free", task)
+    worker._finish("free", task, state, detail, logname, start)
+    return state, detail
+
+
+def test_group_member_result_lands_before_the_next_job_starts(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "gx-one", repo, "Make one.txt MARKONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "gx-two", repo, "Make two.txt MARKTWO.", extra="review: none\n", age=110)
+    put_brief(st.root / "queue", "gx-three", repo, "Make three.txt MARKTHREE.", extra="review: none\n", age=100)
+
+    events = []
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("this short test run must stay attached")
+        if "T0=$(date +%s)" in cmd:
+            for marker in ("VERDICT-one", "VERDICT-two", "VERDICT-three"):
+                if marker in cmd:
+                    events.append(("start", marker)); break
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    def opencode_cmd(model, prompt, **kw):
+        if "MARKONE" in prompt: return "echo one > one.txt; echo VERDICT-one"
+        if "MARKTWO" in prompt: return "echo two > two.txt; echo VERDICT-two"
+        if "MARKTHREE" in prompt: return "echo three > three.txt; echo VERDICT-three"
+        return "echo unrecognised brief >&2; exit 9"
+
+    def spy(closed):
+        for tid in closed: events.append(("finish", tid))
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=drs, spy=spy)
+    state, detail = _drive(st, r, worker, "gx-one")
+    assert state == "ok", (state, detail)
+    starts = [m for kind, m in events if kind == "start"]
+    finishes = [t for kind, t in events if kind == "finish"]
+    assert starts == ["VERDICT-two", "VERDICT-three", "VERDICT-one"], starts
+    two_finish = events.index(("finish", "gx-two")); three_start = events.index(("start", "VERDICT-three"))
+    assert two_finish < three_start, events
+    assert set(finishes) >= {"gx-two", "gx-three"}, finishes
+    assert (st.root / "done" / "gx-two.md").exists() and (st.root / "done" / "gx-three.md").exists()
+    assert not (st.root / "queue" / "gx-two.md").exists() and not (st.root / "queue" / "gx-three.md").exists()
+
+
+def test_group_members_record_their_sandbox_provider_and_box(swarm_stack, tmp_path, monkeypatch):
+    """Every job in a shared box names its provider and box id in STATUS, so telemetry box_fill can attach them."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "sb-one", repo, "Make one.txt.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "sb-two", repo, "Make two.txt.", extra="review: none\n", age=110)
+    put_brief(st.root / "queue", "sb-three", repo, "Make three.txt.", extra="review: none\n", age=100)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "Make one.txt" in prompt: return "echo one > one.txt; echo VERDICT-one"
+        if "Make two.txt" in prompt: return "echo two > two.txt; echo VERDICT-two"
+        if "Make three.txt" in prompt: return "echo three > three.txt; echo VERDICT-three"
+        return "echo unrecognised brief >&2; exit 9"
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+    state, detail = _drive(st, r, worker, "sb-one")
+    assert state == "ok", (state, detail)
+    for tid in ("sb-one", "sb-two", "sb-three"):
+        sandbox = [c for c in rows_for(r, tid) if len(c) > 5 and c[3] == "sandbox"]
+        assert sandbox, (tid, rows_for(r, tid))
+        assert sandbox[0][4] == "agent37" and sandbox[0][5] == "box-1", (tid, sandbox)
+
+
+def test_group_raise_during_last_job_keeps_delivered_members_finished_and_releases_the_rest(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job, offload
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "rz-one", repo, "Make one.txt.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "rz-two", repo, "Make two.txt.", extra="review: none\n", age=110)
+    put_brief(st.root / "queue", "rz-three", repo, "Make three.txt.", extra="review: none\n", age=100)
+
+    finishes = []
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("this short test run must stay attached")
+        if "T0=$(date +%s)" in cmd and "VERDICT-one" in cmd:
+            raise RuntimeError("box blew up on the primary")
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    def opencode_cmd(model, prompt, **kw):
+        if "Make one.txt" in prompt: return "echo one > one.txt; echo VERDICT-one"
+        if "Make two.txt" in prompt: return "echo two > two.txt; echo VERDICT-two"
+        if "Make three.txt" in prompt: return "echo three > three.txt; echo VERDICT-three"
+        return "echo unrecognised brief >&2; exit 9"
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=drs, spy=lambda c: finishes.extend(c))
+    state, detail = _drive(st, r, worker, "rz-one")
+
+    assert state != "ok", state
+    assert sorted(finishes) == ["rz-three", "rz-two"], finishes
+    assert finishes.count("rz-two") == 1 and finishes.count("rz-three") == 1, "delivered members are finished exactly once"
+    assert (st.root / "done" / "rz-two.md").exists() and (st.root / "done" / "rz-three.md").exists()
+    assert not (st.root / "queue" / "rz-two.md").exists() and not (st.root / "queue" / "rz-three.md").exists()
+    assert (st.root / "queue" / "rz-one.md").exists() or (st.root / "done" / "rz-one.md").exists()
+
+
+@pytest.mark.parametrize("leak", ["echo longsecretvalue12345 > leak.txt",
+                                  "echo fine > leak.txt; git add -A; git -c user.name=t -c user.email=t@t commit -qm longsecretvalue12345"], ids=["file", "commit message"])
+def test_group_member_result_holding_a_key_is_refused_and_not_written(swarm_stack, tmp_path, monkeypatch, leak):
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job, offload
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "rk-one", repo, "Make one.txt.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "rk-leak", repo, "Make leak.txt.", extra="review: none\n", age=110)
+    put_brief(st.root / "queue", "rk-clean", repo, "Make clean.txt.", extra="review: none\n", age=100)
+
+    finishes = []
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("this short test run must stay attached")
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    def opencode_cmd(model, prompt, **kw):
+        if "Make one.txt" in prompt: return "echo one > one.txt; echo VERDICT-one"
+        if "Make leak.txt" in prompt: return leak + "; echo VERDICT-leak"
+        if "Make clean.txt" in prompt: return "echo clean > clean.txt; echo VERDICT-clean"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(r, "key_forms", lambda *a, **k: ["longsecretvalue12345"])
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=drs, spy=lambda c: finishes.extend(c))
+    state, detail = _drive(st, r, worker, "rk-one")
+
+    assert state != "ok", state
+    assert "rk-leak" not in finishes and finishes.count("rk-clean") == 1, finishes
+    assert not (st.root / "out" / "rk-leak.patch").exists(), "the key result was written to out/"
+    assert not (st.root / "done" / "rk-leak.md").exists()
+    assert (st.root / "queue" / "rk-leak.md").exists(), "the refused member goes back, as before"
+    assert (st.root / "done" / "rk-clean.md").exists(), "the jobs after the refused one still ran and landed"
+
+
+def test_group_primary_still_gets_its_own_log_patch_and_transcript(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job, offload
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "pt-one", repo, "Make one.txt PTONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "pt-two", repo, "Make two.txt PTTWO.", extra="review: none\n", age=110)
+
+    seen = {}
+    starts = []
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("this short test run must stay attached")
+        if "T0=$(date +%s)" in cmd:
+            for marker in ("VERDICT-one", "VERDICT-two"):
+                if marker in cmd:
+                    starts.append(marker); break
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    def opencode_cmd(model, prompt, **kw):
+        if "PTONE" in prompt: return "echo one > one.txt; echo VERDICT-one"
+        if "PTTWO" in prompt: return "echo two > two.txt; echo VERDICT-two"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(job, "_collect_transcript", lambda b, did, tid, w: (seen.setdefault("tid", tid), b'{"session": true}')[1])
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=drs)
+    state, detail = _drive(st, r, worker, "pt-one")
+
+    assert state == "ok", (state, detail)
+    assert starts == ["VERDICT-two", "VERDICT-one"], starts
+    plog = st.root / "out" / "pt-one.free.log"
+    assert plog.exists() and "rc=0" in plog.read_text()
+    ppatch = st.root / "out" / "pt-one.patch"
+    assert ppatch.exists() and b"one.txt" in ppatch.read_bytes()
+    tsess = st.root / "out" / "pt-one.free.session.json"
+    assert tsess.exists() and "session" in tsess.read_text(), "the primary keeps its transcript even though it ran last"
+    assert re.search(r"-1-[0-9a-f]{8}$", seen["tid"]), "the transcript is the primary's (second to run), not the first member's"
+    mlog = st.root / "out" / "pt-two.free.log"
+    assert mlog.exists() and "VERDICT-two" in mlog.read_text()
+
+
 def test_group_claim_respects_repo_and_privacy(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, sandbox={"group_max": 4})
     r = st.load("run")
@@ -112,3 +359,176 @@ def test_group_claim_skips_overlapping_write_sets(swarm_stack, tmp_path):
 
     assert [t["id"] for t in got] == ["separate"]
     assert (st.root / "queue" / "overlap.md").exists()
+
+
+
+def test_shared_inputs_one_upload_and_pristine_between_members(swarm_stack, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo")
+    top = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "seed.txt").write_text("seed\n")
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2},
+                     repos={"shared_inputs": {top: [str(shared / "seed.txt")]}})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37
+
+    put_brief(st.root / "queue", "si-one", repo, "Read the shared seed.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "si-two", repo, "Rewrite the shared seed.", extra="review: none\n", age=110)
+
+    uploads = []
+
+    def create(*a, **kw):
+        return "box-1"
+
+    def put(did, path, data):
+        data = data.read_bytes() if isinstance(data, pathlib.Path) else data
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(path).write_bytes(data)
+        uploads.append(pathlib.Path(path).name)
+        return True
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        if bg: raise AssertionError("attached only")
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    def opencode_cmd(model, prompt, **kw):
+        if "Read the shared seed" in prompt:
+            return f"cat $SWARM_SHARED{shared}/seed.txt > read.txt; echo VERDICT: land"
+        if "Rewrite the shared seed" in prompt:
+            return f"echo rewritten > $SWARM_SHARED{shared}/seed.txt; echo two > two.txt; echo VERDICT: land"
+        return "echo unrecognised brief >&2; exit 9"
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+    real_put = agent37.put
+
+    def rec_put(did, path, data):
+        data = data.read_bytes() if isinstance(data, pathlib.Path) else data
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(path).write_bytes(data)
+        uploads.append(pathlib.Path(path).name)
+        return True
+
+    monkeypatch.setattr(agent37, "put", rec_put)
+    task = r.take("free")
+    assert task and task["id"] == "si-one"
+    r.pools.active["free"] += 1
+    start = worker._launch("free", task)
+    state, detail, logname = worker.run("free", task)
+    worker._finish("free", task, state, detail, logname, start)
+
+    tgz = [u for u in uploads if u.startswith("shared-")]
+    assert tgz and uploads.count(tgz[0]) == 1, uploads
+    assert state == "ok", (state, detail)
+    assert (shared / "seed.txt").read_text() == "seed\n"
+    read = git(repo, "show", "lane/si-one-swarm:read.txt")
+    assert read.strip() == "seed", read
+    assert git(repo, "show", "lane/si-two-swarm:two.txt") == "two\n"
+
+
+def _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make_inputs, lane_cfg=None):
+    repo = mkrepo(tmp_path / "repo")
+    top = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    inputs = make_inputs(tmp_path)
+    extra_repos = {"safe": [str(repo)]} if (lane_cfg or {}).get("privacy") not in (None, "any") else {}
+    st = swarm_stack({"free": lane_cfg or lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2},
+                     repos={"shared_inputs": {top: inputs}, **extra_repos})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37
+    put_brief(st.root / "queue", "rf-one", repo, "One.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "rf-two", repo, "Two.", extra="review: none\n", age=110)
+
+    def opencode_cmd(model, prompt, **kw):
+        return "echo x > x.txt; echo VERDICT: land"
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+    task = r.take("free")
+    assert task and task["id"] == "rf-one"
+    r.pools.active["free"] += 1
+    start = worker._launch("free", task)
+    state, detail, logname = worker.run("free", task)
+    worker._finish("free", task, state, detail, logname, start)
+    rows = rows_for(r, "rf-one")
+    return state, "\n".join("\t".join(c for c in row if c) for row in rows)
+
+
+def test_shared_inputs_nested_private_refused_on_a_public_lane(swarm_stack, tmp_path, monkeypatch):
+    def make(tmp):
+        d = tmp / "in"; (d / "nested").mkdir(parents=True)
+        (d / "nested" / "priv.txt").write_text("the telegram channel is private\n")
+        (d / "ok.txt").write_text("fine\n")
+        return [str(d)]
+    state, log = _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make, lane_cfg=lane(privacy="safe"))
+    assert state != "ok", state
+    assert "refused" in log, log[-400:]
+
+
+def test_shared_inputs_escaping_link_refused(swarm_stack, tmp_path, monkeypatch):
+    def make(tmp):
+        d = tmp / "in"; d.mkdir()
+        (d / "ok.txt").write_text("fine\n")
+        outside = tmp / "outside"; outside.mkdir()
+        (outside / "secret.txt").write_text("s\n")
+        (d / "link").symlink_to(outside)
+        return [str(d)]
+    state, log = _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make)
+    assert state != "ok", state
+    assert "refused" in log, log[-400:]
+
+
+def test_shared_inputs_secret_refused(swarm_stack, tmp_path, monkeypatch):
+    def make(tmp):
+        d = tmp / "in"; d.mkdir()
+        (d / "key.txt").write_text("api_key = abcdefgh12345678\n")
+        return [str(d)]
+    state, log = _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make)
+    assert state != "ok", state
+    assert "refused" in log, log[-400:]
+
+
+def test_unknown_lane_is_public_only_in_box_groups():
+    from swarm.boxes import offload
+    assert offload.group_public_only("no-such-lane") is True
+
+
+def test_shared_inputs_configured_without_box_upload_refused(tmp_path, monkeypatch):
+    from swarm.boxes import shared
+    from swarm.core import pools
+    f = tmp_path / "seed.txt"; f.write_text("seed\n")
+    monkeypatch.setattr(pools, "R", {"repos": {"shared_inputs": {str(tmp_path): [str(f)]}}})
+    with pytest.raises(RuntimeError, match="configured"):
+        shared.stage_shared_inputs(object(), "did", str(tmp_path))
+    monkeypatch.setattr(pools, "R", {"repos": {}})
+    assert shared.stage_shared_inputs(object(), "did", str(tmp_path)) is None
+
+
+def test_member_commit_is_not_taken_as_the_no_change_primarys_own_branch(swarm_stack, tmp_path, monkeypatch):
+    """A grouped member's committed branch must never become the primary's patch when the primary changed nothing."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})
+    r = st.load("run"); worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "nc-one", repo, "Make one.txt NCONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "nc-two", repo, "Make two.txt NCTWO.", extra="review: none\n", age=110)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "NCONE" in prompt: return "echo nothing changed; echo VERDICT-one"
+        if "NCTWO" in prompt:
+            return ("echo two > two.txt; git add -A; GIT_AUTHOR_DATE='@1000000000 +0000' GIT_COMMITTER_DATE='@1000000000 +0000' "
+                    "git -c user.name=x -c user.email=x@x commit -qm agentwork; echo VERDICT-two")
+        return "echo unrecognised brief >&2; exit 9"
+
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+    state, detail = _drive(st, r, worker, "nc-one")
+
+    assert state == "ok" and detail.endswith("no-change"), (state, detail)
+    assert subprocess.run(["git", "-C", str(repo), "show", "lane/nc-one-swarm:two.txt"], capture_output=True).returncode != 0
+    assert not (st.root / "out" / "nc-one.patch").exists()
+    assert git(repo, "show", "lane/nc-two-swarm:two.txt") == "two\n"

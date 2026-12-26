@@ -1,0 +1,63 @@
+# Tools on the swarm box, at this host's versions. Read by install_tools.sh (root, on the box), push.sh and parity.sh.
+# name|version|method|source|command that prints the version (run on the host and as a job user)
+# methods: copy = host binary, source is its sha256; tree = host devin version directory, source is the sha256 of its tar;
+#   apt npm pip uv = that package manager; rust = rustup toolchain; base = already on the box, checked only;
+#   warn = checked, mismatch reported but not failing; absent = left off the box on purpose.
+# Pinning: only copy, tree and rustup-init are sha256-pinned. apt takes the distro's version; npm, pip and uv pin the
+# top-level version only (no integrity hash, floating dependencies) and run as root; crss is whatever this host has.
+claude|2.1.354|npm|@anthropic-ai/claude-code|claude --version
+codex|0.178.0|npm|@openai/codex|codex --version
+grok|1.0.112|npm|@xai-official/grok|grok --version
+pi|1.5.0|npm|@earendil-works/pi-coding-agent|pi --version
+gh-axi|0.1.53|npm|gh-axi|gh-axi --version
+chrome-devtools-axi|0.1.46|npm|chrome-devtools-axi|chrome-devtools-axi --version
+yarn|1.22.22|npm|yarn|yarn --version
+pnpm|10.33.0|npm|pnpm|pnpm --version
+devin|3000.18.2|tree|8672a77be0b894bdfac877f9431886e0b60af8162360d38dbb8154f83523c562|devin --version
+crss|-|copy|-|sha256sum "$(command -v crss)" | cut -d' ' -f1
+rtk|0.51.0|copy|0bdc3d76a3e1dfbff1cb4469008364d71b1cf683f2940899e8649abeaabab808|rtk --version
+gitleaks|8.21.2|copy|50b742abd7daad8bbddb6301f3017efb680632d9a5b3b4d8f137b3aac250e359|gitleaks version
+mergiraf|0.20.0|copy|2312337d88d152900832e325a3662cfadde5ae310c6fb2d0e2ca2892727bed46|mergiraf --version
+medusa|1.5.1|copy|86e54c586e49e6bf9676f448218e10475afacb0a8bd5ca1aea234f66db7169d6|medusa --version
+echidna|2.3.2|copy|3a337e4d99850367f64cbfc15c0894438baa986c6134b919075cd838a80e0cca|echidna --version
+forge|1.9.0|copy|26fc0c5ef0574f543acf496674160fe9a2175922ae44fd32f46ee2d09fdff4bc|forge --version
+cast|1.9.0|copy|cae9d8a3e9a2c2f121879f39498472fee8a767318fc26ff7e3c73908133fdaa4|cast --version
+anvil|1.9.0|copy|cc6b5239d4c0cacc6a5086619eee1e4a9ec6aa7a21bf1df631ebaa7816139d16|anvil --version
+chisel|1.9.0|copy|bc7c3a1d62f477c3f6895de5bb62f65037f02b539c804afa0781552731715abd|chisel --version
+shellcheck|0.9.0|apt|shellcheck|shellcheck --version | sed -n 's/^version: //p'
+sqlite3|3.45.1|apt|sqlite3|sqlite3 --version
+pdftotext|-|apt|poppler-utils|pdftotext -v 2>&1
+convert|-|apt|imagemagick|convert -version
+xvfb-run|-|apt|xvfb|dpkg-query -W -f='${Version}' xvfb
+rustup|1.29.3|rust|b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55|rustup --version 2>/dev/null
+rustc|1.100.1|rust|clippy,rustfmt|rustc --version
+cargo|1.100.1|rust|-|cargo --version
+rustc-1.95.0|1.95.0|rust|-|rustc +1.95.0 --version
+rustc-1.89.0|1.89.0|rust|-|rustc +1.89.0 --version
+just|1.59.0|uv|rust-just|just --version
+slither|0.11.5|uv|slither-analyzer|slither --version
+crytic-compile|0.3.11|uv|crytic-compile|crytic-compile --version
+numpy|2.4.6|pip|numpy|pyver numpy
+pandas|3.0.3|pip|pandas|pyver pandas
+pillow|12.2.0|pip|pillow|pyver pillow
+scipy|1.17.1|pip|scipy|pyver scipy
+pypdf|6.14.2|pip|pypdf|pyver pypdf
+tabulate|0.10.0|pip|tabulate|pyver tabulate
+py-spy|0.4.2|pip|py-spy|pyver py-spy
+coverage|7.18.0|pip|coverage|pyver coverage
+pytest|9.0.3|pip|pytest|python3 -m pytest --version 2>&1
+node|24.22.2|base|-|node --version
+npm|11.19.1|base|-|npm --version
+bun|1.4.4|base|-|bun --version
+uv|0.12.22|base|-|uv --version
+python3|3.12.3|base|-|python3 --version
+git|2.43.0|base|-|git --version
+gh|2.45.0|base|-|gh --version
+rg|14.1.0|base|-|rg --version
+jq|1.7|base|-|jq --version
+ffmpeg|6.1.1|base|-|ffmpeg -version
+docker|29.1.3|base|-|docker --version
+opencode|1.19.6|base|-|opencode --version
+chrome|157.0.8103.38|warn|-|google-chrome --version
+swarm|-|absent|host owns the only queue|-
+bus|-|absent|needs the host bus database|-

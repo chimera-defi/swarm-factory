@@ -13,7 +13,7 @@ def check(diff, final_text):
 
 Findings are flag-only: they are recorded on the job receipt (`out/<job>.json`) and never block, change the
 prompt or fail a job. A check that raises is recorded as `status: error`. `empty_done` is skipped for briefs whose
-no-diff ending is their answer (`config.noop_expected` / `config.report_only`).
+no-diff ending is their answer (`config.noop_expected` / `config.report_only`) and for a verdict brief that got its verdict (`config.verdict_answer`).
 
 ## Try a template version
 Frames in `frames.json` (and entries under top-level `templates` for non-frame slots) can carry `version`,
@@ -26,5 +26,8 @@ build/rv/scan/plan frames keep their text and have no `next` while the live fram
 ## How it is judged
 `swarm stats` prints `checks` and `templates` sections from recent job receipts joined to telemetry: jobs,
 flagged share, landed share, fix-or-revert within 24 h where `lands` and git history make it available, and
-fresh tokens per landed job. Keep or revert is decided outside this code, on jobs the change's author did not
+fresh tokens per landed job. Each template row also reports `mature_jobs` (jobs ended 6 h or more ago),
+`mature_landed_share` on those, deterministic 95% bootstrap ranges `landed_share_ci95` and
+`fresh_tokens_per_landed_job_ci95`, and for each `@2` arm with a `@1` sibling `diff_vs_1` (mature landed-share
+difference `@2 - @1` with its `landed_share_ci95`). Keep or revert is decided outside this code, on jobs the change's author did not
 pick; hooks cannot edit thresholds, the eval or the measure.

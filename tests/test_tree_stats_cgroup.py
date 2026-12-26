@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from swarm.core import worker
+from swarm.core import jobproc, worker
 
 
 def _fake_cgroup(tmp_path, memory_stat, cpu_stat):
@@ -34,7 +34,7 @@ def test_tree_stats_uses_cgroup_when_given(tmp_path):
 
 
 def test_tree_stats_falls_back_to_proc(monkeypatch):
-    monkeypatch.setattr(worker, "cgroup_dir", lambda pid: None)
+    monkeypatch.setattr(jobproc, "cgroup_dir", lambda pid: None)
     rss, cpu = worker.tree_stats(os.getpid())
     assert rss > 0
     assert cpu > 0

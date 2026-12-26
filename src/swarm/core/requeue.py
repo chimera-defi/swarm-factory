@@ -1,7 +1,11 @@
 """Requeue lost work: class terminal STATUS rows over a window, reconcile them against the landed ledger, live queue files and later ok rows,
 rebuild a missing brief and queue one continuation through `swarm add`."""
 
-import bisect, collections, datetime as dt, functools, os, pathlib, re, subprocess, sys, tempfile, time
+import collections, datetime as dt, os, pathlib, re, subprocess, sys, tempfile, time
+from swarm.core import history as _history
+from swarm.core.queue import ID_PLACES, _stems, base
+from swarm.core.successors import (_active_successor_index, _active_successor_seen, _brief_successor_index, _ok_successor_index,  # noqa: F401
+                                   _successor_candidates, _successor_ok, sandbox_series, successor_job)
 
 ROOT = routing = lp = rebase = None
 
@@ -14,7 +18,6 @@ class _Hooks(dict):
 
 
 _HOOKS = _Hooks()
-DROP_CLASSES = ("fail", "skipped", "noop", "nowork", "stopped", "killed", "dropped-conflict", "deleted-queue-file", "bounced")
 KILL_RE = re.compile(r"rc=(?:-(?:9|15)|137)\b")
 CONFLICT_RE = re.compile(r"conflict", re.I)
 BRANCH_RE = re.compile(r"(?im)\bbranch(?:\s+named)?\s+((?:refs/heads/)?(?:lane|duet|land|train)/[A-Za-z0-9][\w./-]*|[A-Za-z][\w.-]*(?:-[\w.-]+)+)")
@@ -24,12 +27,7 @@ PLACES = ("queue", "taken", "done", "queue-parked", "queue-rejected", "queue-mer
 TERMINAL = frozenset("ok noop no_work skipped dropped split split-done stopped oom quota outage landed land-ready claimed bad brief".split(" "))
 
 
-def _status(root):
-    return _HOOKS["history"].status_file(root)
-
-
-def base(tid):
-    return _HOOKS["campaign"].base(tid)
+_status = _history.status_file
 
 
 def classify(row):
@@ -207,10 +205,6 @@ def is_landed(bid, rec, landed=None, root=None, cache=None):
     return False
 
 
-def active_file(recs):
-    return next((r for r in recs if r["place"] in ("queue", "taken")), None)
-
-
 def source_record(bid, job, recs):
     exact = {r["id"]: r for r in recs}
     if job in exact:
@@ -237,23 +231,6 @@ def superseded_ids(root):
     return out
 
 
-def sandbox_series(tid):
-    """(prefix, n) of a sandbox retry series like name-sbx3-date; an unnumbered -sbx is attempt 1."""
-    tid = base(tid)
-    return (m[1], int(m[2] or 1)) if (m := re.match(r"(.*)-sbx(?:(\d+))?(?=-|$)", tid)) else ("", 0)
-
-
-@functools.lru_cache(maxsize=200000)
-def successor_job(bid, job):
-    """True when job names the same work in one of the swarm's successor conventions."""
-    job_base = base(job)
-    if bid in _successor_keys(job_base):
-        return True
-    mine, n = sandbox_series(bid)
-    other, m = sandbox_series(job_base)
-    return bool(mine and other == mine and m > n)
-
-
 def batch_covered(recs, briefs):
     """A queue-merged rb brief whose branch is named in a queued/taken/done rbb batch for the same repo."""
     for rec in recs:
@@ -269,84 +246,6 @@ def batch_covered(recs, briefs):
             if os.path.realpath(other["header"].get("cwd", "")) == cwd and any(br in other["text"] for br in branches):
                 return True
     return False
-
-
-def _successor_keys(job_base):
-    parts = job_base.split("-")
-    keys = {job_base} | {"-".join(parts[i:]) for i in range(1, len(parts))}
-    if job_base.endswith("c") and len(job_base) > 1 and re.match(r"\d", job_base[-2]):
-        keys.add(job_base[:-1] + "b")
-    return keys
-
-
-def _ok_successor_index(events):
-    keys, by_n = {}, collections.defaultdict(dict)
-    for ev in events:
-        row = ev["row"]
-        if len(row) <= 3 or not row[3].startswith("ok"):
-            continue
-        jb, seq = base(row[2]), ev["seq"]
-        for k in _successor_keys(jb):
-            keys[k] = max(keys.get(k, -1), seq)
-        prefix, n = sandbox_series(jb)
-        if prefix:
-            by_n[prefix][n] = max(by_n[prefix].get(n, -1), seq)
-    sb = {}
-    for prefix, vals in by_n.items():
-        ms, suff, top = [], [], -1
-        for n in sorted(vals, reverse=True):
-            top = max(top, vals[n])
-            ms.append(n)
-            suff.append(top)
-        sb[prefix] = (ms[::-1], suff[::-1])
-    return keys, sb
-
-
-def _successor_ok(bid, after, keys, sandbox):
-    if keys.get(bid, -1) > after:
-        return True
-    prefix, n = sandbox_series(bid)
-    if prefix in sandbox:
-        ms, suff = sandbox[prefix]
-        i = bisect.bisect_right(ms, n)
-        return i < len(ms) and suff[i] > after
-    return False
-
-
-def _active_successor_index(active_ids):
-    keys, sandbox = set(), {}
-    for tid in active_ids:
-        jb = base(tid)
-        keys.update(_successor_keys(jb) - {jb})
-        prefix, n = sandbox_series(jb)
-        if prefix:
-            sandbox[prefix] = max(sandbox.get(prefix, 0), n)
-    return keys, sandbox
-
-
-def _active_successor_seen(bid, keys, sandbox):
-    prefix, n = sandbox_series(bid)
-    return bid in keys or bool(prefix and sandbox.get(prefix, 0) > n)
-
-
-def _brief_successor_index(briefs):
-    keys, sandbox = collections.defaultdict(list), collections.defaultdict(list)
-    for tid in briefs:
-        jb = base(tid)
-        for k in _successor_keys(jb):
-            keys[k].append(tid)
-        prefix, n = sandbox_series(jb)
-        if prefix:
-            sandbox[prefix].append((n, tid))
-    return keys, sandbox
-
-
-def _successor_candidates(bid, keys, sandbox):
-    prefix, n = sandbox_series(bid)
-    out = list(keys.get(bid, ()))
-    if prefix:
-        out += [tid for m, tid in sandbox.get(prefix, ()) if m > n]
-    return [tid for tid in dict.fromkeys(out) if tid != bid]
 
 
 def scan(root=None, days=7, now=None):
@@ -384,6 +283,16 @@ def scan(root=None, days=7, now=None):
         if not classed:
             continue
         cand, cls = classed[-1]
+        if cls in ("noop", "nowork"):
+            rec0 = source_record(bid, cand["row"][2], recs) or briefs.get(bid)
+            t0 = (rec0 or {}).get("text") or ""
+            lg = ""
+            try:
+                lg = (root / "out" / f"{cand['row'][2]}.{cand['row'][1] if len(cand['row']) > 1 else ''}.log").read_text(errors="replace")[-6000:]
+            except OSError:
+                pass
+            from swarm.core.config import allow_nochange_answered as _anc
+            if t0 and _anc(t0, lg): continue
         if deliberate_drop_after(evs, cand):
             continue
         rec = source_record(bid, cand["row"][2], recs)
@@ -404,7 +313,7 @@ def scan(root=None, days=7, now=None):
             if landed_ok
             else "requeued"
             if (
-                active_file(recs)
+                any(r["place"] in ("queue", "taken") for r in recs)
                 or batch_covered(recs, briefs)
                 or _active_successor_seen(bid, active_keys, active_sandbox)
                 or later_ok
@@ -550,21 +459,17 @@ def normalize_header_order(text):
     return "".join(f"{k}: {v}\n" for k, v in ordered) + "\n".join(lines[i:]).rstrip("\n") + "\n"
 
 
-def pin_lane(text, lane):
-    lines = (text or "").splitlines()
-    head, _i = _header_span(lines)
-    keys = [k for k, _ in head]
-    if "lane" in keys:
-        lines[keys.index("lane")] = f"lane: {lane}"
-    elif "cwd" in keys:
-        lines.insert(keys.index("cwd") + 1, f"lane: {lane}")
-    else:
-        return text
-    return "\n".join(lines) + ("\n" if text.endswith(("\n", "\r")) else "")
-
-
 def requeue_text(text, row, new_lane):
-    text = normalize_header_order(pin_lane(repair_legacy(text), new_lane))
+    text = repair_legacy(text)
+    lines = (text or "").splitlines()
+    keys = [k for k, _ in _header_span(lines)[0]]
+    if "lane" in keys:
+        lines[keys.index("lane")] = f"lane: {new_lane}"
+    elif "cwd" in keys:
+        lines.insert(keys.index("cwd") + 1, f"lane: {new_lane}")
+    if "lane" in keys or "cwd" in keys:
+        text = "\n".join(lines) + ("\n" if text.endswith(("\n", "\r")) else "")
+    text = normalize_header_order(text)
     if row["class"] == "noop":
         text = _HOOKS["routing"].retry_brief(text, new_lane, row.get("lane") or "")
     note = re.sub(r"\s+", " ", f"Drop audit: previous attempt {row['job']} ended {row['class']} on {row.get('lane') or 'unknown'}; requeued off that lane.")[
@@ -577,16 +482,8 @@ def requeue_text(text, row, new_lane):
 
 
 def known_ids(root):
-    """Ids swarm add itself treats as taken: queue, taken, done. Rejected copies and old STATUS rows do not block a retry id."""
-    root = pathlib.Path(root)
-    return {p.stem for d in ("queue", "taken", "done") if (root / d).is_dir() for p in (root / d).glob("*.md")}
-
-
-def next_cont_id(seed, taken):
-    tid = seed + "-cont"
-    while tid in taken:
-        tid += "-cont"
-    return tid
+    """Ids swarm add itself treats as taken. Parked and rejected copies and old STATUS rows do not block a retry id."""
+    return _stems(pathlib.Path(root), ID_PLACES)
 
 
 def default_add(root, file, tid):
@@ -639,14 +536,17 @@ def requeue_needs(rows, root=None, conf=None, dry=True, add=None):
             results.append((bid, "missing", "no brief file to requeue"))
             continue
         new_lane = (rec["header"].get("lane") or "any") if prev_lane in ("", "-") else _HOOKS["routing"].retry_lane(conf, prev_lane, ())
+        if new_lane and (conf.get("lanes", {}).get(new_lane) or {}).get("cap") == 0:
+            new_lane = "any"
         if not new_lane or (prev_lane not in ("", "-") and new_lane == prev_lane):
             results.append((bid, "no-lane", "no different build lane"))
             continue
         seed = rec["id"] if rec["place"] in ("done", "queue-parked", "queue-rejected") else row["job"]
-        tid = next_cont_id(seed, taken_ids)
+        tid = seed + "-cont"
+        while tid in taken_ids:
+            tid += "-cont"
         text = requeue_text(rec["text"], row, new_lane)
         if dry:
-            results.append((bid, "dry", f"would queue {tid} on {new_lane}"))
             rc, out = 0, "queued"
         else:
             with tempfile.TemporaryDirectory() as d:

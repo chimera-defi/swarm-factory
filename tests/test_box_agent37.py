@@ -46,6 +46,28 @@ def test_warm_pool_take_release_drain_and_purge(iso, monkeypatch):
     assert deleted[-1] == "old" and agent37.POOL == []
 
 
+def test_delete_calls_the_service_and_frees_the_box(iso, monkeypatch):
+    """req-verify-8: delete must reach the service and drop the box's marks."""
+    calls = []
+    monkeypatch.setattr(agent37, "_call", lambda method, url, *a, **k: calls.append((method, url)) or (200, {}))
+    monkeypatch.setattr(agent37, "_event", lambda *a, **k: None)
+    agent37.LIVE.add("box-1"); agent37.SECRET.add("box-1"); agent37.ACTIVE["box-1"] = 1; agent37.BTYPE["box-1"] = "vm"; agent37.REPOS["box-1"] = "r"; agent37.TAINT.add("box-1")
+    assert agent37.delete("box-1") is True
+    assert calls and calls[0][0] == "DELETE" and "box-1" in calls[0][1]
+    for attr in ("LIVE", "SECRET", "TAINT"): assert "box-1" not in getattr(agent37, attr)
+    assert "box-1" not in agent37.ACTIVE and "box-1" not in agent37.BTYPE and "box-1" not in agent37.REPOS
+
+
+def test_put_uploads_small_data_byte_count_verified(iso, monkeypatch):
+    """req-verify-8: put must land the bytes and verify the count, or say False."""
+    answers = iter(["3"] * 3)
+    monkeypatch.setattr(agent37, "drs", lambda did, cmd, timeout=60: (0, next(answers)))
+    monkeypatch.setattr(agent37, "touch", lambda did: None)
+    assert agent37.put("box-1", "/tmp/x.bin", b"abc") is True
+    answers = iter(["2"] * 6)
+    assert agent37.put("box-1", "/tmp/x.bin", b"abc") is False, "a wrong byte count must fail the upload"
+
+
 def test_sweep_deletes_only_old_boxes_this_process_does_not_own(iso, monkeypatch):
     now = time.time()
     boxes = [{"id": "orphan", "created": now - 7200}, {"id": "mine", "created": now - 7200}, {"id": "young", "created": now}]

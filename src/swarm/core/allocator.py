@@ -440,9 +440,10 @@ def lift_holds(st, now=None, *, env):
     env.sync_docs(st)
     R = env.sw.load(); L, B = R["lanes"], R.get("bounds", {})
     rows2 = list(env.sw.status_rows(2))
-    meter_out = "devin" in B and not env.run(sys.executable, "-c", "import run,sys; sys.exit(0 if run.devin_ok() else 1)", cwd=env.CODE)[0] == 0
+    meter_lanes = R.get("tick", {}).get("meter_lanes") or ["devin"]
+    meter_bad = [n for n in meter_lanes if n in B and env.run(sys.executable, "-c", f"import run,sys; sys.exit(0 if run.devin_ok({n!r}) else 1)", cwd=env.CODE)[0] != 0]
     never_park = R.get("tick", {}).get("never_park", [])
-    answers = ask_held(st, [n for n in B if n in L and (_waits(rows2, n, env) or (n == "devin" and meter_out) or (n in never_park and not L[n]["cap"]))], env=env)
+    answers = ask_held(st, [n for n in B if n in L and (_waits(rows2, n, env) or (n in meter_bad) or (n in never_park and not L[n]["cap"]))], env=env)
     out = []
     for lane in B:
         if lane not in answers: continue
@@ -472,7 +473,9 @@ def set_caps(root, conf, asked, save):
     pairs = dict(x.partition("=")[::2] for x in asked); L = conf["lanes"]; B = conf.get("bounds") or {}
     if not pairs: print("caps: " + ", ".join(f"{k}={v['cap']}" for k, v in L.items())); return
     bad = [k for k, v in pairs.items() if k not in L or not v.isdigit()]
-    if bad: sys.exit(f"caps: bad pair(s) {bad}; use lane=N with lane in {', '.join(L)}")
+    if bad:
+        print(f"caps: bad pair(s) {bad}; use lane=N with lane in {', '.join(L)}", file=sys.stderr)
+        raise SystemExit(2)
     pairs = {k: str(max(int(B[k][0]), min(int(B[k][1]), int(v)))) if k in B and int(v) else v for k, v in pairs.items()}
     def mut(r):
         for k, v in pairs.items(): r["lanes"][k]["cap"] = int(v)

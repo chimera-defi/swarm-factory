@@ -97,6 +97,8 @@ Defaults: `admin` "agents", `port` 22, `key` `~/.ssh/id_ed25519`, `slots` 1, `le
 while `host` is empty. Keep `slots` no higher than the server's job users. A lease that outlives `lease_s` is
 wiped by the server, so keep it above your longest job. The server's host key is trusted on first use.
 
+`box/jobparity.sh` runs each job type in `box/jobtypes.list` on this host and as a leased job user and compares exit codes and test counts (`--compare HOST BOX` compares saved results offline); it refuses repos matching `sandbox.ssh.deny` or with no readable deny list.
+
 The box needs your agent tool (`opencode`), or it downloads it in each job. `node` and `npm` are needed for
 projects that use them. Jobs have no root on the box.
 
@@ -132,7 +134,7 @@ passed to Devin.
 Hamster is a model lane, not a box. The brief (and for reviews or edits, the diff or named files) is sent to
 the service. Add `~/secrets/tryhamster/instance.json` and `token.json`, set `site.hamster_org` and
 `site.hamster_instance`, and add a lane with `"tool": "hamster"`. See [REFERENCE.md](REFERENCE.md) for lane fields.
-`swarm hamster --sandbox` is a manual command; queued jobs do not use it.
+`swarm hamster --sandbox` is also used for queued build briefs when `lanes.hamster.sandbox` is true and the repo and brief are public (public-only lane rule); reviews keep using the normal ask. It is off by default (`false`) and returns the work as commits on the job branch.
 
 ## Reuse, deletion, crashes and restarts
 
@@ -147,7 +149,13 @@ When the service is stopped, unfinished work on this machine and on the SSH serv
 
 ## Tests during landing
 
-When `agent37` is in `sandbox.provider` and available, landing runs the test command in an Agent37 box first.
-A pass in the box counts. A failure is run again on this machine, and that result wins. If the box is not
-available, tests run here. If it makes no progress for 20 minutes, the branch counts as not tested and does not merge. The SSH server is not used for this.
-The box gets a copy of your routing config file, so keep secrets out of it.
+Landing tries the test command off this machine first:
+
+1. Your SSH server, when it is reachable and the repo is allowed (swarm's own repo only when
+   `sandbox.ssh.test_root` is true).
+2. For swarm's own repo, `boxrun` when that command is installed.
+3. Agent37, when it is in `sandbox.provider` and available; it is never used for swarm's own repo.
+
+A pass in any box counts. When no box passes, the test runs on this machine, and that result wins. If a
+test inside `boxrun` times out or an Agent37 test makes no progress for 20 minutes, the branch counts as
+not tested and does not merge. The box gets a copy of your routing config file, so keep secrets out of it.

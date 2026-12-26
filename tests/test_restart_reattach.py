@@ -3,6 +3,7 @@
 The box is this host: agent37's exec runs local bash, so the detached job really outlives the runner that started it."""
 import json
 import pathlib
+import re
 import subprocess
 import threading
 import time
@@ -28,6 +29,8 @@ class Rig:
         self.a37 = a = self.run.sandbox_a37
         self.dead, self.deleted, self.released, self.created = set(), [], [], []
         self.ran, self.go = tmp / "ran", tmp / "go"
+        self.committed, self.done = tmp / "committed", None
+        self.launched, self.frozen = threading.Event(), threading.Event()
         healthy_host(mp, self.run)
         mp.setattr(a, "PIDF", str(tmp / "job.pid")); mp.setattr(a, "REAP", a.REAP.replace("/tmp/swarm-job.pid", str(tmp / "job.pid")))
         for k, v in dict(CACHE=str(tmp / "cache"), KEY_FILE=str(tmp / "oc-key"), HERE=self.root, _BOXES=self.root / ".a37_boxes.json", LAUNCH_WAIT=1, WAIT_S=1,
@@ -42,12 +45,16 @@ class Rig:
         self.repo = mkrepo(tmp / "repo")
 
     def job(self):
-        return f"echo x >> {self.ran}; echo two >> a.txt; git add -A; git commit -qm 'box commit'; while [ ! -e {self.go} ]; do sleep 0.1; done; echo three >> a.txt; echo the work is finished and committed on the branch"
+        return (f"echo x >> {self.ran}; echo two >> a.txt; git add -A; git commit -qm 'box commit'; touch {self.committed}; "
+                f"while [ ! -e {self.go} ]; do sleep 0.1; done; echo three >> a.txt; "
+                "echo the work is finished and committed on the branch")
 
     def exec(self, did, cmd, timeout, env=None):
-        if threading.current_thread() in self.dead: threading.Event().wait()
+        if threading.current_thread() in self.dead: self.frozen.set(); threading.Event().wait()
         note_box_files(cmd)
-        return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout).stdout
+        out = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout).stdout
+        if "setsid bash" in cmd: self.done = pathlib.Path(re.search(r"touch (\S+\.done)", cmd)[1]); self.launched.set()
+        return out
 
     def put(self, did, path, data):
         pathlib.Path(path).write_bytes(data if isinstance(data, bytes) else pathlib.Path(data).read_bytes()); return True
@@ -64,12 +71,15 @@ class Rig:
         put_brief(self.root / "queue", name, self.repo, "Add two lines to a.txt and commit it.", extra)
         self.old = threading.Thread(target=self.run.worker, args=("free",), daemon=True); self.old.start()
         assert wait_for(self.ran.exists), rows_for(self.run, name)
-        time.sleep(1.5)   # past the launch call: the runner polls now
+        assert self.launched.wait(5), "the runner never finished its launch call"
+        assert wait_for(self.committed.exists, secs=5), "the job never made its first commit"
 
     def stop(self):
         """SIGTERM: on_term runs to its os._exit, then nothing of the old process acts any more."""
         self.dead.add(self.old); self.mp.setattr(self.run._execute.os, "_exit", lambda c: None)
         self.run.on_term(None, None)
+        if threading.current_thread() is not self.old:   # still awake at teardown, it would run on into the next tests
+            assert wait_for(lambda: self.frozen.is_set() or not self.old.is_alive(), secs=15), "the stopped runner still acts"
 
     def start(self):
         """A new process: empty memory, the same disk."""
@@ -88,6 +98,8 @@ def rig(swarm_stack, fake_bin, tmp_path, monkeypatch):
     r = Rig(st, fake_bin, tmp_path, monkeypatch)
     yield r
     r.go.touch(); r.run.pools.STOPPING[0] = False
+    for t in threading.enumerate():
+        if t is not threading.current_thread() and not t.daemon and t.is_alive(): t.join(15)
 
 
 def test_a_restart_takes_over_the_box_job_that_still_runs(rig):
@@ -106,7 +118,8 @@ def test_a_restart_takes_over_the_box_job_that_still_runs(rig):
 
 
 def test_a_job_that_ended_while_the_runner_was_down_is_collected(rig):
-    rig.start_job(); rig.stop(); rig.go.touch(); time.sleep(1)
+    rig.start_job(); rig.stop(); rig.go.touch()
+    assert wait_for(rig.done.exists, secs=5), "the detached job never finished"
     rig.start()
     assert wait_for(lambda: rig.rows("ok")), rows_for(rig.run, "work")
     assert rig.ran.read_text() == "x\n" and git(rig.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
@@ -114,9 +127,11 @@ def test_a_job_that_ended_while_the_runner_was_down_is_collected(rig):
 
 def test_work_of_a_job_the_box_lost_is_collected_before_it_is_queued_again(rig):
     rig.start_job(); rig.stop()
+    rig.mp.setitem(rig.run.pools.LANES, "other", rig.run.pools.LANES["free"])   # with one lane, one failure means every lane failed and no continuation stays
     subprocess.run(["pkill", "-9", "-s", (rig.tmp / "job.pid").read_text().strip()], check=True)
     rig.start()
-    assert wait_for((rig.root / "queue" / "work-cont.md").exists), rows_for(rig.run, "work")
+    assert wait_for((rig.root / "done" / "work.md").exists), rows_for(rig.run, "work")
+    assert (rig.root / "queue" / "work-cont.md").exists(), rows_for(rig.run, "work")
     assert git(rig.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\n"
 
 
@@ -183,3 +198,13 @@ def test_a_restart_between_box_release_and_patch_apply_keeps_the_result(swarm_st
         assert git(r.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
     finally:
         r.go.touch(); r.run.pools.STOPPING[0] = False
+
+
+def test_a_save_that_waited_for_the_lock_writes_the_present_boxes(rig):
+    a = rig.a37; a.LIVE.add("box-9")
+    with a._slock:
+        t = threading.Thread(target=a._save); t.start()
+        wait_for(lambda: False, secs=0.3)
+        a.SECRET.add("box-9")
+    t.join(5)
+    assert json.loads(a._BOXES.read_text())["box-9"][2] == 1, "the keyed flag set meanwhile is kept"

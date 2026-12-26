@@ -19,6 +19,7 @@ TOOL_BINS=${TOOL_BINS:-}                 # space-separated programs to copy into
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [ -f jobctl ] || { echo "jobctl is not in this directory" >&2; exit 1; }
+[ -f jobrun ] || { echo "jobrun is not in this directory" >&2; exit 1; }
 if [ -z "$ADMIN_PUBKEY" ] || [ ! -r "$ADMIN_PUBKEY" ]; then echo "set ADMIN_PUBKEY to a public key file" >&2; exit 1; fi
 ssh-keygen -l -f "$ADMIN_PUBKEY" >/dev/null || { echo "$ADMIN_PUBKEY is not a public key" >&2; exit 1; }
 if ! [[ "$ADMIN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || [[ "$ADMIN_USER" =~ ^(root|job[0-9]+)$ ]]; then echo "bad ADMIN_USER" >&2; exit 1; fi
@@ -43,6 +44,9 @@ chmod 440 /etc/sudoers.d/jobctl.new; mv /etc/sudoers.d/jobctl.new /etc/sudoers.d
 # job users
 getent group procadm >/dev/null || groupadd --system procadm
 getent group jobusers >/dev/null || groupadd --system jobusers
+echo "%jobusers ALL=(root) NOPASSWD: /usr/local/sbin/jobctl check *" > /etc/sudoers.d/jobrun.new
+visudo -cf /etc/sudoers.d/jobrun.new >/dev/null
+chmod 440 /etc/sudoers.d/jobrun.new; mv /etc/sudoers.d/jobrun.new /etc/sudoers.d/jobrun
 mkdir -p /jobs /var/lib/jobfs; chmod 755 /jobs; chmod 700 /var/lib/jobfs
 JOBS=""
 for n in $(seq 1 "$JOB_COUNT"); do
@@ -90,7 +94,13 @@ for src in $TOOL_BINS; do
 done
 
 # ssh: keys only, no root login; job users log in with a key from a root-owned file; no forwarding
-install -m 644 "$ADMIN_PUBKEY" /etc/ssh/jobkeys
+install -m 755 jobrun /usr/local/sbin/jobrun   # before the forced-command key file points at it
+: > /etc/ssh/jobkeys
+while IFS= read -r key || [ -n "$key" ]; do
+  [ -n "$key" ] || continue
+  printf 'command="/usr/local/sbin/jobrun" %s\n' "$key" >> /etc/ssh/jobkeys
+done < "$ADMIN_PUBKEY"
+chmod 644 /etc/ssh/jobkeys
 mkdir -p /etc/ssh/sshd_config.d
 grep -q '^Include /etc/ssh/sshd_config.d' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
 printf 'PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/00-jobserver.conf
@@ -168,7 +178,7 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 EOF
-printf 'JOB_USERS="%s"\nMIRROR="%s"\n' "$JOBS" "$MIRROR" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
+printf 'JOB_USERS="%s"\nMIRROR="%s"\nJOBRUN_STRICT=0\n' "$JOBS" "$MIRROR" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
 systemctl daemon-reload
 [ -z "$relogind" ] || systemctl restart systemd-logind
 systemctl enable --now jobegress.service jobctl-reap.timer

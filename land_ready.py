@@ -17,7 +17,7 @@ _flat.forward(globals(), _ready)
 BUS = _config.site_path("bus")   # the message-bus CLI; None posts nothing
 def post_bus(summary, key, to="", sender=""):
     if not BUS: return False
-    to, sender = to or _config.site("coordinator"), sender or _config.site("status")
+    to, sender = recipient.bus_recipient(to or _config.site("coordinator")), sender or _config.site("status")
     try:
         r = recipient.run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):

@@ -1,5 +1,6 @@
-# code only: queue/, taken/, out/, work/, STATUS.tsv and other runtime state stay out
+# code only: queue/, taken/, out/, work/, archive/, STATUS.tsv and other runtime state stay out
 /*
+/archive/
 !/*.py
 !/*.sh
 !/swarm

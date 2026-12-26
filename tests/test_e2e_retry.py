@@ -16,7 +16,7 @@ import time
 
 import pytest
 
-from conftest import git, lane, mkrepo, point_root
+from conftest import git, healthy_host, lane, mkrepo, point_root
 from fixtures_retry import boot, fake_opencode, put_brief, rows_for, states, worker_once
 
 LANES = {
@@ -93,6 +93,18 @@ def test_failure_timeout_ratelimit_and_attempt_cap_end_in_the_right_place(swarm_
     assert "stuck" not in states(run, "t-other") and (root / "queue" / "t-other.md").exists(), states(run, "t-other")
 
 
+def test_plain_failure_revises_the_brief_with_the_failure_before_retry(swarm_stack, tmp_path, fake_bin):
+    stack = swarm_stack(LANES, tuning={"max_attempts": 4})
+    root, run = boot(stack, fake_bin)
+    fake_opencode(fake_bin, "echo 'boom: parser.py line 3' >&2\nexit 1\n")
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(root / "queue", "t-rev", repo, "Fix the bug in foo.py and commit it.")
+    worker_once(run, root, "laneA")
+    text = (root / "queue" / "t-rev.md").read_text()
+    assert "Fix the bug in foo.py and commit it." in text, "the brief's own text stays"
+    assert "Previous attempt on laneA failed (fail rc=1): boom: parser.py line 3" in text, text
+
+
 def test_stop_saves_wip_even_for_a_young_host_job(swarm_stack, tmp_path, fake_bin):
     stack = swarm_stack(LANES)
     root, run = boot(stack, fake_bin)
@@ -107,6 +119,28 @@ def test_stop_saves_wip_even_for_a_young_host_job(swarm_stack, tmp_path, fake_bi
                            "t_start": time.time()}, (str(repo), str(wt), "lane/s-young-swarm", base))
     assert git(wt, "status", "--porcelain") == "" and git(wt, "log", "-1", "--format=%s").startswith("WIP")
     assert (root / "queue" / "s-young-cont.md").exists()
+
+
+def test_sigterm_job_is_saved_and_stopped_not_filed_as_killed_sigterm(swarm_stack, tmp_path, fake_bin):
+    """An outside SIGTERM to the job (rc=-15) is a stop, not a lane failure: WIP committed, one -cont queued, a stopped row,
+    never a fail rc=-15 / killed_sigterm row. A second stop (the on_term race) adds no duplicate row."""
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    fake_opencode(fake_bin, "trap 'touch \"$SWARM_ROOT/STOP\"; trap - TERM; kill -TERM $$' TERM\necho partial > wip.txt\nkill -TERM $$\n")
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(root / "queue", "t-sig", repo, "Fix the bug in foo.py and commit it.")
+    worker_once(run, root, "laneA")
+    rows = rows_for(run, "t-sig")
+    assert not [c for c in rows if c[3].startswith("fail")], rows
+    assert any(c[3] == "stopped" and "cont queued" in c[4] for c in rows), rows
+    wt = root / "work" / "t-sig"
+    assert git(wt, "log", "-1", "--format=%s").startswith("WIP") and git(wt, "status", "--porcelain") == ""
+    assert (root / "queue" / "t-sig-cont.md").exists() and (root / "done" / "t-sig.md").exists()
+    assert "t-sig" not in run.tried, "an outside SIGTERM must not charge the lane"
+    twice = root / "taken" / "t-sig2.md"; twice.write_text(f"cwd: {repo}\nlane: any\nFix the bug.\n")
+    task2 = {"id": "t-sig2", "cwd": str(repo), "brief": "Fix the bug.", "file": twice, "t_start": time.time()}
+    run.stop_job("laneA", task2, None); run.stop_job("laneA", task2, None)
+    assert len([c for c in rows_for(run, "t-sig2") if c[3] == "stopped"]) == 1, "the on_term race must not write a second stop"
 
 
 def test_service_stop_saves_uncommitted_work_and_requeues_once(swarm_stack, tmp_path, fake_bin, monkeypatch):
@@ -179,6 +213,39 @@ def test_missing_output_retries_once_then_fails(swarm_stack, tmp_path, fake_bin)
     assert "fail missing_output" in states(run, "t-out"), states(run, "t-out")
     assert not list((root / "queue").glob("t-out*")), "the retry must not retry again"
     assert sr.report_outcome(rows_for(run, "t-out")[-1]) == "fail", states(run, "t-out")
+
+
+@pytest.mark.parametrize("names,outside,want,state", [(["A"], True, "WANTED.md", "ok"), (["A"], False, "WANTED.md", "ok"), (["A"], True, "WANTED.json", "fail missing_output"),
+                                                     (["A", "B"], True, "WANTED.md", "fail missing_output")])
+def test_one_new_report_under_another_name_counts_as_the_output(swarm_stack, tmp_path, fake_bin, names, outside, want, state):
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    make = "".join(f"echo {n} > reports/{n}.md\n" for n in names)
+    fake_opencode(fake_bin, f"mkdir -p reports\n{make}git add -f reports\ngit -c user.name=t -c user.email=t@t commit -qm work\nexit 0\n")
+    path = str(tmp_path / "owner" / want) if outside else f"reports/{want}"
+    put_brief(root / "queue", "t-alt", mkrepo(tmp_path / "repo"), "Report only.\n", extra=f"output: {path}\nreview: none\n")
+    worker_once(run, root, "laneA")
+    assert state in states(run, "t-alt"), states(run, "t-alt")
+    assert (root / "queue" / "t-alt-retry.md").exists() == (state != "ok")
+    if outside: assert (tmp_path / "owner" / want).exists() == (state == "ok")
+
+
+def test_an_output_in_the_live_checkout_is_read_in_the_worktree_and_a_private_report_never_counts(swarm_stack, tmp_path):
+    run = swarm_stack(LANES).load("run")
+    repo, wt = mkrepo(tmp_path / "repo"), tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", "-b", "lane/x-swarm", str(wt))
+    (repo / "docs").mkdir(); (repo / "docs" / "R.md").write_text("old\n")
+    task = {"id": "x", "cwd": str(repo), "tree": (str(repo), str(wt), "lane/x-swarm", git(wt, "rev-parse", "HEAD").strip()), "opts": {"output": str(repo / "docs" / "R.md")}, "t_start": time.time() + 60}
+    assert run.gates.output_gate(task, "ok") == "fail missing_output", "the old live file is not this job's"
+    task["t_start"] = 1.0
+    assert run.gates.output_gate(task, "ok") is None, "written this run at the exact path the brief names"
+    (wt / "docs").mkdir(); (wt / "docs" / "R.md").write_text("new\n")
+    assert run.gates.output_gate(task, "ok") is None and (repo / "docs" / "R.md").read_text() == "old\n"
+    task["opts"]["output"] = str(tmp_path / "owner" / "R.json")
+    (wt / "priv_reports").mkdir(); (wt / "priv_reports" / "R.json").write_text("{}"); git(wt, "add", "-f", "."); git(wt, "commit", "-qm", "private")
+    assert run.gates.output_gate(task, "ok") == "fail missing_output"
+    (wt / "reports").mkdir(); (wt / "reports" / "r.json").write_text("{}"); git(wt, "add", "-f", "."); git(wt, "commit", "-qm", "copy")
+    assert run.gates.output_gate(task, "ok") is None and (tmp_path / "owner" / "R.json").exists()
 
 
 def test_missing_output_is_not_stored_as_a_success(swarm_stack, tmp_path, fake_bin):
@@ -277,6 +344,7 @@ def test_sigterm_requeues_oom_requeues_once_and_scope_oom_maps_rc(swarm_stack, f
 
     _drive_stub(run, root, "free", "oom1", "fail rc=-9")
     assert (run.QUEUE / "oom1.md").exists() and not (run.DONE / "oom1.md").exists(), "first OOM requeues once"
+    assert (run.QUEUE / "oom1.md").read_text().count("killed at the job memory cap") == 1, "the rerun is told what killed the last one"
     assert "oom1" not in run.tried, run.tried
     assert "\toom\t" in (root / "STATUS.tsv").read_text(), (root / "STATUS.tsv").read_text()
     _drive_stub(run, root, "free", "oom1", "fail rc=-9")
@@ -365,8 +433,8 @@ def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_pat
     assert run.noop_task({"id": "ul-sw-coorch-1a-1221", "brief": "Bring lane/a onto main.\n", "opts": {}}) is False
 
     for sweep in ("bundle-repo-a-12210934", "bundle-repo-b-12211034-rq", "oprepeat-20261221T063000Z",
-                  "oprepeat-20261221T063000Z-rq", "res-sec-portfolio-single-source-of-truth-t122103",
-                  "res-slim-dispatchbench-cont-cont", "resb-x-1221", "sec-tgvnc-r3-1221c", "sec-tgvnc-r3-1221c-rq-cont"):
+                  "oprepeat-20261221T063000Z-rq", "res-sec-portfolio-app-t122103",
+                  "res-slim-bench-cont-cont", "resb-x-1221", "sec-remote-r3-1221c", "sec-remote-r3-1221c-rq-cont"):
         t = {"id": sweep, "brief": "Fix the parser bug.\n", "opts": {}}
         assert run.noop_task(t) is False, sweep
         assert run.build_noop(t, "commits=0 sha=abc", "") is False, sweep
@@ -374,8 +442,8 @@ def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_pat
     for jid, fname, text in (
         ("bundle-repo-a-12210934", "bundle.log", "REPORT: merged=none skipped=all 7\n"),
         ("oprepeat-20261221T063000Z", "oprep.log", "REPORT: already carry the pointer\n"),
-        ("res-sec-portfolio-single-source-of-truth-t122103", "resse.log", "REPORT: already merged\n"),
-        ("sec-tgvnc-r3-1221c", "sec.log", "REPORT: sec-tgvnc nothing to do\n"),
+        ("res-sec-portfolio-app-t122103", "resse.log", "REPORT: already merged\n"),
+        ("sec-remote-r3-1221c", "sec.log", "REPORT: sec-remote nothing to do\n"),
     ):
         (root / "out" / fname).write_text(text)
         assert run.build_noop({"id": jid, "brief": "Fix the parser bug.\n", "opts": {}}, "commits=0 sha=abc", fname) is False
@@ -397,7 +465,7 @@ def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_pat
         assert run.build_noop(task, "no-change", "") is False, jid
 
     # a report-only or landing brief ends no-change as its answer; a ruling brief only once every row is ruled
-    for jid, brief in (("land-film-kit-12221648", "You own landing for this repo now; 1 finished branch waits.\n"),
+    for jid, brief in (("land-film-12221648", "You own landing for this repo now; 1 finished branch waits.\n"),
                        ("asks723-check-1222", "Measure telemetry and write the report. Report only, no code change.\n")):
         assert run.build_noop({"id": jid, "brief": brief, "opts": {}}, "no-change", "") is False, jid
     run.RULINGS = root / "rulings"
@@ -478,6 +546,23 @@ def test_recover_taken_saves_dirty_worktree_as_cont_and_requeues_untouched(swarm
     assert "signal.signal(signal.SIGTERM, on_term)" in src and "save_wip(lane, task, tree" in exec_src
 
 
+def test_saved_work_continuation_records_who_asked(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack({"deepseek": lane()})
+    root = stack.root
+    run = stack.load("run")
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "worktree", "add", "-q", "-b", "lane/a2-swarm", str(root / "work" / "a2"))
+    (root / "work" / "a2" / "f.txt").write_text("half done")
+    (root / "taken" / "a2.md").write_text(f"cwd: {repo}\nlane: deepseek\nby: run:alice\nbuild a2\n")
+    monkeypatch.setattr(run, "git", lambda cwd, *a: git(cwd, *a, check=False).strip())
+    run.recover_taken()
+    text = (root / "queue" / "a2-cont.md").read_text()
+    assert "\nby: run:alice\n" in text, text
+    assert (root / "done" / "a2.md").exists()
+    assert run.spawn_by_line({"id": "a2", "file": str(root / "done" / "a2.md"), "brief": "build a2"}) == "by: run:alice\n"
+
+
 def test_split_on_fail_is_dropped(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({k: lane() for k in ("free", "devin", "grok", "subq", "spare")})
     root, run = boot(stack, fake_bin)
@@ -538,6 +623,24 @@ def test_a_review_with_an_empty_range_is_skipped_not_run(swarm_stack, tmp_path, 
     put_brief(root / "queue", "rv-empty", repo, f"Independent review of commits {base}..HEAD in this repo.")
     assert run.take("laneA") is None
     assert (root / "done" / "rv-empty.md").exists() and states(run, "rv-empty") == ["skipped"]
+
+
+def test_a_repeat_timeout_doubles_the_continuation_timeout(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack({"free": lane(time_limit_s=60)})
+    root = stack.root
+    run = stack.load("run")
+    point_root(root, run)
+    monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    repo = mkrepo(tmp_path / "repo")
+    wt = root / "work" / "t-124"
+    git(repo, "worktree", "add", "-q", "-b", "lane/t-124-swarm", str(wt))
+    (wt / "wip.txt").write_text("partial\n")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (root / "STATUS.tsv").write_text("00:00Z\tfree\tt-124\tfail rc=124\tx\t-\t-\n")
+    task = {"id": "t-124-cont", "cwd": str(repo), "brief": "Continue t-124.", "opts": {}, "file": root / "taken" / "t-124-cont.md"}
+    run.save_wip("free", task, (str(repo), str(wt), "lane/t-124-swarm", base), "timed out, continue", rc=124)
+    cont = root / "queue" / "t-124-cont-cont.md"
+    assert cont.exists() and "timeout: 120" in cont.read_text()
 
 
 def test_a_job_worktree_is_never_clobbered_and_held_is_never_a_base(swarm_stack, tmp_path, fake_bin):
@@ -623,6 +726,29 @@ def test_a_stalled_review_is_requeued_once_then_reported_stuck(swarm_stack, tmp_
     assert "`rv-two-rq`" in (root / "STUCK.md").read_text() and len(posts) == 1, posts
 
 
+def test_a_stalled_review_is_not_requeued_while_its_original_is_taken(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack(LANES)
+    root, run, o = stack.root, stack.load("run"), stack.load("ops_loop")
+    point_root(root, run); point_root(root, o)
+    stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
+    body = f"cwd: {tmp_path}\nlane: any\nIndependent review of commits main..HEAD.\n"
+    (root / "done" / "rv-open.md").write_text(body)
+    (root / "taken" / "rv-open.md").write_text(body)
+    (root / "STATUS.tsv").write_text(f"{stamp}\tlaneA\trv-open\tstart\t{stamp}\n")
+    rows = [[stamp, "laneA", "rv-open", "start"]]
+    added = []
+    def add(bid, text):
+        if not run.queue_brief(root / "queue" / f"{bid}.md", text): return False
+        added.append(bid); return True
+    monkeypatch.setattr(o, "DRY", False)
+    monkeypatch.setattr(o, "brief_work_exists", lambda *a: True)
+    monkeypatch.setattr(o.sw, "status_rows", lambda *a: iter(rows))
+    monkeypatch.setattr(o, "add_brief", add)
+    monkeypatch.setattr(o, "post", lambda st, to, text, key=None: True)
+    o.requeue({})
+    assert added == [], "a review retry is not queued while the original review is still taken"
+
+
 def test_provider_errors_requeue_a_brief_at_most_twice(swarm_stack, fake_bin):
     stack = swarm_stack(LANES)
     root, run = boot(stack, fake_bin)
@@ -690,3 +816,84 @@ def test_core_tick_runs_with_every_operator_addon_off(swarm_stack, tmp_path, fak
         threading.setprofile(None)
     assert (root / "done" / "t-core.md").exists(), states(run, "t-core")
     assert called == []
+
+
+def test_the_tick_queues_no_filler_probe_brief():
+    """Operator 21 Dec: real work only. The filler-probe enqueue is deleted and the tick no longer calls it."""
+    import inspect
+    import feed
+    import swarm.cli as cli
+    assert not hasattr(feed, "enqueue_probes") and not hasattr(feed, "PROBE_TASK"), "the filler-probe path must stay deleted"
+    assert "enqueue_probes" not in inspect.getsource(cli.cmd_tick)
+    assert "enqueue_probes" not in inspect.getsource(cli._cmd_tick)
+
+
+def test_a_balance_402_holds_the_lane_or_gateway_even_with_a_live_probe_marker(swarm_stack, fake_bin, monkeypatch):
+    stack = swarm_stack({
+        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
+        "free": lane(tool="opencode", model="opencode/free", gateway="free", cap=1, cost="free"),
+    })
+    root, run = boot(stack, fake_bin)
+    healthy_host(monkeypatch, run, stack.load("swarm.boxes.offload"))
+    fake_bin.add("opencode", 'echo "Error: HTTP 402 billed from your balance; Your balance is empty"; exit 1')
+    for ln in ("deepseek", "free"):
+        run.HOST.clear()
+        (root / "live" / ln).write_text("")   # a live doctor/probe marker must not lift a balance hold
+        state, _, _ = run.run(ln, {"id": f"t402-{ln}", "cwd": str(root), "brief": "x\n", "opts": {}})
+        assert state == "quota", (ln, state)
+        assert run.pools.hold_active(ln, time.time()), (ln, run.paused, run.hold_causes)
+        assert not (root / "live" / ln).exists(), "credit hold clears the live marker"
+    assert run.paused["deepseek"] > time.time() + 4 * 3600
+    assert run.paused["free"] > time.time() + 4 * 3600, "a free lane holds its gateway"
+    assert run.hold_causes.get("deepseek") == "balance-lane" and run.hold_causes.get("free") == "credit"
+    saved = __import__("json").loads((root / "pauses.json").read_text())
+    assert saved["holds"].get("deepseek", 0) > time.time() + 4 * 3600
+    assert saved["holds"].get("free", 0) > time.time() + 4 * 3600
+
+
+def test_a_zen_free_limit_stream_error_holds_the_free_gateway_for_the_balance_hold(swarm_stack, fake_bin, monkeypatch):
+    """Real OpenCode Zen text (12-26 free-lane 402 run): a free-tier limit is a balance-class 402, not a 15-min backoff."""
+    real = ('timestamp=2026-12-26T09:54:51.647Z level=ERROR run=b6b0f55c message="stream error" providerID=opencode '
+            'modelID=deepseek-v4.1-flash-free session.id=ses_d4e39bd77ffeMS0bNqOXVnvTIJ small=false agent=build mode=primary '
+            'error.error="AI_APICallError: Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model '
+            'to keep going (in OpenCode, /connect → OpenCode Go, then /models). Details: https://opencode.ai/console/org_x/go"')
+    stack = swarm_stack({"free": lane(tool="opencode", model="opencode/deepseek-v4.1-flash-free", gateway="zen-free", cap=1, cost="free")})
+    root, run = boot(stack, fake_bin)
+    healthy_host(monkeypatch, run, stack.load("swarm.boxes.offload"))
+    fake_bin.add("opencode", f"echo '{real}'; exit 1")
+    state, _, _ = run.run("free", {"id": "t402-zen", "cwd": str(root), "brief": "x\n", "opts": {}})
+    assert state == "quota", state
+    assert run.pools.hold_active("free", time.time()), (run.paused, run.hold_causes)
+    assert run.hold_causes.get("zen-free") == "credit", run.hold_causes
+    assert run.paused["zen-free"] > time.time() + 4 * 3600, run.paused
+    assert run.pools.hold_active("free", time.time() + 3600), "one 402 stops the next takes for the hold, not 15 min"
+
+
+def test_stale_retry_skips_failures_but_allows_restart_kills(swarm_stack, monkeypatch):
+    stack = swarm_stack({**LANES, "laneC": lane(tool="opencode", model="test/c", gateway="test", cap=1, privacy="any")})
+    root = stack.root
+    import ops_loop as o
+    point_root(root, o)
+    stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
+    (root / "done" / "fix-cont.md").write_text(f"cwd: {root}\nlane: any\nFix the parser bug.\n")
+    rows = [[stamp, "laneB", "fix", "fail rc=1"], [stamp, "laneC", "fix-retry", "fail rc=-15"],
+            [stamp, "laneA", "fix-cont", "start"]]
+    added = {}
+    monkeypatch.setattr(o.sw, "status_rows", lambda *a: iter(rows))
+    monkeypatch.setattr(o, "add_brief", lambda bid, text: added.setdefault(bid, text))
+    o.requeue({})
+    assert "lane: laneC" in added["fix-cont-rq"].splitlines()
+
+
+def test_restart_invariant_checks_the_promised_requeue(tmp_path):
+    from types import SimpleNamespace
+    from swarm.core.state import invariants
+
+    rows = [["00:00Z", "a", job, "stopped", why] for job, why in
+            [("lost", "requeued"), ("saved", "requeued"), ("wip", "cont queued"), ("cancel", "cancelled: operator")]]
+    rows.append(["00:00Z", "a", "retried", "fail rc=-15"])
+    for name in ("saved", "retried", "wip"):
+        (tmp_path / "done").mkdir(exist_ok=True)
+        (tmp_path / "done" / f"{name}.md").touch()
+    env = SimpleNamespace(ROOT=tmp_path, sw=SimpleNamespace(status_rows=lambda hours: rows))
+    assert invariants(env=env)["dropped-restart"].endswith("2 > 0: lost, wip")

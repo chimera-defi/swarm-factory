@@ -13,6 +13,8 @@ import statistics
 import subprocess
 from typing import Any
 
+from swarm.addons import rework as _rework
+
 PULSE: dict = {}   # the old flat modules this package may not import; the swarm script fills it
 UTC = dt.timezone.utc
 ISO_MINUTE = "%Y-%m-%dT%H:%MZ"
@@ -223,7 +225,8 @@ VALUE_COLS = ["week", "lane", "plan_usd", "period", "window", "used_pct", "jobs_
 DAILY_COLS = ["day", "jobs", "briefs_landed", "ok_pct", "fresh_in", "tokens_out", "cache_read",
               "fresh_in_per_job", "out_per_job", "cache_read_per_job", "fresh_in_per_landed",
               "out_per_landed", "cache_read_per_landed", "work_tok_per_landed", "review_tok_per_landed",
-              "rebase_tok_per_landed", "tokens_recorded_pct", "review_pct", "claude_api_usd"]
+              "rebase_tok_per_landed", "total_tok_per_landed", "tokens_recorded_pct", "comparable", "review_pct", "claude_api_usd"]
+NORTH_STAR_MIN_COVERAGE = 80.0   # percent of jobs with any token field recorded; below this a day is not comparable
 STATE = "provider_verdicts.json"
 RULES = """- **TOO-FEW-JOBS**: fewer than 30 jobs in the 7-day window (no verdict yet).
 - **DROP**: success% < 70, or median tokens/s < 40% of the median of the other lanes with 30+ jobs.
@@ -613,57 +616,15 @@ def study_lines(root=None, days=7, now=None, tele=None):
     return outl
 
 
-_FIXSUBJ = re.compile(r"^(?:fix|hotfix|revert)\b", re.I)
-_REVERT = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\b")
-
-
 def _git_out(repo, *a):
     try: return subprocess.run(["git", "-C", str(repo or "."), *a], capture_output=True, text=True, timeout=120).stdout
     except (OSError, subprocess.TimeoutExpired): return ""
 
 
-def _repo_main(repo):
-    ref = _git_out(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD").strip().removeprefix("origin/")
-    for b in (ref, "main", "master"):
-        if b and _git_out(repo, "rev-parse", "-q", "--verify", "refs/heads/" + b).strip(): return b
-    return ""
-
-
-def rework_counts(repo, shas, days=3):
-    """Classify landed shas by later main history: kept, fixed later (a later main commit within `days` whose subject starts
-    fix/hotfix/revert touches a same file) or reverted ('This reverts commit <sha>' in a later message; a revert that was
-    itself reverted leaves the commit kept). One git log per repo; returns {landed, kept, fixed, reverted, reworked_pct}."""
-    repo, main = str(repo or ""), ""
-    shas = [s for s in dict.fromkeys(str(x) for x in shas or () if x)]
-    out = {"landed": len(shas), "kept": 0, "fixed": 0, "reverted": 0, "reworked_pct": 0.0}
-    if not (repo and shas): out["kept"] = len(shas); return out
-    main = _repo_main(repo)
-    if not main: out["kept"] = len(shas); return out
-    log = _git_out(repo, "log", "--diff-merges=first-parent", "--format=%H%x1f%ct%x1f%B%x1e", "--name-only", main)
-    rx = re.compile(r"([0-9a-f]{40})\x1f(\d+)\x1f(.*?)\x1e", re.S)
-    ms = list(rx.finditer(log))
-    commits = {}
-    for i, m in enumerate(ms):
-        files = [l for l in log[m.end(): (ms[i + 1].start() if i + 1 < len(ms) else len(log))].splitlines() if l.strip()]
-        commits[m.group(1)] = (int(m.group(2)), m.group(3), files)
-    reverts, reverted = {}, set()
-    for csha, (_ct, body, _files) in commits.items():
-        targets = set(_REVERT.findall(body))
-        if targets: reverts[csha] = targets
-        if csha in reverted: continue
-        reverted.update(targets)
-    for sha in shas:
-        rec = commits.get(sha)
-        born = rec[0] if rec else None
-        if sha in reverted: out["reverted"] += 1; continue
-        later = set(_git_out(repo, "rev-list", f"{sha}..{main}").split())
-        state = "kept"
-        for csha, (ct, body, files) in commits.items():
-            if csha not in later or csha in reverted or any(t in reverted for t in reverts.get(csha, ())): continue
-            if state == "kept" and born is not None and ct <= born + days * 86400 and _FIXSUBJ.match(body.lstrip().split("\n", 1)[0]) and rec and set(rec[2]) & set(files): state = "fixed"
-        out[state] += 1
-    if out["landed"]: out["reworked_pct"] = round(100.0 * (out["fixed"] + out["reverted"]) / out["landed"], 1)
-    return out
+def rework_counts(repo, shas, days=3, cache=None):
+    """Classify landed shas by later main history: kept, fixed later or reverted; the git walk lives in addons/rework."""
+    _rework.GIT = _git_out
+    return _rework.rework_counts(repo, shas, days=days, cache=cache)
 
 
 def rework_line(days=7, root=None, now=None, tele=None):
@@ -715,14 +676,23 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
     with contextlib.closing(tele.open_ro(path=db)) as con:
         if not columns(con, "jobs"): return []
         jobs = dict_rows(con, "SELECT * FROM jobs WHERE ended IS NOT NULL AND ended>=?", (cutoff,))
-        lrows = rows(con, "SELECT l.brief_id, l.ts, l.job_row_id, j.started, j.ended FROM lands l LEFT JOIN jobs j ON j.id=l.job_row_id", default=[])
+        lcols = "l.repo, l.merge_sha" if {"repo", "merge_sha"} <= columns(con, "lands") else "'' repo, '' merge_sha"
+        lrows = rows(con, f"SELECT l.brief_id, l.ts, l.job_row_id, {lcols} FROM lands l LEFT JOIN jobs j ON j.id=l.job_row_id", default=[])
     by_id = {r.get("id"): r for r in jobs}; by_b = {}
     for r in jobs:
         if r.get("brief_id"): by_b.setdefault(r["brief_id"], []).append(r)
-    A = {d: dict(day=d, jobs=0, base=0, ok=0, fresh=0.0, out=0.0, cr=0.0, tok_jobs=0, review=0, claude=0.0, landed=set(), kind={"work": 0.0, "review": 0.0, "rebase": 0.0}) for d in keep}
+    A = {d: dict(day=d, jobs=0, base=0, ok=0, fresh=None, out=None, cr=None, tok_jobs=0, review=0, claude=0.0, landed=set(), shas=[], ended=set(), kind={"work": None, "review": None, "rebase": None}) for d in keep}
     D = lambda v: (t.astimezone(zone).date().isoformat() if (t := parse_ts(v)) else None)
     K = lambda r: ("review" if r.get("brief_type") == "review" or r.get("kind") == "rv" or str(r.get("job") or "").startswith("rv") else
                    "rebase" if str(r.get("job") or "").startswith(("rb-", "rbb-", "res-", "resb-", "land-", "prep-land-", "bundle-")) else "work")
+    bstat = {}
+    for r in jobs:
+        b, day = r.get("brief_id"), D(r.get("ended"))
+        if not b or not day: continue
+        st = bstat.setdefault(b, {"day": day, "ok": False})
+        st["day"] = max(st["day"], day)
+        okv = r.get("success") if r.get("success") is not None else r.get("ok")
+        if (r.get("fail_cause") or "") != "restart" and okv: st["ok"] = True
     for r in jobs:
         et = parse_ts(r.get("ended")); day = D(r.get("ended"))
         if not et or day not in keep_set: continue
@@ -730,31 +700,57 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         if (r.get("fail_cause") or "") != "restart":
             a["base"] += 1
             if r.get("ok") if r.get("ok") is not None else r.get("success"): a["ok"] += 1
-        f, o, cr, rec = job_token_parts(r); a["fresh"] += f or 0; a["out"] += o or 0; a["cr"] += cr or 0
-        a["kind"][K(r)] += (f or 0) + (o or 0) + (cr or 0) + (r.get("tok_cache_write") or 0); a["tok_jobs"] += int(rec)
+        f, o, cr, rec = job_token_parts(r)
+        if rec:
+            a["fresh"] = (a["fresh"] or 0) + (f or 0); a["out"] = (a["out"] or 0) + (o or 0); a["cr"] = (a["cr"] or 0) + (cr or 0)
+            k = K(r); a["kind"][k] = (a["kind"][k] or 0) + (f or 0) + (o or 0) + (cr or 0) + (r.get("tok_cache_write") or 0); a["tok_jobs"] += 1
         if r.get("brief_type") == "review" or r.get("kind") == "rv" or str(r.get("job") or "").startswith(("rv-", "rv2-")): a["review"] += 1
         if r.get("provider_key") == "anthropic api" or str(r.get("lane") or "").startswith("api"): a["claude"] += r.get("cost_usd") or 0.0
     allb = set()
-    for brief, ts, rid, _s, _e in lrows:
+    for brief, ts, rid, repo, sha in lrows:
         if not brief: continue
         allb.add(brief)
         j = by_id.get(rid) or next(iter(sorted(by_b.get(brief, []), key=lambda x: (x.get("ok") if x.get("ok") is not None else x.get("success") or 0, x.get("ended") or ""), reverse=True)), None)
         if not j: continue
         et = parse_ts(j.get("ended")); day = D(j.get("ended"))
         if not et or day not in keep_set: continue
-        if ((parse_ts(ts) or et) - (parse_ts(j.get("started")) or et)).total_seconds() / 3600 <= land_hours: A[day]["landed"].add(brief)
+        if ((parse_ts(ts) or et) - (parse_ts(j.get("started")) or et)).total_seconds() / 3600 <= land_hours:
+            A[day]["landed"].add(brief)
+            if repo and sha: A[day]["shas"].append((repo, sha))
     for r in jobs:
         b = r.get("brief_id"); et = parse_ts(r.get("ended")); day = D(r.get("ended"))
         if r.get("landed") != 1 or not b or b in allb or not et or day not in keep_set: continue
         if (et - (parse_ts(r.get("started")) or et)).total_seconds() / 3600 <= land_hours: A[day]["landed"].add(b)
-    q = lambda x, n: x / n if n else None
+    q = lambda x, n: x / n if n and x is not None else None
     def sh(r):
-        nj, nl = r["jobs"], len(r["landed"]); k = r["kind"]
+        nj, nl = r["jobs"], len(r["landed"]); k = r["kind"]; cov = 100.0 * r["tok_jobs"] / nj if nj else None
+        total = sum(v for v in k.values() if v is not None) if any(v is not None for v in k.values()) else None
         return dict(day=r["day"], jobs=nj, briefs_landed=nl, ok_pct=100.0 * r["ok"] / r["base"] if r["base"] else None, fresh_in=r["fresh"], tokens_out=r["out"], cache_read=r["cr"],
                     fresh_in_per_job=q(r["fresh"], nj), out_per_job=q(r["out"], nj), cache_read_per_job=q(r["cr"], nj), fresh_in_per_landed=q(r["fresh"], nl),
                     out_per_landed=q(r["out"], nl), cache_read_per_landed=q(r["cr"], nl), work_tok_per_landed=q(k["work"], nl), review_tok_per_landed=q(k["review"], nl),
-                    rebase_tok_per_landed=q(k["rebase"], nl), tokens_recorded_pct=100.0 * r["tok_jobs"] / nj if nj else None, review_pct=100.0 * r["review"] / nj if nj else None, claude_api_usd=round(r["claude"], 6))
-    return [sh(A[d]) for d in keep if A[d]["jobs"] or A[d]["landed"]]
+                    rebase_tok_per_landed=q(k["rebase"], nl), total_tok_per_landed=q(total, nl),
+                    tokens_recorded_pct=cov, comparable=bool(nl and cov is not None and cov >= NORTH_STAR_MIN_COVERAGE),
+                    review_pct=100.0 * r["review"] / nj if nj else None, claude_api_usd=round(r["claude"], 6))
+    for b, st in bstat.items():
+        if st["day"] in keep_set: A[st["day"]]["ended"].add(b)
+    landed_all = {b for a in A.values() for b in a["landed"]}; cache, out = {}, []
+    for d in keep:
+        a = A[d]
+        if not (a["jobs"] or a["landed"]): continue
+        r, reps = sh(a), collections.defaultdict(list)
+        for repo, sha in a["shas"]:
+            if os.path.isdir(repo) and sha: reps[repo].append(sha)
+        got = collections.Counter()
+        for repo, shs in reps.items():
+            g = rework_counts(repo, shs, cache=cache)
+            for k in ("landed", "fixed", "reverted"): got[k] += g[k]
+        measured = sum(len(v) for v in reps.values())
+        r["accuracy_pct"] = round(100.0 * (got["fixed"] + got["reverted"]) / got["landed"], 1) if got["landed"] else None
+        r["accuracy_cov_pct"] = round(100.0 * measured / len(a["landed"]), 1) if a["landed"] else None
+        r["dropped_work"] = sum(1 for b in a["ended"] if not bstat[b]["ok"] and b not in landed_all)
+        r["ended_briefs"] = len(a["ended"])
+        out.append(r)
+    return out
 
 
 def daily_lines(root=None, days=4, now=None, land_hours=6, tz=None, tele=None, routing_load=None):
@@ -768,6 +764,27 @@ def daily_lines(root=None, days=4, now=None, land_hours=6, tz=None, tele=None, r
     for r in rows_:
         out.append(f"{r['day']} jobs {r['jobs']} land {r['briefs_landed']} ok {pct(r['ok_pct'])} | tok/job {dtok(r['fresh_in_per_job'])} {dtok(r['out_per_job'])} {dtok(r['cache_read_per_job'])} | tok/land {dtok(r['fresh_in_per_landed'])} {dtok(r['out_per_landed'])} {dtok(r['cache_read_per_landed'])} | tok/land kind work {dtok(r['work_tok_per_landed'])} review {dtok(r['review_tok_per_landed'])} rebase {dtok(r['rebase_tok_per_landed'])} | tok% {pct(r['tokens_recorded_pct'])} rev% {pct(r['review_pct'])} | claude API ${r['claude_api_usd']:.2f}")
     return out
+
+
+def north_star_line(r):
+    """One north-star line: job-level tokens per landed job split work/review/rebase with n and token coverage; below 80% not scored.
+    Beside it, the accuracy guard (landed shas fixed/reverted within 3d, with merge_sha coverage) and dropped work (briefs ended with no success and not landed)."""
+    dtok = lambda v: fmt_tokens(v, thousand_nd=0, small_nd=0)
+    cov, n = r.get("tokens_recorded_pct"), r.get("briefs_landed") or 0
+    guards = f"acc {pct(r.get('accuracy_pct'))} cov {pct(r.get('accuracy_cov_pct'))} drop {r.get('dropped_work', 0)}/{r.get('ended_briefs', 0)} briefs"
+    if not r.get("comparable"):
+        why = "no landed jobs" if not n else f"< {NORTH_STAR_MIN_COVERAGE:g}% coverage"
+        return f"north {r.get('day')} n {n} coverage {pct(cov)} not comparable ({why}) | {guards}"
+    return (f"north {r['day']} n {n} coverage {pct(cov)} tok/landed work {dtok(r['work_tok_per_landed'])} "
+            f"review {dtok(r['review_tok_per_landed'])} rebase {dtok(r['rebase_tok_per_landed'])} total {dtok(r['total_tok_per_landed'])} | {guards}")
+
+
+def north_star_lines(root=None, days=4, now=None, land_hours=6, tz=None, tele=None, routing_load=None):
+    """The north-star block: one line per day from daily_rows; missing tokens stay missing and low-coverage days are not comparable."""
+    rs = daily_rows(root, now, days, land_hours, tz, tele, routing_load)
+    if not rs: return []
+    return [f"-- north star (tokens per landed job from jobs telemetry; comparable at >= {NORTH_STAR_MIN_COVERAGE:g}% token coverage; missing tokens are missing, never zero) --",
+            *(north_star_line(r) for r in rs)]
 
 
 def save_daily(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, routing_load=None):

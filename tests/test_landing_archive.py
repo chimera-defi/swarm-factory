@@ -1,5 +1,7 @@
 """Archive sweep: a lane branch leaves refs/heads only when nothing can be lost by it."""
 import fcntl
+import os
+import json
 import time
 
 from conftest import git, lane, mkrepo
@@ -46,6 +48,20 @@ def test_sweep_keeps_unsaved_named_unproven_and_running_work(swarm_stack):
     heads = git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads/lane/").split()
     assert sorted(heads) == [f"lane/{t}-swarm" for t in ("dirty", "named", "running", "unlanded")]
     assert (root / "work" / "dirty" / "wip.txt").exists() and _ref(root, "refs/archive/lane/done-swarm")
+
+
+def test_sweep_retires_an_empty_finished_branch(swarm_stack):
+    root = _swarm(swarm_stack)
+    git(root, "checkout", "-q", "-b", "lane/empty-swarm", "main")
+    git(root, "commit", "-q", "--allow-empty", "-m", "empty")
+    git(root, "checkout", "-q", "main")
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write("2026-01-01T00:00Z\tplain\tempty\tok\t\n")
+
+    items, skips = A.plan(root, str(root))
+
+    assert [i["name"] for i in items] == ["lane/empty-swarm"], skips
+    assert items[0]["how"] == "empty, no code" and not items[0]["landing"]
 
 
 def test_a_branch_that_moved_after_the_plan_stays(swarm_stack):
@@ -147,3 +163,232 @@ def test_backlog_counts_repo_and_kind_with_a_daily_history(tmp_path):
     assert d2[repo.name] == {"today": 5, "yesterday": 4, "change": 1}
     assert A.backlog_rises(d2) == [(repo.name, 5, 4, 1)]
     assert A.backlog_rises(A.backlog_daily(repo, now=later + 86400, R={})) == []
+
+
+def test_an_archive_with_no_reason_counts_as_unmerged(tmp_path):
+    repo = mkrepo(tmp_path / "repo")
+    rows = []
+    for b, reason in (("nr", ""), ("rr", "landed on main")):
+        git(repo, "checkout", "-q", "-b", f"lane/{b}-swarm", "main")
+        (repo / f"{b}.txt").write_text(b)
+        git(repo, "add", f"{b}.txt")
+        git(repo, "commit", "-qm", b)
+        git(repo, "checkout", "-q", "main")
+        sha = git(repo, "rev-parse", f"lane/{b}-swarm").strip()
+        git(repo, "update-ref", "-m", "archive: test", f"refs/archive/lane/{b}-swarm", sha)
+        git(repo, "update-ref", "-d", f"refs/heads/lane/{b}-swarm")
+        if reason:
+            rows.append("\t".join(("2026-12-25T00:00Z", proof.repo_key(repo), f"lane/{b}-swarm", sha,
+                                   f"refs/archive/lane/{b}-swarm", reason, "", "-")) + "\n")
+    (repo / proof.LEDGER).write_text("".join(rows))
+    b = A.backlog(repo, now=time.time(), R={})
+    assert b["unmerged"] == 1, b          # only the reasonless archive stays unmerged
+    assert b["by_repo"] == {repo.name: 1} and b["by_kind"] == {"build": 1}, b
+
+
+def test_an_archive_with_a_dropped_reason_is_not_unmerged(tmp_path):
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/dr-swarm", "main")
+    (repo / "dr.txt").write_text("dr")
+    git(repo, "add", "dr.txt")
+    git(repo, "commit", "-qm", "dr")
+    git(repo, "checkout", "-q", "main")
+    sha = git(repo, "rev-parse", "lane/dr-swarm").strip()
+    git(repo, "update-ref", "-m", "archive: test", "refs/archive/lane/dr-swarm", sha)
+    git(repo, "update-ref", "-d", "refs/heads/lane/dr-swarm")
+    (repo / proof.LEDGER).write_text("")   # no ledger row for it
+    (repo / "dropped.tsv").write_text("lane/dr-swarm\tsuperseded-by:other\t\n")
+    b = A.backlog(repo, now=time.time(), R={})
+    assert b["unmerged"] == 0, b          # the dropped.tsv reason counts as recorded
+    assert b["by_repo"] == {repo.name: 0}, b
+
+
+def test_a_train_copy_whose_source_landed_is_not_held_open(swarm_stack):
+    root = _swarm(swarm_stack)
+    _job(root, "src")   # lane/src-swarm merged into main
+    git(root, "checkout", "-q", "-b", "lane/src-train", "lane/src-swarm")
+    (root / "copy.txt").write_text("copy\n")
+    git(root, "add", "copy.txt")
+    git(root, "commit", "-qm", "train copy")
+    git(root, "checkout", "-q", "main")
+    (root / "train.json").write_text(json.dumps({"branches": {"lane/src-train": {"state": "resolving"}}}))
+    items, skips = A.plan(root, str(root))
+    names = [i["name"] for i in items]
+    assert "lane/src-train" in names, (names, dict(skips))
+    assert skips["train-open"] == 0, dict(skips)
+
+
+def test_per_repo_line_shows_today_yesterday_and_change():
+    from swarm.addons.pulse import per_repo_line
+    daily = {"b": {"today": 9, "yesterday": None, "change": None},
+             "a": {"today": 5, "yesterday": 4, "change": 1},
+             "c": {"today": 0, "yesterday": 0, "change": 0}}
+    got = per_repo_line(daily)
+    assert got == "b 9|-|-, a 5|4|+1", got
+
+
+def _wire(monkeypatch):
+    """Let mark_siblings write its supersede rows and move refs."""
+    seen = []
+    monkeypatch.setattr(A.history, "validate_why", lambda *a: (True, "", "", ""))
+    monkeypatch.setattr(A.history, "append_dropped", lambda root, names, why, successor=None: seen.append((list(names), why)))
+    return seen
+
+
+def _branch(root, name, start, tag):
+    git(root, "checkout", "-q", "-b", name, start)
+    (root / f"{tag}.txt").write_text(tag)
+    git(root, "add", f"{tag}.txt")
+    git(root, "commit", "-qm", tag)
+    git(root, "checkout", "-q", "main")
+
+
+def _status(root, tid, state="ok"):
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write(f"2026-01-01T00:00Z\tplain\t{tid}\t{state}\t\n")
+
+
+def _archived(root, name):
+    return git(root, "rev-parse", "-q", "--verify", "refs/archive/" + name, check=False).strip()
+
+
+def test_mark_siblings_closes_rv_and_rvb_copies_of_a_landed_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/rv-tgt-swarm", "lane/tgt-swarm", "rv")
+    _status(root, "rv-tgt")
+    _branch(root, "lane/rvb-tgt-swarm", "lane/tgt-swarm", "rvb")
+    _status(root, "rvb-tgt")
+    (root / "reports").mkdir(exist_ok=True)
+    (root / "reports" / "rv-tgt.md").write_text("verdict\n")
+    (root / "reports" / "rvb-tgt.md").write_text("verdict\n")
+    A.sweep(root, R={})
+    assert _archived(root, "lane/rv-tgt-swarm") and _archived(root, "lane/rvb-tgt-swarm")
+    assert [n for names, _ in seen for n in names] == ["lane/rv-tgt-swarm", "lane/rvb-tgt-swarm"]
+
+
+def test_mark_siblings_keeps_a_review_copy_whose_verdict_is_not_saved(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/rv-tgt-swarm", "lane/tgt-swarm", "rv")
+    _status(root, "rv-tgt")
+    A.sweep(root, R={})
+    assert git(root, "rev-parse", "-q", "--verify", "lane/rv-tgt-swarm", check=False).strip()
+    assert not _archived(root, "lane/rv-tgt-swarm")
+
+
+def test_mark_siblings_closes_rb_and_res_copies_of_a_landed_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    repo = os.path.basename(str(root))
+    _branch(root, f"lane/rb-{repo}-tgt-swarm", "lane/tgt-swarm", "rb")
+    _branch(root, "lane/res-tgt-2-rs", "lane/tgt-swarm", "res")
+    git(root, "checkout", "-q", "lane/tgt-swarm")
+    git(root, "merge", "-q", "--no-ff", "-m", "rb", f"lane/rb-{repo}-tgt-swarm")
+    git(root, "merge", "-q", "--no-ff", "-m", "res", "lane/res-tgt-2-rs")
+    git(root, "checkout", "-q", "main")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _status(root, f"rb-{repo}-tgt")
+    _status(root, "res-tgt-2")
+    A.sweep(root, R={})
+    assert _archived(root, f"lane/rb-{repo}-tgt-swarm") and _archived(root, "lane/res-tgt-2-rs")
+
+
+def test_mark_siblings_keeps_an_ok_resolver_copy_with_unmerged_commits(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/res-tgt-2-rs", "lane/tgt-swarm", "res")
+    _status(root, "res-tgt-2")
+    A.sweep(root, R={})
+    assert _ref(root, "lane/res-tgt-2-rs") and not _archived(root, "lane/res-tgt-2-rs")
+
+
+def test_mark_siblings_does_not_take_a_review_copy_by_family_or_chain_name(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/hamster-rv-tgt-cont-swarm", "lane/tgt-swarm", "rv")
+    _status(root, "hamster-rv-tgt-cont")
+    (root / "reports").mkdir(exist_ok=True)
+    (root / "reports" / "hamster-rv-tgt-cont.md").write_text("verdict\n")
+    A.sweep(root, R={})
+    assert _ref(root, "lane/hamster-rv-tgt-cont-swarm") and not _archived(root, "lane/hamster-rv-tgt-cont-swarm")
+
+
+def test_mark_siblings_closes_a_train_copy_of_a_landed_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/tgt-train", "lane/tgt-swarm", "train")
+    (root / "train.json").write_text(json.dumps({"branches": {"lane/tgt-train": {"state": "empty"}}}))
+    A.sweep(root, R={})
+    assert _archived(root, "lane/tgt-train")
+    assert any("lane/tgt-train" in names for names, _ in seen), seen
+
+
+def test_mark_siblings_closes_rv_and_rvb_copies_of_a_dropped_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    _status(root, "tgt", state="dropped")
+    (root / "dropped.tsv").write_text("lane/tgt-swarm\toperator: no work\t\n")
+    _branch(root, "lane/rv-tgt-swarm", "lane/tgt-swarm", "rv")
+    _status(root, "rv-tgt")
+    _branch(root, "lane/rvb-tgt-swarm", "lane/tgt-swarm", "rvb")
+    _status(root, "rvb-tgt")
+    (root / "reports").mkdir(exist_ok=True)
+    (root / "reports" / "rv-tgt.md").write_text("verdict\n")
+    (root / "reports" / "rvb-tgt.md").write_text("verdict\n")
+    A.sweep(root, R={})
+    assert _archived(root, "lane/rv-tgt-swarm") and _archived(root, "lane/rvb-tgt-swarm")
+    assert any("lane/rv-tgt-swarm" in names for names, _ in seen), seen
+
+
+def test_mark_siblings_closes_rb_and_res_copies_of_a_dropped_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    _status(root, "tgt", state="dropped")
+    (root / "dropped.tsv").write_text("lane/tgt-swarm\toperator: no work\t\n")
+    repo = os.path.basename(str(root))
+    _branch(root, f"lane/rb-{repo}-tgt-swarm", "lane/tgt-swarm", "rb")
+    _status(root, f"rb-{repo}-tgt", state="dropped")
+    _branch(root, "lane/res-tgt-2-rs", "lane/tgt-swarm", "res")
+    _status(root, "res-tgt-2", state="dropped")
+    A.sweep(root, R={})
+    assert _archived(root, f"lane/rb-{repo}-tgt-swarm") and _archived(root, "lane/res-tgt-2-rs")
+
+
+def test_mark_siblings_closes_a_train_copy_of_a_dropped_target(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    seen = _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    _status(root, "tgt", state="dropped")
+    (root / "dropped.tsv").write_text("lane/tgt-swarm\toperator: no work\t\n")
+    _branch(root, "lane/tgt-train", "lane/tgt-swarm", "train")
+    (root / "train.json").write_text(json.dumps({"branches": {"lane/tgt-train": {"state": "empty"}}}))
+    A.sweep(root, R={})
+    assert _archived(root, "lane/tgt-train")
+    assert any("lane/tgt-train" in names for names, _ in seen), seen
+
+
+def test_package_reads_saved_verdict_without_archive_land(tmp_path):
+    (tmp_path / "out").mkdir()
+    for job in ("rv-example", "review-example"):
+        (tmp_path / "out" / f"{job}.plain.log").write_text("VERDICT: land\n")
+        assert A._verdict_saved(tmp_path, job)

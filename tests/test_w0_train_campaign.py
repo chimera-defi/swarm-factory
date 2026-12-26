@@ -94,7 +94,7 @@ def test_resolver_live_isolates_repo_prefixes_and_running_vs_queued(tmp_path):
     assert resolve._resolver_live(root, foo, "foo") is True
 
 
-@pytest.mark.parametrize("tests", ["/some/tests/path", {"repo": pathlib.Path("test_x.py")}])
+@pytest.mark.parametrize("tests", ["/some/tests/path", {"repo": pathlib.Path("test_x.py")}, {"repo": "tests/test_x.py"}, {"repo": "test_x.py"}])
 def test_plan_without_a_configured_test_command_does_not_raise(tmp_path, tests):
     root = _root(tmp_path)
     repo = _repo_with_branch(tmp_path)
@@ -121,3 +121,21 @@ def test_overlapping_write_sets_never_run_at_once(swarm_stack, tmp_path):
     assert run.take("one") is None
     (st.root / "taken" / "o1.md").unlink()
     assert run.take("one")["id"] == "o2"
+
+
+def test_settings_scan_reads_only_records_that_changed(tmp_path, monkeypatch):
+    import json
+    from swarm.core import campaign as core
+    root = _root(tmp_path); out = root / "out"
+    (out / "a.free.json").write_text(json.dumps({"job": "a", "campaign": "c1"}))
+    (out / "b.free.json").write_text(json.dumps({"job": "b"}))
+    assert core._settings_campaigns(root) == {"a": "c1"}
+    reads, real = [], core.read
+    monkeypatch.setattr(core, "read", lambda p: reads.append(pathlib.Path(p).name) or real(p))
+    (out / "b.free.json").write_text(json.dumps({"job": "b", "campaign": "c22"}))
+    assert core._settings_campaigns(root) == {"a": "c1", "b": "c22"} and reads == ["b.free.json"]
+    (out / "a.free.json").unlink()
+    assert core._settings_campaigns(root) == {"b": "c22"}
+    out.chmod(0)   # an out/ that cannot be read answers nothing, it does not stop the caller
+    try: assert core._settings_campaigns(root) == {}
+    finally: out.chmod(0o755)

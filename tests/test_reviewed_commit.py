@@ -106,6 +106,15 @@ def test_the_runner_starts_the_new_review(repo, monkeypatch):
     assert run.skip_reason("rv2-a-1", str(repo.path), b2) is None, "the branch moved past the reviewed head"
 
 
+def test_a_branch_made_by_hand_gets_a_second_review_when_it_moved(repo, monkeypatch):
+    for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done").items(): monkeypatch.setattr(run, k, v)
+    repo.g("branch", "pair-x", "lane/a-1-swarm"); old = repo.commit("p.py", "p = 1\n", "pair-x"); repo.review("rv-pair-x", old, "drop - bad")
+    skip = lambda sha: run.skip_reason("rv2-pair-x", str(repo.path), f"cwd: {repo.path}\nlane: any\nSecond pass on branch pair-x (head {sha}).\n")
+    assert run.reviewed_branch("rv2-pair-x", str(repo.path)) == "pair-x"
+    assert skip(old) == "review verdict already exists", "the reviewed head is not reviewed twice"
+    new = repo.commit("p.py", "p = 2\n", "pair-x"); assert skip(new) is None, "the verdict is on the older head"
+
+
 def test_a_failed_new_review_gets_its_retry(repo, monkeypatch):
     for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done").items(): monkeypatch.setattr(run, k, v)
     monkeypatch.setattr(run, "queue_brief", lambda f, text: f.write_text(text))
@@ -168,3 +177,52 @@ def test_a_fix_first_review_queues_one_fix_brief_and_none_once_landed(repo, monk
     repo.g("update-ref", "refs/remotes/origin/main", "lane/a-1-swarm")
     ops_loop.review_fixes({})
     assert added == ["fx-a-1"], "landed on origin/main while local main lags"
+
+def test_a_scratch_repo_under_local_state_is_not_ready(tmp_path, monkeypatch):
+    home, root = tmp_path / "home", tmp_path / "swarm"
+    for d in ("done", "queue", "queue-merged", "taken", "out", "work"): (root / d).mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    def make(repo, tid):
+        repo.mkdir(parents=True)
+        g = lambda *a: subprocess.run(["git", "-C", str(repo), *ENV, *a], capture_output=True, text=True, check=True).stdout.strip()
+        g("init", "-q", "-b", "main"); g("commit", "-q", "--allow-empty", "-m", "start")
+        g("checkout", "-q", "-b", f"lane/{tid}-swarm"); (repo / "f.txt").write_text("x\n"); g("add", "f.txt"); g("commit", "-qm", "work"); g("checkout", "-q", "main")
+        return repo
+    make(home / ".local/state/self-improve/scan/x.d", "a-1")
+    make(tmp_path / "normal", "b-1")
+    for tid, repo in (("a-1", home / ".local/state/self-improve/scan/x.d"), ("b-1", tmp_path / "normal")):
+        subprocess.run(["git", "-C", str(repo), *ENV, "worktree", "add", "-q", str(root / "work" / tid), f"lane/{tid}-swarm"], check=True)
+        (root / "out" / f"rv-{tid}.x.log").write_text("VERDICT: land\n")
+    (root / "STATUS.tsv").write_text("12:00Z\tx\ta-1\tok\tcommits=1\t2026-12-23T12:00Z\n12:00Z\tx\tb-1\tok\tcommits=1\t2026-12-23T12:00Z\n")
+    for m in (land_ready, ops_loop): monkeypatch.setattr(m, "ROOT", root)
+    monkeypatch.setattr(land_ready, "LANDED_F", root / "landed.txt"); monkeypatch.setattr(land_ready, "LANDED", set())
+    got = {(x[1], x[5], x[7]) for x in land_ready.rows([])}
+    assert ("lane/b-1-swarm", "READY", str(tmp_path / "normal")) in got
+    assert not [x for x in got if ".local/state" in x[2]], got
+
+
+def test_a_leak_money_or_export_change_waits_for_the_adversarial_review(repo):
+    (repo.path / "src/swarm/core").mkdir(parents=True)
+    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
+    repo.review("rv-a-1-rq", late)
+    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT), "one land verdict is not enough on a check diff"
+    repo.review("rv2-a-1", late, "drop - lets a key through")
+    assert repo.ready()[0] == "", "an adversarial drop holds the land"
+    repo.review("rv2-a-1", late, "land")
+    assert repo.ready() == ("READY", ""), "land once the adversarial review says land"
+
+
+def test_a_sensitive_branch_waiting_for_its_adversarial_review_gets_one_queued(repo, monkeypatch):
+    (repo.path / "src/swarm/core").mkdir(parents=True)
+    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
+    repo.review("rv-a-1-rq", late)
+    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT)
+    (repo.root / "LAND_READY.tsv").write_text("repo\tlane/a-1-swarm\t1\tland\tnone\t\twaits for its adversarial review\n")
+    queued = []
+    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
+    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(repo.path)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
+    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
+    monkeypatch.setattr(ops_loop.swarm_run, "batched_reviews", lambda: set())
+    monkeypatch.setattr(ops_loop.swarm_run, "queue_review", lambda tid, path, br, mb, by="", repo="": queued.append((tid, br)) or True)
+    line = ops_loop.groom_unreviewed({})
+    assert queued == [("a-1-rq", "lane/a-1-swarm")], (queued, line)

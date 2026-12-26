@@ -4,6 +4,8 @@ routing wires them, so neither module needs a flat root import."""
 import calendar
 import contextlib
 import io
+import json
+import os
 import pathlib
 import sys
 import time
@@ -43,6 +45,18 @@ def test_privacy_scan_flags_markers_and_private_repos_without_values():
     hits = P.privacy_scan("cwd: /tmp\nlane: any\nmail bob@example.com\nsee privrepo/x.py\n", conf)
     assert (3, "email") in hits and (4, "private-repo") in hits
     assert all(isinstance(ln, int) and isinstance(name, str) for ln, name in hits)
+
+
+def test_a_pasted_ledger_row_marks_a_brief_private():
+    brief = "cwd: /tmp\nlane: any\nRow: | 889 | 12-24 23:46Z | Operator: keep history |\n"
+    assert P.privacy_scan(brief, {}) == [(3, "ledger-row")]
+    assert "privacy: private" in P.mark_private(brief)
+    assert P.privacy_scan("| lane | jobs |\n| 3 | 12 |\n", {}) == []
+
+
+def test_private_repo_paths_resolve_under_workspace_and_absolute():
+    cfg = {"repos": {"workspace": "/w/", "private": ["privrepo"], "extra_private": ["~/srv/secret-repo", "/abs/other"]}}
+    assert P.private_repo_paths(cfg) == {"/w/privrepo", os.path.expanduser("~/srv/secret-repo"), "/abs/other"}
 
 
 def test_privacy_unsafe_and_redact_only_touch_literal_keys():
@@ -97,6 +111,9 @@ def test_probe_parse_pct_and_lane_aliases():
     cfg = {"lanes": {"commandcode": {"gateway": "cc"}, "godeepseek": {"gateway": "go"}}}
     alias = PR._lane_aliases(cfg)
     assert alias["cc"] == "commandcode" and alias["command code"] == "commandcode" and alias["go"] == "godeepseek"
+    cfg["lanes"]["sibling"] = {"gateway": "commandcode", "model": "godeepseek/other"}
+    alias = PR._lane_aliases(cfg)
+    assert alias["commandcode"] == "commandcode" and alias["godeepseek"] == "godeepseek"
 
 
 def test_probe_lane_quota_reads_meters_md(tmp_path):
@@ -106,7 +123,22 @@ def test_probe_lane_quota_reads_meters_md(tmp_path):
     (tmp_path / "METERS.md").write_text(f"commandcode 5h=40% at={_iso(now)}\n")
     q = PR.lane_quota(cfg, "commandcode", tmp_path, now)
     assert abs(q["used_pct"] - 40.0) < 0.01 and q["binding"] == ("5h", 40.0)
-    assert abs(PR.quota_used_pct(cfg, "commandcode", tmp_path, now) - 40.0) < 0.01
+
+
+def test_probe_quota_pulse_shows_real_reading_or_no_reading(tmp_path):
+    cfg = {"lanes": {"commandcode": {"model": "commandcode/m", "gateway": "cc", "reset": "daily", "budget_jobs": 100},
+                     "devin": {"model": "devin/m", "gateway": "devin", "reset": "daily", "budget_jobs": 10}}}
+    _configure_probe(cfg)
+    now = time.time()
+    (tmp_path / "METERS.md").write_text(f"commandcode 5h=40% at={_iso(now)}\n")
+    real = PR.lane_quota(cfg, "commandcode", tmp_path, now)
+    missing = PR.lane_quota(cfg, "devin", tmp_path, now)
+    assert missing["used_pct"] is None and missing["used"] is None
+    assert PR.quota_window_cell(missing) == "no reading"
+    assert "5h 40%" in PR.quota_window_cell(real)
+    lines = PR.quota_pulse_lines(cfg, tmp_path, now)
+    assert any("commandcode" in l and "5h 40%" in l for l in lines)
+    assert any(l.startswith("devin") and "no reading" in l for l in lines)
 
 
 def test_probe_quota_readings_skips_report_when_no_providers(tmp_path):
@@ -125,6 +157,14 @@ def test_probe_boost_line_and_no_api_lanes(tmp_path):
     assert PR.boost_line({}) is None
     lanes = PR.no_api_lanes(tmp_path)   # no NO_API.md: the built-in list
     assert any(lane == "devin" for lane, _url, _note in lanes)
+
+
+def test_probe_boost_line_shows_date_only_when_not_today():
+    _configure_probe({})
+    now = calendar.timegm((2026, 12, 26, 12, 0, 0))
+    assert PR.boost_line({"boost": {"model": "m", "until": "2026-12-27T00:00:00Z"}}, now) == "Ultra Fast until 12-27 00:00Z"
+    assert PR.boost_line({"boost": {"model": "m", "until": "2026-12-26T18:30:00Z"}}, now) == "Ultra Fast until 18:30Z"
+    assert PR.boost_line({"boost": {"model": "m", "until": now + 3600}}, now).endswith("13:00Z")
 
 
 def test_probe_due_fireworks_uses_pool_usage(tmp_path):
@@ -159,6 +199,27 @@ def test_probe_offpeak_backlog_uses_injected_lane_held(tmp_path):
     tue_2 = calendar.timegm((2026, 12, 22, 2, 0, 0))   # Tuesday 02:00Z, inside the cheap window
     assert PR.offpeak_backlog(cfg, {}, tue_2) == ["pa"]        # pb is held, pa is not
     assert PR.offpeak_backlog(cfg, {}, calendar.timegm((2026, 12, 22, 9, 0, 0))) == []   # peak: no top-up
+
+
+def test_fw_meter_prompt_requires_the_ultrafast_fields_and_source():
+    line = PR.FW_PROMPT[PR.FW_PROMPT.index("answer with ONE line of JSON only:"):]
+    for key in ("ultrafast_active", "ultrafast_end", "ultrafastModel", "ultrafast_source"):
+        assert f'"{key}"' in line, key
+
+
+def test_apply_ultrafast_boosts_only_a_free_source(tmp_path, monkeypatch):
+    from conftest import lane, write_routing
+    _configure_probe({})
+    rp = write_routing(tmp_path / "routing.json", {"fireworks": lane(model="fireworks/auto", gateway="fireworks")})
+    monkeypatch.setenv("SWARM_ROUTING", str(rp))
+    now = calendar.timegm((2026, 12, 22, 6, 0, 0)); end = "2026-12-23T00:00:00Z"
+    base = {"monthly": 10, "session": 5, "ultrafast_active": True, "ultrafast_end": end,
+            "ultrafastModel": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"}
+    for d in ({**base, "ultrafast_source": "paid"}, {**base, "ultrafast_source": "unknown"}, base):
+        assert PR.apply_ultrafast(d, now) is None
+        assert "boost" not in json.loads(rp.read_text())["lanes"]["fireworks"]
+    assert PR.apply_ultrafast({**base, "ultrafast_source": "free"}, now) == end
+    assert json.loads(rp.read_text())["lanes"]["fireworks"]["boost"] == {"model": base["ultrafastModel"], "until": end, "cap": 1}
 
 
 def test_fw_meter_parse_handle_and_main(tmp_path):
@@ -224,3 +285,47 @@ def test_operator_meter_records_reading_and_reset_clears_devin_block(tmp_path):
     assert "daily=42" in out_set and "42" in (tmp_path / "METERS.md").read_text()
     out_rst = PR.operator_meter(tmp_path, cfg, "devin", "reset")
     assert "block cleared" in out_rst and not (tmp_path / "devin_quota.json").exists()
+
+
+def test_flyrouter_guard_caps_the_lane_and_pages_on_any_charge(monkeypatch):
+    saved, notified = {}, []
+    monkeypatch.setattr(PR, "_flyrouter_get", lambda path: {"total_usage": 3.5})
+    monkeypatch.setattr(PR._config, "save_routing",
+                        lambda mut, path=None: mut(saved.setdefault("data", {"lanes": {"flyrouter": {"cap": 5}}, "bounds": {"flyrouter": [0, 10]}})))
+    monkeypatch.setattr(PR.subprocess, "run", lambda a, **k: notified.append(a))
+    assert PR.flyrouter_guard() == 1
+    assert saved["data"]["lanes"]["flyrouter"]["cap"] == 0 and saved["data"]["bounds"]["flyrouter"] == [0, 0]
+    assert notified and "FlyRouter charged" in notified[0][-1]
+
+
+def test_flyrouter_guard_does_nothing_when_usage_is_zero(monkeypatch):
+    monkeypatch.setattr(PR, "_flyrouter_get", lambda path: {"total_usage": 0})
+    monkeypatch.setattr(PR._config, "save_routing", lambda *a, **k: pytest.fail("no routing edit without a charge"))
+    assert PR.flyrouter_guard() == 0
+
+
+def test_fw_chrome_read_refreshes_the_meters_line_over_a_stale_suspend_line(tmp_path):
+    (tmp_path / "METERS.md").write_text(
+        "# h\nfireworks monthly=0 account=chimera-defi-vumkdsx suspend=CREDIT_DEPLETED at=2026-12-23 13:07Z\n")
+    PR.refresh_fw_meters(tmp_path, {"monthly": 4.0, "session": 21.0,
+                                    "monthly_reset_ms": 1800489600000.0, "session_reset_ms": 1798251540000.0},
+                         now=1700000000)
+    text = (tmp_path / "METERS.md").read_text()
+    assert "suspend=CREDIT_DEPLETED" not in text and "account=" not in text
+    m = Q.meter_line([l for l in text.splitlines() if l.startswith("fireworks ")][0], 1700000000)
+    assert m["used"].get("monthly") == 4.0 and m["used"].get("daily") == 21.0
+    assert m["dated"] and m["resets"].get("monthly")
+
+
+def test_vercel_probe_skips_a_null_window_and_carries_granted_remaining():
+    now = 1700000000
+    plus = {"balance": "2.74", "token_pass": {"granted": "18.06", "remaining": "12.55",
+                                              "resets_at": "2027-01-20T08:00:00.000Z", "window": None},
+            "total_used": "13.08"}
+    vals, resets, extra, held = PR._probe_reply("vercel", plus, now)
+    assert "5h" not in vals and abs(vals["monthly"] - (100 - 100 * 12.55 / 18.06)) < 1e-6
+    assert extra.get("granted") == "18.06" and extra.get("remaining") == "12.55"
+    old = {"token_pass": {"window": {"limit": "4", "used": "1", "resets_at": "2026-12-01T00:00:00.000Z"},
+                          "remaining": "2", "granted": "4", "resets_at": "2026-12-01T00:00:00.000Z"}}
+    vals2, _, _, _ = PR._probe_reply("vercel", old, now)
+    assert vals2.get("5h") == 25.0

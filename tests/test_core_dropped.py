@@ -4,6 +4,8 @@ import subprocess
 import sys
 import time
 
+import pytest
+
 from conftest import REPO, git, lane, mkrepo
 
 
@@ -81,9 +83,14 @@ def test_swarm_drop_needs_a_structured_reason(swarm_stack, tmp_path):
                               capture_output=True, text=True, env=dict(os.environ))
 
     assert drop("operator").returncode != 0 and (root / "queue" / "b1.md").exists()
+    assert drop("void").returncode != 0 and (root / "queue" / "b1.md").exists()
     ok = drop("operator: duplicate")
     assert ok.returncode == 0 and (root / "done" / "b1.md").exists(), ok.stderr
     assert "lane/b1-swarm\toperator: duplicate" in (root / "dropped.tsv").read_text()
+    _brief(root, "queue", "b2", repo)
+    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "b2", "--why", "void: hold for the freeze"], capture_output=True, text=True, env=dict(os.environ))
+    assert r.returncode == 0 and (root / "done" / "b2.md").exists(), r.stderr
+    assert "lane/b2-swarm\tvoid: hold for the freeze" in (root / "dropped.tsv").read_text()
 
 
 def test_dropping_an_ended_job_takes_its_waiting_continuation_along(swarm_stack, tmp_path):
@@ -94,6 +101,18 @@ def test_dropping_an_ended_job_takes_its_waiting_continuation_along(swarm_stack,
     r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "j1", "--why", "void (hold)"], capture_output=True, text=True, env=dict(os.environ))
     assert r.returncode == 0, r.stderr
     assert [p.stem for p in (root / "queue").glob("*.md")] == ["j1-more"] and "lane/j1-cont-swarm\tvoid" in (root / "dropped.tsv").read_text()
+
+
+def test_rejecting_an_ended_job_drops_its_lane_and_rv_branches(swarm_stack, tmp_path):
+    """swarm drop <id> --why rejected:... closes lane/<id>-swarm and its rv-/rv2- review branches."""
+    root, repo = _root(swarm_stack, tmp_path)
+    (root / "STATUS.tsv").write_text("2026-12-24T13:14Z\tplain\tcf2-lane-1226\tfail rc=124\tcommits=5\t2026-12-24T13:14Z\n")
+    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "cf2-lane-1226", "--why", "rejected:tests-fail"],
+                       capture_output=True, text=True, env=dict(os.environ))
+    assert r.returncode == 0, r.stderr
+    rows = (root / "dropped.tsv").read_text().splitlines()
+    for name in ("lane/cf2-lane-1226-swarm", "lane/rv-cf2-lane-1226-swarm", "lane/rv2-cf2-lane-1226-swarm"):
+        assert any(row.split("\t")[0] == name for row in rows), (name, rows)
 
 
 def test_a_landed_claim_with_unmerged_files_is_refused(swarm_stack, tmp_path):
@@ -127,3 +146,85 @@ def test_a_half_ported_branch_is_still_lost_work(swarm_stack, tmp_path, monkeypa
     import ops_loop  # noqa: F401 (wires the drop audit)
     from swarm.core.dropped import classify_dropped
     assert [r["class"] for r in classify_dropped(root, cache={})] == ["LOST"]
+
+
+def _redo_env(o, root, monkeypatch):
+    adds = []
+    def add(*a):
+        adds.append(a[3])
+        (root / "queue" / f"{a[3]}.md").write_text(open(a[1]).read())
+        return 0, "queued"
+    monkeypatch.setattr(o, "ROOT", root)
+    monkeypatch.setattr(o, "DRY", False)
+    monkeypatch.setattr(o, "swarm", add)
+    monkeypatch.setattr(o, "post", lambda *a, **k: True)
+    monkeypatch.setattr(o.recipient, "resolve", lambda *a, **k: "asker")
+    return adds
+
+
+def test_five_lost_branch_rows_with_the_same_redo_base_queue_one(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    import ops_loop as o
+    _brief(root, "done", "fx-763-settings-1225", repo)
+    (root / "dropped.tsv").write_text("".join(
+        f"lane/fx-763-settings-1225-{s}-swarm\trejected: tests failed\t\n" for s in ("fix", "land", "rs", "swarm", "train")))
+    adds = _redo_env(o, root, monkeypatch)
+    o.drops_neverland({}, time.time())
+    assert adds == ["fx-763-settings-1225-again"]
+    # a new row from a later audit run queues no other redo of that base
+    with open(root / "dropped.tsv", "a") as fh:
+        fh.write("lane/fx-763-settings-1225-retry-swarm\trejected: tests failed\t\n")
+    o.drops_neverland({}, time.time() + 60)
+    assert adds == ["fx-763-settings-1225-again"]
+
+
+def test_reason_named_replacement_active_blocks_redo_and_failed_replacement_allows_it(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    import ops_loop as o
+    _brief(root, "done", "fx-763-settings-1225", repo)
+    _brief(root, "done", "fx-763b-settings-1225", repo)
+    (root / "dropped.tsv").write_text("lane/fx-763-settings-1225-swarm\trejected: tests failed (only fx-763b-settings-1225 lands)\t\n")
+    (root / "STATUS.tsv").write_text("2026-12-25T04:40Z\tplain\tfx-763b-settings-1225\tok\tcommits=1\n")
+    adds = _redo_env(o, root, monkeypatch)
+    o.drops_neverland({}, time.time())
+    assert adds == []
+
+    (root / "STATUS.tsv").write_text("2026-12-25T04:40Z\tplain\tfx-763b-settings-1225\tfail rc=1\tboom\n")
+    o.drops_neverland({}, time.time() + 60)
+    assert adds == ["fx-763-settings-1225-again"]
+
+
+def test_replacement_in_queue_or_merged_briefs_blocks_redo(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    import ops_loop as o
+    _brief(root, "done", "fx-763-settings-1225", repo)
+    _brief(root, "queue", "fx-763b-settings-1225", repo)
+    (root / "dropped.tsv").write_text("lane/fx-763-settings-1225-swarm\trejected: tests failed (only fx-763b-settings-1225 lands)\t\n")
+    adds = _redo_env(o, root, monkeypatch)
+    o.drops_neverland({}, time.time())
+    assert adds == []
+    (root / "queue-merged").mkdir()
+    (root / "queue" / "fx-763b-settings-1225.md").rename(root / "queue-merged" / "fx-763b-settings-1225.md")
+    o.drops_neverland({}, time.time() + 60)
+    assert adds == []
+
+
+@pytest.mark.parametrize("reason,other,state,redo", [
+    ("wrong per rv-fx-foo-1225", "rv-fx-foo-1225", "reviewed", True),            # its reviewer
+    ("incomplete: conflicts with fx-bar-1225", "fx-bar-1225", "ok", True),        # a neighbour, not a replacement
+    ("wrong, only fx-foob-1225 lands", "fx-foob-1225", "ok", False),
+    ("wrong, replaced by fx-foob-1225.", "fx-foob-1225", "start", False),
+    ("wrong, only fx-foob-1225 lands", "fx-foob-1225", "noop", True),             # the replacement made nothing
+    ("wrong, only fx-foob-1225 lands", "fx-foob-1225", "stalled-15min-no-output", True),
+    ("wrong, only fx-foob-1225 lands", "fx-foob-1225", "fail rc=1", True),
+])
+def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stack, tmp_path, monkeypatch, reason, other, state, redo):
+    root, repo = _root(swarm_stack, tmp_path)
+    import ops_loop as o
+    _brief(root, "done", "fx-foo-1225", repo)
+    _brief(root, "done", other, repo)
+    (root / "dropped.tsv").write_text(f"lane/fx-foo-1225-swarm\trejected:{reason}\t\n")
+    (root / "STATUS.tsv").write_text(f"2026-12-25T04:40Z\tplain\t{other}\t{state}\tx\n")
+    adds = _redo_env(o, root, monkeypatch)
+    o.drops_neverland({}, time.time())
+    assert adds == (["fx-foo-1225-again"] if redo else [])

@@ -105,6 +105,27 @@ def test_private_brief_never_taken_by_public_only_lane_and_taken_by_private_capa
         _clear_taken(run, root)
 
 
+def test_private_wins_over_safe_even_when_the_brief_text_omits_the_repo_name(swarm_stack, tmp_path):
+    """A repo listed in both repos.safe and repos.private is never public: a brief whose cwd is a worktree of it
+    (so its text does not carry the repo name) must still stay off a public-only lane."""
+    ws = tmp_path / "workspace"
+    stack = swarm_stack({
+        "pub": lane(tool="opencode", model="test/pub", gateway="test", cap=1, privacy="public"),
+        "any": lane(tool="opencode", model="test/any", gateway="test", cap=1, privacy="any"),
+    }, repos={"workspace": str(ws), "safe": ["privrepo"], "private": ["privrepo"]})
+    root = stack.root
+    import run
+    point_root(root, run)
+    privrepo = mkrepo(ws / "privrepo")
+    wt = root / "work" / "wt"
+    git(privrepo, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+    f = _put(root / "queue", "worktree-cwd", wt, "Do the work.")
+    assert run.take("pub") is None, "public-only lane took a brief in a worktree of a repo listed private"
+    assert f.exists(), "the brief must stay queued for a private-capable lane"
+    task = run.take("any")
+    assert task and task["id"] == "worktree-cwd"
+
+
 def test_planted_fake_key_never_reaches_out_status_telemetry_or_printed_output(swarm_stack, tmp_path,
                                                                                 fake_bin, monkeypatch):
     stack = swarm_stack({"plain": lane(tool="opencode", model="test/plain", gateway="test", cap=1,
@@ -170,6 +191,23 @@ def test_planted_fake_key_never_reaches_out_status_telemetry_or_printed_output(s
         if k in out_text:
             leaks.append(("printed", k))
     assert not leaks, f"planted fake key leaked: {leaks}"
+
+
+def test_api_job_is_stopped_once_its_running_cost_passes_its_job_cap(swarm_stack, tmp_path, fake_bin, monkeypatch):
+    stack = swarm_stack({"apihaiku": lane(tool="opencode", model="api/m", gateway="api", cap=1,
+                                          privacy="any", job_usd=2)}, schedule={"poll_s": 0.05})
+    root = stack.root
+    import run
+    point_root(root, run)
+    healthy_host(monkeypatch, run)
+    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/opencode_api.key": "testkey")
+    fake_bin.add_runner_fakes('printf \'{"cost": 3.0}\\n\'; sleep 3; echo finished')
+    repo = mkrepo(tmp_path / "repo")
+    task = {"id": "costcap", "cwd": str(repo), "brief": "Do the api work.\n", "opts": {}}
+    state, got, log = run.run("apihaiku", task)
+    assert state == "fail cost_cap", (state, got, log)
+    rows = [l.split("\t") for l in (root / "STATUS.tsv").read_text().splitlines()]
+    assert any(r[1:4] == ["apihaiku", "costcap", "cost_cap"] and "$3.00 > job_usd $2" in " ".join(r) for r in rows), rows
 
 
 def test_tidy_removes_clean_worktrees_and_never_loses_work(swarm_stack, tmp_path, monkeypatch):
@@ -253,10 +291,11 @@ def test_failing_check_ends_as_a_failure_after_one_retry(swarm_stack, tmp_path, 
         def __getattr__(self, name): return getattr(time, name)
         def time(self): return time.time() + self.ahead
         def sleep(self, seconds):
-            time.sleep(.02)
             if seconds >= 5:
                 self.ahead += seconds; self.naps += 1
                 if self.naps > 40: (root / "STOP").write_text("")
+            else:
+                time.sleep(.02)
     for name in ("one", "two", "three"):
         with monkeypatch.context() as m:
             m.setattr(run, "time", Clock())
@@ -317,6 +356,35 @@ def test_public_nongit_inside_listed(swarm_stack, tmp_path, monkeypatch):
     monkeypatch.setattr(run, "SAFE", [])
     assert run.public(str(tmp_path / "film" / "crew"))
     assert not run.public(str(tmp_path))
+
+
+def test_tier_orders_take_and_a_round_sweep_waits_while_a_first_desk_brief_waits(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack({"plain": lane()})
+    root = stack.root
+    import run
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "repo")
+    _put(root / "queue", "hunt-foo-r3", repo, "Round sweep.", age=300)
+    _put(root / "queue", "ordinary-1", repo, "Ordinary work.", age=200)
+    _put(root / "queue", "desk-a-x", repo, "First desk work.", age=20)
+    seen = []
+    real = run.tier_of
+    def spy(f, waiting0=False, text=None):
+        t = real(f, waiting0, text)
+        if f.stem.startswith("hunt-"): seen.append((waiting0, t))
+        return t
+    monkeypatch.setattr(run, "tier_of", spy)
+    task = run.take("plain")
+    assert task and task["id"] == "desk-a-x", "tier-0 desk brief must be taken before older work and sweeps"
+    assert (True, 2) in seen, f"round sweep was not held behind waiting tier-0 briefs: {seen}"
+    _clear_taken(run, root)
+
+
+def test_a_queued_brief_has_a_tier_in_the_command_line_too(monkeypatch):
+    """`swarm add` and `swarm status ID` load claim without the runner; a crash there hid every queue position."""
+    from swarm.core import claim
+    monkeypatch.setattr(claim, "_run", None)
+    assert claim.tier_of(pathlib.Path("foo-1217.md"), text="cwd: /w/o\nlane: any\nDo it.\n") == 1
 
 
 def test_tier_of_priority_and_header_override(swarm_stack, tmp_path):
@@ -423,3 +491,261 @@ def test_testguard_blocks_writes_to_live_swarm_and_config(tmp_path, monkeypatch)
     with pytest.raises(PermissionError):
         testguard.hook("open", (cfg_target, "w", os.O_WRONLY | os.O_CREAT))
     del testguard.HITS[before:]
+
+
+def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tmp_path, monkeypatch):
+    """GATES_LOAD gates (host load, host jobs, repo cap, write-set overlap, peer yield, payg yield), eff_cap,
+    over twice Go, box first and api review retry: a gated brief waits while an eligible one still starts,
+    and the gated one starts once its gate clears (or another lane starts it, so no gate starves the queue)."""
+    now = time.time()
+    checked = []
+
+    # host load: with the host floor in use a host-only brief waits and ordinary work is not held; it starts when a floor slot frees, however long the load lasts
+    st = swarm_stack({"host": lane(tool="opencode", model="h/m", gateway="h", cap=2, privacy="any")})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    monkeypatch.setattr(run, "busy", [True]); run.HOST.update("abc")
+    repo = mkrepo(tmp_path / "repo-host")
+    _put(root / "queue", "host-only", repo, "Run journalctl on this host.", extra="where: host\nprivacy: private\n", age=600)
+    _put(root / "queue", "plain", repo, "Do plain work.", age=600)
+    t = run.take("host")
+    assert t and t["id"] == "plain", "host load must not starve ordinary work behind a host-only brief"
+    assert (root / "queue" / "host-only.md").exists()
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    assert run.take("host") is None, "host-only brief waits while the host is held"
+    run.HOST.discard("a")
+    t = run.take("host")
+    assert t and t["id"] == "host-only", "the hold is still on: a free floor slot starts the brief"
+    # the runner's own claim under a real hold: the floor takes the host-only brief and leaves box work for a box
+    from swarm.core import worker
+    run.running.clear(); run.active.update(host=0)
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    monkeypatch.setattr(run, "host_busy", lambda: True); monkeypatch.setattr(run, "box_take", lambda *a: None)
+    monkeypatch.setattr(run, "SPACING", 0)
+    _put(root / "queue", "plain", repo, "Do plain work.", age=900)
+    _put(root / "queue", "host-only", repo, "Run journalctl on this host.", extra="where: host\nprivacy: private\n", age=600)
+    run.look_after.clear(); run.start_due.clear()
+    t = worker._claim("host", "h")
+    assert t and t["id"] == "host-only" and t["host_floor"], t
+    assert (root / "queue" / "plain.md").exists(), "a brief a box can run stays queued for one"
+    assert not run.host_slot("host", "plain"), "only a floor job passes the hold"
+    assert run.host_slot("host", "host-only", True, True) and not run.host_slot("host", "next", True, True), "the floor holds three"
+    run.look_after.clear(); run.start_due.clear()
+    assert worker._claim("host", "h") is None, "the floor is full: the load hold applies again"
+    run.HOST.clear(); monkeypatch.setattr(run, "mem_avail", lambda: 1_000_000)
+    assert not run.host_slot("host", "host-only", True, True), "low memory still holds"
+    checked.append("host load")
+
+    # host jobs: a full host waits only host-only briefs; ordinary work is still taken and the brief starts when a slot frees
+    st = swarm_stack({"host": lane(tool="opencode", model="h/m", gateway="h", cap=2, privacy="any")})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    monkeypatch.setattr(run, "host_full", lambda: True)
+    repo = mkrepo(tmp_path / "repo-hjobs")
+    _put(root / "queue", "host-only", repo, "Run journalctl on this host.", extra="where: host\nprivacy: private\n", age=600)
+    _put(root / "queue", "plain", repo, "Do plain work.", age=600)
+    t = run.take("host")
+    assert t and t["id"] == "plain", "a full host must not starve ordinary work"
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    monkeypatch.setattr(run, "host_full", lambda: False)
+    t = run.take("host")
+    assert t and t["id"] == "host-only", "the brief starts when a host job slot frees"
+    checked.append("host jobs")
+
+    # repo cap: the cap holds one repo, another repo's brief still starts, and the capped brief starts once the cap frees
+    st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
+                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)},
+                     repos={"parallel": True, "parallel_max": 1})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    r1, r2 = mkrepo(tmp_path / "repo-cap1"), mkrepo(tmp_path / "repo-cap2")
+    _put(root / "queue", "a1", r1, "Edit a.py.\n", extra="paths: a.py\n", age=600)
+    assert run.take("one")["id"] == "a1"
+    _put(root / "queue", "a2", r1, "Edit b.py.\n", extra="paths: b.py\n", age=600)
+    _put(root / "queue", "other", r2, "Edit c.py.\n", extra="paths: c.py\n", age=600)
+    t = run.take("two")
+    assert t and t["id"] == "other", "a repo cap must not starve another repo"
+    assert (root / "queue" / "a2.md").exists()
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    t = run.take("two")
+    assert t and t["id"] == "a2", "the capped brief starts once the repo cap frees"
+    checked.append("repo cap")
+
+    # write-set overlap: overlapping writes wait, a non-overlapping brief starts, and the overlapping one starts after release
+    st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
+                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)},
+                     repos={"parallel": True, "parallel_max": 4})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    r1 = mkrepo(tmp_path / "repo-ov")
+    _put(root / "queue", "o1", r1, "Edit a.py.\n", extra="paths: a.py\n", age=600)
+    assert run.take("one")["id"] == "o1"
+    _put(root / "queue", "o2", r1, "Edit a.py again.\n", extra="paths: a.py\n", age=600)
+    _put(root / "queue", "o3", r1, "Edit b.py.\n", extra="paths: b.py\n", age=600)
+    t = run.take("two")
+    assert t and t["id"] == "o3", "a write-set overlap must not starve non-overlapping work"
+    assert (root / "queue" / "o2.md").exists()
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    t = run.take("two")
+    assert t and t["id"] == "o2", "the overlapping brief starts after the writer finishes"
+    checked.append("write-set overlap")
+
+    # peer yield: a starved peer gets first look when able; if it cannot start the brief, the yielding lane takes it
+    st = swarm_stack({
+        "fw": {**lane(model="fw/m", gateway="fw", cap=6), "pool": "dsflash", "reset": "daily", "budget_jobs": 5000},
+        "cc": {**lane(model="cc/m", gateway="cc", cap=4, privacy="public"), "pool": "dsflash", "reset": "daily", "budget_jobs": 40},
+    })
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    repo = mkrepo(tmp_path / "repo-peer")
+    con = sqlite3.connect(root / "telemetry.db")
+    con.execute("CREATE TABLE jobs (lane TEXT, ended TEXT)")
+    ended = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now - 3600))
+    con.executemany("INSERT INTO jobs VALUES (?,?)", [(l, ended) for l, n in (("fw", 222), ("cc", 5)) for _ in range(n)])
+    con.commit(); con.close()
+    iso = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
+    (root / "METERS.md").write_text(f"fw 5h=90% at={iso}\ncc 5h=5% at={iso}\n")
+    assert run.pool_yield("fw") == "share" and "cc" in run.pool_fair("fw", now)[3]
+    _put(root / "queue", "peer", repo, "Do private work.", extra="privacy: private\n", age=60)
+    run.running.clear(); run.active["fw"] = 0
+    t = run.take("fw")
+    assert t and t["id"] == "peer", "a starved peer that cannot take a private brief must not starve the yielding lane"
+    checked.append("peer yield")
+
+    # payg yield: a plan lane with room gets first look; when the plan lane is at cap, the payg lane takes the brief
+    st = swarm_stack({
+        "plan": lane(model="p/m", gateway="pg", cap=1, billing="plan", privacy="any"),
+        "payg": lane(model="q/m", gateway="qg", cap=1, billing="payg", privacy="any"),
+    })
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    repo = mkrepo(tmp_path / "repo-payg")
+    _put(root / "queue", "payg-job", repo, "Do the work and test it.", age=60)
+    assert run.take("payg") is None, "payg yields to an able plan lane"
+    assert (root / "queue" / "payg-job.md").exists()
+    run.active["plan"] = run.cap["plan"] = 1
+    t = run.take("payg")
+    assert t and t["id"] == "payg-job", "payg takes the brief when the plan lane is at cap"
+    checked.append("payg yield")
+
+    # eff_cap: a quota window's cap multiplier never zeroes a positive cap; the lane still takes work
+    st = swarm_stack({"q": {**lane(model="q/m", gateway="qg", cap=4, privacy="any"),
+                            "pool": "p", "reset": "daily", "budget_jobs": 100,
+                            "windows": [{"days": "all", "utc": "00:00-24:00", "cap_mult": 0.01}]}})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    assert run.eff_cap("q") == 1, "a cap multiplier must never close a lane to zero"
+    repo = mkrepo(tmp_path / "repo-effcap")
+    _put(root / "queue", "eff", repo, "Do the work and test it.", age=60)
+    t = run.take("q")
+    assert t and t["id"] == "eff", "the lane at its floored effective cap still takes the queued brief"
+    checked.append("eff_cap")
+
+    # over twice Go: a plan lane over twice Go's jobs refuses the brief, but Go can start it; a pinned brief,
+    # one over 30 min old, or one Go cannot start is released to the plan lane so no brief is left waiting
+    st = swarm_stack({
+        "go": lane(model="go/gpt", gateway="go", cap=2, pool="p", plan_usd=20, budget_jobs=4, reset="rolling:18000", privacy="any"),
+        "fw": lane(model="fw/m", gateway="fw", cap=4, pool="p", plan_usd=5, budget_jobs=4, reset="rolling:18000", privacy="any"),
+    })
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    repo = mkrepo(tmp_path / "repo-overgo")
+    _put(root / "queue", "og", repo, "Do the work and test it.", age=60)
+    body = "Do the work and test it."
+    run.active["go"] = 0; run.active["fw"] = 1
+    assert run.lane_refuses_brief("fw", "og", "any", str(repo), body, {}, False, 1, 60) == "over twice Go"
+    assert run.lane_refuses_brief("go", "og", "any", str(repo), body, {}, False, 1, 60) == "", "Go can start the brief the plan lane refused"
+    assert run.take("fw") is None and run.refuse_why.get("fw") == "quota"   # take() logs the over-twice-Go gate as quota
+    assert (root / "queue" / "og.md").exists()
+    assert run.lane_refuses_brief("fw", "og", "fw", str(repo), body, {}, False, 1, 60) == "", "a pinned brief is released"
+    assert run.lane_refuses_brief("fw", "og", "any", str(repo), body, {}, False, 1, 1801) == "", "a brief over 30 min is released"
+    run.active["go"] = 2
+    assert run.lane_refuses_brief("fw", "og", "any", str(repo), body, {}, False, 1, 60) == "", "a brief Go cannot start is released"
+    assert run.take("fw")["id"] == "og", "the released brief is taken, not starved"
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    checked.append("over twice Go")
+
+    # box first: a devin lane leaves any work to a box-capable lane; that lane still starts the brief
+    st = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1, privacy="any"),
+                      "boxer": lane(model="f/m", gateway="g", cap=1, privacy="any")})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    monkeypatch.setattr(run, "box_slot_free", lambda: True)
+    repo = mkrepo(tmp_path / "repo-boxfirst")
+    _put(root / "queue", "bf", repo, "Fix a.txt and commit.", age=60)
+    assert run.lane_refuses_brief("dev", "bf", "any", str(repo), "Fix a.txt and commit.", {}, False, 1, 60) == "box first"
+    assert run.take("dev") is None and run.refuse_why.get("dev") == "box first"
+    assert (root / "queue" / "bf.md").exists()
+    assert run.take("boxer")["id"] == "bf", "a box-first refusal must not starve the box-capable lane"
+    run.running.clear(); run.active.clear()
+    for p in (root / "taken").glob("*.md"): p.unlink()
+    checked.append("box first")
+
+    # api review retry: an api lane refuses a verdictless review retry; a non-api lane still starts it
+    st = swarm_stack({"hamster": lane(tool="hamster", model="h/m", gateway="h", cap=1, privacy="any"),
+                      "free": lane(model="f/m", gateway="g", cap=1, privacy="any")})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    repo = mkrepo(tmp_path / "repo-apirv")
+    base = git(repo, "rev-parse", "HEAD")
+    (repo / "a.py").write_text("x = 1\n")
+    git(repo, "add", "a.py"); git(repo, "commit", "-qm", "add a.py")
+    body = f"Independent review of commits {base[:10]}..HEAD in this repo.\n"
+    _put(root / "queue", "rv-x-retry", repo, body, age=60)
+    assert run.lane_refuses_brief("hamster", "rv-x-retry", "any", str(repo), body, {}, True, 1, 60) == "api review retry"
+    assert run.take("hamster") is None and run.refuse_why.get("hamster") == "api review retry"
+    assert (root / "queue" / "rv-x-retry.md").exists()
+    assert run.take("free")["id"] == "rv-x-retry", "an api-review-retry refusal must not starve a non-api lane"
+    checked.append("api review retry")
+
+    assert checked == ["host load", "host jobs", "repo cap", "write-set overlap", "peer yield", "payg yield", "eff_cap",
+                       "over twice Go", "box first", "api review retry"]
+
+def test_a_box_denied_devin_lane_under_a_load_hold_leaves_box_work_and_takes_host_work(swarm_stack, tmp_path, monkeypatch):
+    """12-26: devinhaiku (tool devin, cannot use a box) started 199 host jobs, 80 of them since 06Z under 'start hold: high load'."""
+    st = swarm_stack({
+        "devin": lane(tool="devin", model="swe-2-1-max", gateway="devin", cap=2),
+        "devinhaiku": lane(tool="devin", model="haiku", gateway="devinclaude", cap=1),
+        "boxer": lane(model="f/m", gateway="g", cap=1),
+    }, tick={"offload_load": 4, "offload_jobs": 99, "daily_usd": 10, "devin_floor": 2, "host_floor": 3},
+        schedule={"host_jobs": 12, "load_stop": 18, "load_resume": 14})
+    r, worker = st.load("run"), st.load("swarm.core.worker")
+    repo = mkrepo(tmp_path / "repo-devinhold")
+    monkeypatch.setattr(os, "getloadavg", lambda: (44.0, 44.0, 44.0))
+    monkeypatch.setattr(r, "mem_avail", lambda: 64_000_000)
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    assert r.box_block_reason("devinhaiku") and not r.box_block_reason("boxer")
+    _put(r.QUEUE, "box-work", repo, "Do box work and commit.", age=120)
+    _put(r.QUEUE, "host-only", repo, "Do host work.", extra="where: host\nprivacy: private\n", age=60)
+    r.active.update(devinhaiku=0, boxer=0); r.look_after.clear(); r.start_due.clear(); r.HOST.clear()
+    assert r.host_hold("devinhaiku") is True, "a load hold with a free box slot holds the box-denied devin lane"
+    t = worker._claim("devinhaiku", "devinhaiku")
+    assert t and t["id"] == "host-only" and t["host_floor"], "host-only work still starts under the floor"
+    assert (r.QUEUE / "box-work.md").exists(), "box-eligible work is left for a box lane"
+    r.running.clear(); r.active["devinhaiku"] = 0; r.look_after.clear(); r.start_due.clear()
+    t = worker._claim("boxer", "g")
+    assert t and t["id"] == "box-work" and t["box_only"], "the brief left behind is claimable by a box lane"
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: False)
+    assert r.host_hold("devinhaiku") is False, "with no box slot free the lane may take box-eligible work on the host"
+    _put(r.QUEUE, "box-work-2", repo, "Do more box work and commit.", age=120)
+    r.running.clear(); r.active.update(devinhaiku=0, boxer=0); r.look_after.clear(); r.start_due.clear()
+    t = worker._claim("devinhaiku", "devinhaiku")
+    assert t and t["id"] == "box-work-2", "no box slot free: the devin lane starts the waiting brief"
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    r.active.update(devinhaiku=0, devin=0)
+    assert r.host_hold("devin") is False, "the devin lane keeps its floor unchanged"
+    r.active["devin"] = 2
+    assert r.host_hold("devin") is True
+
+
+def test_worktree_guards_own_work_and_other_repos(swarm_stack, tmp_path):
+    stack = swarm_stack({"plain": lane()})
+    root = stack.root
+    run = stack.load("run")
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "repo")
+    task = {"id": "escape", "cwd": str(repo), "brief": "b", "opts": {"worktree": "../../escape"}}
+    with pytest.raises(RuntimeError, match="is outside"):
+        run.worktree(task)
+    other = mkrepo(tmp_path / "other")
+    wt = root / "work" / "share"
+    git(repo, "worktree", "add", "-q", "-b", "lane/share-swarm", str(wt))
+    task2 = {"id": "share", "cwd": str(other), "brief": "b", "opts": {"worktree": "share"}}
+    with pytest.raises(RuntimeError, match="belongs to another repo"):
+        run.worktree(task2)

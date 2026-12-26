@@ -1,10 +1,5 @@
-"""Intake, backfill, surge, requeue, supply and ask reconciliation duties for the ops loop.
-
-Every runtime hook (paths, subprocess helpers, sibling duties, flat modules) arrives
-in `env`. Sibling duties that tests monkeypatch (add_brief, backfill, standing_fill, surge, requeue, supply, reconcile,
-edit_ledger, close_row) are called as `env.<name>(...)`.
-"""
-import hashlib, json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time
+"""Intake, backfill, surge, requeue and ask reconciliation duties for the ops loop. Every runtime hook arrives in `env`; duties tests monkeypatch (add_brief, backfill, standing_fill, surge, requeue, reconcile, edit_ledger, close_row) run as `env.<name>(...)`."""
+import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time
 
 from swarm.core import config as _config, brief as _brief, history as _history, task as _task
 from swarm.core.paths import CHAIN
@@ -17,14 +12,6 @@ LOOP_STEPS_H = (3, 6, 12, 24, 48, 96, 168, 720)   # frequent to monthly: each em
 LOOP_START = 0
 QUOTA_LANES = ("omp", "vercel", "opendesign", "commandcode", "prime", "primepaid")
 SURGE_LOAD = 8.0
-SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol)$")
-SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|research[^/]*|studies|desk/lanes|artifacts|archive|examples|docs|results|evidence|legacy|data|paper_lines|sld|bench/(problems|agentic))/|(^|/)test_|[._-](test|spec)\.|\.min\."
-                         r"|(^|[/_-])(research|study|studies)([/_.-]|$)"
-                         r"|broker|order|trad(e|ing)|wallet|holdout|credential|secret|ibkr|execut|strateg|sizing|mev|scalp|alpha|sharpe|optimiz|fills|gateway|(^|/)scripts/run_|(^|[/_-])(bus|exits?)([/_.-]|$)", re.I)   # trading code and bus infrastructure
-# repos that are retired, or mix in (or are) research and trading code: only the site.supply_only paths get a pass; (?!) matches nothing
-# first lines that mark a copied or generated file (a bare SPDX line does not: our own contracts carry it)
-SUPPLY_VENDOR_HEAD = r"copyright \(c\)|@license|sha256 of the original|vendored (from|unchanged)|@generated|do not edit"
-SUPPLY_DAYS, SUPPLY_OPEN, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 6, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts
 RUNNERS = re.compile(r"`((?:uv run|pytest|python3 -m pytest|sh test|bash test|npm test|npm run test|cargo test|go test)[^`;&|<>$()]*)`")
 
 def base(tid):
@@ -101,13 +88,28 @@ def repo_of(text, *, env):
     return None
 
 
+def repo_name(cwd, *, env=None):
+    """Repository name a brief cwd belongs to: its origin remote, else its common git dir, else the folder name."""
+    c = os.path.expanduser(str(cwd or "").strip())
+    if not c: return ""
+    git = getattr(env, "git", None) if env is not None else None
+    key = _proof.repo_key(c) if os.path.isdir(c) else ""
+    if key and (os.path.basename(key) == ".git" or os.path.isdir(os.path.join(key, "objects"))):
+        url = ((git(c, "remote", "get-url", "origin") if git else _proof._run(c, "remote", "get-url", "origin")[1]) or "").strip()
+        if url and (name := re.split(r"[/:]", url.rstrip("/"))[-1].removesuffix(".git")) and name: return name
+        if os.path.basename(key) == ".git": return os.path.basename(os.path.dirname(key))
+        top = ((git(c, "rev-parse", "--show-toplevel") if git else _proof._run(c, "rev-parse", "--show-toplevel")[1]) or "").strip()
+        if top: return os.path.basename(top.rstrip("/")).removesuffix(".git")
+    return os.path.basename(key or os.path.realpath(c.rstrip("/") or c)).removesuffix(".git")
+
+
 def bounded(rid, title, check, line, *, env):
     """(repo, None) when the row can be a brief, else (None, why)."""
     if RECEIPT.search(line): return None, "has receipt"
     if GATED.search(title + " " + check): return None, "gated"
     if not CHECKABLE.search(check): return None, "no runnable check"
     repo = env.repo_of(check + " " + title)
-    if repo and os.path.basename(str(repo).rstrip("/")) in unowned(env.sw.load()): return None, "unowned repo"
+    if repo and repo_name(repo, env=env) in unowned(env.sw.load()): return None, "unowned repo"
     return (repo, None) if repo else (None, "no repo")
 
 
@@ -118,9 +120,21 @@ def brief_text(repo, rid, title, check, *, env):
     return text.encode()[:1500].decode(errors="ignore")
 
 
+def row_busy(base, *, env):
+    """True when a live or held job already works this row, whatever its id prefix (bf-, fx-, asks...)."""
+    rid = base.removeprefix("bf-") if base.startswith("bf-") else ""
+    if not rid or rid == base: return False
+    rx = re.compile(r"(?<![0-9A-Za-z])(?:asks?)?" + re.escape(rid) + r"(?![0-9A-Za-z])", re.I)
+    ids = _stems(env.ROOT, ("queue", "taken"))
+    try:
+        ids.update(_row_status(env)["busy"])
+    except Exception: pass
+    return any(rx.search(j) for j in ids)
+
+
 def seen(bid, landed, repo, *, env):
     """A brief for this row is queued, running, landed, waiting on its branch, or ran in the last 6 h."""
-    if _stems(env.ROOT, ("queue", "taken"), bid + "-*.md") or bid + "-" in landed: return True
+    if _stems(env.ROOT, ("queue", "taken"), bid + "-*.md") or bid + "-" in landed or row_busy(bid, env=env): return True
     if any(time.time() - f.stat().st_mtime < 6 * 3600 for f in (env.ROOT / "done").glob(bid + "-*.md")): return True
     return bool(env.git(repo, "branch", "--list", f"lane/{bid}*", "--no-merged", "HEAD"))
 
@@ -130,8 +144,7 @@ def loop_key(*parts):
 
 
 def loop_due(st, key, outcome=None, now=None, detail=None):
-    """Next due time for one loop (epoch): find -> 3 h, empty -> one step out, pending/error keep the step.
-    The step, outcome and (for a find) what landed live in ops_state.json['loops'][key]. A pending run is never due again."""
+    """Next due time for one loop (epoch): find -> 3 h, empty -> one step out, pending/error keep the step; the step, outcome and find live in ops_state.json['loops'][key], pending never due again."""
     now = time.time() if now is None else now
     rec = st.setdefault("loops", {}).setdefault(key, {"step": LOOP_START, "last": 0, "outcome": ""})
     rec.setdefault("step", LOOP_START); rec.setdefault("last", 0)
@@ -151,8 +164,7 @@ def loop_due(st, key, outcome=None, now=None, detail=None):
 
 
 def loop_outcome(st, ids, now=None, *, env):
-    """(find|empty|pending|error, landed id) for one run's brief ids: landed proof is a find, a live or written-unmerged
-    branch is pending, a no-change/dropped/brief failure is empty, a provider/requeue failure keeps the step."""
+    """(find|empty|pending|error, landed id) for one run's brief ids: landed proof is a find, a live or written-unmerged branch is pending, a no-change/dropped/brief failure empty, provider/requeue failure keeps the step."""
     ids = [i for i in dict.fromkeys(ids or []) if i]
     if not ids: return None, None
     landed = _landed_set(env)
@@ -170,7 +182,9 @@ def loop_outcome(st, ids, now=None, *, env):
         if not r: continue   # gone from queue/taken with no STATUS: a stale id, not evidence
         state, detail = r[3], " ".join(r[4:])
         if state in ("ok", "noop", "no_work"):
-            if "no-change" not in detail and "commits=0" not in detail: return "pending", None
+            if "no-change" in detail or "commits=0" in detail: continue
+            ep = _history.row_stamp(r)[0]   # written but unmerged holds the loop for a day, not for ever (970: 25 h with no rows queued)
+            if ep is None or (now or time.time()) - ep < 86400: return "pending", None
         elif state in ("dropped", "skipped"): continue
         elif state.startswith("fail") or state in ("outage", "quota", "stop", "stopped", "requeue"):
             if re.search(r"provider|rate.?limit|quota|outage|requeue|rc=-(9|15)|stream|timeout", f"{state} {detail}", re.I): err = True
@@ -178,11 +192,57 @@ def loop_outcome(st, ids, now=None, *, env):
     return ("error" if err else "empty"), None
 
 
+ID_PLACES = ("queue", "taken", "done", "queue-merged")   # a parked or rejected brief is sent again, corrected, under its own id
+
+
+def id_holder(root, tid):
+    """(place, headers, text) of the brief already holding an id."""
+    for d in ID_PLACES:
+        p = pathlib.Path(root) / d / f"{tid}.md"
+        if p.exists():
+            try: text = p.read_text(errors="replace")
+            except OSError: text = ""
+            return d, _hdr(text), text
+    return "", {}, ""
+
+
+def review_id_collision(root, tid, cwd):
+    """Why rv-<id> in cwd collides with the automatic review namespace of <id> held in another repo, else ''."""
+    m = re.match(r"rv\d*-(.+)$", tid or "")
+    target = re.sub(r"(-cont|-retry|-rq)+$", "", m[1].removesuffix("-nodiff")) if m else ""
+    if not target: return ""
+    place, hh, _text = id_holder(root, target)
+    other = (hh.get("cwd") or "").strip()
+    if not other: return ""
+    if _proof.repo_key(other) == _proof.repo_key(cwd):
+        br = _landing_state.git_text(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        own = br == f"lane/{target}-swarm" or not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/rv2-", "lane/train-", "lane/land-"))
+        if own: return ""
+    return (f"review id {tid} collides with {target} held in {place} (cwd {other}, by {hh.get('by') or 'unknown'}); "
+            "rename it or review that job in its repo")
+
+
+def ask_rid_of(bid, text=""):
+    """The ask-row id an ask-step brief works on, from its id (ffq-ask644-1226, bf-873-…) or its opening line."""
+    m = re.search(r"(?:ffq-ask|bf-)([A-Za-z0-9]+?)(?:-|$)", bid or "")
+    if m and m[1].lower() != "ask": return m[1]
+    m = re.search(r"(?im)^open (?:ask|task)(?![a-z])[ ]+([0-9A-Za-z]+)[\s.:]", text or "")
+    return m[1] if m else None
+
+
 def add_brief(bid, text, *, env):
     if env.DRY: return True
+    rid = ask_rid_of(bid, text)
+    if rid:
+        try:
+            for r0, _t, _c, line in env.open_rows():
+                if str(r0) == str(rid) and (why := ask_step_blocked(rid, line, env=env)):
+                    print(f"add: {why}; not queued", file=sys.stderr); return False
+        except Exception:
+            pass
     R = env.sw.load()
     cwd = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", text)
-    if not bid.startswith("rv") and cwd and unowned(R) & set(pathlib.Path(cwd[1]).parts): return False   # no work on code with no live owner; a review may still run
+    if cwd and (skip := unowned(R)) and (skip & set(pathlib.Path(cwd[1]).parts) or repo_name(cwd[1], env=env) in skip): return False   # no work of any kind on code with no live owner
     text = env.routing.redact(text, R)   # a self-improve/backfill brief is written from operator text: never carry a literal key/token
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{bid}.md"; f.write_text(text)
@@ -201,7 +261,8 @@ def model_loop(st, name, body, now=None, *, env):
     outcome, detail = env.loop_outcome(st, pending, now)
     due = env.loop_due(st, key, outcome, now, detail)
     if outcome is not None and outcome != "pending": rec["pending"] = []
-    if due > now:
+    urgent = name == "draft" and env.queued_count(supply=False) < 10   # supply passes, queued first, must not hide a starved ask queue
+    if due > now and not urgent:
         lrec = st["loops"][key]
         env.log_line("model_loops", f"{name}: skip next {(due - now) / 3600:.1f}h (step {LOOP_STEPS_H[lrec['step']]:g}h, {lrec.get('outcome') or '-'}; last {rec.get('result') or '-'})")
         return None
@@ -210,10 +271,10 @@ def model_loop(st, name, body, now=None, *, env):
     try: result = body()
     finally: queued = list(env._queued); env._queued.clear()
     ids = list(dict.fromkeys([*queued, *sorted(_stems(env.ROOT) - before)]))
-    rec["pending"] = ids
+    rec["pending"] = list(dict.fromkeys([*pending, *ids])) if urgent and outcome == "pending" else ids
     rec["result"] = (result or "no model work").replace("\n", " ")[:300]
     # nothing queued (queue full, quota used) spent no tokens: "idle", the clock is left alone so the next tick tries again
-    if ids: env.loop_due(st, key, "pending", now)
+    if rec["pending"]: env.loop_due(st, key, "pending", now)
     else: st["loops"][key]["outcome"] = "idle"
     lrec = st["loops"][key]
     env.log_line("model_loops", f"{name}: run queued {len(ids)} (step {LOOP_STEPS_H[lrec['step']]:g}h, {lrec.get('outcome')}); {rec['result']}")
@@ -223,13 +284,25 @@ def model_loop(st, name, body, now=None, *, env):
 _SAID = {}
 
 
-def said_done(base, *, env):
-    """The row's brief ran and committed nothing: the worker says it is already done. Ask the coordinator, don't brief it again."""
+def _row_status(env):
+    """Reuse the 14-day status scan across rows until the ledger changes."""
     try: s = _history.status_file(env.ROOT).stat(); key = (str(env.ROOT), s.st_mtime_ns, s.st_size)
     except OSError: key = None
-    if key is None or _SAID.get("at") != key:   # asked once per feedback row: 14 days of rows are read once per change
-        _SAID.update(at=key, rows=[r for r in env.sw.status_rows(14 * 24) if len(r) > 4 and r[3] == "ok" and r[4] == "no-change"])
-    return next((r for r in _SAID["rows"] if r[2].startswith(base + "-")), None)
+    if key is None or _SAID.get("at") != key:
+        last, done, noop = {}, [], []
+        for r in env.sw.status_rows(14 * 24):
+            if len(r) < 4: continue
+            if r[2]: last[r[2]] = str(r[3] or "")
+            if r[3] in ("noop", "no_work"): noop.append(r)
+            if len(r) > 4 and r[3] == "ok" and r[4] == "no-change": done.append(r)
+        busy = {j for j, state in last.items() if state.startswith(("held", "start"))}
+        _SAID.update(at=key, rows=done, noop=noop, busy=busy)
+    return _SAID
+
+
+def said_done(base, *, env):
+    """The row's brief ran and committed nothing: the worker says it is already done. Ask the coordinator, don't brief it again."""
+    return next((r for r in _row_status(env)["rows"] if r[2].startswith(base + "-")), None)
 
 
 def row_work_exists(repo, line, *, env):
@@ -244,6 +317,56 @@ def row_work_exists(repo, line, *, env):
 def queued_count(supply=True, *, env):
     """Queued briefs; supply=False leaves out supply- passes, so they never close another duty's queue gate."""
     return sum(supply or not f.name.startswith("supply-") for f in (env.ROOT / "queue").glob("*.md"))
+
+
+QUEUE_FLOOR_H = 2
+
+
+def queue_target(R, *, env):
+    """Briefs for about two hours of work (at least slot capacity plus one)."""
+    slots = int((R.get("schedule") or {}).get("total", 20))
+    try: rate = env.sw.drain_rate(QUEUE_FLOOR_H, env.ROOT) or 0
+    except Exception: rate = 0
+    return max(slots + 1, int(QUEUE_FLOOR_H * rate))
+
+
+def lanes_with_room(R, now=None, *, env, rows=None):
+    """Lanes with cap room and an idle slot now, free and public-only lanes included (privacy is enforced by the runner)."""
+    now = time.time() if now is None else now
+    lanes = R.get("lanes") or {}
+    if not lanes: return []
+    if rows is None:
+        try: rows = list(env.sw.status_rows(1))
+        except Exception: rows = []
+    taken = _stems(env.ROOT, ("taken",)) if getattr(env, "ROOT", None) is not None else set()
+    fresh = _history.running(rows, taken)
+    try: live = _history._running(env.ROOT, lanes) if getattr(env, "ROOT", None) is not None else {}
+    except Exception: live = {}
+    running = {ln: max(fresh.get(ln, 0), live.get(ln, 0)) for ln in lanes}
+    out = []
+    for lane, L in lanes.items():
+        try: cap = int(L.get("cap") or 0)
+        except (TypeError, ValueError): cap = 0
+        if cap <= 0 or running.get(lane, 0) >= cap: continue
+        try:
+            if env.pool_held(R, lane, rows, now): continue
+        except Exception: pass
+        try: q = env.routing.lane_quota(R, lane, env.ROOT, now)
+        except Exception: q = {"held": False, "windows": []}
+        if q.get("held"): continue
+        win = q.get("windows") or []
+        if any(w.get("kind") == "monthly" and w.get("used_pct") is None for w in win): continue
+        if any((w.get("used_pct") or 0) >= 98 for w in win): continue
+        out.append(lane)
+    return out
+
+
+def queue_floor(R, now=None, *, env):
+    """Target briefs when the queue is below about two hours of work and any lane with room is idle; else 0."""
+    now = time.time() if now is None else now
+    target = queue_target(R, env=env)
+    if env.queued_count() >= target: return 0
+    return target if lanes_with_room(R, now, env=env) else 0
 
 
 def intake(*, env):
@@ -300,21 +423,60 @@ def draft(st, rows, gated=True, *, env):
 
 def _draft(st, rows, *, env):
     done = st.setdefault("drafted", {})
-    todo_rows = [r for r in rows if time.time() - done.get(r[0], 0) > 7 * 86400][:10]
+    todo_rows = [r for r in rows if time.time() - done.get(r[0], 0) > 7 * 86400]
     if not todo_rows: return ""
     if blocked := env.draft_slot():
         return ("" if blocked == "active draft" else "; " + blocked)
+    config = env.sw.load()
+    owners = config.get("site", {}).get("owners", {})
+    eligible = sorted({repo for repos in owners.values() for repo in repos} - unowned(config))
+    if not eligible: return "; no owned repos for drafting"
     name = "draft-rows-" + time.strftime("%m%d%H%M")
     listing = env.DRAFTS / f"rows-{name}.md"
     if not env.DRY:
-        env.DRAFTS.mkdir(parents=True, exist_ok=True); listing.write_text("\n\n".join(f"{r[0]}: {r[1]}\ncheck: {r[2]}" for r in todo_rows))
-    text = (f"cwd: {env.DRAFTS}\nlane: deepseek\nRead {listing}: open tasks. For each one that is bounded code work (under 20 min) in a repo you can "
+        env.DRAFTS.mkdir(parents=True, exist_ok=True); listing.write_text("Eligible repos: " + ", ".join(eligible) + "\n\n" + "\n\n".join(f"{r[0]}: {r[1]}\ncheck: {r[2]}" for r in todo_rows))
+    text = (f"cwd: {env.DRAFTS}\nlane: deepseek\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
             f"find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/<row id>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', then under 1200 bytes: "
             "the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup.\nLast line: REPORT: ids written, ids skipped and why.\n")
     if not env.add_brief(name, text): return "; draft job refused"
     done.update({r[0]: time.time() for r in todo_rows})
     return f"; drafting {len(todo_rows)} rows ({name})"
+
+
+def ask_row_cells(line):
+    """Cells of one open-ask row line (ASKS_OPEN join or FLEET raw), best effort."""
+    cells = [x.strip() for x in line.split(" | ")] if line.lstrip().startswith(("- [ ]", "|")) else line.split(" | ")
+    return [c.strip() for c in cells]
+
+
+def ask_step_blocked(rid, line, *, env):
+    """Why the ask-step filler must not queue ask `rid`: its last attempt was a noop on an unchanged row, or its next
+    step belongs to someone else's session. '' when the ask may be queued."""
+    rx = re.compile(r"(?<![0-9A-Za-z])(?:asks?)?" + re.escape(str(rid)) + r"(?![0-9A-Za-z])", re.I)
+    last_noop = None
+    try:
+        rows = _row_status(env)["noop"]
+    except Exception:
+        rows = []
+    for r in rows:
+        if len(r) > 3 and r[2] != "-" and r[3] in ("noop", "no_work") and rx.search(str(r[2])):
+            ep = _history.ts_epoch(str(r[0])) if len(r) > 0 else None
+            if ep is not None and (last_noop is None or ep > last_noop): last_noop = ep
+    if last_noop is not None:
+        changed = 0.0
+        for name in ("ASKS.md", "ASKS_OPEN.json", "FLEET_TASKS.md"):
+            try: changed = max(changed, (env.LEDGER / name).stat().st_mtime)
+            except OSError: pass
+        if changed <= last_noop + 5:
+            return f"ask {rid}: last attempt was noop on an unchanged row"
+    if line.lstrip().startswith("- [ ]"): return ""
+    cells = ask_row_cells(line)
+    owner = cells[3] if len(cells) > 3 else ""
+    sess = _history.current_session()
+    if sess and owner and owner not in (sess, "-") and owner not in sess and sess not in owner:
+        return f"ask {rid}: next step belongs to {owner}, not {sess}"
+    return ""
 
 
 def backfill(st, *, env):
@@ -329,6 +491,10 @@ def backfill(st, *, env):
         landed, added, direct, vague = env.read(env.landed_file(env.ROOT)), good, [], []
         skipped = {"no runnable check": 0, "no repo": 0, "gated": 0, "already seen": 0, "already passing": 0}
         for rid, title, check, line in env.open_rows():
+            blocked = ask_step_blocked(rid, line, env=env)
+            if blocked:
+                skipped["already seen"] += 1
+                continue
             repo, why = env.bounded(rid, title, check, line)
             base = "bf-" + re.sub(r"\W", "", rid).lower()
             if not repo:
@@ -431,15 +597,25 @@ def _sweep_pending(st, key, tid, now, *, env):
 def standing_fill(st, *, env):   # no outer loop: it would back every sweep off together
     R = env.sw.load(); T = R.get("tick") or {}
     q = env.queued_count(supply=False)
-    cheap = env.sw.offpeak_backlog(R, env.jload(env.ROOT / "pauses.json", {}).get("holds", {}), time.time())
-    if not (q < T.get("refill_below", 120) or cheap): return f"queue {q} full"
-    if env.DRY: return "dry: would fill"
-    fm = env.fillmod(); now = time.time()
+    now = time.time()
+    floor = queue_floor(R, now, env=env)
+    cheap = env.sw.offpeak_backlog(R, env.jload(env.ROOT / "pauses.json", {}).get("holds", {}), now)
+    fm = env.fillmod()
     kinds = [k for k in fm.KIND if k not in fm.skip_kinds(R)]
-    due = [f"{k}:{r}" for k in kinds for r in env.sweep_repos(R) if env.loop_due(st, sweep_key(k, r), None, now) <= now]
-    if not due: return f"queue {q}; sweeps not due"
+    pairs = [(k, r) for k in kinds for r in env.sweep_repos(R)]
+    cand = len(pairs)
+    pending = lambda k, r: bool((st.get("loops", {}).get(sweep_key(k, r), {}) or {}).get("outcome") == "pending")
+    if floor:
+        due = [f"{k}:{r}" for k, r in pairs if not pending(k, r)]
+    else:
+        due = [f"{k}:{r}" for k, r in pairs if env.loop_due(st, sweep_key(k, r), None, now) <= now]
+    if not (q < T.get("refill_below", 120) or cheap or floor): return f"queue {q} full; gates refused: queue_full={cand}" + _why(pairs, "queue_full")
+    if env.DRY: return "dry: would fill"
+    if not due:
+        line = f"queue {q}; sweeps not due; gates refused: due={cand - len(due)}" + _why([p for p in pairs if f"{p[0]}:{p[1]}" not in due], "due")
+        return f"queue {q} below floor {floor}; sweeps all pending; gates refused: due={cand}" if floor else line
     before = _stems(env.ROOT, ("queue",))
-    rc, out = env.run(sys.executable, str(env.tool("fill.py", env.ROOT)), env.sw.fill_bucket(time.time()),
+    rc, out = env.run(sys.executable, str(env.tool("fill.py", env.ROOT)), env.sw.fill_bucket(now),
                       env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due)))
     added = sorted(_stems(env.ROOT, ("queue",)) - before)
     if rc == 0:
@@ -448,10 +624,15 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
             if kind: env._sweep_pending(st, sweep_key(kind, repo), tid, now)
     env._queued.extend(added)
     if rc != 0: return f"fill failed rc={rc}: {(out or '')[:200]}"
-    return f"queued {len(added)}: {', '.join(added)}" if added else (out or "nothing to fill")
+    if added: return f"queued {len(added)}: {', '.join(added)}"
+    reason = " | ".join((out or "").strip().splitlines() or ["nothing to fill"])
+    return f"queue {q} below floor {floor}; {reason}" if floor else reason
 
 
-_standing_fill = standing_fill
+def _why(pairs, gate):
+    """One refusal segment per candidate, at most 20, so the ops log line stays bounded."""
+    return "".join(f" | refused {k}:{r}: {gate}" for k, r in pairs[:20])
+
 
 def surge(st, *, env):
     """Surge fill: quota lanes under 50% used, queue under 5, host load under 8 -> up to fill.surge_max briefs for public/safe repos."""
@@ -512,16 +693,6 @@ def _row_age_h(row, now, *, env):
     return ((cur - md) % 1440) / 60.0
 
 
-def _brief_path(jid, *, env, dirs=("done", "taken", "queue")):
-    """The queued/running/finished brief file for an id, in evidence order."""
-    return next((p for d in dirs if (p := env.ROOT / d / f"{jid}.md").exists()), None)
-
-
-def _stale_brief(jid, *, env):
-    p = _brief_path(jid, env=env)
-    return env.read(p) if p else ""
-
-
 def brief_work_exists(jid, text, *, env):
     """False when a retried brief's work has gone: cwd missing, base landed, or its sweep window empty."""
     cwd = _hdr(text).get("cwd", "")
@@ -561,15 +732,15 @@ def _notify_stuck(st, jid, lane, text, *, env):
              key=f"noop-stuck-{b}")
 
 
-def _mark_stuck(st, jid, lane, text, why, *, env):
-    """Record and report one stalled brief through the two monkeypatchable owner hooks."""
-    env._stuck_line(jid, lane, why)
-    env._notify_stuck(st, jid, lane, text)
+def _allow_nochange_answered_job(env, jid, row, text):
+    """True when this noop job's brief allows no change and its report says exactly that: the answer, never retried."""
+    lane = row[1] if len(row) > 1 else ""
+    lg = _config.tail_bytes(env.ROOT / "out" / f"{jid}.{lane}.log", 6000) if lane else ""
+    return _config.allow_nochange_answered(text or "", lg or "")
 
 
 def requeue(st, *, env):
-    """A brief that failed with no later ok runs once more on any lane; a queued brief pinned to a closed lane is re-pinned;
-    a no-op/stalled (start/rate/stopped) job with no follow-up for over 2 h is requeued once as <id>-rq on another lane."""
+    """A brief that failed with no later ok runs once more on any lane; a queued brief pinned to a closed lane re-pins; a no-op/stalled job with no follow-up for over 2 h requeues once as <id>-rq on another lane."""
     R, out = env.sw.load(), []
     last = {r[2]: r[3] for r in env.sw.status_rows(6) if len(r) > 3 and r[2] != "-" and (r[3] in ("ok", "dropped") or r[3].startswith("fail"))}
     for jid, status in last.items():
@@ -586,6 +757,7 @@ def requeue(st, *, env):
             out.append(f"{f.stem} {lane}->any")
     now = time.time()
     latest = {r[2]: r for r in env.sw.status_rows(48) if len(r) > 3 and r[2] != "-"}
+    tried = None
     stuck_text, landed_ids, stale = env.read(env.ROOT / "STUCK.md"), None, 0
     for jid, r in latest.items():
         if stale >= 5: break
@@ -598,8 +770,9 @@ def requeue(st, *, env):
         age = env._row_age_h(r, now)
         if age is None or age <= 2: continue
         if env._has_successor(jid) or re.search(rf"`{re.escape(jid)}`", stuck_text): continue
-        text = env._stale_brief(jid)
+        text = _landing_state.brief_text(env.ROOT, jid, dirs=("done", "taken", "queue"))
         if not text or env.routing.report_only(jid, text): continue
+        if noop_row and _allow_nochange_answered_job(env, jid, r, text): continue
         lane, reason = (r[1] if len(r) > 1 else ""), ""
         if not env.brief_work_exists(jid, text):
             cwd = _hdr(text).get("cwd", "")
@@ -608,9 +781,17 @@ def requeue(st, *, env):
                 reason = "; its cwd is gone"
             else: continue
         elif jid.endswith("-rq"): reason = " on retry"
-        elif not (nxt := env.routing.retry_lane(R, lane, ())): reason = "; no other build lane"
+        else:
+            if tried is None:  # Match worker.load_tried, including failures before the stale window.
+                tried = {}
+                for row in env.sw.status_rows(1e9):
+                    if _config.failed_attempt(row):
+                        tried.setdefault(base(row[2]), set()).add(row[1])
+            if not (nxt := env.routing.retry_lane(R, lane, tried.get(base(jid), ()))):
+                reason = "; no other build lane"
         if reason:
-            _mark_stuck(st, jid, lane, text, f"last state {state} for over 2 h{reason}", env=env)
+            env._stuck_line(jid, lane, f"last state {state} for over 2 h{reason}")
+            env._notify_stuck(st, jid, lane, text)
             stale += 1
             continue
         text = env.sr.with_by(text, f"ops_loop:{env.sr.brief_owner(jid, text)}")
@@ -620,126 +801,45 @@ def requeue(st, *, env):
     return ", ".join(out) or "nothing to requeue"
 
 
+STATIC_QUEUE_S = 45 * 60
+PROPOSE_GAP_S = 24 * 3600
+
 def pinned_watchdog(st, now=None, *, env):
-    """A queued brief pinned to a lane with free cap that has not started in 10 min: one bus post to its submitter."""
+    """A queued brief pinned to a lane with free cap that has not started in 10 min: one bus post to its submitter. A queue static for 45 min: one post naming the gate holding it."""
     now = time.time() if now is None else now
-    stalls = env.sw.pinned_stalls(conf=env.sw.load(), now=now, root=env.ROOT)
-    if not stalls: return ""
+    root, conf = pathlib.Path(env.ROOT), env.sw.load()
+    stalls = env.sw.pinned_stalls(conf=conf, now=now, root=root)
     sent = []
     posted = st.get("posted", [])
     for tid, lane, age in stalls:
         key = f"stalled-pinned-{tid}"
         if key in posted: continue
-        to = env.sw.submitter_for(tid, env._stale_brief(tid)) or _config.site("launcher")
+        to = env.sw.submitter_for(tid, _landing_state.brief_text(env.ROOT, tid, dirs=("done", "taken", "queue"))) or _config.site("launcher")
         if to == "unknown": to = _config.site("launcher")
         msg = f"swarm stalled: {tid} queued for {age // 60} min pinned to {lane} with free cap, not started; see swarm status"
         if env.post(st, to, msg, key=key): sent.append(tid)
-    return f"pinned stalls posted: {', '.join(sent)}" if sent else ""
-
-
-# ---- supply: real module passes while a paid plan is under half its month
-def supply_lanes(R, now, *, env):
-    """Paid plan lanes under 50% of their month (no monthly window counts as under, a monthly window with no reading does not) with room now: not
-    held, shorter windows under 90%."""
-    rows, out = list(env.sw.status_rows(1)), []
-    for lane, L in R["lanes"].items():
-        if L.get("billing") != "plan" or L.get("cap", 0) <= 0 or env.pool_held(R, lane, rows, now): continue
-        q = env.routing.lane_quota(R, lane, env.ROOT, now)
-        month = next((w["used_pct"] for w in q["windows"] if w["kind"] == "monthly"), 0)
-        if not q["held"] and month is not None and month < 50 and all((w["used_pct"] or 0) < 90 for w in q["windows"] if w["kind"] != "monthly"):
-            out.append(lane)
-    return out
-
-
-def vendored(repo, base, paths, *, env):
-    """Of paths (the tree of base): those a pass must not edit, being under a VENDORED.md directory (at the root: named in it)."""
-    out = set()
-    for v in (p for p in paths if os.path.basename(p) == "VENDORED.md"):
-        d = os.path.dirname(v)
-        text = "" if d else env.git(repo, "show", f"{base}:{v}")
-        out |= {p for p in paths if (p.startswith(d + "/") if d else p in text)}
-    return out
-
-
-def marked(repo, base, path, *, env):
-    """True when the file says in its first 5 lines that it is not ours to edit. Asked only of a path about to be taken: a git grep over whole trees cost 100 CPU-seconds a tick."""
-    head = (env.gq(repo, "show", f"{base}:{path}") or "").split("\n", 5)[:5]
-    return bool(re.search(SUPPLY_VENDOR_HEAD, "\n".join(head), re.I))
-
-
-def supply_repo(repo, queued, passes, landed, now, *, env):
-    """Module paths of one repo a pass may take now, largest first, and how many. queued: texts of this repo's queued and taken briefs;
-    passes: {base id: (mtime, open, module)} of its supply passes in the last SUPPLY_DAYS."""
-    # landed as the pass itself or through a resolver (rebase.py names): <id>-rs, res-<id>[-2], rb-[<repo>-]<id>
-    hit = lambda b: any(re.fullmatch(r"(?:(?:rbb?|resb?)-(?:.*-)?)?" + re.escape(b) + r"(?:-cont|-retry|-rq|-\d+)*-(?:swarm|train|rs)", x) for x in landed)
-    judged = sorted((t, b) for b, (t, open_, _) in passes.items() if not open_ and now - t >= SUPPLY_JUDGE_S)[-SUPPLY_DRY:]
-    room = SUPPLY_OPEN - sum(open_ or (now - t < SUPPLY_JUDGE_S and not hit(b)) for b, (t, open_, _) in passes.items())
-    base = env.tidy_base(repo)
-    if not base or room <= 0 or (len(judged) == SUPPLY_DRY and not any(hit(b) for _, b in judged)): return [], 0
-    taken = {m for _, _, m in passes.values()}
-    taken |= set(env.git(repo, "log", f"--since={SUPPLY_DAYS}.days", "--no-merges", "--format=", "--name-only", "--branches=lane/*", "--not", base).splitlines())
-    named = set().union(*(env.sw._files_named(t) for t in queued))
-    mods = []
-    tree = [line.split("\t", 1) for line in env.git(repo, "ls-tree", "-r", "-l", base).splitlines()]
-    taken |= env.vendored(repo, base, [p for _, p in tree])
-    only, ours = _config.site("supply_only").get(os.path.basename(repo), ""), "|".join(_config.site("supply_words")) or r"(?!)"
-    for meta, path in tree:
-        size = meta.split()[-1]
-        if (size.isdigit() and 2000 <= int(size) <= 400_000 and SUPPLY_SRC.search(path) and re.search(only, path) and not SUPPLY_SKIP.search(path) and not re.search(ours, path, re.I) and path not in taken
-                and not any(env.sw.covers(named, x) for x in (path, os.path.basename(path), f"{repo}/{path}"))):
-            mods.append((int(size), path))
-    return (p for _, p in sorted(mods, reverse=True) if not env.marked(repo, base, p)), room
-
-
-def supply(st, now=None, *, env):
-    """While a paid plan is under 50% and the queue holds under about two hours of work, queue module passes, one per repo in turn."""
-    now = now or time.time()
-    R = env.sw.load()
-    most = int((R.get("fill") or {}).get("surge_max", 6))
-    queued = env.queued_count()
-    target = max(int((R.get("schedule") or {}).get("total", 20)), int(2 * (env.sw.drain_rate(2, env.ROOT) or 0)))
-    want = min(most, target - queued)
-    if want <= 0 or not (lanes := env.supply_lanes(R, now)): return ""
-    cache = {}
-    def key(cwd):
-        if cwd not in cache:   # a worktree counts as its repo
-            common = env.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").strip() if cwd else ""
-            cache[cwd] = os.path.realpath(os.path.dirname(common)) if common.endswith("/.git") else env.sw._repo_key(cwd)
-        return cache[cwd]
-    briefs, passes = {}, {}
-    for d in ("queue", "taken", "done", "queue-parked", "queue-merged"):
-        live = d in ("queue", "taken")
-        for f in (env.ROOT / d).glob("*.md" if live else "supply-*.md"):
-            try: t, text = f.stat().st_mtime, f.read_text(errors="replace")
-            except OSError: continue
-            h = _hdr(text)
-            repo = key(h.get("cwd", ""))
-            if live: briefs.setdefault(repo, []).append(text)
-            if f.stem.startswith("supply-") and (live or now - t < SUPPLY_DAYS * 86400):
-                mine, bid = passes.setdefault(repo, {}), base(f.stem)
-                was_t, was_live, was_mod = mine.get(bid, (0, False, ""))   # one pass: the original and its -cont/-retry
-                mine[bid] = (max(t, was_t), live or was_live, h.get("paths") or was_mod)
-    landed = _landed_set(env)
-    L = R.get("landing") or {}
-    repos = {key(p) for p in [*(L.get("auto") or []), *(L.get("pr_only") or [])] if os.path.isdir(p) and os.path.basename(p) not in unowned(R) and not re.search("|".join(["execution", *_config.site("supply_words")]), os.path.basename(p))}   # these repos are order and trading code
-    turn = []
-    for repo in sorted(repos, key=lambda r: (max((t for t, _, _ in passes.get(r, {}).values()), default=0), r)):
-        mods, room = env.supply_repo(repo, briefs.get(repo, []), passes.get(repo, {}), landed, now)
-        if mods: turn.append([repo, iter(mods), room])
-    fm, added = env.fillmod(), []
-    slug = lambda s: re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
-    while turn and len(added) < want:
-        for item in list(turn):
-            repo, mods, room = item
-            path = next(mods, None) if room > 0 and len(added) < want else None
-            if path is None:
-                turn.remove(item); continue
-            name = f"{slug(os.path.basename(repo))}-{slug(path)}"
-            if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
-            tid = f"supply-{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
-            if env.add_brief(tid, f"cwd: {repo}\nlane: any\ntier: 2\npri: 4\npaths: {path}\n{fm.SUPPLY.format(path=path)}{fm.TAIL}"):
-                added.append(tid); item[2] -= 1
-    return f"queue {queued}/{target}, under 50%: {', '.join(lanes)}; queued {len(added)}: {', '.join(added)}" if added else ""
+    q = list((root / "queue").glob("*.md"))
+    if q:
+        oldest = min(q, key=lambda p: p.stat().st_mtime)
+        starts = [p.stat().st_mtime for d, pat in (("taken", "*.md"), ("live", "*.start")) for p in (root / d).glob(pat)]
+        if now - max([oldest.stat().st_mtime, *starts]) >= STATIC_QUEUE_S:
+            key = f"stalled-queue-{oldest.stem}"
+            if key not in posted:
+                why = []
+                for probe in (lambda: env.sw.queue_waits_line(root), lambda: env.sw.host_hold_line(conf, root, len(q))):
+                    try:
+                        if (line := probe()): why.append(line)
+                    except Exception: pass
+                try:
+                    idle = (env.jload(root / "live" / "idle_lanes.json", {}) or {}) if hasattr(env, "jload") else json.loads((root / "live" / "idle_lanes.json").read_text())
+                except Exception: idle = {}
+                if idle: why.append("idle lanes: " + ", ".join(f"{k} {v.get('why', '')} {max(0, int((now - v.get('since', now)) // 60))}m" for k, v in sorted(idle.items())))
+                msg = (f"swarm queue static {int((now - oldest.stat().st_mtime) // 60)} min: {len(q)} queued, oldest {oldest.stem}; diagnosis: "
+                       + ("; ".join(why) or "no gate reported a reason (check swarm status and runner log)"))
+                to = _config.site("launcher")
+                if to == "unknown": to = None
+                if to and env.post(st, to, msg, key=key): sent.append("queue-static")
+    return f"stalls posted: {', '.join(sent)}" if sent else ""
 
 
 # ---- 3 ask reconciliation
@@ -769,8 +869,7 @@ def proof(branch, *, env):
 
 
 def checked(rid, branch, sha, line, *, env):
-    """The row's own check, re-run on the merged default branch. Only this loop's briefs (bf-<id>-) cover a whole row:
-    any other branch naming a row usually landed one part of it."""
+    """The row's own check, re-run on the merged default branch. Only this loop's briefs (bf-<id>-) cover a whole row; any other branch naming a row usually landed one part of it."""
     if not branch.startswith(f"lane/bf-{re.sub(r'[^a-z0-9]', '', rid.lower())}-"): return None
     _, cwd = next(_brief_cwds(branch, env), (None, None))
     m = RUNNERS.search(line)
@@ -832,17 +931,31 @@ def reconcile(st, *, env):
     dups = list(lint.issues(lint.parse(env.LEDGER / "ASKS.md"))) if lint else []
     env.put("ASKS_PROPOSALS.md", "# Landed work naming an open row (coordinator: does the diff cover the whole ask?)\n| row | branch | sha | file |\n|---|---|---|---|\n"
         + "\n".join(found.values()) + "\n\n## Likely duplicates\n" + "\n".join(dups) + "\n")
-    if set(found) - set(st.get("proposed", [])):
-        env.post(st, _config.site("coordinator"), f"ops-loop: landed work to confirm for rows {', '.join(found)}: swarm/ASKS_PROPOSALS.md")
-    gone = [r for r in st.get("proposed", []) if r not in still_open]
-    if closed or gone: env.post(st, _config.site("launcher"), f"ops-loop: asks closed on a checked receipt: {', '.join(closed + gone)}")
-    st["proposed"] = list(found)
+    told = set(st.get("proposed", []))
+    if (new := [r for r in found if r not in told]) and time.time() - st.get("proposed_at", 0) >= PROPOSE_GAP_S:   # only new rows, gathered: the file holds the full list
+        if env.post(st, _config.site("coordinator"), f"ops-loop: new landed work to confirm for rows {', '.join(new)}: swarm/ASKS_PROPOSALS.md"):
+            st["proposed"] = sorted(told.union(new))
+            st["proposed_at"] = time.time()
+    if closed: env.post(st, _config.site("launcher"), f"ops-loop: asks closed on a checked receipt: {', '.join(closed)}")
     return f"closed {', '.join(closed) or 'none'}; folded {', '.join(folded) or 'none'}; {len(found)} to confirm; {len(dups)} likely duplicates"
 
 
-def drop(root, tid, why, *, header, place_of, db_path, tidy_reap):
-    """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed.
-    `header` is the brief's parsed header, `place_of` says where an id's brief is now."""
+def _branch_known(repo, name):
+    """A branch in the brief's repo: local, origin or archived, by plain name or lane/<name>[-swarm]."""
+    return any(_proof.lane_ref(repo, ref) for ref in (
+        name, f"lane/{name}", f"lane/{name}-swarm", f"refs/remotes/origin/{name}",
+        f"refs/remotes/origin/lane/{name}", f"refs/remotes/origin/lane/{name}-swarm"))
+
+
+def _landed_equivalent(repo, sha):
+    """True when main holds sha's work under a different commit (rewrapped, rebased or squashed)."""
+    main = _history.default_branch(repo)
+    msha = _proof._rev(repo, main)
+    return bool(msha and (_proof.same_tree(repo, main, sha) or _proof.copied(repo, sha, msha)))
+
+
+def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=()):
+    """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed. `header` is the brief's parsed header, `place_of` says where an id's brief is now."""
     who = _history.current_session()
     def record():   # the status line, the branch trace and the task row; dropping one round (-r2, -cont) leaves its task open
         with open(_history.status_file(root), "a") as fh: fh.write("\t".join([_history.ts_stamp(), "-", tid, "dropped", why] + ([f"by={who}"] if who else [])) + "\n")
@@ -854,15 +967,20 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap):
             except sqlite3.Error as e: print(f"warning: task row of {tid} not closed ({e})")
     src, dst = root / "queue" / f"{tid}.md", root / "done" / f"{tid}.md"
     cwd = header.get("cwd", "")
-    ok, err, kind, target = _history.validate_why(why, cwd or ".", [f"lane/{tid}-swarm", header.get("branch", ""), header.get("commit", "")])
+    ok, err, kind, target = _history.validate_why(why, cwd or ".", [f"lane/{tid}-swarm", header.get("branch", ""), header.get("commit", "")],
+                                                  repos=repos, equivalent=_landed_equivalent)
     if not ok: sys.exit("drop: " + err)
+    if kind == "landed" and "@" in target: why = "landed:" + target
     if kind in ("dup-of", "superseded-by"):
         rec = _history.latest_rows_all(root, 0).get(target)
         done = (root / "done" / f"{target}.md").exists() or (root / "queue-merged" / f"{target}.md").exists()
-        known = target != tid and not (rec and _history.report_outcome(rec) == "fail") and (place_of(target) or done or rec or (cwd and (_proof.lane_ref(cwd, target) or _proof.lane_ref(cwd, f"lane/{target}-swarm"))))
-        if not known: sys.exit(f"drop: {kind}:{target} names no live or finished brief, job or branch (accepted: a job id, an existing branch, or an id with a done/<id>.md or dropped row)")
+        known = target != tid and not (rec and _history.report_outcome(rec) == "fail") and (
+            place_of(target) or done or rec or re.fullmatch(r"PR-\d+", target, re.I) or (cwd and _branch_known(cwd, target)))
+        if not known: sys.exit(f"drop: {tid}: {kind}:{target} names no live or finished brief, job or branch in {cwd or 'this repo'} (accepted: a job id, an existing local or origin branch, PR-N, or an id with a done/<id>.md or dropped row)")
     stem = re.sub(r"-(train|rs|fix|land)$", "", tid)
-    branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")), *([header["branch"]] if header.get("branch") else [])})
+    branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")),
+                       *(f"lane/{p}{x}-swarm" for x in (tid, stem) for p in ("rv-", "rv2-")),
+                       *([header["branch"]] if header.get("branch") else [])})
     if not src.exists():
         place = place_of(tid)
         if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued")
@@ -896,9 +1014,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap):
 
 
 def cancel(root, tid, why, *, drop_queued, scope_name):
-    """Stop a job in any state: a queued brief drops (`drop_queued(tid, why)`), a running one gets a live/ID.cancel
-    marker the runner honours. The scope is stopped when this host has one; with none (a box, an API tool, the first
-    seconds) the marker alone tells the runner."""
+    """Stop a job in any state: a queued brief drops (`drop_queued(tid, why)`), a running one gets a live/ID.cancel marker the runner honours; the scope stops when this host has one, else the marker alone tells the runner."""
     if (root / "queue" / f"{tid}.md").exists():
         try: return drop_queued(tid, why if _history.parse_why(why)[0] else "operator: " + why)
         except SystemExit:

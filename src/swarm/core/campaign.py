@@ -66,45 +66,95 @@ def brief_of(tid, root=None, bs=None):
 
 
 def brief_campaign(tid, root=None):
-    """The campaign of one job, from its own brief file: briefs() reads every brief, and done_push asks this once per finished job."""
+    """The campaign one job's notice waits for: the header its asker wrote, not one filled in from the text (campaign_from:). Read from its own brief file: briefs() reads every brief, and done_push asks this once per finished job."""
     root = pathlib.Path(root or _Hooks.ROOT)
     for t in dict.fromkeys((tid, base(tid))):
         for d in ("taken", "queue-parked", "queue", "done"):   # the reverse of briefs(), which keeps the last place it saw an id
-            if t and (p := root / d / f"{t}.md").is_file(): return header(read(p)).get("campaign") or None
+            if t and (p := root / d / f"{t}.md").is_file(): h = header(read(p)); return None if h.get("campaign_from") else h.get("campaign") or None
     return None
+
+
+_ASK_MENTION = re.compile(r"\bASKS?[ _#:-]*(?:row[ ]*)?#?(\d+[a-z]?)\b")   # capitals only: "ask 2 questions" names no row
+_ASK_BY = re.compile(r"(?i)^asks?[-_ #:]*(\d+[a-z]?)$")
+
+
+def _resolver(h):
+    """A merge-train resolver's brief: the ASKS ids in its text come from the commits it quotes, so they never name its campaign (fb-8de15c)."""
+    return (h.get("by") or "").strip().lower().split(":", 1)[0] == "merge_train"
+
+
+def auto_campaign(tid, h, text):
+    """Campaign id to fill when a brief names none: a --by value like asks-<id>, a bf-<id> job id, or the first ASKS/ASK id in the text; else ''. A merge-train resolver's brief is never filled: it quotes other people's commits (fb-8de15c)."""
+    if (h.get("campaign") or "").strip(): return ""
+    if _resolver(h): return ""
+    if m := _ASK_BY.match((h.get("by") or "").strip()): return m[1]
+    if m := re.match(r"(?i)^bf-(\d+[a-z]?)(?:-|$)", tid or ""): return m[1]
+    m = _ASK_MENTION.search(text or "")
+    return m[1] if m else ""
+
+
+def ask_warning(tid, h, text):
+    """Warning when a brief names no ask at all: no campaign: header, no bf-<id> job id and no ASKS <id> mention; review ids are skipped."""
+    if re.match(r"^rv\d?-|^rvb-", tid or ""): return ""
+    if (h.get("campaign") or "").strip(): return ""
+    if re.match(r"(?i)^bf-\d+", tid or ""): return ""
+    if re.search(r"(?i)\bASKS?\s*(?:row\s*)?#?\d+\b", text or ""): return ""
+    return "warning: brief names no ask; add campaign: <ASKS id> (or name bf-<id> / ASKS <id>)"
 
 
 def _matches(cid, tid, h, text):
     target, camp = norm_id(cid), norm_id(h.get("campaign"))
     if camp and camp.lower() == target.lower(): return True
     rid = asks_row_id(cid)
-    return bool(rid and (re.match(rf"(?i)^bf-{re.escape(rid)}(?:-|$)", tid) or re.search(rf"(?i)\bASKS?\s*(?:row\s*)?#?{re.escape(rid)}\b", text)))
+    return bool(rid and (re.match(rf"(?i)^bf-{re.escape(rid)}(?:-|$)", tid) or not _resolver(h) and re.search(rf"(?i)\bASKS?\s*(?:row\s*)?#?{re.escape(rid)}\b", text)))
+
+
+_SETTINGS = {}   # out/ dir -> {file name: ((ctime_ns, mtime_ns, size), (job, campaign) or None)}: the runner scans at every finished job, and records rarely change
+
+
+def _setting_campaign(p):
+    """(base job, campaign) a job's settings record names, else None."""
+    text = read(p)
+    if not re.search(r'"campaign"\s*:\s*"', text): return None   # most of the 12,000 records name none: skip the parse
+    try: rec = json.loads(text)
+    except ValueError: return None
+    return (base(rec["job"]), str(rec["campaign"])) if isinstance(rec, dict) and rec.get("campaign") and rec.get("job") else None
 
 
 def _settings_campaigns(root):
-    out = {}
     d = pathlib.Path(root or _Hooks.ROOT) / "out"
-    for p in d.glob("*.json") if d.is_dir() else []:
-        try: rec = json.loads(read(p))
-        except ValueError: continue
-        if isinstance(rec, dict) and rec.get("campaign") and rec.get("job"): out[base(rec["job"])] = str(rec["campaign"])
-    return out
+    old, now = _SETTINGS.get(str(d), {}), {}
+    try: files = list(os.scandir(d))
+    except OSError: files = []
+    for e in files:
+        if not e.name.endswith(".json"): continue
+        try: st = e.stat()
+        except OSError: continue
+        at = (st.st_ctime_ns, st.st_mtime_ns, st.st_size); had = old.get(e.name)
+        now[e.name] = had if had and had[0] == at else (at, _setting_campaign(e.path))
+    _SETTINGS[str(d)] = now
+    return dict(c for _, c in now.values() if c)
 
 
-def members(cid, root=None, bs=None):
+def scan(root=None):
+    """One read of every brief and stored job setting, for a caller that asks about several campaigns."""
+    return briefs(root), _settings_campaigns(root)
+
+
+def members(cid, root=None, bs=None, settings=None):
     """Base job ids of a campaign: briefs with campaign: ID, bf-<ASKS row> ids, ASKS/row mentions, or a stored job setting (continuation/retry siblings collapse to the same base job)."""
     root = pathlib.Path(root or _Hooks.ROOT)
     bs = bs if bs is not None else briefs(root)
     ids = {base(tid) for tid, b in bs.items() if _matches(cid, tid, b["header"], b["text"])}
     target = norm_id(cid).lower()
-    ids.update(bid for bid, camp in _settings_campaigns(root).items() if norm_id(camp).lower() == target)
+    ids.update(bid for bid, camp in (_settings_campaigns(root) if settings is None else settings).items() if norm_id(camp).lower() == target)
     return sorted(i for i in ids if i)
 
 
-def pending(cid, root=None, bs=None):
+def pending(cid, root=None, bs=None, settings=None):
     """Base ids of campaign briefs still queued, running or parked (including -cont/-retry attempts and split halves)."""
     bs = bs if bs is not None else briefs(root)
-    mem = set(members(cid, root, bs))
+    mem = set(members(cid, root, bs, settings))
     return {owner(tid, mem) for tid, b in bs.items() if b["place"] in ("queue", "taken", "queue-parked")} & mem
 
 

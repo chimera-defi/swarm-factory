@@ -338,6 +338,52 @@ def test_max_brief_cap_and_lint_brief_rejections(swarm_stack, tmp_path, capsys):
     assert sw.overlap_warnings(f"cwd: {repo}\nlane: any\nEdit b.py.\n", "three", st.root) == []
 
 
+def test_add_rejects_unknown_lane_and_queues_valid(swarm_stack, tmp_path, capsys):
+    import argparse
+    import swarm_cli
+    st = swarm_stack({"free": lane()})
+    sw = swarm_cli.script()
+    sw.ROOT = st.root
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ns = lambda f, tid: argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
+                                           run=None, model=None, by=None, replace=None)
+    bad = tmp_path / "bad-lane.md"
+    bad.write_text(f"cwd: {repo}\nlane: nosuch\nEdit a.py and run the narrow test.\n")
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_add(ns(bad, "bad-lane"))
+    assert "lane 'nosuch' unknown" in str(e.value)
+    assert not (st.root / "queue" / "bad-lane.md").exists()
+    good = tmp_path / "good-lane.md"
+    good.write_text(f"cwd: {repo}\nlane: free\nEdit a.py and run the narrow test.\n")
+    sw.cmd_add(ns(good, "good-lane"))
+    assert (st.root / "queue" / "good-lane.md").exists()
+
+
+def test_add_priority_flag_sets_or_replaces_the_header(swarm_stack, tmp_path, capsys):
+    import argparse
+    import swarm_cli
+    st = swarm_stack({"free": lane()})
+    sw = swarm_cli.script()
+    sw.ROOT = st.root
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ns = lambda **kw: argparse.Namespace(**{"file": None, "id": None, "repo": None, "task": None, "lane": None,
+                                            "where": None, "run": None, "model": None, "by": None, "replace": None,
+                                            "priority": None, **kw})
+    f = tmp_path / "p1.md"
+    f.write_text(f"cwd: {repo}\nlane: free\npri: 2\nEdit a.py and run the narrow test.\n")
+    sw.cmd_add(ns(file=str(f), id="pri1", priority=9))
+    text = (st.root / "queue" / "pri1.md").read_text()
+    assert B.parse_headers(text)[0].get("priority") == "9" and "\npri:" not in text
+    sw.cmd_add(ns(repo=str(repo), lane="free", task="Edit b.py and run the narrow test.", id="pri2", priority=7))
+    assert B.parse_headers((st.root / "queue" / "pri2.md").read_text())[0].get("priority") == "7"
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_add(ns(file=str(f), id="pri3", priority="high"))
+    assert "--priority must be an integer" in str(e.value)
+    assert not (st.root / "queue" / "pri3.md").exists()
+
+
 def test_brief_bounces_posts_once_per_brief(tmp_path):
     import sqlite3, types
     from swarm.core import state as S
@@ -364,8 +410,83 @@ def test_brief_bounces_posts_once_per_brief(tmp_path):
         sw=types.SimpleNamespace(brief_note=lambda kind, bid, text, root=None: notes.append((kind, bid, text))),
     )
     st = {}
-    assert S.brief_bounces(st, env=env) == "bounced 1 brief(s) to submitters"
+    assert S.brief_bounces(st, env=env) == "bounced 1 brief(s)"
     assert len(posts) == 1 and posts[0][0] == "alice" and posts[0][2] == "brief-b1"
     assert "point cwd: at a directory that exists" in posts[0][1]
     assert notes and notes[0][:2] == ("bounced", "b1")
     assert S.brief_bounces(st, env=env) == "" and len(posts) == 1
+
+    from swarm.core import notify
+    with sqlite3.connect(db) as con:
+        con.executemany("INSERT INTO failures VALUES (?,?,?,?,?,?,?)",
+                        [(bid, "alice", "brief", "missing_output", "", now, "") for bid in ("fixed", "retrying", "failed")])
+    env.done_push.latest_rows = lambda: {"fixed": [now, "lane", "fixed", "ok"]}
+    env.done_push.pending_bases = lambda: {"retrying"}
+    env.done_push.chain_alive, env.done_push._base = notify.chain_alive, notify._base
+    S.brief_bounces(st, env=env)
+    assert {key: to for to, _, key in posts[1:]} == {
+        "brief-fixed": "audit", "brief-retrying": "audit", "brief-failed": "alice"}
+
+
+def test_add_warns_when_a_brief_names_no_ask(swarm_stack, tmp_path, capsys):
+    import argparse
+    import swarm_cli
+    st = swarm_stack({"free": lane()})
+    sw = swarm_cli.script()
+    sw.ROOT = st.root
+    repo = tmp_path / "repo"; repo.mkdir()
+    ns = lambda f, tid: argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
+                                           run=None, model=None, by=None, replace=None)
+    plain = tmp_path / "noask.md"
+    plain.write_text(f"cwd: {repo}\nlane: free\nEdit a.py and run the narrow test.\n")
+    sw.cmd_add(ns(plain, "noask"))
+    assert "warning: brief names no ask" in capsys.readouterr().out
+    named = tmp_path / "named.md"
+    named.write_text(f"cwd: {repo}\nlane: free\ncampaign: 787\nEdit b.py and run the narrow test.\n")
+    sw.cmd_add(ns(named, "named"))
+    assert "names no ask" not in capsys.readouterr().out
+    mention = tmp_path / "mention.md"
+    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 787: edit c.py and run the narrow test.\n")
+    sw.cmd_add(ns(mention, "mention"))
+    assert "names no ask" not in capsys.readouterr().out
+
+
+def test_add_auto_fills_campaign_from_asks_mention_or_by(swarm_stack, tmp_path, monkeypatch):
+    import argparse
+    import swarm_cli
+    st = swarm_stack({"free": lane()})
+    sw = swarm_cli.script()
+    sw.ROOT = st.root
+    repo = tmp_path / "repo"; repo.mkdir()
+    ns = lambda f, tid, by=None: argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
+                                                    run=None, model=None, by=by, replace=None)
+    mention = tmp_path / "m.md"
+    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 953 item (d): edit a.py and run the narrow test.\n")
+    sw.cmd_add(ns(mention, "camp-mention"))
+    assert B.parse_headers((st.root / "queue" / "camp-mention.md").read_text())[0]["campaign"] == "953"
+    by = tmp_path / "b.md"
+    by.write_text(f"cwd: {repo}\nlane: free\nEdit b.py and run the narrow test.\n")
+    sw.cmd_add(ns(by, "camp-by", by="asks-953"))
+    assert B.parse_headers((st.root / "queue" / "camp-by.md").read_text())[0]["campaign"] == "953"
+    explicit = tmp_path / "e.md"
+    explicit.write_text(f"cwd: {repo}\nlane: free\ncampaign: 900\nASKS 953: edit c.py and run the narrow test.\n")
+    sw.cmd_add(ns(explicit, "camp-explicit"))
+    assert B.parse_headers((st.root / "queue" / "camp-explicit.md").read_text())[0]["campaign"] == "900"
+    camp = sw._campaign; monkeypatch.setitem(camp._CAMPAIGN_HOOKS, "brief", B)
+    assert camp.auto_campaign("x", {}, "ask 2 questions; asks 30 users") == ""
+    assert camp.auto_campaign("bf-912-a", {}, "see ASKS 5") == "912" and camp.auto_campaign("x", {"by": "asks-7"}, "see ASKS 5") == "7"
+    assert camp.auto_campaign("res-1234-abcd", {"by": "merge_train:owner"}, "Resolve conflict; ASKS 1234 landed on main") == "", "merge-train briefs quote main-side subjects; never auto-fill from them"
+    assert camp.auto_campaign("bf-1234-res", {"by": "merge_train"}, "ASKS 1234") == ""
+    assert camp.brief_campaign("camp-mention", st.root) is None, "a filled-in campaign must not hold a job's own notice back"
+    assert camp.brief_campaign("camp-explicit", st.root) == "900"
+
+
+def test_a_resolver_brief_joins_no_campaign_by_the_commits_it_quotes(tmp_path, monkeypatch):
+    from swarm.core import campaign as camp
+    monkeypatch.setitem(camp._CAMPAIGN_HOOKS, "brief", B)
+    quoted = "Resolve the conflict. Main side: 1a2b3c4 Merge fx-1 (ASKS 784)\n"
+    (tmp_path / "queue").mkdir(); (tmp_path / "out").mkdir()
+    for tid, head in (("res-x", "by: merge_train:desk\n"), ("res-y", "by: merge_train:desk\ncampaign: 784\n"), ("bf-784-a", "by: merge_train:desk\n"), ("fx-2", "by: desk\n")):
+        (tmp_path / "queue" / f"{tid}.md").write_text(f"cwd: /r\nlane: any\n{head}{quoted}")
+    assert camp.members("784", tmp_path) == ["bf-784-a", "fx-2", "res-y"]
+    assert camp.auto_campaign("res-x", {"by": "merge_train:desk"}, quoted) == "" and camp.auto_campaign("fx-2", {"by": "desk"}, quoted) == "784"

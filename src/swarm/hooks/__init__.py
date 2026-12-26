@@ -18,15 +18,10 @@ def load_checks(directory=None):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             out.append({"name": getattr(mod, "NAME", p.stem), "measure": getattr(mod, "MEASURE", ""),
-                        "kinds": tuple(getattr(mod, "KINDS", ())), "check": mod.check})
+                        "kinds": tuple(getattr(mod, "KINDS", ())), "check": mod.check, "module": mod})
         except Exception as e:
             out.append({"name": p.stem, "measure": "", "kinds": (), "error": f"{type(e).__name__}: {e}"})
     return out
-
-
-def list_checks(directory=None):
-    """(NAME, MEASURE) of every check file, for `swarm stats`; a broken file still names its error."""
-    return [{"name": c["name"], "measure": c["measure"]} for c in load_checks(directory)]
 
 
 def run(job_id, kind, diff, final_text, brief="", checks=None):
@@ -39,7 +34,7 @@ def run(job_id, kind, diff, final_text, brief="", checks=None):
             continue
         if kinds and kind and kind not in kinds:
             continue
-        if name == "empty_done" and (_config.noop_expected(base) or _config.report_only(base, brief) or _config.report_only(base, final_text)):
+        if name == "empty_done" and (_config.noop_expected(base) or _config.report_only(base, brief) or _config.report_only(base, final_text) or _config.verdict_answer(brief, final_text)):
             continue
         try:
             finding = c["check"](diff or "", final_text or "")

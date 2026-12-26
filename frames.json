@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "ab": 0.5,
+  "deepseek_line": "Minimize thinking tokens. Reason only as much as necessary. Do not loop, re-evaluate correct ideas, or generate long theoretical discussions. Prefer action and verification over endless deliberation. Be concise in both thinking and final response.",
   "off_lanes": ["godeepseek", "vercel", "subq", "fireworks"],
   "build": {
     "name": "build-frame",
@@ -33,13 +34,7 @@
       "version": 1,
       "kinds": ["build"],
       "lanes": ["fireworks", "vercel"],
-      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
-      "next": {
-        "tail": "Keep every test the brief does not name, and keep it passing; a failing test is a finding: fix the code or report it.",
-        "version": 2,
-        "share": 0.5,
-        "append": true
-      }
+      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge"
     },
     "RV_ASK": {
       "name": "RV_ASK",
@@ -47,13 +42,7 @@
       "kinds": ["review"],
       "lanes": ["fireworks", "vercel"],
       "requires": "Read the diff and run the tests it touches. Fix real defects only",
-      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
-      "next": {
-        "tail": "A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use.",
-        "version": 2,
-        "share": 0.5,
-        "append": true
-      }
+      "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge"
     },
     "rebuild_move": {
       "name": "rebuild_move",
@@ -63,11 +52,38 @@
       "lanes": ["fireworks", "vercel"],
       "measure": "merged clean share, fixed within 24 h, unnamed test deletions per merge",
       "next": {
-        "tail": "A move keeps behaviour line for line: same error handling, same names callers use; run the tests of every file you move or delete.",
+        "tail": "A move keeps behaviour line for line: same error handling, same names callers use; run the tests of every file you move or delete. Shrink only by removing dead code and duplication: keep docstrings and explanations, and keep one statement per line (never pack statements with ';').",
         "version": 2,
         "share": 0.5,
         "append": true
-      }
+       }
+    },
+    "research_relay": {
+      "name": "research_relay",
+      "version": 1,
+      "kinds": ["build", "plan"],
+      "ids": ["resq-"],
+      "requires": "solution-only",
+      "head": "This is a clean-reset solution-only research relay: use only the question, objective and incumbent solution in the brief; do not ask for or reconstruct earlier transcripts or hidden reasoning.",
+      "tail": "Return the complete candidate solution and end with the RESEARCH_RESULT line naming the score and artifact."
+    },
+    "research_arm": {
+      "name": "research_arm",
+      "version": 1,
+      "kinds": ["build", "plan"],
+      "ids": ["resq-"],
+      "requires": "AFnF idea-basin arm",
+      "head": "Explore exactly this one AFnF idea-basin arm as an independent candidate solution; keep its result separable so it can be scored against the objective beside the other arms.",
+      "tail": "End with the RESEARCH_RESULT line naming qid, round, arm, score and artifact."
+    },
+    "research_referee": {
+      "name": "research_referee",
+      "version": 1,
+      "kinds": ["build", "plan"],
+      "ids": ["resq-"],
+      "requires": "Plateau referee",
+      "head": "Act as the plateau referee: score each candidate against the measurable objective, keep the best, and apply the patience and min_delta rule from the brief without inventing missing numbers.",
+      "tail": "End with the PLATEAU_REFEREE line naming qid, round, best score, plateau yes/no and a one-line reason."
     }
   }
 }

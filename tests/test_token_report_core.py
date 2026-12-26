@@ -70,7 +70,7 @@ class FakeTele:
 def test_pure_helpers(tmp_path, monkeypatch):
     from swarm.core import config
     p = tmp_path / "routing.json"
-    p.write_text('{"site": {"project_prefixes": ["home-u--sessions-", "home-u-workspace-", "home-u-agent-memory-"]}}')
+    p.write_text('{"site": {"project_prefixes": ["home-u--sessions-", "home-u-workspace-", "home-u-memory-"]}}')
     monkeypatch.setattr(config, "PATH", p)
     cur, prev, c0, c1, p0, p1 = R.token_windows("2026-12-22", 7)
     assert c0 == "2026-12-16" and c1 == "2026-12-22" and p0 == "2026-12-09" and p1 == "2026-12-15"
@@ -80,7 +80,7 @@ def test_pure_helpers(tmp_path, monkeypatch):
     assert R.fmt_tok(123456) == "123k" and R.fmt_tok(0) == "0"
     assert R.owner_of("-home-u--sessions-desk-b") == "desk-b"
     assert R.owner_of("home-u-workspace-repo-a") == "repo-a"
-    assert R.owner_of("home-u-agent-memory-desk-a") == "desk-a"
+    assert R.owner_of("home-u-memory-desk-a") == "desk-a"
     assert R.owner_of("tmp-x") == "tmp" and R.owner_of("") == "unknown"
 
 

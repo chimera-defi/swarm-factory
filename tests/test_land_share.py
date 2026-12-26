@@ -101,3 +101,76 @@ def test_discarded_tokens_skip_branches_whose_drop_reason_says_landed(tmp_path):
     repos = {"repox": [{"key": "lost-job", "state": "dropped"}, {"key": "landed-job", "state": "dropped"}, {"key": "onmain-job", "state": "lost"}]}
     got = L.discarded_tokens(root, repos)
     assert got == {"repox": 500}, got
+
+
+def test_land_brief_keeps_host_pin_with_reason_and_runs_tests_on_a_box(tmp_path, monkeypatch):
+    owners, made = _tested(tmp_path, monkeypatch, lambda repo: {"landing": {"pr_only": [str(repo)]}, "repos": {"public": [repo.name]}})
+    assert owners()
+    text = made[0]
+    assert "where: host" in text and "host_why: merging into this repo's local main" in text
+    assert "run the tests for what changed on a box when the repo allows it" in text
+    assert "needs no rerun only when the rebase leaves it on the base the train tested" in text
+    assert "merge visibly" in text
+
+
+def test_land_brief_hands_open_pr_to_next_pass_without_waiting(tmp_path, monkeypatch):
+    owners, made = _tested(tmp_path, monkeypatch, lambda repo: {"landing": {"pr_only": [str(repo)]}, "repos": {}})
+    assert owners()
+    text = made[0]
+    for step in ("--watch", "wait for ci", "watch checks", "wait for checks"):
+        assert step not in text.lower()
+    opening, later = text.split("PR already open at job start:")
+    assert "gh pr create" in opening and "report the PR URL and head SHA" in opening
+    assert "end the job immediately" in opening and "next land pass" in opening
+    assert "gh pr merge" not in opening and "git worktree remove" not in opening
+    assert "check once" in later and "every check passes" in later
+    assert "gh pr merge" in later and "--match-head-commit" in later
+    assert "After a verified merge" in later and "git worktree remove" in later
+    assert "review by a model other than" in text and "git merge --no-ff" in text
+
+
+def _auto_root(tmp_path, monkeypatch):
+    repo, root = mkrepo(tmp_path / "repo"), tmp_path / "swarm"
+    (root / "queue").mkdir(parents=True); (root / "done").mkdir()
+    git(repo, "remote", "add", "origin", "https://github.com/someone/else.git")
+    git(repo, "checkout", "-qb", "lane/w-swarm")
+    (repo / "w.txt").write_text("w\n"); git(repo, "add", "w.txt"); git(repo, "commit", "-qm", "w")
+    git(repo, "checkout", "-q", "main")
+    monkeypatch.setattr(L.config, "load", lambda *a, **k: {"landing": {"auto": [str(repo)]}, "repos": {}})
+    now = time.time(); made = []
+    add = lambda bid, text: ((root / "queue" / f"{bid}.md").write_text(text), made.append(bid), True)[-1]
+    table = [{"repo": str(repo), "name": repo.name, "wait": [{"info": "lane/w-swarm", "at": now - 8 * 3600, "tested": True}],
+              "oldest": now - 8 * 3600, "since_h": None, "discarded": 0}]
+    return repo, root, now, made, add, table
+
+
+def _finish(root, bid, state="ok"):
+    (root / "queue" / f"{bid}.md").rename(root / "done" / f"{bid}.md")
+    with open(root / "STATUS.tsv", "a") as fh: fh.write(f"2026-12-26T10:00Z\tcommandcode\t{bid}\t{state}\tcommits=1 sha=abc1234\n")
+
+
+def test_prep_brief_has_no_host_words_and_no_where_header(tmp_path, monkeypatch):
+    from swarm.boxes import pins
+    repo, root, now, made, add, table = _auto_root(tmp_path, monkeypatch)
+    text = L.brief_prep(table[0] | {"wait": table[0]["wait"]}, "main")
+    assert "where:" not in text and pins.host_tool_hit(text) is None, text
+    assert L.owners(root, table, {str(repo): "main"}, now, add) == [made[0]] and made[0].startswith("landprep-")
+
+
+def test_host_phase_follows_a_prep_that_rebased_and_tested(tmp_path, monkeypatch):
+    repo, root, now, made, add, table = _auto_root(tmp_path, monkeypatch)
+    L.owners(root, table, {str(repo): "main"}, now, add); prep = made[0]
+    assert L.active_land(root) == {str(repo.resolve())} and not L.owners(root, table, {str(repo): "main"}, now + 60, add)
+    _finish(root, prep)
+    assert L.owners(root, table, {str(repo): "main"}, now + 7200, add) == [made[1]] and made[1].startswith("landhost-")
+    host = (root / "queue" / f"{made[1]}.md").read_text()
+    assert "where: host" in host and f"Prep job {prep} rebased" in host and "git rebase" not in host.split("Review:")[0]
+
+
+def test_failed_prep_falls_back_to_the_full_host_landing(tmp_path, monkeypatch):
+    repo, root, now, made, add, table = _auto_root(tmp_path, monkeypatch)
+    L.owners(root, table, {str(repo): "main"}, now, add); prep = made[0]
+    _finish(root, prep, "fail")
+    assert L.owners(root, table, {str(repo): "main"}, now + 7200, add) == [made[1]] and made[1].startswith("landhost-")
+    assert "where: host" in (root / "queue" / f"{made[1]}.md").read_text() and "Prep job" not in (root / "queue" / f"{made[1]}.md").read_text()
+    assert "rebase on current" in (root / "queue" / f"{made[1]}.md").read_text()

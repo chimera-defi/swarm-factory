@@ -1,0 +1,3 @@
+# Job types that must run unchanged on the host or the box: name | repo path | command
+# Repo path is relative to this repo's root (or absolute). Each repo is exported at one sha, tracked files only.
+repo tests | . | git init -qb main && git add -A && git -c user.name=p -c user.email=p@localhost commit -qm x && SWARM_ROUTING=$PWD/examples/routing.example.json python3 -m pytest tests -q -p no:cacheprovider

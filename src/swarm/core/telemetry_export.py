@@ -1,4 +1,4 @@
-"""Public telemetry export: provider/model/thinking/fast/boost detail plus one roll-up per provider; no ids, repos, paths, quotas or accounts leave it."""
+"""Public telemetry export: provider/model/thinking/speed settings (fast, boost, where_run, speed_basis) detail plus one roll-up per provider; no ids, repos, paths, quotas or accounts leave it."""
 import collections, datetime as dt, json, pathlib, re, statistics
 
 from swarm.core import telemetry_parse as _tp, telemetry_schema as _tschema, telemetry_views as _tv
@@ -85,7 +85,7 @@ def _summarize_export(rows, provider, hours, plan_fee, provider_plan_jobs, rollu
                 job_mix=mix, null_reasons=reasons)
 
 def export(hours=48, out=None, root=None, db=None, now=None):
-    """JSON export for the public article (default 48 h): one row per provider+model+thinking+fast+boost and one provider roll-up."""
+    """JSON export for the public article (default 48 h): one row per provider+model+thinking+speed settings (fast, boost, where_run, speed_basis) and one provider roll-up."""
     path = pathlib.Path(db) if db else _T["db_path"](root or _T["ROOT"])
     if not path.exists(): raise FileNotFoundError(str(path))
     con = _T["connect"](ro=True, path=path)   # read-only: export never migrates or writes the live db
@@ -128,18 +128,19 @@ def export(hours=48, out=None, root=None, db=None, now=None):
         window = {"hours": hours, "since": _tp.iso(since), "until": _tp.iso(now)}
         as_of = _tp.iso(now)
         clean = lambda v: _safe_label(v) if isinstance(v, str) else v
-        def make_row(rs, prov, model=None, th=None, fast=None, boost=None, rollup=False):
-            pv, md, tt = clean(prov), clean(model), clean(th)
+        def make_row(rs, prov, model=None, th=None, fast=None, boost=None, where_run=None, speed_basis=None, rollup=False):
+            pv, md, tt, wr, sb = clean(prov), clean(model), clean(th), clean(where_run), clean(speed_basis)
             s = _summarize_export(rs, pv or prov, hours, plan_fee, provider_plan_jobs, rollup=rollup)
             reasons = dict(s.pop("null_reasons"))
             if rollup:
-                for k in ("model", "thinking", "fast", "boost"): reasons[k] = "provider roll-up (no single value)"
+                for k in ("model", "thinking", "fast", "boost", "where_run", "speed_basis"): reasons[k] = "provider roll-up (no single value)"
             else:
-                for k, v, why in (("model", md, "model not recorded"), ("thinking", tt, "thinking level not recorded"), ("fast", fast, "fast lever not recorded"), ("boost", boost, "boost lever not recorded")):
+                for k, v, why in (("model", md, "model not recorded"), ("thinking", tt, "thinking level not recorded"), ("fast", fast, "fast lever not recorded"), ("boost", boost, "boost lever not recorded"),
+                                  ("where_run", wr, "where_run not recorded"), ("speed_basis", sb, "speed basis not recorded")):
                     if v is None: reasons[k] = why
-            return dict(provider=pv, model=md, thinking=tt, fast=fast, boost=boost, rollup=rollup, **s, window=window, as_of=as_of, null_reasons=reasons)
+            return dict(provider=pv, model=md, thinking=tt, fast=fast, boost=boost, where_run=wr, speed_basis=sb, rollup=rollup, **s, window=window, as_of=as_of, null_reasons=reasons)
         detail_groups = collections.defaultdict(list)
-        for r in norm: detail_groups[(r["provider"], r["model"], r["thinking"], r["fast"], r["boost"])].append(r)
+        for r in norm: detail_groups[(r["provider"], r["model"], r["thinking"], r["fast"], r["boost"], clean(r.get("where_run")), clean(r.get("speed_basis")))].append(r)
         rows_out = [make_row(rs, *k) for k, rs in sorted(detail_groups.items(), key=lambda kv: tuple((x is None, str(x)) for x in kv[0]))]
         rows_out += [make_row([r for r in norm if r["provider"] == prov], prov, rollup=True) for prov in sorted(providers)]
         data = {"window": window, "as_of": as_of, "hours": hours, "rows": rows_out}

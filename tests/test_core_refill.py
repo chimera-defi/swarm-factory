@@ -1,0 +1,113 @@
+"""core/refill: held is not empty, blocked or worked rows stay out, tries are capped, rows queue."""
+import calendar
+import json
+from types import SimpleNamespace
+
+from swarm.core import refill
+
+NOW = 1798290000   # 12-26 13:00Z
+
+
+def cells(rid, owed="us", state="OPEN", check=""):
+    return " | ".join([rid, "12-26", f"words of {rid}", "owner-a", owed, state, "", check])
+
+
+def test_a_load_held_queue_is_not_empty():
+    assert refill.need(37, 4, 30, 47.0, 18)[0] is False
+    assert "held, not empty" in refill.need(37, 4, 30, 47.0, 18)[1]
+    assert refill.need(1, 4, 30, 47.0, 18)[0] is True
+    assert refill.need(40, 4, 30, 2.0, 18)[0] is True   # idle slots, nothing holding the host
+    assert refill.need(60, 0, 30, 2.0, 18)[0] is False
+    assert refill.need(40, 25, 30, 2.0, 18)[0] is False
+
+
+def test_parked_rows():
+    why = lambda **kw: refill.parked(cells("1", **kw).split(" | "), NOW)
+    assert why() == ""
+    assert why(owed="operator: new key") == "operator"
+    assert why(state="OPEN: HOLD 12-21") == "parked"
+    assert why(check="12-29 09:05 -03") == ""
+    assert why(check="01-20 09:05 -03") == "deferred"
+    assert why(check="12-26 12:00 -03") == ""
+
+
+def env_for(tmp_path, added, queued=0):
+    root = tmp_path / "root"
+    for d in ("queue", "taken", "done"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    (root / "taken" / "asknext-2.md").write_text("cwd: /l\nlane: any\ncampaign: ASKS 2\n")
+    (root / "DUE.tsv").write_text("*\tboss\trule-3\ttrue\n")
+    rows = [(r, f"words of {r}", "", cells(r, owed="op" if r == "4" else "us")) for r in ("1", "2", "3", "4")]
+    state, woke = {}, []
+    return SimpleNamespace(
+        ROOT=root, LEDGER=tmp_path / "ledger", DRY=False, woke=woke, state=state,
+        sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30, "load_stop": 18}},
+                           status_rows=lambda h: [["t", "x", "asknext-3", "ok", ""]]),
+        queued_count=lambda supply=True: queued + (40 if supply else 0), load1=lambda: 1.0,
+        read=lambda p: p.read_text() if p.exists() else "",
+        jload=lambda p, d: json.loads(state["refill.json"]) if "refill.json" in state else d,
+        put=state.__setitem__,
+        live_sessions=lambda: {"owner-a"}, unowned_names=lambda: set(),
+        open_rows=lambda: iter(rows),
+        add_brief=lambda bid, text: added.append((bid, text)) or True,
+        wake=lambda who, msg: woke.append(who) or True,
+        base=lambda t: t.removesuffix("-cont"),
+        drop_rows=lambda: [{"brief": "lost-job", "disposition": "needs-requeue"}, {"brief": "asknext-3", "disposition": "needs-requeue"}],
+        requeue_rows=lambda rs: [(r["brief"], "queued", f"{r['brief']}-cont on any") for r in rs],
+    )
+
+
+def test_run_queues_only_free_rows_once(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    line = refill.run(env=env, now=NOW)
+    ids = [b for b, _ in added]
+    assert [i.split("-")[1] for i in ids] == ["1", "unlanded"], line   # 2 live, 3 passed, 4 operator
+    assert "by: owner-a" in added[0][1] and "privacy: private" in added[0][1]
+    assert all("\nwhere: host\n" in text for _, text in added)   # a box has no live ledger and keeps the report it writes
+    assert env.woke == ["owner-a"] and "lost-job-cont" in line and "asknext-3-cont" not in line
+    added.clear()
+    line = refill.run(env=env, now=NOW + 1200)
+    assert added == [] and "leftovers 0" in line, line   # tried within 6 h
+    for n in range(1, 5):
+        refill.run(env=env, now=NOW + n * 7 * 3600)
+    assert json.loads(env.state["refill.json"])["rows"]["1"]["n"] == refill.MAX_TRIES
+
+
+def test_run_adds_nothing_to_a_held_queue(tmp_path):
+    added = []
+    env = env_for(tmp_path, added, queued=37)
+    env.load1 = lambda: 47.0
+    assert refill.run(env=env, now=NOW).startswith("held, not empty") and added == []
+
+
+def test_a_row_naming_unowned_code_anywhere_is_skipped(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    env.unowned_names = lambda: {"old-repo"}
+    env.repo_of = lambda text: None
+    env.open_rows = lambda: iter([("7", "a title", "", cells("7") + " | next: ~/workspace/old-repo/tests/t.py")])
+    refill.run(env=env, now=NOW)
+    assert not [b for b, _ in added if b.startswith("refill-7-")]
+
+
+def test_requeue_refuses_unowned_code(swarm_stack, monkeypatch, tmp_path):
+    from conftest import lane
+    o = swarm_stack({"free": lane()}, repos={"unowned": ["old-repo"]}).load("ops_loop")
+    env, seen = o.refill_env(), []
+    monkeypatch.setattr(o._requeue, "requeue_needs", lambda rows, **kw: seen.append(kw["add"]) or [])
+    env.requeue_rows([])
+    brief = tmp_path / "x.md"
+    brief.write_text("cwd: /w/old-repo\nlane: codex\ntask\n")
+    assert seen[0](o.ROOT, brief, "x-cont") == (1, "unowned repo")
+
+
+def test_an_unmerged_job_holds_the_loop_for_a_day_only(tmp_path):
+    from swarm.core import queue
+    # the ledger's own row shape: time-only first cell, the dated stamp last
+    old = ["05:43Z", "fireworks", "bf-7-x", "ok", "commits=1 sha=a", "2026-12-25T05:43Z"]
+    env = SimpleNamespace(ROOT=tmp_path, landed_file=lambda r: r / "landed.txt", read=lambda p: "",
+                          sw=SimpleNamespace(status_rows=lambda h: [old]))
+    now = calendar.timegm((2026, 12, 26, 15, 0, 0))
+    assert queue.loop_outcome({}, ["bf-7-x"], now, env=env) == ("empty", None)
+    assert queue.loop_outcome({}, ["bf-7-x"], now - 86400, env=env) == ("pending", None)

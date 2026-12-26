@@ -4,6 +4,8 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import fcntl
+import fnmatch
+import gzip
 import hashlib
 import json
 import os
@@ -11,12 +13,13 @@ import pathlib
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tarfile
 import time
 
 from swarm.core import config as _config
-from swarm.core import history
+from swarm.core import history, tmp_scan
 
 MARK = {".venv": ("pyvenv.cfg",), "target": ("CACHEDIR.TAG", ".rustc_info.json")}
 REGEN = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"} | set(MARK)
@@ -25,6 +28,44 @@ ARCHIVE_MAX = 50 * 1024 * 1024
 # ---- 8a tidy: worktrees, declared scratch paths, old out logs and leftovers; disk guard halves age limits
 SWEEP_EVERY, SWEEP_LOAD, TIDY_PRESSURE_MIN = 3600, 8.0, 20 * 60
 TMP = os.path.realpath("/tmp")
+_HEX16, _HEX8 = "[0-9a-f]" * 16, "[0-9a-f]" * 8
+SWARM_TMP_GLOBS = (
+    "fx-job-*", "fx-one-*", "fx-two-*", "work-*.res", "work-*.err", "uv-*.lock",   # test fixtures; uv tool lock, skipped while held open
+    "job-*", f"*-{_HEX16}.*", f"*-{_HEX16}-*-{_HEX8}.*", "bg[0-9]*", "swarm-*", "boxrefs-*", "snap-*-*",   # box job workspace/files, box background dirs and swarm temp dirs
+    "sw-check-base-*", "campaign-plan-*", "testguard-*", ".spawn-*", "tmp*", "cancel-*",   # tests/conftest.py isolate(), tests/test_cancel.py
+    "feed-*", "refresh-fail-*",   # walletradar tests: merchant feed, refresh scripts
+    "com.google.Chrome.*", ".com.google.Chrome.*",   # headless Chrome profiles and Chrome temp files (signed/exact prefix)
+    "portfolio-price-cache-*.lock", "portfolio-human-book-*.lock",   # portfolio-single-source-of-truth price/book locks
+    "crss-no-live-model.*", "wr-redirects-*", "ct-*",   # test shims, walletradar redirects, mesh-proof token check
+    "sync-*", "refresh-json-*", "apply-activity-*", "feed-race-*",   # walletradar scratch repos
+)
+# Writer signatures for the standard 24-hour sweep
+_STATUS = history.status_file("").name
+TMP_SIGNED = {"tmp*": (_config.ROUTING_NAME, _STATUS), "cancel-*": (_STATUS,), "feed-*": ("pricing.json",), "refresh-fail-*": ("scripts",)}
+# extra writer signatures: glob -> tuples of files that must all exist inside the dir
+TMP_SIGS = {"crss-no-live-model.*": (("claude", "codex", "agy"),), "wr-redirects-*": (("frontend/scripts/build-redirects.js",),),
+            "ct-*": (("a.css",), ("a.html",), ("a.js",)), "sync-*": (("T.md",), ("scripts", "data", "frontend")),
+            "refresh-json-*": (("bin", "data", "scripts"),), "apply-activity-*": (("data", "frontend", "scripts"),),
+            "feed-*": (("feed.xml",),),
+            "tmp*": (("c.csv", "d.json", "monthly.csv", "o.csv"), ("bin", "m.log", "w"), ("ARMS.csv", "QUEUE.md", "STATUS.json", "out.md"), ("boxes.json",),
+                     ("A37_BOXES.tsv", "boxes.json", "boxes.json.lock"), (".a37_peak", "AGENT37_WATCH.log"), ("LANE_BENCH.tsv", "LANE_BENCH.md", "lane_bench.json"))}
+TMP_CHROME_FILE = re.compile(r"^\.com\.google\.Chrome\.[A-Za-z0-9]{6}$")
+TMP_NO_GIT = ("crss-no-live-model.*", "wr-redirects-*", "ct-*", "sync-*", "refresh-json-*", "apply-activity-*", "feed-race-*")
+
+
+def _tmp_sig_ok(name, p, mode):
+    if name.startswith("com.google.Chrome."):
+        return stat.S_ISDIR(mode) and os.path.lexists(os.path.join(p, "SingletonCookie"))
+    if name.startswith(".com.google.Chrome."): return bool(TMP_CHROME_FILE.match(name)) and stat.S_ISREG(mode)
+    if stat.S_ISDIR(mode) and any(fnmatch.fnmatchcase(name, g) for g in TMP_NO_GIT) and os.path.lexists(os.path.join(p, ".git")):
+        return False
+    sig = next((s for g, s in TMP_SIGNED.items() if fnmatch.fnmatchcase(name, g)), None)
+    sigs = next((v for g, v in TMP_SIGS.items() if fnmatch.fnmatchcase(name, g)), ())
+    if not sig and not sigs: return True
+    isdir = stat.S_ISDIR(mode)
+    return isdir and ((bool(sig) and any(os.path.exists(os.path.join(p, x)) for x in sig))
+                      or (bool(sigs) and any(all(os.path.exists(os.path.join(p, x)) for x in req) for req in sigs)))
+OPENCODE_NEVER = ("claude-",)
 PROVEN = "tidy_proven.json"   # {repo: {branch: tip}} with landing proof
 ARCHIVE_DIRS = ("queue-parked", "queue-paused-1215", "queue-paused-hamster-1219", "parked-owner-1217", "haiku1216", "queue-rejected")   # queue-duet is live (gather_live)
 
@@ -32,8 +73,7 @@ ARCHIVE_DIRS = ("queue-parked", "queue-paused-1215", "queue-paused-hamster-1219"
 def tidy_conf(conf=None, env=None):
     base = {"out_days": 14, "archive_days": 190, "min_free_pct": 15, "work_max_gb": 150, "roots": [], "load_max": SWEEP_LOAD}
     if conf is None:
-        try:
-            r = env.load_routing(); conf = r.get("tidy", {}) if isinstance(r, dict) else {}
+        try: r = env.load_routing(); conf = r.get("tidy", {}) if isinstance(r, dict) else {}
         except (Exception, SystemExit): conf = {}
     if isinstance(conf, dict):
         for k in base:
@@ -75,8 +115,7 @@ def _pack_out_archive(out, day, paths):
         for p in paths:
             if p.is_dir() and not p.is_symlink():
                 want |= {f.relative_to(out).as_posix() for f in p.rglob("*") if f.is_file() and not f.is_symlink()}
-            else:
-                want.add(p.relative_to(out).as_posix())
+            else: want.add(p.relative_to(out).as_posix())
         if not want <= _archive_names(tmp): raise OSError("archive listing is missing files")
         os.replace(tmp, dest)
         return True
@@ -118,6 +157,39 @@ def tidy_safe(path, roots, known_repos, env=None):
     return ap, ""
 
 
+def _brief_archive(p, root, mtime):
+    """Gzip a brief's text to root/archive/briefs/YYYY-MM/<stem>.md.gz (month from its mtime), mode 0600, temp then rename;
+    a name already taken by another file gets a numeric suffix. The destination path, or None when archiving failed."""
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return None
+    try:
+        month = dt.datetime.fromtimestamp(mtime, dt.timezone.utc).strftime("%Y-%m")
+        adir = pathlib.Path(root) / "archive" / "briefs" / month
+        adir.mkdir(parents=True, exist_ok=True)
+        stem = p.name[:-3] if p.name.endswith(".md") else p.name
+        dest = adir / f"{stem}.md.gz"
+        n = 0
+        while dest.exists() or dest.is_symlink():
+            n += 1
+            dest = adir / f"{stem}-{n}.md.gz"
+        tmp = adir / f".{dest.name}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "wb") as fh:
+                with gzip.GzipFile(fileobj=fh, mode="wb", mtime=int(mtime)) as gz:
+                    gz.write(data)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, dest)
+        except OSError:
+            try: tmp.unlink()
+            except OSError: pass
+            return None
+        return str(dest) if os.path.isfile(dest) else None
+    except OSError:
+        return None
+
+
 def tidy_briefs(env=None):
     out = {}
     try: dirs = [d for d in env.root.iterdir() if d.is_dir() and not d.is_symlink() and (d.name.startswith("queue-") or d.name == "parked" or d.name.startswith("parked-"))]
@@ -144,10 +216,14 @@ def tidy_statuses(env=None):
     return rows, fails
 
 
-def tidy_base(repo, env=None):
+def tidy_base(repo, env=None, cache=None):
+    key = ("base", repo)
+    if cache is not None and key in cache: return cache[key]
+    out = None
     for ref in ("main", "master", "origin/main", "origin/master"):
-        if env.gq(repo, "rev-parse", "--verify", "-q", ref) is not None: return ref
-    return None
+        if env.gq(repo, "rev-parse", "--verify", "-q", ref) is not None: out = ref; break
+    if cache is not None: cache[key] = out
+    return out
 
 
 def tidy_merged(repo, base, env=None):
@@ -179,7 +255,7 @@ def _tidy_statuses(cache=None, env=None):
 
 
 def _tidy_proof(repo, branch, base=None, statuses=None, cache=None, env=None):
-    base = base or tidy_base(repo, env)
+    base = base or tidy_base(repo, env, cache)
     if not branch or not base: return False
     key = ("proof", repo, base, branch)
     if cache is not None and key in cache: return cache[key]
@@ -217,12 +293,17 @@ def tidy_changes(d, env=None):
 
 def tidy_wt(d, cache=None, env=None):
     p = os.path.realpath(d)
-    top, common = env.gq(d, "rev-parse", "--show-toplevel"), env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    ck = ("common", p)
+    if cache is not None and ck in cache: common = cache[ck]
+    else:
+        common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if cache is not None: cache[ck] = common
+    top = env.gq(d, "rev-parse", "--show-toplevel")
     if not top or not common or os.path.realpath(top.strip()) != p: return None
     repo, branch = os.path.dirname(common.strip()), (env.gq(d, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
     gitdir = (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
     busy = bool(gitdir) and any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
-    base, ahead = tidy_base(repo, env), None
+    base, ahead = tidy_base(repo, env, cache), None
     if base:
         cnt = env.gq(d, "rev-list", "--count", f"{base}..HEAD")
         ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
@@ -303,18 +384,19 @@ def tidy_repos(R=None, extra=(), env=None):
     return sorted(out)
 
 
-def tidy_reconcile(c, repos, dry, env=None):
+def tidy_reconcile(c, repos, dry, env=None, cache=None):
     """Landing proof is truth: add proven lane branches to landed, drop stale READY, reconcile telemetry."""
-    proven, st = {}, _tidy_statuses(env=env)
+    proven, st = {}, _tidy_statuses(cache, env)
     try: before = json.loads(env.read(env.root / PROVEN) or "{}")   # proven by an earlier sweep: holds while the tip has not moved and is still in base
     except ValueError: before = {}
     if not isinstance(before, dict): before = {}
     for repo in repos:
-        base = tidy_base(repo, env)
+        base = tidy_base(repo, env, cache)
         if base:
             proven[repo] = {}
-            for b, tip in _tidy_candidates(repo, base, env=env).items():
+            for b, tip in _tidy_candidates(repo, base, cache, env).items():
                 ok, how = (True, "") if before.get(repo, {}).get(b) == tip else _landed_proof(repo, b, base, st, env)
+                if cache is not None: cache[("proof", repo, base, b)] = ok
                 if ok: proven[repo][b] = tip
                 elif not dry: env.log_no_landed(env.root, b, how)
     if not dry: env.put(PROVEN, json.dumps(proven))
@@ -392,24 +474,24 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     free_pct, work_gb, guard = _tidy_pressure(conf, env)
     half = 2 if guard else 1
     job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
-    rows, kept, kept_bytes, removed, wt_removed, freed, repos, owner_counts = [], {}, {}, 0, 0, 0, set(), {}
+    rows, kept, kept_bytes, removed, wt_removed, freed, repos = [], {}, {}, 0, 0, 0, set()
     deferred, work_over = [], work_gb > float(conf["work_max_gb"])
-    cache = {}
+    cache = {"statuses": statuses}
 
-    def keep(reason, p="", size=0):
-        kept[reason] = kept.get(reason, 0) + 1; kept_bytes[reason] = kept_bytes.get(reason, 0) + size
-        rows.append((str(p), reason, size))
+    def keep(reason, p="", size=None):
+        kept[reason] = kept.get(reason, 0) + 1
+        if size is not None: kept_bytes[reason] = kept_bytes.get(reason, 0) + (size or 0)
+        rows.append((str(p), reason, size or 0))
 
     def gone(p, reason, size=0, repo=""):
         nonlocal removed, freed
+        size = size or 0
         removed += 1; freed += size; rows.append((str(p), reason, size))
-        if repo and not dry:
-            owner = env.tidy_owner(repo)
-            if owner: owner_counts[owner] = owner_counts.get(owner, 0) + 1
 
     def remove_wt(d, repo, why, size, pin_sha=None, force=()):
         nonlocal removed, freed, wt_removed
         d = pathlib.Path(d)
+        if size is None: size = env.du(d)
         if dry: wt_removed += 1; gone(d, why, size); return True
         tips = env.reflog_tips(repo, d)
         if tips is None: keep("reflog check failed", d, size); return False
@@ -435,11 +517,12 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     discovered = set()
     for d in wts:
         common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        cache[("common", os.path.realpath(d))] = common
         if common and common.strip():
             repo = os.path.dirname(common.strip())
             if os.path.isdir(repo): discovered.add(os.path.realpath(repo))
     sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
-    added_landed, merged_git = tidy_reconcile(c, sweep_repos, dry, env)
+    added_landed, merged_git = tidy_reconcile(c, sweep_repos, dry, env, cache)
     seen_paths = set()
     for d in wts:
         seen_paths.add(os.path.realpath(d))
@@ -452,11 +535,12 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                 else: keep("leftover remove failed", d, size)
             else: keep("not a worktree", d)
             continue
-        size = env.du(d)
+        size = None
         if info["busy"]: keep("merge/rebase in progress", d, size); continue
         if tidy_busy(d, c, env): keep("in use", d, size); continue
         if info["dirty"]:
-            if now - max(int(env.gq(d, "log", "-1", "--format=%ct") or 0), env.newest(d)) < 86400: keep("dirty <24h", d, size); continue
+            ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+            if now - ct < 86400 or now - max(ct, env.newest(d)) < 86400: keep("dirty <24h", d, size); continue
             if not dry:
                 if tidy_busy(d, env.gather_live(), env): keep("in use", d, size); continue   # the sweep's own snapshot may be minutes old
                 if any((env.du(d / e) if (d / e).is_dir() else (d / e).lstat().st_size) > ARCHIVE_MAX for e in info["ignored"]): keep("dirty, ignored files over 50 MB", d, size); continue
@@ -465,7 +549,6 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                 if not sha: keep("dirty, not pinned", d, size); continue
             remove_wt(d, info["repo"], "dirty >24h (pinned)", size, None if dry else sha, ("--force",)); continue
         name, branch = d.name, info["branch"]
-        last = max(int(env.gq(d, "log", "-1", "--format=%ct") or 0), env.newest(d))
         tip_match = bool(branch) and bool(info["ref_sha"]) and info["head"] == info["ref_sha"]
         train = bool(branch) and (name.startswith(("train-", "land-", "merge", "landing")) or d.parent.name == "land" or branch.startswith(("land/", "train/")))
         if branch:
@@ -480,9 +563,16 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
             else: why = "finished clean (branch ref kept)"
         else: why = "detached finished (pinned)"
         if info["ignored"]: why += "+ignored-only"
-        if now - last < job_age:
-            if work_over: deferred.append((last, d, info["repo"], size, why, info["head"], info["ignored"])); continue
-            keep("recent <2h", d, size); continue
+        # A finished lane already on base needs no two-hour grace period.
+        row = statuses.get(name)
+        finished = (row and row[3] in {"ok", "reviewed", "dropped"} and not train
+                    and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
+        if not finished:
+            ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+            last = ct if (not work_over and now - ct < job_age) else max(ct, env.newest(d))
+            if now - last < job_age:
+                if work_over: deferred.append((last, d, info["repo"], size, why, info["head"], info["ignored"])); continue
+                keep("recent <2h", d, size); continue
         if info["ignored"] and not dry and not env.archive_ignored(name, d, info["ignored"]):
             keep("archive failed", d, size); continue
         remove_wt(d, info["repo"], why, size, info["head"])
@@ -500,8 +590,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
         porcelain = out[1] if out[0] == 0 else ""
         for i, block in enumerate((b for b in porcelain.split("\n\n") if b.strip())):
             if i == 0: continue   # main checkout: never touch
-            wtp = next((l[9:].strip() for l in block.splitlines() if l.startswith("worktree ")), "")
-            ref = next((l[7:].strip() for l in block.splitlines() if l.startswith("branch ")), "")
+            wtp = next((l[9:].strip() for l in block.splitlines() if l.startswith("worktree ")), ""); ref = next((l[7:].strip() for l in block.splitlines() if l.startswith("branch ")), "")
             rp = os.path.realpath(wtp) if wtp else ""; tmp = _inside(rp, TMP) if rp else False
             if not rp or not (tmp or ref.startswith("refs/heads/")): continue
             if rp in seen_paths or rp == os.path.realpath(repo) or not os.path.isdir(rp) or os.path.islink(wtp): continue
@@ -638,16 +727,61 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                     stt = p.lstat()
                     if stt.st_mtime >= old_cut: continue
                     size = 0 if p.is_symlink() else stt.st_size
+                    brief = (not p.is_symlink()) and stat.S_ISREG(stt.st_mode) and n.endswith(".md") and not dry
+                    if brief and _brief_archive(p, env.root, stt.st_mtime) is None:
+                        keep("brief archive failed", p, size); continue
                     if dry: gone(p, "old leftover", size)
                     else: p.unlink(); gone(p, "old leftover", size)
                 except OSError: keep("leftover remove failed", p)
 
+    if os.path.isdir(TMP) and not os.path.islink(TMP):
+        opens = tmp_scan.open_paths()
+        live = {os.path.realpath(x) for x in c.get("cwds", [])} | known
+        def tmp_sweep(base, names, cut, reason, patterns=None):
+            rb = os.path.realpath(base)
+            busy = {o[len(rb)+1:].split(os.sep, 1)[0] for o in opens if o.startswith(rb + os.sep)}
+            inside = [rb] if rb in live else [o for o in live if o != rb]
+            for name in sorted(names):
+                if name in (".", "..") or name.startswith(OPENCODE_NEVER): continue
+                if patterns is not None and not any(fnmatch.fnmatchcase(name, g) for g in patterns): continue
+                p = os.path.join(base, name)
+                try: stt = os.lstat(p)
+                except OSError: continue
+                if stat.S_ISLNK(stt.st_mode): keep("tmp symlink refused", p); continue
+                if stt.st_uid != os.getuid(): continue
+                try:
+                    guard, label, size = tmp_scan.inspect_entry(p, stt, _tmp_sig_ok(name, p, stt.st_mode), cut)
+                except OSError: keep("tmp unreadable", p); continue
+                if guard: keep(guard, p); continue
+                why = label or reason
+                if name in busy: keep("tmp open", p); continue
+                if (any(p in t for t in c.get("texts", []))
+                        or any(o == p or o.startswith(p + os.sep) for o in live)
+                        or any(p.startswith(o + os.sep) for o in inside)):
+                    keep("tmp live brief", p); continue
+                if stat.S_ISDIR(stt.st_mode): size = env.du(p)
+                if dry: gone(p, why, size); continue
+                try:
+                    if label == "tmp empty": os.rmdir(p)
+                    elif stat.S_ISDIR(stt.st_mode):
+                        if env.rmtree(p): raise OSError("rmtree failed")
+                    else: os.unlink(p)
+                except OSError: keep("tmp remove failed", p, size); continue
+                gone(p, why, size)
+        try: names = os.listdir(TMP)
+        except OSError: names = []
+        tmp_sweep(TMP, names, now - 86400, "tmp swarm leftover", SWARM_TMP_GLOBS)
+        oc = os.path.join(TMP, "opencode")
+        if os.path.isdir(oc) and not os.path.islink(oc):
+            try: oc_names = os.listdir(oc)
+            except OSError: oc_names = []
+            tmp_sweep(oc, oc_names, now - 3 * 86400, "opencode tmp old")
+
     if dry:
         try:
-            (env.root / "out").mkdir(exist_ok=True)
-            (env.root / "out" / "tidy-dry.tsv").write_text("path\treason\tbytes\n" + "".join(f"{p}\t{r}\t{b}\n" for p, r, b in rows))
+            (env.root / "out").mkdir(exist_ok=True); (env.root / "out" / "tidy-dry.tsv").write_text("path\treason\tbytes\n" + "".join(f"{p}\t{r}\t{b}\n" for p, r, b in rows))
         except OSError: pass
-    kept_s = ", ".join(f"{k} {v} ({kept_bytes.get(k, 0) / GIB:.2f} GB)" for k, v in sorted(kept.items())) or "none"
+    kept_s = ", ".join(f"{k} {v}" + (f" ({kept_bytes[k] / GIB:.2f} GB)" if k in kept_bytes else "") for k, v in sorted(kept.items())) or "none"
     if dry:
         line = (f"dry: would remove {wt_removed} worktrees, {freed / GIB:.2f} GB freed, {len(sweep_repos)} repos swept; "
                 f"kept {sum(kept.values())} ({kept_s}); guard {'on' if guard else 'off'}")
@@ -658,14 +792,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
         history.save_work_disk(env.root, {"tidy": conf})
     if archived: line += f"; {archived}"
     st["tidy"] = line
-    if guard and not dry:
-        env.post(st, _config.site("status"), f"swarm tidy disk guard: free {free_pct:.0f}% (min {conf['min_free_pct']}%), work {work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
-    if not dry:
-        for owner, n in sorted(owner_counts.items()):
-            msg = f"swept {n} merged worktrees for you; no need to remove them yourself"
-            key = "ops-loop-" + hashlib.sha1((owner + msg).encode()).hexdigest()[:16]
-            if isinstance(st.get("posted"), list): st["posted"] = [k for k in st["posted"] if k != key]
-            env.post(st, owner, msg)
+    if guard and not dry: env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {free_pct:.0f}% (min {conf['min_free_pct']}%), work {work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
     return line
 
 
@@ -721,8 +848,7 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
     porcelain, removed = env.gq(repo, "worktree", "list", "--porcelain") or "", []
     for block in (b for b in porcelain.split("\n\n") if b.strip()):
         lines = block.splitlines()
-        wtp = next((l[9:].strip() for l in lines if l.startswith("worktree ")), "")
-        ref = next((l[7:].strip() for l in lines if l.startswith("branch ")), "")
+        wtp = next((l[9:].strip() for l in lines if l.startswith("worktree ")), ""); ref = next((l[7:].strip() for l in lines if l.startswith("branch ")), "")
         if not wtp or not ref.startswith("refs/heads/"): continue
         br = ref.removeprefix("refs/heads/")
         if br not in branches: continue

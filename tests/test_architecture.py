@@ -25,7 +25,11 @@ def target():
 
 def flat():
     """The modules that still sit at the top of the repository: python, the shell scripts and the lander CLI."""
-    names = subprocess.check_output(["git", "-C", str(TOP), "ls-files", "*.py", "swarm", "*.sh", "swarm-land"], text=True).split()
+    try:
+        names = subprocess.check_output(["git", "-C", str(TOP), "ls-files", "*.py", "swarm", "*.sh", "swarm-land"],
+                                        text=True, stderr=subprocess.DEVNULL).split()
+    except (OSError, subprocess.CalledProcessError):
+        names = [p.name for p in TOP.iterdir() if p.is_file() and (p.suffix in (".py", ".sh") or p.name in ("swarm", "swarm-land"))]
     return {n.removesuffix(".py").removesuffix(".sh"): TOP / n for n in names if "/" not in n and not n.startswith("test_")}
 
 
@@ -130,18 +134,25 @@ def test_single_state_owner():
             if token in text:
                 assert _owner_ok(m, owner), f"{m} names {token}; only {owner} may"
     old = flat()
+    now = {name: p.read_text() for name, p in old.items()}
     for token, owner in STATE_OWNER.items():
         if token not in MOST:
             continue
-        baseline = set()
         for name, p in old.items():
-            try:
-                head = subprocess.run(["git", "-C", str(TOP), "show", f"HEAD:{p.relative_to(TOP).as_posix()}"], capture_output=True, text=True).stdout
-            except OSError:
-                head = ""
-            if token in head and not _owner_ok(name, owner):
-                baseline.add(name)
-        for name, p in old.items():
-            if _owner_ok(name, owner) or token not in p.read_text():
+            if _owner_ok(name, owner) or token not in now[name]:
                 continue
-            assert name in baseline, f"old module {name} newly names {token} outside its owner"
+            try:
+                head = subprocess.run(["git", "-C", str(TOP), "show", f"HEAD:{p.relative_to(TOP).as_posix()}"],
+                                      capture_output=True, text=True, check=True).stdout
+            except (OSError, subprocess.CalledProcessError):
+                head = now[name]
+            assert token in head, f"old module {name} newly names {token} outside its owner"
+
+
+def test_flat_falls_back_to_walking_without_git(monkeypatch):
+    def no_git(*a, **k):
+        raise subprocess.CalledProcessError(128, "git")
+    monkeypatch.setattr(subprocess, "check_output", no_git)
+    names = flat()
+    assert {"ops_loop", "swarm", "swarm-land", "export"} <= set(names)
+    assert not any(n.startswith("test_") for n in names)

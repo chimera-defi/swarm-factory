@@ -703,7 +703,7 @@ def fetch(job, spec, *, client=None, dest=None, cwd=None, root=None, out_dir=Non
     return receipt
 
 
-SEARCH_KEY = pathlib.Path.home() / "secrets/omp_api.key"
+SEARCH_KEY = core_config.site_path("omp_key")
 SEARCH_URL = "https://cloud.stencil.so/v1/search"
 SEARCH_RETRY_S = 2
 

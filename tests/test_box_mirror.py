@@ -80,6 +80,7 @@ def test_a_public_lane_never_leaves_the_host_for_a_mirrored_path(monkeypatch):
     monkeypatch.setattr(offload, "box_available", lambda: True)
     monkeypatch.setattr(offload, "host_file_brief", lambda *a: False)
     monkeypatch.setattr(offload, "same_path_brief", lambda *a: True)
+    monkeypatch.setattr(offload, "_run", types.SimpleNamespace(draining=lambda: ""))
     assert offload.offload_why("pub", {"id": "x"}) == "" and offload.offload_why("any", {"id": "x"})
 
 
@@ -116,6 +117,27 @@ def test_a_secret_typed_into_a_merge_is_found(sync, tmp_path, monkeypatch):
     assert sync.pin("repo", "sib", tmp_path / "pin")[0]
 
 
+def test_the_sync_keeps_its_state_on_this_host_and_forgets_it_when_a_send_fails(sync, tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "gitleaks_bin", lambda: "gitleaks")
+    monkeypatch.setattr(sync, "pin", lambda *a: ("", "x"))
+    monkeypatch.setattr(sync, "sync_signature", lambda *a: "sig")
+    monkeypatch.setattr(sync, "sync_recent", lambda *a: False)
+    monkeypatch.setattr(sync, "admin", lambda *a, **k: "")
+    monkeypatch.setattr(sync, "send", lambda *a: None)
+    (tmp_path / "box").mkdir()
+    (tmp_path / "box" / "mirror.list").write_text("file c.txt\n")
+    monkeypatch.setattr(sync, "HERE", tmp_path / "box")
+    state = tmp_path / "mirror_sync.json"
+    assert sync.main(state_root=tmp_path) == 0 and state.exists()
+    monkeypatch.setattr(sync, "send", lambda *a: (_ for _ in ()).throw(SystemExit("send failed")))
+    with pytest.raises(SystemExit): sync.main(state_root=tmp_path)
+    assert not state.exists(), "the box manifest is gone, so the next tick must send again"
+    with pytest.raises(SystemExit): sync.cli(["--state-root", str(tmp_path)])
+    assert "send failed" in (tmp_path / "mirror_sync.failed").read_text()
+    monkeypatch.setattr(sync, "send", lambda *a: None)
+    assert sync.cli(["--state-root", str(tmp_path)]) == 0 and not (tmp_path / "mirror_sync.failed").exists()
+
+
 def test_everything_not_listed_and_passing_is_removed_from_the_box(sync, tmp_path):
     root = tmp_path / "root"
     for f in ("workspace/kept/a", "workspace/dropped/a", ".config/crss/kept.json", ".config/crss/old.json"):
@@ -124,3 +146,88 @@ def test_everything_not_listed_and_passing_is_removed_from_the_box(sync, tmp_pat
     subprocess.run(["python3", "-c", sync.prune_script(str(root), ["workspace/kept", ".config/crss/kept.json", "linked"])], check=True)
     assert sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file() or p.is_symlink()) == [".config/crss/kept.json", "workspace/kept/a"]
     assert tmp_path.is_dir() and not (root / "workspace" / "dropped").exists()
+
+
+def _tick_env(tmp_path, monkeypatch):
+    home = tmp_path / "home"; repo = mkrepo(home / "sib"); (home / "c.txt").write_text("one")
+    root = tmp_path / "root"; (root / "box").mkdir(parents=True)
+    (root / "box" / "mirror.list").write_text("repo sib\nfile c.txt\n")
+    (root / "ops_loop.py").write_text("")
+    log = tmp_path / "sent.log"
+    body = (
+        "import os, pathlib, sys\n"
+        "with open(os.environ['FAKE_MIRROR_LOG'], 'a') as f: f.write('run\\n')\n"
+        "rc = int(os.environ.get('FAKE_MIRROR_RC', '0'))\n"
+        "if rc: sys.stderr.write(os.environ.get('FAKE_MIRROR_ERR', 'boom') + '\\n')\n"
+        "sys.exit(rc)\n")
+    (root / "box" / "mirror_sync.py").write_text(body)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("FAKE_MIRROR_LOG", str(log))
+    monkeypatch.delenv("FAKE_MIRROR_RC", raising=False)
+    import importlib.machinery, importlib.util
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("FAKE_MIRROR_ROOT", str(root))
+    monkeypatch.setenv("REPO_SRC", str(repo_root / "src"))
+    ld = importlib.machinery.SourceFileLoader("swarm_mirror_tick_mod", str(repo_root / "swarm"))
+    sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_mirror_tick_mod", ld))
+    ld.exec_module(sw)
+    sw.ROOT = root
+    calls = []
+    sw.load = lambda: {"tick": {}, "lanes": {}}
+    sw.cmd_land = lambda a: calls.append("land")
+    sw.cmd_nudge = lambda a: calls.append("nudge")
+    sw.cmd_status = lambda a: calls.append("status")
+    return sw, calls, home, repo, log
+
+
+SRUN = ('while [ $# -gt 0 ]; do case "$1" in --user|--quiet) shift;; --unit|-p|--property) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n'
+        '"$@"\nrc=$?\ncase $rc in 0|2) python3 -c \'import os,pathlib,sys;sys.path.insert(0,os.environ["REPO_SRC"]);from swarm.boxes import mirror;root=pathlib.Path(os.environ["FAKE_MIRROR_ROOT"]);mirror.sync_record(root/"mirror_sync.json",mirror.sync_signature(root/"box"/"mirror.list",pathlib.Path.home()))\'\n;; esac\nexit 0\n')
+
+
+def test_tick_syncs_only_when_a_listed_branch_or_file_changes(tmp_path, monkeypatch, fake_bin):
+    import argparse
+    fake_bin.add("systemd-run", SRUN)
+    monkeypatch.setattr(mirror, "COOLDOWN_S", 0)
+    sw, calls, home, repo, log = _tick_env(tmp_path, monkeypatch)
+    sw.cmd_tick(argparse.Namespace())
+    assert calls == ["land", "nudge", "status"], calls
+    assert log.read_text().splitlines() == ["run"]
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run"], "unchanged entries are not sent again"
+    git(repo, "branch", "lane/new")
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run", "run"], "a new branch triggers a send"
+    (home / "c.txt").write_text("two")
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run", "run", "run"], "a changed listed file triggers a send"
+
+
+def test_a_failed_tick_sync_logs_one_line_and_still_finishes_the_tick(tmp_path, monkeypatch, fake_bin):
+    import argparse
+    fake_bin.add("systemd-run", SRUN)
+    monkeypatch.setattr(mirror, "COOLDOWN_S", 0)
+    sw, calls, home, repo, log = _tick_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("FAKE_MIRROR_RC", "1")
+    monkeypatch.setenv("FAKE_MIRROR_ERR", "box refused sib\nsecond line")
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run"]
+    assert calls == ["land", "nudge", "status"], "the tick continues past a mirror failure"
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run", "run"], "a failure is not recorded as a successful send"
+    monkeypatch.delenv("FAKE_MIRROR_RC")
+    sw.cmd_tick(argparse.Namespace())
+    sw.cmd_tick(argparse.Namespace())
+    assert log.read_text().splitlines() == ["run", "run", "run"], "a successful retry is recorded"
+
+
+def test_a_second_sync_does_not_overlap_a_running_one(tmp_path, monkeypatch):
+    import argparse
+    from swarm.boxes import mirror
+    sw, calls, home, repo, log = _tick_env(tmp_path, monkeypatch)
+    with mirror.sync_lock(sw.ROOT) as got:
+        assert got
+        sw.cmd_tick(argparse.Namespace())
+        assert not log.exists(), "a held lock makes the tick skip the overlapping sync"
+        assert calls == ["land", "nudge", "status"]
+        with mirror.sync_lock(sw.ROOT) as again:
+            assert not again

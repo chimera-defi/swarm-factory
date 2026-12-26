@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import functools, hashlib, json, os, pathlib, re, subprocess, time
 
-from swarm.core import brief as _brief
+from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history
 
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
@@ -19,8 +19,27 @@ def configure(run_module=None):
     if run_module is not None: _run = run_module
 
 
-def brief_key(cwd, body):
-    return hashlib.sha1(f"{repo_root(cwd)}\n{body}".encode()).hexdigest()[:16]
+def brief_key(cwd, body, root=None):
+    return hashlib.sha1(f"{root or repo_root(cwd)}\n{body}".encode()).hexdigest()[:16]
+
+
+BRANCH_ROW = re.compile(r"(?im)^\s*-\s+(\S+)\s+([0-9a-f]{7,40})(?:\s|$)")
+
+
+def target_key(cwd, body, root=None):
+    """Fingerprint of the branch+tip target set in a residue/rnl ruling brief, ignoring its changing id, instructions and row order."""
+    if not re.search(r"(?im)^branches\b", body or ""): return ""
+    rows = {(m[1], m[2].lower()[:7]) for m in BRANCH_ROW.finditer(body or "")}
+    if not rows: return ""
+    target = "\n".join(f"{branch} {sha}" for branch, sha in sorted(rows))
+    return "t" + hashlib.sha1(f"{root or repo_root(cwd)}\nbranch-target\n{target}".encode()).hexdigest()[:15]
+
+
+def nochange_keys(cwd, body, root=None):
+    root = root or repo_root(cwd)
+    keys = [brief_key(cwd, body, root)]
+    if target := target_key(cwd, body, root): keys.append(target)
+    return keys
 
 
 def nochange_seen():
@@ -34,7 +53,9 @@ def remember_nochange(task):
     if not head or task["id"].startswith(("rv", "split-")): return
     with _run.pools.lock:
         tmp = _run.ROOT / ".preflight.json.tmp"
-        tmp.write_text(json.dumps({**nochange_seen(), brief_key(task["cwd"], task["brief"]): head})); os.replace(tmp, _run.ROOT / "preflight.json")
+        seen = nochange_seen()
+        for key in nochange_keys(task["cwd"], task["brief"]): seen[key] = head
+        tmp.write_text(json.dumps(seen)); os.replace(tmp, _run.ROOT / "preflight.json")
 
 
 def rv_target(tid):
@@ -44,12 +65,12 @@ def rv_target(tid):
 
 
 def reviewed_branch(tid, cwd):
-    """The lane branch an rv brief in cwd reviews; infer lane/<id>-swarm when cwd is the repo checkout."""
+    """The branch an rv brief in cwd reviews; infer lane/<id>-swarm, else a branch named <id>, when cwd is not on a lane branch."""
     br = _run.git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or ""
     if br.startswith("lane/") and not br.startswith(("lane/rv-", "lane/rv2-", "lane/train-", "lane/land-")):
         return br
     target, top = rv_target(tid), _run.git(cwd, "rev-parse", "--show-toplevel") or cwd
-    ref = _run.lp.lane_ref(top, f"lane/{target}-swarm") if target else ""   # an archived build keeps its full ref: git needs it
+    ref = (_run.lp.lane_ref(top, f"lane/{target}-swarm") or _run.lp.lane_ref(top, target)) if target else ""   # an archived build keeps its full ref: git needs it; a branch made by hand has the target's own name
     return ref.removeprefix("refs/heads/") if ref else (br if br.startswith("lane/") else "")
 
 
@@ -164,32 +185,132 @@ def train_tested(branch, repo, st=None):
     return bool(sha and main and src) and (src == sha or (patch_id(repo, main, sha) or "") == patch_id(repo, main, src))
 
 
+SENSITIVE_PATHS = frozenset({
+    "src/swarm/core/privacy.py", "src/swarm/core/secrets.py", "src/swarm/core/telemetry_export.py", "export.sh",
+})
+SENSITIVE_SYMBOLS = re.compile(
+    r"(?<![\w-])(?:PRIVACY_MARKERS|PRIVACY_UNSAFE|PRIVACY_REDACT|privacy_scan|privacy_unsafe|privacy_redact_markers|redact|"
+    r"mark_private|private_repo_names|private_repo_paths|file_value|scrub|key_in_tree|priv_report_in_tree|PRIV_REPORT_PATH|"
+    r"report_commit_line|output_line|public_brief|public_reason|brief_private|export|_export_cost|_summarize_export|"
+    r"_export_provider|_safe_label|paid_halted|paid_guard|paid_stops|is_paid|is_promo|under_floor|daily_spend|"
+    r"NEVER_QUARANTINE|Budget|daily_usd|floor_usd|promo_usd|money-figure|money-word|PAID_STOP)(?![\w-])")
+ADVERSARIAL_QUESTION = "What input does the new check now let through that the old one stopped?"
+REVIEW_SHRINK_SALT = ":974-review"
+HOLDOUT_SHARE = 0.25
+TINY_MAX_LINES = 15
+_DOC_DIR = re.compile(r"(?i)(?:^|/)(?:docs?|documentation|man|guides?)(?:/|$)")
+_PROTECTED_DOC = re.compile(
+    r"(?i)(?:^|/)(?:agents\.md|claude\.md|frames\.json|routing\.json|config(?:\.[^/]*)?)(?:/|$)"
+    r"|(?:^|/)(?:rules|prompts|\.claude|\.opencode|skills)(?:/|$)")
+
+
+def _git_read(repo, *args):
+    if _run is not None: return _run.git(str(repo), *args) or ""
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        return r.stdout if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError): return ""
+
+
+def sensitive_diff(repo, base, ref):
+    """True when base...ref touches an existing leak, export or money check path or symbol."""
+    if not repo or not base or not ref: return False
+    names = _git_read(repo, "diff", "--no-renames", "--name-only", f"{base}...{ref}").splitlines()
+    if any(n in SENSITIVE_PATHS for n in names): return True
+    diff = _git_read(repo, "diff", "--no-renames", "-U0", f"{base}...{ref}")
+    return any(SENSITIVE_SYMBOLS.search(ln[1:]) for ln in diff.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---")))
+
+
+def _prose(f):
+    """A prose doc: any .md, or a .txt under a documentation directory; a root .txt is usually build/dependency config (requirements.txt, CMakeLists.txt)."""
+    lf = f.lower()
+    return lf.endswith(".md") or (lf.endswith(".txt") and bool(_DOC_DIR.search(f)))
+
+
+def docs_only_diff(repo, base, ref):
+    """True when base...ref changes only prose .md or docs-directory .txt files and no agent instruction, rule, prompt or config file."""
+    files = [f for f in _git_read(repo, "diff", "--no-renames", "--name-only", f"{base}...{ref}").splitlines() if f]
+    return bool(files) and all(_prose(f) and not _PROTECTED_DOC.search(f) for f in files)
+
+
+def changed_lines(repo, base, ref):
+    """Added plus deleted lines in base...ref, or None for a binary/odd diff."""
+    ns, total = _git_read(repo, "diff", "--no-renames", "--numstat", f"{base}...{ref}"), 0
+    for line in ns.splitlines():
+        c = line.split("\t")
+        if len(c) < 3 or c[0] == "-" or c[1] == "-": return None
+        try: total += int(c[0]) + int(c[1])
+        except ValueError: return None
+    return total
+
+
+def _shrink_arm(tid):
+    """True when ASKS 974 low-risk review shrinking applies to tid: config switch on and not in the 25% holdout."""
+    if not tid: return False
+    from swarm.core import config, prompt
+    return config.review_shrink() and not prompt._hash_arm(tid, HOLDOUT_SHARE, REVIEW_SHRINK_SALT)
+
+
+def docs_review_skip(repo, base, ref, tid):
+    """True when base...ref is prose docs only, never sensitive, and the 974 arm skips its review."""
+    return _shrink_arm(tid) and docs_only_diff(repo, base, ref) and not sensitive_diff(repo, base, ref)
+
+
+def tiny_review(repo, base, ref, tid):
+    """True when base...ref is a tiny non-sensitive code diff under the 974 arm: one review, fast speed, never a second."""
+    if not _shrink_arm(tid) or sensitive_diff(repo, base, ref) or docs_only_diff(repo, base, ref): return False
+    n = changed_lines(repo, base, ref)
+    return n is not None and 0 < n <= TINY_MAX_LINES
+
+
+def _prefix_seen(prefix, tid):
+    return _has_review(prefix, tid) or _run.land_ready.verdict(prefix, tid, _run.ROOT, dir_names(_run.OUT)) != "none"
+
+
+def repo_unowned(repo):
+    """True when the repo at repo (or owning repo of a worktree path) is in repos.unowned."""
+    return os.path.basename(os.path.realpath(repo_root(str(repo)))).removesuffix(".git") in _run.land_ready.config.unowned()
+
+
 def queue_review(tid, path, branch, base_tip, by="", repo=""):
-    """Queue the review brief of a finished branch (two with review.count 2), atomically and only once."""
-    if review_exists(tid, path, branch): return False
+    """Queue the review brief of a finished branch (two with review.count 2; sensitive diffs always get one adversarial second review), atomically and only once."""
+    if repo_unowned(repo or path): return False
     tip = _run.git(path, "rev-parse", "HEAD") or _run.git(repo, "rev-parse", branch)
+    sensitive = sensitive_diff(repo or path, base_tip, tip or branch)
+    tiny = not sensitive and tiny_review(repo or path, base_tip, tip or branch, tid)
+    prefixes = (("rv", "Independent"), ("rv2", "Second independent"))
+    if sensitive:
+        todo = [(p, f) for p, f in prefixes if not _prefix_seen(p, tid)]
+    else:
+        if review_exists(tid, path, branch): return False
+        todo = list(prefixes[:(1 if tiny else 2) if _run.land_ready.config.review_rule()[0] else 1])
+    if not todo: return False
     owner = repo_root(repo or path)
     cwd = path if os.path.isdir(path) else owner or path   # never queue a review whose cwd is already gone
     at = f"repo: {owner}\ncommit: {tip}\n" if tip else ""   # take() reviews this commit if the worktree is gone by then
-    for prefix, first in (("rv", "Independent"), ("rv2", "Second independent"))[:2 if _run.land_ready.config.review_rule()[0] else 1]:
+    for prefix, first in todo:
         p = _run.QUEUE / f"{prefix}-{tid}.md"
         tmp = p.with_name("." + p.name + ".tmp")
-        tmp.write_text(
-            f"cwd: {cwd}\nlane: any\npri: 7\n{by}{at}{first} review of commits {base_tip[:10]}..HEAD in this repo. "
-            + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
+        adv = sensitive and prefix == "rv2"
+        fast = "speed: fast\n" if tiny and prefix == "rv" else ""
+        lead = f"Adversarial review of commits {base_tip[:10]}..HEAD in this repo. {ADVERSARIAL_QUESTION} " if adv else f"{first} review of commits {base_tip[:10]}..HEAD in this repo. "
+        text = (f"cwd: {cwd}\nlane: any\npri: 7\n{fast}{by}{at}{lead}"
+                + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
+        tmp.write_text(_derived.mark_derived(_run.ROOT, f"{prefix}-{tid}", text, _run.pools.R))
         os.replace(tmp, p)
     return True
 
 
 def queue_branch_review(tid, path, branch, repo, by=""):
     """Queue rv-<tid> when branch is ahead of the repo base and still has a substantive diff."""
+    if repo_unowned(repo or path): return False
     base_ref = _run.land_ready.base_of(repo)
     ahead = _run.git(repo, "rev-list", "--count", f"{base_ref}..{branch}")
     tip = _run.git(repo, "rev-parse", base_ref) if ahead and ahead != "0" else ""
     if not tip: return False
     merge_base = _run.git(repo, "merge-base", base_ref, branch) or tip
     here = pathlib.Path(path).is_dir()
-    if not _run.reviewable_diff(str(path if here else repo), merge_base, "HEAD" if here else branch): return False
+    if not _run.reviewable_diff(str(path if here else repo), merge_base, "HEAD" if here else branch, tid): return False
     return queue_review(tid, path, branch, merge_base, by, repo)
 
 
@@ -219,15 +340,15 @@ def review_patch_seen(tid, cwd=None, branch=None):
     return False
 
 
-def brief_review_none(tid, root=None, extra=()):
-    """True when the brief for tid (or an explicit continuation extra) carries `review: none` (header parsing from core.brief)."""
-    root = pathlib.Path(root or _run.ROOT)
+def brief_review(tid, root=None, extra=()):
+    """The `review:` header value (none/owner) for tid, its logical base or an explicit continuation extra, else ""."""
+    root = pathlib.Path(root or _run.ROOT); seen = set()
     for bid in dict.fromkeys(x for x in (tid, _run.base(tid), *extra) if x):
         for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
             try: headers = _run._read_brief_cached(root / d / f"{bid}.md")[1]
             except OSError: continue
-            if headers.get("review", "").strip().lower() == "none": return True
-    return False
+            if v := headers.get("review", "").strip().lower(): seen.add(v)
+    return "owner" if "owner" in seen else "none" if "none" in seen else ""
 
 
 _reviewed_recent = {}
@@ -248,13 +369,24 @@ def queue_tested_reviews():
     for branch, st in _run.land_ready.train_branches(_run.ROOT).items():
         if not isinstance(st, dict) or st.get("state") != "tested" or not st.get("repo") or not st.get("tid"): continue
         repo, tid = str(st["repo"]), str(st["tid"])
+        if repo_unowned(repo): continue
         ref, rtid = str(st.get("candidate") or branch), str(st.get("review_tid") or tid)
-        if brief_review_none(tid, extra=(rtid,) if _run.base(rtid) == tid else ()): continue
+        if brief_review(tid, extra=(rtid,) if _run.base(rtid) == tid else ()) in ("none", "owner"): continue
         wt = _run.WORK / rtid
-        if not job_succeeded(rtid, ok_ids) or review_exists(tid, wt, ref) or not train_tested(branch, repo, st): continue
+        if not job_succeeded(rtid, ok_ids) or not train_tested(branch, repo, st): continue
+        if review_exists(tid, wt, ref):
+            base = _run.land_ready.base_of(repo)
+            mb = _run.git(repo, "merge-base", base, ref) or base
+            if not sensitive_diff(repo, mb, ref): continue
+            same = _run.land_ready.reviewed_as_is(repo, base, ref, tid, _run.ROOT)[0]
+            rv_stems = [s for s in same if s.startswith("rv-")] or [f"rv-{tid}"]
+            rv2_stems = {f"rv2-{s[3:]}" for s in rv_stems}
+            if any(_prefix_seen("rv2", s[4:]) for s in rv2_stems): continue
+            rtid = min(rv2_stems)[4:]
+        else: rtid = tid
         by = next((f"by: run:{_run.sr.brief_owner(tid, (d / f'{tid}.md').read_text(errors='replace'))}\n"
                    for d in (_run.DONE, _run.QUEUE, _run.TAKEN, _run.ROOT / "queue-parked", _run.ROOT / "queue-merged") if (d / f"{tid}.md").exists()), "")
-        n += int(queue_branch_review(tid, wt, ref, repo, by))
+        n += int(queue_branch_review(rtid, wt, ref, repo, by))
     return n
 
 
@@ -279,12 +411,21 @@ def landed_names():
 
 def worked_bases():
     """Base ids with committed work recorded earlier (an ok STATUS row with commits>=1); a patch in out/ is no record."""
-    return {_run.base_all(r.job_id) for r in _ok_rows() if re.search(r"commits=[1-9]\d*", r.detail or "")}
+    return _worked_in(_ok_rows())
 
 
-def branch_landed(tid, repo):
+_worked = (None, frozenset())
+def _worked_in(rows):
+    """Asked for every queued brief under the start lock, so worked out once per parsed ledger (the same tuple until it changes)."""
+    global _worked
+    got = _worked
+    if got[0] is not rows: got = _worked = (rows, frozenset(_run.base_all(r.job_id) for r in rows if re.search(r"commits=[1-9]\d*", r.detail or "")))
+    return got[1]
+
+
+def branch_landed(tid, repo, main=None):
     """True when this brief's branch already carries its work on main (merged and work recorded); an empty no-work branch still runs."""
-    main, names, recorded = _run.rebase.default_branch(repo), landed_names(), _run.base_all(tid) in worked_bases()
+    main, names, recorded = main or _run.rebase.default_branch(repo), landed_names(), _run.base_all(tid) in worked_bases()
     for br in (f"lane/{tid}-swarm", f"lane/{_run.base(tid)}-swarm"):
         ref = _run.lp.lane_ref(repo, br); exists = bool(ref)
         merged = exists and _run.git(repo, "rev-list", "--count", f"{main}..{ref}") == "0"
@@ -305,6 +446,9 @@ def re_review_due(tid, cwd, body):
     branch, repo = reviewed_branch(tid, cwd), repo_root(cwd)
     head = _run.git(repo, "rev-parse", "-q", "--verify", branch + "^{commit}") if branch else ""
     if not head: return False
+    own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))
+    named, (seen, shas) = _brief.review_sha(body), _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), tid.split("-")[0] if own else "")
+    if named and seen: return bool(shas) and not any(_brief.same_commit(named, x) for x in shas)
     hm, rm = re.search(r"(?m)^commit: ([0-9a-f]{40})\b", body), re.search(r"commits \w+\.\.([0-9a-f]{40}|HEAD)\b", body)
     end = ("HEAD" if rm[1] == "HEAD" else rm[1] + "^{commit}") if rm else ""
     reviewed = hm[1] if hm else (_run.git(cwd, "rev-parse", "-q", "--verify", end) or "" if end else "")
@@ -315,8 +459,12 @@ def re_review_due(tid, cwd, body):
     return bool(reviewed and reviewed != head) or changed
 
 
-def _resolver_target(tid, repo):
-    """Target build id of a res-/resb-/rb-/rbb- brief, stripping an optional repo-name prefix on rb-/rbb-."""
+_NAMED_CONFLICT = re.compile(r"\bconflicts? of lane/(\S+)-swarm\b")
+
+
+def resolver_target(tid, repo, body=""):
+    """Target build id of a res-/resb-/rb-/rbb- brief: the one branch its text names, else its id without an optional repo-name prefix (rb-/rbb-). A sweep's id returns every day, so the id alone may mean an older branch."""
+    if not tid.startswith("rbb-") and (named := _NAMED_CONFLICT.search(body or "")): return named[1]
     target = _run.requeue_target(tid)
     if not target:
         return ""
@@ -328,40 +476,132 @@ def _resolver_target(tid, repo):
     return target
 
 
-def skip_reason(tid, cwd, body):
-    """Why this brief must not start (the work is done or queued elsewhere), else None."""
+_REVIEW_STEM = re.compile(r"^(rv|rv2|hamster-rv)")
+_RETRY_ROUND = re.compile(r"-(?:retry|rq)(?:-|$)")
+_END_STATUS = re.compile(r"^(ok|reviewed|fail|dropped|stuck|skipped|cancelled|noop|no_work|timeout|stopped|requeued|bad brief)")
+
+
+@functools.lru_cache(maxsize=2)
+def _ended_at(path, mtime_ns, size):
+    """job id -> its latest ledger status; a job whose last row is an end status is no longer running."""
+    out = {}
+    try: rows = _history.rows(path)
+    except Exception: return out
+    for r in rows:
+        if r.job_id: out[r.job_id] = r.status or ""
+    return out
+
+
+def ended_ids(path=None):
+    """job ids whose latest STATUS row is an end (ok/reviewed/fail/stopped/...): not running."""
+    path = path if path is not None else _history.status_file(_run.ROOT)
+    try: st = os.stat(path)
+    except OSError: return {}
+    return {job for job, st_ in _ended_at(path, st.st_mtime_ns, st.st_size).items() if _END_STATUS.match(st_)}
+
+
+_FAILISH = re.compile(r"^fail|sandbox error|commit failed|no-run")
+
+
+def last_statuses(path=None):
+    """job id -> its latest STATUS row's status."""
+    path = path if path is not None else _history.status_file(_run.ROOT)
+    try: st = os.stat(path)
+    except OSError: return {}
+    return _ended_at(path, st.st_mtime_ns, st.st_size)
+
+
+def _cli_target(tid):
+    """rv_target without the runner: the reviewed job id of a review id, rounds stripped."""
+    m = re.match(r"rv\d*-(.+)$", tid or "")
+    if not m: return ""
+    return re.sub(r"(-cont|-retry|-rq)+$", "", m[1].removesuffix("-nodiff"))
+
+
+def running_review_siblings(tid, cwd="", root=None):
+    """Review briefs already running (taken/, no end row yet) that review the same branch as tid's review would.
+
+    The original review of the branch, its rv2 twin and any sibling retry all count: one review per change, never paired."""
+    if not tid.startswith(("rv", "rv2", "hamster-rv")): return []
+    root = pathlib.Path(root) if root else (_run.ROOT if _run is not None else None)
+    if root is None: return []
+    target, branch, out = rv_target(tid) if _run is not None else _cli_target(tid), "", []
+    if _run is not None and tid.startswith(("rv", "rv2")): branch = reviewed_branch(tid, cwd) or ""
+    ended = ended_ids(_history.status_file(root))
+    try: taken = sorted((root / "taken").glob("*.md")) if (root / "taken").is_dir() else []
+    except OSError: taken = []
+    for p in taken:
+        stem = p.stem
+        if stem == tid or not _REVIEW_STEM.match(stem): continue
+        try: _text, headers, _b = _brief._read_brief_entry(p)
+        except Exception: continue
+        tgt = rv_target(stem) if _run is not None else _cli_target(stem)
+        if target and tgt == target: out.append(stem); continue
+        if _run is None: continue
+        sb = reviewed_branch(stem, headers.get("cwd") or "") or ""
+        if branch and sb and sb == branch: out.append(stem)
+    base = _run.base(tid) if _run is not None else re.sub(r"(-cont|-retry|-rq)+$", "", tid or "")
+    last = last_statuses(_history.status_file(root)) if _run is not None else {}
+    out = [s for s in dict.fromkeys(out) if not (s == base and _FAILISH.search(last.get(s, "")))]   # the job itself failed on the box: its retry may still go
+    return [s for s in out if s not in ended]
+
+
+_SKIP = {}
+def skip_reason(tid, cwd, body, fresh=True):
+    """Why this brief must not start (the work is done or queued elsewhere), else None. fresh asks now; not fresh reuses the scan answer for up to a minute while HEAD, main and the ledgers are unchanged."""
+    if not fresh:
+        key = _skip_key(tid, cwd, body)
+        if key in _SKIP: return _SKIP[key]
+        with _run.lp.ref_pass(): why = _skip_reason(tid, cwd, body)
+        if len(_SKIP) > 4000: _SKIP.clear()
+        _SKIP[key] = why; return why
+    with _run.lp.ref_pass(): return _skip_reason(tid, cwd, body)
+def _skip_key(tid, cwd, body):
+    root = pathlib.Path(_run.ROOT); st = []
+    for p in (root / "dropped.tsv", _history.status_file(root), root / "preflight.json"):
+        try: s = p.stat(); st.append((s.st_mtime_ns, s.st_size))
+        except OSError: st.append(None)
+    return (tid, cwd, hash(body), _run.git(cwd, "rev-parse", "HEAD", _run.rebase.default_branch(repo_root(cwd))), int(time.time() // 60), tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
+def _skip_reason(tid, cwd, body):
+    if tid.startswith("rv") and repo_unowned(cwd): return "unowned repo"
     if tid.startswith("rv") and _run.rv_no_diff(cwd, body, reviewed_branch(tid, cwd) or "HEAD"):
         return "no diff against its base"
-    repo = repo_root(cwd)
+    repo = repo_root(cwd); main = _run.rebase.default_branch(repo)
     try:
-        ok = _run.lp.landed_proof(repo, f"lane/{tid}-swarm", _run.rebase.default_branch(repo), status_file=_history.status_file(_run.ROOT))[0]
+        ok = _run.lp.landed_proof(repo, f"lane/{tid}-swarm", main, status_file=_history.status_file(_run.ROOT))[0]
     except Exception:
         ok = False
-    if branch_landed(tid, repo) or ok:
+    if branch_landed(tid, repo, main) or ok:
         return "branch already landed or dropped"
-    if tid.startswith(("res-", "resb-", "rb-", "rbb-")):
-        target = _resolver_target(tid, repo)
-        if target:
-            try:
-                tok = _run.lp.landed_proof(repo, f"lane/{target}-swarm", _run.rebase.default_branch(repo), status_file=_history.status_file(_run.ROOT))[0]
-            except Exception:
-                tok = False
-            if branch_landed(target, repo) or tok:
-                return "target already landed"
-            if {target, f"lane/{target}-swarm"} & _run.land_ready.dropped_branches(_run.ROOT):
-                return "target dropped"
+    target = ""
+    if tid.startswith(("res-", "resb-", "rb-", "rbb-", "req-")):
+        target = resolver_target(tid, repo, body)
+    elif re.search(r"(?:-again\d*|-cont|-retry|-rq)+$", tid):
+        target = _run.requeue_target(tid)
+    if target and target != tid:
+        try:
+            tok = _run.lp.landed_proof(repo, f"lane/{target}-swarm", main, status_file=_history.status_file(_run.ROOT))[0]
+        except Exception:
+            tok = False
+        if branch_landed(target, repo, main) or tok:
+            return "target already landed"
+        if _run.dropped_target(tid, target, body): return "target dropped"
     if any((d / f"{tid}-{s}.md").exists() for d in (_run.QUEUE, _run.TAKEN, _run.DONE) for s in ("cont", "retry", "rq")):
         return "superseded by its -cont, -retry or -rq"
+    if tid.startswith(("rv", "rv2")) and _RETRY_ROUND.search(tid):
+        sibs = running_review_siblings(tid, cwd)
+        if sibs:
+            return f"review still running: {', '.join(sibs[:3])}"
     if tid.startswith("rv"):
         target, branch = rv_target(tid), reviewed_branch(tid, cwd)
         repo = _run.git(cwd, "rev-parse", "--show-toplevel") or cwd
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"
-        own = _run.land_ready.config.review_rule()[0] and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's
+        own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's
         done = _run.land_ready.verdict(tid.split("-")[0], target, _run.ROOT, dir_names(_run.OUT)) != "none" if own else target and review_verdict_seen(target, cwd, branch)
         if target and done and not re_review_due(tid, cwd, body):
             return "review verdict already exists"
-    seen = nochange_seen().get(brief_key(cwd, body))
-    if seen and seen == _run.git(cwd, "rev-parse", "HEAD"):
+    seen, head = nochange_seen(), _run.git(cwd, "rev-parse", "HEAD")
+    if head and any(seen.get(key) == head for key in nochange_keys(cwd, body)):
         return "no-change on this base before"
     return None

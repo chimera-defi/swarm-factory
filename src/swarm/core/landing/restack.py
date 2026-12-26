@@ -6,19 +6,16 @@ branch untouched and is only counted: the merge train owns every conflict resolv
 brief for the branch is folded instead of spawning another one.
 A resolver's lane/<tid>-rs tip (or an existing rb-/res- resolver branch) is adopted with branch -f, old tip kept.
 Never touches main, a dirty worktree, or a branch with a running job (taken/<id>.md)."""
-import os, pathlib, re, tempfile
+import os, pathlib, re, tempfile, time
 from swarm.core import config
 from swarm.core.landing import proof, state as landing_state
 from swarm.core.paths import CHAIN, ROOT
 
-OPEN = re.compile(r"^lane/(?!rv-|rv2-|rb-|rbb-|res-|resb-|train-|land-).+-swarm$")
+OPEN = re.compile(r"^lane/(?!rv-|rv2-|rb-|rbb-|res-|resb-|req-|train-|land-).+-swarm$")
 
 
 def _g(d, *a, timeout=600):
-    r = landing_state.run_git(d, *a, timeout=timeout, config=("user.name=swarm-rebase", "user.email=swarm@localhost"))
-    if r is None:
-        return 124, "git unavailable or timed out"
-    return r.returncode, (r.stdout + r.stderr).strip()
+    return landing_state.run_rc(d, *a, timeout=timeout, config=("user.name=swarm-rebase", "user.email=swarm@localhost"))
 
 
 def git(d, *a):
@@ -80,8 +77,8 @@ def _brief_for_branch(stem, text, branch, t, fam):
     base = _brief_base(stem)
     if base in (t, fam): return True
     if base.startswith(("rv-", "rv2-")) and _brief_base(re.sub(r"^rv2?-", "", base)) in (t, fam): return True
-    if stem.startswith(("rbb-", "rb-", "res-", "resb-")):
-        rest = re.sub(r"(-r?\d+)$", "", _brief_base(re.sub(r"^(?:rbb|rb|resb|res)-", "", stem)))
+    if stem.startswith(("rbb-", "rb-", "res-", "resb-", "req-")):
+        rest = re.sub(r"(-r?\d+)$", "", _brief_base(re.sub(r"^(?:rbb|rb|resb|res|req)-", "", stem)))
         rfam = CHAIN.sub("", rest)
         if {rest, rfam} & {t, fam} or rest.endswith(("-" + t, "-" + fam)) or rfam.endswith("-" + fam): return True
     return False
@@ -104,11 +101,6 @@ def live_briefs(root, branch=None, kinds=None):
 def conflict_live_briefs(root, branch):
     """Live rb-/rbb-/res-/resb- conflict briefs covering this branch family."""
     return live_briefs(root, branch, kinds=("rb-", "rbb-", "res-", "resb-"))
-
-
-def _ready_branches(root, repo):
-    """Branches named in LAND_READY.tsv for this repo (any verdict, repo matched by basename/path when given)."""
-    return landing_state.ready_branches(root, repo)
 
 
 def running(root, branch, rv=True, own=None):
@@ -204,6 +196,80 @@ def rebase_branch(repo, branch, main, root=ROOT, dry=False):
             _g(repo, "worktree", "prune")
 
 
+def _until_ts(value):
+    """Epoch seconds for a hold's until: a number as-is, an ISO-8601 string (Z allowed), else None (never expires)."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value).strip()
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+def _branch_aliases(branch):
+    """A branch plus its rv-/rv2- review branch names, in both directions."""
+    b = str(branch or "").strip()
+    if not b: return set()
+    out = {b}
+    if b.startswith("lane/"):
+        rest = b[len("lane/"):]
+        base = next((rest[len(p):] for p in ("rv-", "rv2-") if rest.startswith(p)), None)
+        if base is not None:
+            out.update({"lane/" + base, *(f"lane/{p}{base}" for p in ("rv-", "rv2-"))})
+        else:
+            out.update(f"lane/{p}{rest}" for p in ("rv-", "rv2-"))
+    return out
+
+def _hold_for(holds, repo, branch):
+    """The hold covering this repo and branch: a repo-wide hold wins, else a branch hold for it or its rv branch."""
+    rp = os.path.realpath(os.path.expanduser(str(repo)))
+    if rp in holds: return holds[rp]
+    for b in _branch_aliases(branch):
+        if h := holds.get((rp, b)): return h
+    return None
+
+def _active_holds(entries, now):
+    """RCA Rule 6: the holds that still stand, {realpath: {owner, why, until}} plus {(realpath, branch): {...}} for
+    entries naming a branch (that branch and its rv branch only). A structured entry {repo, owner, until, why[, branch]}
+    lapses once now > until, so an expired hold never blocks the train; a plain repo name (legacy) is held until cleared."""
+    if isinstance(entries, dict):   # a single structured entry, or a legacy {repo: why} mapping
+        entries = [entries] if entries and {"repo", "owner", "until", "why"} & set(entries) else [
+            {**v, "repo": v.get("repo") or k} if isinstance(v, dict) else {"repo": k, "why": v if isinstance(v, str) else ""}
+            for k, v in entries.items()]
+    out = {}
+    for e in entries or []:
+        repo = owner = why = branch = ""
+        until = None
+        if isinstance(e, dict):
+            repo = str(e.get("repo") or "")
+            owner = str(e.get("owner") or "operator")
+            why = str(e.get("why") or "")
+            branch = str(e.get("branch") or "").strip()
+            until = _until_ts(e.get("until"))
+        elif isinstance(e, str):
+            repo = e
+        repo = repo.strip()
+        if not repo or (until is not None and now > until):
+            continue
+        val = {"owner": owner or "operator", "why": why.strip() or "held", "until": until}
+        if isinstance(e, dict) and e.get("since") not in (None, ""): val["since"] = _until_ts(e.get("since"))
+        rp = os.path.realpath(os.path.expanduser(repo))
+        if branch:
+            out[(rp, branch)] = {**val, "branch": branch}
+        else:
+            out[rp] = val
+    return out
+
+
 def _resolution_branch(repo, branch, main, root, branches):
     """Resolver output for lane/<tid>-swarm: lane/<tid>-rs (new convention), or an existing rb-/res- branch not still running."""
     name = pathlib.Path(repo).name
@@ -279,7 +345,8 @@ def tick(root=None, cfg=None, dry=False):
     if not isinstance(st, dict):
         st = {}
     cache = st.setdefault("conflicts", {})
-    clean, noop, conflicts, dirty, would, cached, folded = [], 0, [], 0, 0, 0, 0
+    clean, noop, conflicts, dirty, would, cached, folded, held = [], 0, [], 0, 0, 0, 0, 0
+    holds = _active_holds(cfg.get("hold", []), time.time())
     pr_only = {os.path.realpath(os.path.expanduser(str(x))) for x in (cfg.get("pr_only") or [])}
     for repo in landing_repos(cfg, root):
         if not os.path.isdir(repo):
@@ -298,6 +365,9 @@ def tick(root=None, cfg=None, dry=False):
         ready = landing_state.ready_branches(root, repo)
         for branch in refs:
             if not OPEN.match(branch) or (branch not in ready and not live_briefs(root, branch)) or running(root, branch):
+                continue
+            if _hold_for(holds, repo, branch):
+                held += 1
                 continue
             key = f"{repo}\0{branch}"
             branch_sha = git(repo, "rev-parse", branch)
@@ -334,9 +404,9 @@ def tick(root=None, cfg=None, dry=False):
     if not dry:
         landing_state.json_write(state_f, st)
     if dry:
-        return f"rebase dry: {would} would rebase"
+        return f"rebase dry: {would} would rebase, {held} held"
     return (f"rebase: {len(clean)} rebased, {cached} cached, {len(conflicts)} conflicts, "
-            f"{folded} briefs folded, {dirty} dirty, {noop} noop")
+            f"{folded} briefs folded, {dirty} dirty, {noop} noop, {held} held")
 
 
 restack = rebase_branch

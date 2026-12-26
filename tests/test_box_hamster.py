@@ -1,8 +1,7 @@
-"""boxes/hamster: the Hamster service behind the BoxProvider protocol, and the
-moved client still honours a patch on the flat module's ``call``. No network: a
-fake ``call`` stands in for the service.
-"""
+"""Hamster client and sandbox tests with a fake service."""
+import os
 import pathlib
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -10,57 +9,7 @@ for p in (str(ROOT / "src"), str(ROOT)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-import pytest
-
 from swarm.boxes import hamster
-from swarm.boxes.base import BoxSpec
-from swarm.boxes.hamster import HamsterBoxProvider
-
-
-def provider(replies):
-    calls = []
-
-    def call(tool, args, *a):
-        calls.append((tool, args))
-        return replies[tool]
-
-    return HamsterBoxProvider(call), calls
-
-
-def test_offers_the_seven_box_calls():
-    p = HamsterBoxProvider(lambda *a, **k: {})
-    assert callable(p.create) and callable(p.list) and callable(p.cost)
-
-
-def test_create_uses_the_repository_call_and_returns_a_box_info():
-    p, calls = provider({"create": {"repository": "owner/swarm-x"}})
-    info = p.create(BoxSpec(size="small", image="img", project="proj"))
-    assert info.provider == "hamster" and info.project == "proj" and info.box_id.startswith("swarm-")
-    assert calls[0][0] == "create" and calls[0][1]["path"].startswith("source/our-git/repositories")
-
-
-def test_list_reads_the_source_repositories():
-    p, calls = provider({"read": {"repositories": [{"fullName": "owner/a"}, {"fullName": "owner/b"}]}})
-    assert [b.box_id for b in p.list()] == ["owner/a", "owner/b"]
-    assert calls == [("read", {"path": "source"})]
-
-
-def test_cost_reads_the_billing_balance():
-    p, calls = provider({"get_billing": {"available": "1.25"}})
-    assert p.cost("swarm-x") == 1.25
-    assert calls[0][0] == "get_billing" and calls[0][1]["organizationId"] == p.org
-
-
-@pytest.mark.parametrize("method,args,match", [
-    ("upload", ("b", "local", "remote"), "upload"),
-    ("exec", ("b", ["echo", "hi"]), "no command"),
-    ("fetch", ("b", "remote", "local"), "fetch"),
-    ("delete", ("b",), "delete"),
-])
-def test_calls_the_service_lacks_raise_a_clear_error(method, args, match):
-    p = HamsterBoxProvider(lambda *a, **k: {})
-    with pytest.raises(NotImplementedError, match=match):
-        getattr(p, method)(*args)
 
 
 def test_a_patch_on_the_flat_module_reaches_the_moved_client(monkeypatch):
@@ -87,3 +36,59 @@ def test_an_answer_that_edits_outside_the_named_files_or_breaks_syntax_changes_n
     for bad in (block.format("other.py", "x = 2"), block.format("a.py", "x = (")):
         assert hamster.apply(good + bad + "DONE\n", str(repo), ["a.py"], "s")[0] == 1
         assert (repo / "a.py").read_text() == "x = 1\n" and (repo / "other.py").read_text() == "x = 1\n"
+
+
+def _hamster_cmd(swarm_stack, tmp_path, monkeypatch, name, sandbox, tid, body, privacy="safe", repos=None, opts=None):
+    from conftest import lane, mkrepo
+    repo = mkrepo(tmp_path / name)
+    st = swarm_stack(
+        {"hamster": lane(tool="hamster", model="h/m", gateway="h", privacy=privacy, cap=2, sandbox=sandbox)},
+        repos={"public": [str(repo)]} if repos is None else repos,
+    )
+    st.load("run")
+    from swarm.core import clean, worker
+    (tmp_path / "t").mkdir(exist_ok=True)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:   # a short path under tmp_path (no entry outside it, no host /tmp)
+        monkeypatch.setattr(clean, "TMP", f"/proc/self/fd/{fd}/t")
+        task = {"id": tid, "cwd": str(repo), "brief": body, "opts": dict(opts or {})}
+        spec, err = worker._command("hamster", task, str(repo), body, 1200)
+        assert err is None
+        td = pathlib.Path(spec["env"]["TMPDIR"])
+        rp = str(td.resolve())
+        assert td.is_dir() and len(str(td)) <= 40 and td.name.startswith("swarm-j-")
+    finally:
+        os.close(fd)
+    assert not rp.startswith(str(pathlib.Path(worker.ROOT).resolve()) + os.sep)
+    assert subprocess.run(["git", "-C", str(td), "rev-parse", "--show-toplevel"], capture_output=True).returncode != 0
+    return spec["cmd"], repo
+
+
+def test_hamster_build_uses_sandbox_only_when_the_flag_is_on_and_the_repo_is_public(swarm_stack, tmp_path, monkeypatch):
+    body = "Edit a.txt to say done.\n"
+    off, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "off", False, "fix-off", body)
+    assert "--sandbox" not in off and "--edit" not in off
+    on, repo = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "on", True, "fix-on", body, opts={"edit": True})
+    assert "--sandbox" in on and "--edit" not in on
+    rv, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "rv", True, "rv-on", "Independent review.\n")
+    assert "--sandbox" not in rv and "--edit" not in rv
+    private_repo, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privrepo", True, "fix-priv-repo", body, repos={"private": [str(tmp_path / "privrepo")]})
+    assert "--sandbox" not in private_repo
+    private_marker, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privbody", True, "fix-priv-body", "Send wallet 0x" + "a" * 40 + ".\n")
+    assert "--sandbox" not in private_marker
+
+
+def test_main_prints_the_token_estimate_and_measured_reply_tokens(capsys, monkeypatch):
+    monkeypatch.setattr(hamster, "balance", lambda call: hamster.FLOOR + 2)
+    monkeypatch.setattr(hamster, "call", lambda *args: {"status": "completed", "result": {"text": "done", "usage": {"toolCalls": 0}}})
+    assert hamster.main(["fix it"]) == 0
+    out = capsys.readouterr().out
+    assert "tokens~est=" in out and "tool_calls=0" in out
+    monkeypatch.setattr(hamster, "call", lambda *args: {"status": "completed", "result": {"text": "done", "usage": {"toolCalls": 1, "input_tokens": 5, "output_tokens": 7}}})
+    assert hamster.main(["fix it"]) == 0
+    out = capsys.readouterr().out
+    assert "tokens=in=5 out=7" in out and "tool_calls=1" in out and "tokens~est" not in out
+    monkeypatch.setattr(hamster, "call", lambda *args: {"status": "completed", "result": {"text": "done", "metrics": {"usage": {"toolCalls": [1, 2, 3], "input_tokens": 5}}}})
+    assert hamster.main(["fix it"]) == 0
+    out = capsys.readouterr().out
+    assert "tool_calls=3" in out and "tokens=in=5" in out

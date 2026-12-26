@@ -79,3 +79,26 @@ def test_a_claim_gives_the_review_to_the_other_model(runner, monkeypatch):
     old = time.time() - 30; os.utime(f, (old, old))
     assert run.take("a") is None and f.exists()
     assert run.take("b")["id"] == "rv-x"
+
+
+def test_a_leak_export_or_money_diff_gets_one_adversarial_review(runner):
+    run, root, r = runner
+    assert run.queue_branch_review("x", str(r), "lane/x-swarm", str(r))
+    assert sorted(p.name for p in (root / "queue").glob("*.md")) == ["rv-x.md"], "ordinary diff: one review"
+    for p in (root / "queue").glob("*.md"): p.unlink()
+    (r / "n.py").write_text("def privacy_scan(t):\n    return t\n")
+    git(r, "add", "n.py"); git(r, "commit", "-qm", "touch a leak check")
+    assert run.queue_branch_review("x", str(r), "lane/x-swarm", str(r))
+    assert sorted(p.name for p in (root / "queue").glob("*.md")) == ["rv-x.md", "rv2-x.md"], "sensitive diff gets the second, adversarial review"
+    assert "what input does the new check now let through that the old one stopped?" in (root / "queue" / "rv2-x.md").read_text().lower()
+    assert "let through that the old one stopped" not in (root / "queue" / "rv-x.md").read_text()
+    assert not run.queue_branch_review("x", str(r), "lane/x-swarm", str(r)), "only one adversarial review"
+    (root / "out" / "rv-x.a.log").write_text("VERDICT: land\n")
+    body = (root / "queue" / "rv2-x.md").read_text()
+    assert run.skip_reason("rv2-x", str(r), body) is None, "the adversarial review still runs after the first says land"
+    assert not run.queue_branch_review("x", str(r), "lane/x-swarm", str(r)), "an existing adversarial brief is not queued twice"
+    git(r, "checkout", "-q", "-b", "lane/y-swarm")
+    (r / "export.sh").write_text("#!/bin/bash\n")
+    git(r, "add", "export.sh"); git(r, "commit", "-qm", "touch export")
+    assert run.queue_branch_review("y", str(r), "lane/y-swarm", str(r))
+    assert "Adversarial review" in (root / "queue" / "rv2-y.md").read_text(), "a check path triggers too"

@@ -1,0 +1,23 @@
+#!/bin/bash
+# Forced SSH command for job users.
+# During rollout a first word that is exactly a lease token (16 hex digits, as sandbox_ssh generates)
+# is checked with jobctl before the rest runs; any other command runs unchanged.
+# Set JOBRUN_STRICT=1 in /etc/jobctl.conf (root-owned) to require a lease token for every command.
+set -u
+CONF=/etc/jobctl.conf
+JOBRUN_STRICT=0
+[ -r "$CONF" ] && . "$CONF"
+orig=${SSH_ORIGINAL_COMMAND:-}
+tok=${orig%% *}
+rest=
+[ "$tok" = "$orig" ] || rest=${orig#* }
+if [[ "$tok" =~ ^[0-9a-f]{16}$ ]]; then
+  [ -n "$rest" ] || { echo "jobrun: missing command" >&2; exit 2; }
+  u=$(/usr/bin/id -un) || exit 2
+  /usr/bin/sudo -n /usr/local/sbin/jobctl check "$u" "$tok" || { echo "jobrun: lease token does not hold $u" >&2; exit 1; }
+  exec /bin/bash -c "$rest"
+fi
+case "${JOBRUN_STRICT:-0}" in
+  1|true|yes) echo "jobrun: lease token required" >&2; exit 2 ;;
+esac
+exec /bin/bash -c "$orig"

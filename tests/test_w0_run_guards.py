@@ -227,13 +227,13 @@ def test_followup_landed_refuses_retry_cont_and_save_wip(swarm_stack, tmp_path):
 def test_stall_limits_and_notes(swarm_stack):
     run = swarm_stack(LANES).load("run")
     assert run.stall_s("x") == 300 and run.stall_s("x", "grok") == 300 and run.stall_s("x", "claude") == 300
-    assert run.stall_s("x", "devin") == 1800, "devin is silent until it ends"
-    assert run.stall_s("rv-x") == 900 and run.stall_s("rv-x", "devin") == 1800
+    assert run.stall_s("x", "devin") is None, "devin is silent until it ends: the time limit bounds it, not a log-silence stall"
+    assert run.stall_s("rv-x") == 900 and run.stall_s("rv-x", "devin") is None
     assert run.stall_s("sec-x") == 900 and run.stall_s("hunt-x") == 900, "sec-/hunt- sweeps run long and print only at the end"
     assert run.stall_note(300) == "stalled-5min-no-output" and run.stall_note(900) == "stalled-15min-no-output"
 
 
-def test_stuck_s_minutes_since_last_success(swarm_stack):
+def test_stuck_s_minutes_since_last_success(swarm_stack, monkeypatch):
     st = swarm_stack({"deepseek": lane()})
     T, run = st.root, st.load("run")
     now = 12 * 60   # 12:00Z
@@ -254,11 +254,16 @@ def test_stuck_s_minutes_since_last_success(swarm_stack):
     f.write_text("11:00Z\tx\ty\tstart\tz\n")
     assert run.stuck_s(now) == float("inf")                           # no ok row at all -> stuck
 
+    f.write_text("10:00Z\tx\ty\tstart\tz\n" * 60_000 + "11:58Z\tx\ty\tok\tz\n11:59Z\tx\ty\tstart\tz\n")
+    read, line = [], run.sr._line
+    monkeypatch.setattr(run.sr, "_line", lambda t: read.append(t) or line(t))
+    assert run.stuck_s(now) == 2 and len(read) == 2, "stops at the newest success: take() asks per brief and lane under the start lock"
+
     f.unlink()
     assert run.stuck_s(now) == float("inf")                           # no file -> stuck
 
 
-def test_a_landed_brief_is_skipped_but_its_continuation_still_runs(swarm_stack, tmp_path):
+def test_a_landed_brief_and_its_continuation_are_both_skipped(swarm_stack, tmp_path):
     stack = swarm_stack(LANES)
     root, run = stack.root, stack.load("run")
     repo = mkrepo(tmp_path / "repo")
@@ -267,8 +272,10 @@ def test_a_landed_brief_is_skipped_but_its_continuation_still_runs(swarm_stack, 
     (root / "landed.txt").write_text("lane/done2-swarm\n")
     for at, name in ((1, "done2"), (2, "done2-cont")):   # the original is older; on a tie the folder's order decides which is read first
         f = root / "queue" / f"{name}.md"; f.write_text(f"cwd: {repo}\nlane: any\ndo it\n"); os.utime(f, (at, at))
-    assert run.take("any")["id"] == "done2-cont", "the landed original never starts, and never kills its own continuation"
-    assert any(c[2] == "done2" and c[3] == "skipped" for c in _rows(root)), _rows(root)
+    assert run.take("any") is None, "neither a landed brief nor its continuation starts"
+    rows = _rows(root)
+    assert any(c[2] == "done2" and c[3] == "skipped" for c in rows), rows
+    assert any(c[2] == "done2-cont" and c[3] == "skipped" and "target already landed" in c[4] for c in rows), rows
 
 
 def test_cont_chain_parks_at_three_and_restart_stops_do_not_count(swarm_stack, tmp_path, monkeypatch):
@@ -348,8 +355,20 @@ def test_a_job_is_not_told_to_commit_a_private_report(swarm_stack):
     run = swarm_stack(LANES).load("run")
     tree = ("/r", "/r/work/x", "lane/x-swarm", "HEAD")
     assert "must commit its report" in run.report_commit_line(tree, "write docs/REPORT.md")
-    line = run.report_commit_line(tree, "write /home/a/priv_reports/x.md")
+    line = run.report_commit_line(tree, "write /srv/a/priv_reports/x.md")
     assert "no commit in this worktree" in line and "must commit its report" not in line
+
+
+def test_the_prompt_names_the_exact_output_path(swarm_stack):
+    run = swarm_stack(LANES).load("run")
+    tree = ("/r", "/r/work/x", "lane/x-swarm", "HEAD")
+    say = lambda out: run.job_prompt("task", "/r", tree, 3600, False, "Write the report to the output path.", output=out)
+    assert "/srv/owner/R.md: write the file there" in say("/srv/owner/R.md") and "reports/R.md" in say("/srv/owner/R.md")
+    for inside in ("docs/R.md", "/r/docs/R.md", "/r/work/x/docs/R.md"):
+        assert "is /r/work/x/docs/R.md:" in say(inside), inside
+    assert "no commit" in say("~/memory/agents/me/private/R.md")
+    private = say("/srv/a/priv_reports/R.md")
+    assert "no commit in this worktree" in private and "/srv/a/priv_reports/R.md" in private and "git add -f` in" not in private
 
 
 def test_a_tier_fallback_keeps_the_first_box_attempts_files(swarm_stack, tmp_path, monkeypatch):
@@ -378,3 +397,47 @@ def test_a_tier_fallback_keeps_the_first_box_attempts_files(swarm_stack, tmp_pat
         task = {"id": jid, "cwd": str(repo), "brief": "x\n", "opts": {"where": "sandbox", "run": "true"}, **extra}
         run.sandbox_once("any", task, (str(repo), str(repo), "lane/x", base), root / "out" / f"{jid}.log", False, only=["agent37"])
     assert kept == [True, False], "a 429 fallback resumes the attempt; an ordinary retry starts clean"
+
+
+def test_host_run_guard_points_repo_paths_and_fails_on_main_checkout_edit(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack(LANES)
+    root, run = stack.root, stack.load("run")
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "index.html").write_text("base\n")
+    git(repo, "add", "index.html"); git(repo, "commit", "-qm", "add index")
+    wt = tmp_path / "work" / "host1"
+    brief = f"edit {repo}/index.html\nwrite ~/ledger/report.md\n"
+    rewritten = run.rewrite_brief_paths(brief, str(repo), str(wt))
+    assert f"{wt}/index.html" in rewritten and f"{repo}/index.html" not in rewritten
+    assert "~/ledger/report.md" in rewritten, "outputs outside any repo must stay unchanged"
+
+    head = git(repo, "rev-parse", "HEAD").strip()
+    (root / "out" / "host1.any.log").write_text(f"edit {repo}/index.html\n")
+    task = {"id": "host1", "lane": "any", "cwd": str(repo), "brief": brief, "opts": {},
+            "file": root / "taken" / "host1.md", "shared": str(repo), "shared_head": head,
+            "shared_state": run.shared_snapshot(str(repo)), "parked_cont": True}
+    (repo / "index.html").write_text("edited in main checkout\n")
+    marker = run.stray_shared_change(task, "host1.any.log")
+    assert marker.startswith("tracked=") and "index.html" in marker
+
+    log = root / "out" / "others.any.log"
+    for said, mine in ((f"$ cat {repo}/index.html\n", False), (f"read {repo}\nedit index.html\n", False), (f"edit {repo}/index.html.bak\n", False),
+                       (f"$ cd {repo} && sed -i s/a/b/ index.html\n", True), (f"$ echo x > {repo}/index.html\n", True),
+                       (f"$ cp {repo}/index.html /tmp/x\n", False), (f"$ cp /tmp/x {repo}/index.html\n", True), (f"$ patch -p1 < {repo}/index.html\n", False),
+                       (f"Update({repo}/index.html)\n", True), (f'{{"path":"{repo}/index.html","kind":"update"}}\n', True)):
+        log.write_text(said)
+        assert bool(run.stray_shared_change(task, log.name)) is mine, f"another session's edit is not this job's: {said}"
+    monkeypatch.setattr(run._worktree, "stray_shared_commit", lambda *a: ("a" * 40, 1))
+    clean = {**task, "shared_state": run.shared_snapshot(str(repo))}
+    assert run.stray_shared_change(clean, log.name).startswith("commits=") and not run.stray_shared_change({**clean, "id": "land-x"}, log.name), "a landing job's merge commit is its work"
+    monkeypatch.undo()
+    log.write_text(f"edit {repo}/index.html\n")
+    assert not run.stray_shared_change({**task, "shared_state": run.shared_snapshot(str(repo))}, log.name), "dirty before the job and unchanged since"
+
+    seen = []
+    monkeypatch.setattr(run._execute, "close_job", lambda *a, **k: (seen.append(a[2]), (None, a[2]))[1])
+    monkeypatch.setattr(run.pools, "boost_failure", lambda *a, **k: None)
+    run.active.update({k: 0 for k in run.active}); run.active["any"] = 1
+    run._finish("any", task, "ok", "no-change", "host1.any.log", time.time(), slot_release=False)
+    assert seen == ["fail shared-checkout"], seen
+    assert any("fail shared-checkout" in "\t".join(r) for r in _rows(root)), _rows(root)

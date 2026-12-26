@@ -1,15 +1,17 @@
 """The ops loop duty bodies; every hook arrives in env."""
 from swarm.core import config as _config, task as _task
+from swarm.core.paths import CHAIN
 import datetime, fcntl, hashlib, importlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 _DB = "telemetry" + ".db"   # named apart so this module never writes the owner's file name
 _LANDED_TXT = "landed" + ".txt"
 _LIVE = [None, 0.0, None]   # (lister, read at, names); a failed listing is not kept
 UNREVIEWED_PER_RUN = 8   # bound: a full sweep queues this many reviews, so the build lanes are not starved (195 in the 12-22 one-off)
 UNREVIEWED_CHAIN = re.compile(r"(-again|-redo|-cont|-retry|-rq|-\d{6,})+(?=-swarm$|$)")
+NOT_CODE = re.compile(r"(?:^|/)(?:docs/|test_[^/]*\.py$|[^/]*\.(?:md|tsv)$)")
 LANDING_INTERVAL_S = 30 * 60
 RESTART_DEFERRALS = 3   # after this many passes in a row the drain runs anyway: on a busy queue some job is always young
 ARCHIVE_MAX = 50 * 1024 * 1024
-NOTIFY = str(pathlib.Path.home() / ".local/bin/notify-op")
+NOTIFY = str(_config.site_path("notify_op"))
 NOTIFY_GAP_S = 12 * 3600
 BRIEF_FIX = {"cwd_missing": "point cwd: at an absolute directory that exists", "brief_too_large": "shorten it or pin a lane with a bigger brief_max (repeated context goes to a file)", "empty_task": "write the task: what to change and the check to run", "vague_pin": "use lane: any, or a lane that exists", "no_check": "name the one narrow check to run and the file it must produce", "missing_output": "name the output with paths: or collect:", "bad_format": "line 1 cwd: /absolute/dir, line 2 lane: any|NAME, then the task; close any --- frontmatter", "bad_id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'", "duplicate": "use a new id; queue, taken or done already holds this id"}
 
@@ -17,7 +19,7 @@ def health(st, *, env):
     """Keep services and timers up and LAND_READY fresh; report STUCK, red lanes and meters."""
     fixed = []
     if not (env.ROOT / "STOP").exists():
-        units = ("swarm.service", "swarm-tick.timer", "swarm-tune.timer", "swarm-train.timer", "swarm-land.timer", "swarm-nudge.timer", "costbench.timer")
+        units = ("swarm.service", "swarm-tick.timer", "swarm-tune.timer", "swarm-train.timer", "swarm-land.timer", "swarm-nudge.timer", "costbench.timer", "swarm-health-wake.timer")
         if env.paused(): units = tuple(u for u in units if u != "swarm-nudge.timer")
         for unit in units:
             if env.run("systemctl", "--user", "is-active", unit)[1] != "active":
@@ -41,7 +43,7 @@ def health(st, *, env):
         ok, done = env.sw.lane_rate(rows, lane)
         if R["lanes"][lane]["cap"] and done >= 6 and ok * 2 < done: env.flag(st, f"{lane} {ok}/{done} ok: swarm doctor {lane}")
     if a37 := R.get("agent37"):
-        n, limit = len(list((env.ROOT / "queue").glob("*.md"))), a37.get("instance_limit", 50)
+        n, limit = len(list((env.ROOT / "queue").glob("*.md"))), 50
         if n and a37.get("pool_max", limit) < limit - 1: env.flag(st, f"agent37.pool_max {a37['pool_max']} is under the account's {limit} boxes while {n} briefs wait")   # one box stays spare
     meters = [l for l in env.read(env.ROOT / "METERS.md").splitlines() if l and not l.startswith("#")][-2:]
     env.runway_flags(st, env.read(env.ROOT / "provider_costs.tsv"))
@@ -53,11 +55,6 @@ def health(st, *, env):
     st.setdefault("land_before", dict(st["land"]))
     return (f"queue {len(list((env.ROOT / 'queue').glob('*.md')))}; fails 2h {fails}; STUCK {stuck}; {'; '.join(fixed) or 'units up'}; "
             f"{'; '.join(meters)}; inv {' | '.join(invbad) or 'ok'}; {env.land_rate_line((r, l24, x))} resrb{x}")
-
-def inv_conf(*, env):
-    try: inv = env.sw.load().get("landing", {}).get("invariants")
-    except Exception: inv = None
-    return inv if isinstance(inv, dict) else {}
 
 def land_table(*, env):
     """Ready count, landed in 24 h and res-/rb- job count."""
@@ -80,18 +77,17 @@ def land_table(*, env):
     return ready, landed24, resrb
 
 def land_rate_line(land=None, *, env):
-    """The land-rate target line: READY, landed in 24 h and the operator target (the routing config landing.invariants.merges_min)."""
+    """The land-rate target line: READY, landed in 24 h and the operator target (30 merges a day)."""
     ready, landed24, _resrb = land or env.land_table()
-    try: target = int(env.inv_conf().get("merges_min", 30))
-    except (TypeError, ValueError): target = 30
+    target = 30
     pct = f" {landed24 * 100 // target}% of target" if target > 0 else ""
     return f"land rate {landed24}/24h target {target}{pct}, READY {ready}"
 
 def invariants(*, env):
-    """{name: failing line} for every broken invariant; thresholds default in routing landing.invariants."""
-    c, out = env.inv_conf(), {}
+    """{name: failing line} for every broken invariant."""
+    out = {}
     try:
-        max_old, hours, old = int(c.get("ready_old_max", 20)), float(c.get("ready_old_h", 2)), 0
+        max_old, hours, old = 20, 2.0, 0
         for l in env.read(env.land_ready_file(env.ROOT)).splitlines():
             r = l.split("\t")
             if len(r) > 5 and r[5] == "READY":
@@ -100,7 +96,7 @@ def invariants(*, env):
         if old >= max_old: out["ready-old"] = f"LAND_READY {old} READY rows older than {hours:g} h, cap {max_old}"
     except Exception: pass
     try:
-        min_m = int(c.get("merges_min", 30))
+        min_m = 30
         mt = env.merge_train._state(env.ROOT).get("merged_today", {}) or {}
         merges = len(mt.get("branches", [])) if mt.get("date") == time.strftime("%Y-%m-%d", time.gmtime()) else 0
         p = env.landed_file(env.ROOT)
@@ -108,20 +104,22 @@ def invariants(*, env):
         if merges < min_m: out["merges"] = f"merges 24 h {merges} < {min_m} (train merged_today + {_LANDED_TXT} mtime)"
     except Exception: pass
     try:
-        max_d, dropped, rows24 = int(c.get("dropped_max", 0)), [], list(env.sw.status_rows(24))
+        max_d, dropped, rows24 = 0, [], list(env.sw.status_rows(24))
         for r in rows24:
             if len(r) < 4 or r[2] in ("-", ""): continue
             state = r[3]
-            kill = state == "stopped" or re.search(r"rc=-(9|15)\b", state) or state == "fail rc=137"
+            reason = r[4] if state == "stopped" and len(r) > 4 else ""
+            kill = reason in ("requeued", "cont queued") or re.search(r"rc=-(9|15)\b", state) or state == "fail rc=137"
             if state == "dropped" and re.search(r"restart", " ".join(r[4:7]), re.I): dropped.append(r[2]); continue
-            if not kill or not (state.startswith("fail") or state == "stuck"): continue
-            cont = r[2] + "-cont"
-            back = any((env.ROOT / d / f"{cont}.md").exists() for d in ("queue", "taken", "done")) or (env.ROOT / "queue" / f"{r[2]}.md").exists()
+            if not kill: continue
+            # A saved original in done does not prove its promised continuation exists.
+            names = (r[2] + "-cont",) if reason == "cont queued" else (r[2], r[2] + "-cont")
+            back = any((env.ROOT / d / f"{name}.md").exists() for name in names for d in ("queue", "taken", "done"))
             if not back: dropped.append(r[2])
         if len(dropped) > max_d: out["dropped-restart"] = f"dropped on restart 24 h {len(dropped)} > {max_d}: {', '.join(dropped[:3])}"
     except Exception: pass
     try:
-        pat, lines = c.get("asks_tokens", "receipt|owner"), env.read(env.LEDGER / "OPERATOR_ASKS.md").splitlines()
+        pat, lines = "receipt|owner", env.read(env.LEDGER / "OPERATOR_ASKS.md").splitlines()
         seps = [i for i, l in enumerate(lines) if re.fullmatch(r"\|[\s:\-|]+\|?", l.strip())]
         header, bad = (seps[0] - 1 if seps else -1), []
         for i, l in enumerate(lines):
@@ -132,8 +130,43 @@ def invariants(*, env):
     except Exception: pass
     return out
 
+BOX_HOST = "agents@65.108.133.85"
+
+def boxload_read(runner=None):
+    """swarm-box-1 load15/cores/disk-use%/mem-avail over ssh, or None when it fails; runner injects the ssh call (tests)."""
+    ssh = ["ssh", "-i", str(pathlib.Path.home() / ".ssh/hetzner_auction_ed25519"), "-o", "IdentitiesOnly=yes", "-o",
+           "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", BOX_HOST,
+           "cat /proc/loadavg; echo @@C@@; nproc; echo @@D@@; df -P / | tail -n1; echo @@M@@; free -m | awk '/^Mem:/{print $7}'"]
+    try:
+        r = runner(ssh) if runner else subprocess.run(ssh, capture_output=True, text=True, timeout=25, stdin=subprocess.DEVNULL)
+        if r.returncode != 0: return None
+        lines = r.stdout.splitlines()
+        return float(lines[0].split()[2]), int(lines[2]), float(lines[4].split()[4].rstrip("%")), int(lines[6])
+    except (OSError, subprocess.SubprocessError, IndexError, ValueError): return None
+
+def boxload_alarm(st, *, env, runner=None):
+    """Hourly swarm-box-1 health: one alarm per condition inside the notify gap, twice-running unreachable counts."""
+    if env.DRY: return
+    now = time.time()
+    if now - st.get("boxload_at", 0) < 3300: return
+    st["boxload_at"] = now
+    got = boxload_read(runner)
+    if got is None:
+        n = st["boxload_unreach"] = st.get("boxload_unreach", 0) + 1
+        if n >= 2: env.notify_once(st, "boxload-unreach", f"swarm-box-1 unreachable {n} runs in a row")
+        return
+    st["boxload_unreach"] = 0
+    load15, cores, use, mem = got
+    why = []
+    if load15 > cores * 1.5: why.append(f"15-min load {load15:.2f} over cores {cores} x1.5")
+    if use > 90: why.append(f"disk {100 - use:.0f}% free")
+    if why:
+        kind = "boxload-load" if load15 > cores * 1.5 else "boxload-disk"
+        env.notify_once(st, kind, "swarm-box-1 " + "; ".join(why) + f" (mem {mem} MB free)")
+
 def quota_probe_tick(st, *, env):
     """Hourly: read plan-lane usage APIs into dated METERS.md lines; no-API lanes go to NO_API.md (Chrome URLs)."""
+    boxload_alarm(st, env=env)
     now = time.time()
     if now - st.get("quota_probe_at", 0) < 3300: return ""
     st["quota_probe_at"] = now
@@ -154,6 +187,7 @@ def telemetry_tick(st, *, env):
     tm = env.tele()
     try:
         n = tm.ingest(); tm.observe(); nf = tm.ingest_failures()
+        if hasattr(tm, "ingest_host"): tm.ingest_host()
         if hasattr(tm, "a37_busy_billed"): tm.a37_busy_billed()
         if lost := _task.close_gone(tm.db_path(env.ROOT), live_ids(env.ROOT)): env.flag(st, f"{len(lost)} job(s) ended without a result: {', '.join(lost[:8])}")
         con, day = tm.connect(ro=True), time.strftime("%Y-%m-%d", time.gmtime())
@@ -297,8 +331,9 @@ def groom_unreviewed(st, now=None, *, env):
     except (Exception, SystemExit): cfg = {}
     if not isinstance(cfg, dict): cfg = {}
     landing = cfg.get("landing") if isinstance(cfg.get("landing"), dict) else {}
-    rows = [c for c in (l.split("\t") for l in env.read(env.land_ready_file(env.ROOT)).splitlines()) if len(c) > 3 and (c[3] == "none" or c[-1] == env.land_ready.CHANGED)]
+    rows = [c for c in (l.split("\t") for l in env.read(env.land_ready_file(env.ROOT)).splitlines()) if len(c) > 3 and (c[3] == "none" or c[-1] in (env.land_ready.CHANGED, env.land_ready.ADVERSARIAL_WAIT))]
     changed = {c[1] for c in rows if c[-1] == env.land_ready.CHANGED}
+    adv_wait = {c[1] for c in rows if c[-1] == env.land_ready.ADVERSARIAL_WAIT}
     repos = env._groom_repos(env.ROOT, landing)
     states, dropped = env.land_ready._job_states(env.ROOT), env.land_ready.dropped_branches(env.ROOT)
     landtxt = "".join(env.read(p) for d in ("queue", "taken") if (env.ROOT / d).is_dir() for p in sorted((env.ROOT / d).glob("land-*.md")))
@@ -321,12 +356,23 @@ def groom_unreviewed(st, now=None, *, env):
         if br in landtxt: rec("in a queued landing job", name, br); continue
         if newest[k][1] != br: rec("older attempt, newer exists", name, br, newest[k][1]); continue
         if tid in states and states[tid] != "ok": rec("job never finished ok", name, br, states[tid]); continue
-        fam, base = env.land_ready.CHAIN.sub("", tid), env.land_ready.base_of(repo)
+        fam, base = CHAIN.sub("", tid), env.land_ready.base_of(repo)
         wt = env.ROOT / "work" / tid
         on_wt = wt.is_dir() and env.git(str(wt), "rev-parse", "--abbrev-ref", "HEAD") == br
         path, head = (str(wt), "HEAD") if on_wt else (str(repo), br)
         ran = lambda r: (env.ROOT / "done" / f"{r}.md").exists() or ((env.ROOT / "queue-merged" / f"{r}.md").exists() and r not in env.swarm_run.batched_reviews())   # alone, or in a bundle that has ended
         again = next(r for n in itertools.count(1) if not ran(r := f"rv-{fam}" + "-rq" * n)) if br in changed else ""
+        if br in adv_wait:
+            mb = env.git(repo, "merge-base", base, br)
+            if not mb or not env.swarm_run.reviewable_diff(path, mb, head): rec("no code to review", name, br); continue
+            same = env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]
+            rv_stems = [s for s in same if s.startswith("rv-")] or [f"rv-{fam}"]
+            rv2_briefs = {f"rv2-{s[3:]}" for s in rv_stems}
+            if any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for r in rv2_briefs) \
+                    or env.land_ready.verdict("rv2", fam, env.ROOT, only=rv2_briefs) != "none":
+                rec("review already queued or run", name, br); continue
+            todo.append((min(rv2_briefs), name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
+            continue
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
         if again and any(re.fullmatch(rf"rv-{re.escape(fam)}-rq(-rq|-retry|-cont)*", f.stem) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob(f"rv-{fam}-rq*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
@@ -334,12 +380,17 @@ def groom_unreviewed(st, now=None, *, env):
                 or any((env.ROOT / d / f"{pre}-{fam}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2"))):
             rec("review already queued or run", name, br); continue
         mb = env.git(repo, "merge-base", base, br)
-        if not mb or not env.swarm_run.reviewable_diff(path, mb, head): rec("no code to review", name, br); continue
+        if not mb or not env.swarm_run.reviewable_diff(path, mb, head, fam): rec("no code to review", name, br); continue
         todo.append((again or f"rv-{fam}", name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
     for i, (rid, name, br, repo, on_wt, tid, fam, mb, base, conflict) in enumerate(todo):
         if i >= env.UNREVIEWED_PER_RUN: deferred.append([name, br]); continue
         rec("to review" + (" (conflicts with main)" if conflict else ""), name, br)
         if dry or (env.ROOT / "queue" / f"{rid}.md").exists(): continue
+        if rid.startswith("rv2-"):
+            path = str(env.ROOT / "work" / tid) if on_wt else str(env.ROOT / "work" / rid)
+            if env.swarm_run.queue_review(rid[4:], path, br, mb, "", repo): queued_rv.append(rid)
+            else: rec("could not queue review", name, br)
+            continue
         tip = env.git(repo, "rev-parse", br)
         orig = next((str(env.ROOT / d / f"{stem}.md") for stem in dict.fromkeys((tid, fam)) for d in ("done", "taken", "queue", "queue-merged")
                      if (env.ROOT / d / f"{stem}.md").exists()), "")
@@ -349,8 +400,8 @@ def groom_unreviewed(st, now=None, *, env):
                   "Review only: do not merge, drop or delete anything.\n")
         cwd = str(env.ROOT / "work" / rid) if not on_wt else str(env.ROOT / "work" / tid)   # gone worktree: the runner checks the commit out from repo
         if env.add_brief(rid, f"cwd: {cwd}\nlane: any\npri: 6\nrepo: {repo}\ncommit: {tip}\n"
-                          f"Independent review of commits {mb[:10]}..HEAD in this repo. {env.sr.requirements_flag(repo, mb, tip)}Read the diff and run the tests it touches. Fix real defects only "
-                          f"(wrong logic, data loss, leaks); skip style and extra tests. End with: VERDICT: land | drop, one reason, and the commands you ran.\n" + ctx):
+                          f"Independent review of commits {mb[:10]}..HEAD in this repo. {env.sr.requirements_flag(repo, mb, tip)}"
+                          + env.sr.RV_ASK + ctx):
             queued_rv.append(rid)
         else: rec("could not queue review", name, br)
     seen, made = env._groom_mains(st, landing, dry, now)
@@ -386,7 +437,7 @@ def no_change_streaks(rows, *, env):
 
 def deploy_crss(*, env):
     """Install origin/main of crss unless a deployed file holds something git never saw."""
-    repo = env.WS / "claude-remote-session-skill"
+    repo = env.WS / _config.site("crss_repo")
     env.git(repo, "fetch", "-q", "origin")
     with tempfile.TemporaryDirectory() as d:
         tree = f"{d}/main"
@@ -442,7 +493,7 @@ def drift_swarm(st, *, env):
     if start and not env.DRY and env.run("systemctl", "--user", "is-active", "swarm.service")[0] == 0:
         env.git(env.ROOT, "update-ref", "refs/swarm-live/swarm", start)   # the code the running service started on
     changed = env.git(env.ROOT, "diff", "--name-only", f"{start}..{target}").split() if start else []
-    code = sorted({p for p in changed if not env.lp.NOT_CODE.search(p)})
+    code = sorted({p for p in changed if not NOT_CODE.search(p)})
     if changed and not code: env.log_line("deploy", "deploy skipped: tests/docs only")
     if not code: st.pop("restart_deferred", None)
     else:
@@ -596,26 +647,6 @@ def archive_ignored(name, d, ignored, *, env):
         except OSError: return False
     return True
 
-def live_owners(ttl=60, *, env):
-    """notify.crss_live() held for a minute: push resolves one owner per job and each crss ls takes seconds."""
-    f, live = env.recipient.crss_live, env._LIVE
-    if live[0] is not f or live[2] is None or time.monotonic() - live[1] > ttl:
-        names = f(); live[:] = [f, time.monotonic(), names]
-    return live[2] or set()
-
-def tidy_owner(repo, *, env):
-    """Repo owner mailbox from notify.OWNER (repo basename mapping), or ''."""
-    n = getattr(env.recipient, "OWNER", {}) or {}
-    tables = [env.OWNER, n] if env.OWNER is not env._OWNER_ORIG else ([n, env.OWNER] if n is not env._OWNER_ORIG else [n])
-    name = os.path.basename(os.path.realpath(str(repo)))
-    for table in tables:
-        for owner, repos in (table or {}).items():
-            for r in ([repos] if isinstance(repos, str) else (repos or [])):
-                if os.path.basename(str(r).rstrip("/")) == name:
-                    if owner in getattr(env.recipient, "BASE_OWNERS", ()):
-                        return env.recipient.resolve_base(owner, env.live_owners()) or owner
-                    return owner
-    return ""
 
 def _landed_info(tid, cells, *, env):
     state, got = cells[3], (cells[4] if len(cells) > 4 else "")
@@ -626,7 +657,7 @@ def _landed_info(tid, cells, *, env):
     elif state == "dropped":   # a close still tells the asker, unless a later attempt carries the work
         if env._has_successor(tid): return None
         verdict = "dropped"
-    elif state.startswith("fail"): verdict = state
+    elif state.startswith("fail") or state == "reviewed": verdict = state
     elif state == "stopped":
         if "cont queued" in " ".join(cells[4:]) or (env.ROOT / "queue" / f"{tid}-cont.md").exists(): return None
         verdict = "stopped"
@@ -650,13 +681,17 @@ def landed_notify(st, *, env):
         if len(c) > 3 and c[2] != "-": latest[c[2]] = c
     groups, batch = {}, []
     for w in watches:
-        prefix, to, sender = w.get("prefix", ""), w.get("to") or _config.site("status"), w.get("sender", "swarm")
+        prefix, to, sender = w.get("prefix", ""), _config.successor(w.get("to") or _config.site("status")), w.get("sender", "swarm")
         if not prefix: continue
         for tid, cells in latest.items():
             if not tid.startswith(prefix) or tid in seen or tid in batch: continue
             if info := env._landed_info(tid, cells):
+                dp = getattr(env, "done_push", None)
+                who = dp and dp.asker_of(tid, dp._base(tid))
+                if who and not tid.startswith(("rv-", "rv2-", "rvb-")) and env.recipient.mailbox_of(who) == env.recipient.mailbox_of(to):   # the completion push already tells this asker
+                    seen[tid] = {**info, "at": time.time()}; continue
                 batch.append(tid); groups.setdefault((to, sender), []).append(info)
-    if not batch: return "nothing new"
+    if not batch: env.jsave(f, cfg); return "nothing new"
     if env.DRY: return f"dry: would post {len(batch)} landed brief(s): {', '.join(sorted(batch))}"
     posted = []
     for (to, sender), items in groups.items():
@@ -700,17 +735,33 @@ def notify_once(st, cause, text, now=None, *, env):
     if rc == 0: sent[cause] = now
     return rc == 0
 
+def _crss_session(env, name):
+    """True when crss lists session `name`, or the list cannot be read: only a real absence alerts."""
+    crss = getattr(env, "CRSS", "")
+    if not crss: return True
+    try:
+        rc, out = env.run(crss, "ls", "--json")
+        return rc == 0 and any(s.get("name") == name for s in json.loads(out))
+    except (OSError, ValueError, TypeError, AttributeError): return True
+
 def watch_causes(st, now=None, *, env):
     """{cause: text} for what needs a human right now."""
     now, out = time.time() if now is None else now, {}
     rows = [r for r in env.sw.status_rows(2) if len(r) > 3]
-    for lane in sorted({r[1] for r in rows if re.search(r"\b401\b|unauthori[sz]ed|invalid api key", " ".join(r[3:]), re.I)}):
+    def msg(r):   # the status and message cells only: no job id, no paths (a patch=/x/fx-fail-402-stop.patch is not a 402)
+        return " ".join(re.sub(r"\S*/\S*", " ", c.replace(r[2], " ") if r[2] not in ("", "-") else c) for c in r[3:])
+    for lane in sorted({r[1] for r in rows if re.search(r"\b401\b|unauthori[sz]ed|invalid api key", msg(r), re.I)}):
         out[f"key401:{lane}"] = f"swarm: {lane} key fails 401 (STATUS last 2 h); renew the key"
-    for lane in sorted({r[1] for r in rows if not r[3].startswith("ACCOUNT") and re.search(r"credit[_ ]depleted|insufficient (credit|balance)|\b402\b", " ".join(r[3:]), re.I)}):
+    for lane in sorted({r[1] for r in rows if r[3].startswith(("fail", "quota")) and re.search(r"credit[_ ]depleted|insufficient (credit|balance)|(?<!=)\b402\b", msg(r), re.I)}):
         out[f"credits:{lane}"] = f"swarm: {lane} credits depleted (STATUS last 2 h); top up"
     # 12-20: the Fireworks account API reports CREDIT_DEPLETED while calls succeed (Pro plan, $0 balance): the flag alone never alerts; only failed calls (402/insufficient) do
     if env.run("systemctl", "--user", "is-active", "swarm.service")[1] != "active" and not (env.ROOT / "STOP").exists():
         out["service"] = "swarm: swarm.service is not active"
+    if not (env.ROOT / "STOP").exists():   # ASKS 939: the health owner (session swarm-health, woken by this timer) is critical infrastructure
+        if env.run("systemctl", "--user", "is-active", "swarm-health-wake.timer")[1] != "active":
+            out["health_timer"] = "swarm: swarm-health-wake.timer is not active; the health owner is not being woken"
+        if not _crss_session(env, "swarm-health"):
+            out["health_session"] = "swarm: crss session swarm-health is missing; the health owner is down"
     q = bool(list((env.ROOT / "queue").glob("*.md")))
     if q or "queue_seen" not in st: st["queue_seen"] = now
     if not q and now - st["queue_seen"] > 12 * 3600: out["queue_empty"] = "swarm: queue empty for over 12 h"
@@ -749,7 +800,7 @@ def heartbeat(st, now=None, *, env):
     return f"notified: tick dead {mins} min" if sent else ""
 
 def brief_bounces(st, *, env):
-    """One bus line per bounced brief to its submitter, keyed by brief id."""
+    """Keep missing-output notices in audit when the job recovered or has a successor."""
     since = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 7 * 86400))
     try:
         con = env.tele().connect(ro=True)
@@ -757,12 +808,16 @@ def brief_bounces(st, *, env):
         con.close()
     except Exception: return ""
     done, n = st.setdefault("bounced", {}), 0
+    dp, latest = env.done_push, None
     for bid, sub, cause, detail, ts, head in rows:
         if bid in done: continue
         fix = env.brief_reason.fix(detail) or env.BRIEF_FIX.get(cause, "fix the brief (cwd, size for the lane, one runnable check, named output)")
         text = f"swarm brief {bid} bounced ({cause}): {detail or cause} -- fix: {fix}"
-        to = env.recipient.resolve(sub, env.done_push.brief_text_of(bid) or head, sub or "unknown")
+        missing = cause == "missing_output"
+        if missing and latest is None: latest, pending = dp.latest_rows(), dp.pending_bases()
+        handled = missing and (latest.get(bid, [])[3:4] == ["ok"] or dp.chain_alive(bid, latest, env.ROOT, dp._base, lambda: pending))
+        to = _config.site("audit") if handled else env.recipient.resolve(sub, dp.brief_text_of(bid) or head, sub or "unknown")
         if env.post(st, to, text, key=f"brief-{bid}"):
             done[bid] = ts; env.sw.brief_note("bounced", bid, text, root=env.ROOT); n += 1
     if len(done) > 500: st["bounced"] = dict(sorted(done.items(), key=lambda kv: kv[1] or "")[-500:])
-    return f"bounced {n} brief(s) to submitters" if n else ""
+    return f"bounced {n} brief(s)" if n else ""

@@ -3,9 +3,13 @@
 Only temp dirs, a fixed routing.json and fake executables (see conftest.FakeBin): no network, no live
 state, no real crss/bus/systemctl/notify. Each helper drives the real modules the landing path uses.
 """
+import contextlib
+import io
 import os
 import pathlib
+import sys
 import time
+import types
 
 from conftest import commit, git, mkrepo, point_root  # re-exported for the tests
 
@@ -13,7 +17,7 @@ LANE = "plain"
 
 # the fake lane command: commit one file in its own worktree and exit 0, so run.run/receipt see real work
 FAKE_LANE = (
-    'printf "feature\\n" > feat.txt\n'
+    'printf "feature\\n" > feat.py\n'
     'git add -A\n'
     'git -c user.name=t -c user.email=t@t commit -qm "add feature"\n'
     'echo ok\n'
@@ -90,3 +94,21 @@ def rv_briefs(root):
 
 def res_briefs(root):
     return sorted(p.name for p in (pathlib.Path(root) / "queue").glob("res-*.md"))
+
+
+def swarm_land(repo, branch, test, root, sleep=lambda s: time.sleep(0.01)):
+    import importlib.machinery
+    import importlib.util
+
+    if not hasattr(swarm_land, "mod"):
+        from conftest import REPO
+        ld = importlib.machinery.SourceFileLoader("swarm_land_test", str(REPO / "swarm-land"))
+        swarm_land.mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_land_test", ld))
+        ld.exec_module(swarm_land.mod)
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try: rc = swarm_land.mod.main([str(repo), branch, "--test", test, "--root", str(root)], sleep=sleep)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+            if not isinstance(e.code, int) and e.code: print(e.code, file=sys.stderr)
+    return types.SimpleNamespace(returncode=rc, stdout=stdout.getvalue(), stderr=stderr.getvalue())

@@ -7,6 +7,7 @@ import pytest
 
 from conftest import REPO, lane
 from swarm.boxes import agent37 as sandbox_a37
+from swarm.core import brief as B
 
 run = None
 _roots, _states, _threads = [], [], []
@@ -175,6 +176,28 @@ def test_add_replace():
     sw.cmd_add(argparse.Namespace(file=str(third), id="new3", repo=None, task=None, lane=None, where=None,
                                   run=None, model=None, by=None, replace="no-such-job"))
     assert (r / "queue" / "new3.md").exists(), "an old job that is already gone must not cost the new brief"
+
+
+def test_add_prints_who_will_wake_it_or_why_not(monkeypatch, capsys):
+    r = new_root(); repo = r / "repo"; repo.mkdir(); sw = set_root(r)
+    from swarm.core import notify as recipient
+    reg = r / "owners.json"; reg.write_text('{"mailboxes": []}')
+    monkeypatch.setattr(recipient, "REGISTRY", reg)
+    monkeypatch.setattr(recipient, "_cache", (None, None))
+    monkeypatch.setattr(recipient, "live_sessions", lambda ttl=30: frozenset({"live-1"}))
+    monkeypatch.setattr(sw, "pane_session", lambda: "")
+    for k in ("CRSS_SESSION", "CRSS_SESSION_NAME", "TMUX"):
+        monkeypatch.delenv(k, raising=False)
+    good = r / "wake1.md"; good.write_text(f"cwd: {repo}\nlane: free\nThe task; run the narrow test.\n")
+    monkeypatch.setenv("BUS_SENDER", "ah_live-1")
+    sw.cmd_add(argparse.Namespace(file=str(good), id="wake1", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
+    assert "you will be woken: live-1" in capsys.readouterr().out
+    assert "by: ah_live-1" in (r / "queue" / "wake1.md").read_text()
+    monkeypatch.delenv("BUS_SENDER")
+    other = r / "wake2.md"; other.write_text(f"cwd: {repo}\nlane: free\nAnother task; run the narrow test.\n")
+    sw.cmd_add(argparse.Namespace(file=str(other), id="wake2", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
+    out = capsys.readouterr().out
+    assert "no wake:" in out and "no asking session" in out, out
 
 
 def test_cancel_ends_a_session_job(monkeypatch):
@@ -357,6 +380,26 @@ def test_a_brief_queued_by_a_job_carries_no_literal_key():
     assert key not in text and "privacy: private" in text, text
 
 
+def test_brief_fix_adds_default_deliverable_for_non_review_briefs_only():
+    r = new_root(); sw = set_root(r)
+    build = f"cwd: {r}\nlane: any\nFix the parser and run the narrow test.\n"
+    out, _ = sw.brief_fix(build, "fix-1", root=r, lanes={"any": {}})
+    assert out.rstrip().endswith(B.DELIVERABLE_LINE) and out.count("Deliverable:") == 1
+    assert sw.brief_fix(out, "fix-1", root=r, lanes={"any": {}})[0] == out
+    named = f"cwd: {r}\nlane: any\nWrite the report to reports/r.md.\n"
+    assert sw.brief_fix(named, "fix-2", root=r, lanes={"any": {}})[0] == named
+    review = f"cwd: {r}\nlane: any\nAudit the parser for edge cases.\n"
+    assert sw.brief_fix(review, "rv-2", root=r, lanes={"any": {}})[0] == review
+    bad = f"cwd: {r}/nope\nlane: any\nFix the parser.\n"
+    assert sw.brief_fix(bad, "fix-3", root=r, lanes={"any": {}})[0] == bad
+    unknown = f"cwd: {r}\nlane: nope\nFix the parser.\n"
+    assert sw.brief_fix(unknown, "fix-4", root=r, lanes={"any": {}})[0] == unknown
+    atlim = f"cwd: {r}\nlane: lim\nFix the parser now.\n"
+    lim = len(atlim.encode())
+    out3, notes3 = sw.brief_fix(atlim, "fix-5", root=r, lanes={"lim": {"brief_max": lim, "cap": 1}, "big": {"brief_max": 99999, "cap": 1}})
+    assert "oversized" in " ".join(notes3) and "lane: big" in out3 and B.DELIVERABLE_LINE in out3
+
+
 def test_an_oversized_brief_is_split_without_losing_lines_or_options():
     r = new_root(); sw = set_root(r)
     lines = [f"line {i}: do a small piece of the work" for i in range(100)]
@@ -368,8 +411,9 @@ def test_an_oversized_brief_is_split_without_losing_lines_or_options():
     assert all(any(line in p for p in parts) for line in lines)
 
 
-def test_ask_sends_private_prompts_to_private_lanes_only(swarm_stack, capsys):
+def test_ask_sends_private_prompts_to_private_lanes_only(swarm_stack, capsys, tmp_path, monkeypatch):
     """swarm ask: --public refuses private data, a literal key is refused, and without a free lane the prompt is queued."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     st = swarm_stack({"pub": lane(privacy="public"), "priv": lane()}, kinds={"scan": ["pub", "priv"]})
     sw = load_swarm(st.root)
     sent = []
@@ -382,7 +426,9 @@ def test_ask_sends_private_prompts_to_private_lanes_only(swarm_stack, capsys):
         sw.cmd_ask(argparse.Namespace(prompt_file=str(prompt), lane="scan", max_lines=5, timeout=0, public=public))
 
     ask("Count to five.\n", False)
+    out = capsys.readouterr().out
     assert sent == ["priv"], "a public-only lane needs --public"
+    assert "answer" in out and "lane=priv" in out and "tokens=" in out, out
     with pytest.raises(SystemExit):
         ask("mail bob@example.com\n", True)
     with pytest.raises(SystemExit):
@@ -418,5 +464,6 @@ def test_cli_caps_model_and_doctor_use_temp_routing(swarm_stack, capsys, monkeyp
     monkeypatch.setattr(sw.time, "sleep", lambda s: None)
     capsys.readouterr()
     sw.cmd_doctor(argparse.Namespace(lanes=["haiku"]))
+    assert len(calls) == 1, calls
     assert calls[-1][:4] == ["claude", "-p", "--model", "haiku-new"], calls
     assert "haiku" in capsys.readouterr().out

@@ -1,0 +1,139 @@
+"""SSH login leases against a disposable jobctl filesystem and fake SSH transport."""
+import shlex
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from conftest import lane, mkrepo
+
+
+@pytest.fixture
+def box(tmp_path):
+    helper = Path(__file__).parents[1] / "examples/ssh-server/jobctl"
+    conf = tmp_path / "jobctl.conf"
+    conf.write_text(r'''
+JOB_USERS="job1 job2"
+STATE=$PWD/state
+MIRROR=$PWD/mirror
+for f in nft loginctl pkill mountpoint chown ipcs crontab; do eval "$f() { :; }"; done
+pgrep() { return 1; }
+timeout() { shift 3; "$@"; }
+setpriv() { shift 3; "$@"; }
+find() { [[ $1 == "$PWD"/jobs/* ]] && command find "$@"; }
+devin() { echo "${STATUS:-Logged in as test}"; }
+codex() { echo "fake account"; return "${RC:-0}"; }
+''')
+    script = helper.read_text().replace("/etc/jobctl.conf", str(conf))
+    for path in ("/jobs", "/home/" + "agents"):
+        script = script.replace(path, str(tmp_path) + path)
+    for u in ("job1", "job2"):
+        for d in ("home", f"tmp-inst/{u}", f"vartmp-inst/{u}"):
+            (tmp_path / "jobs" / u / d).mkdir(parents=True)
+    admin = tmp_path / "home" / "agents"
+    for path in (".codex/auth.json", ".local/share/devin/credentials.toml"):
+        (admin / path).parent.mkdir(parents=True)
+        (admin / path).write_text("fixture")
+
+    def call(*args, rc=0, **env):
+        env = {"ADMIN_HOME": str(tmp_path / "home" / "agents"), **env}
+        r = subprocess.run(["bash", "-s", "--", *args], input=script, cwd=tmp_path,
+                           env=env, text=True, capture_output=True, timeout=5)
+        assert r.returncode == rc and not r.stderr, r.stderr
+        assert r.stdout.strip() in (["job1", "job2"] if args[0] == "acquire" and not rc else [""])
+        return r.stdout.strip()
+    return call
+
+
+def test_status_is_silent_and_rejects_signed_out_even_on_zero_exit(box):
+    box("signed-in", "devin", STATUS="Not logged in.", rc=1)
+    box("signed-in", "devin")
+    box("signed-in", "codex", RC="1", rc=1)
+    box("signed-in", "codex")
+    box("acquire", "swarm", "60", "aa", "-", "../bad", rc=2)
+
+
+def test_release_refreshes_once_and_wipes_before_reuse(box, tmp_path):
+    home = tmp_path / "jobs/job1/home"
+    auth = home / ".codex/auth.json"
+    other = home / ".local/share/devin/credentials.toml"
+    assert box("acquire", "swarm", "60", "aa", "-", "codex") == "job1"
+    assert auth.read_text() == "fixture" and not other.exists()
+    assert auth.stat().st_mode & 0o777 == 0o600
+    box("release", "job1", "bb")
+    assert auth.exists()
+    assert box("acquire", "swarm", "60", "bb", "-", "codex") == "job2"
+    auth.write_text("refreshed")
+    box("release", "job1", "aa")
+    assert not list(home.iterdir())
+    (tmp_path / "jobs" / "job2" / "home" / ".codex" / "auth.json").write_text("stale")
+    box("release", "job2", "bb")
+    assert (tmp_path / "home" / "agents" / ".codex/auth.json").read_text() == "refreshed"
+    box("acquire", "swarm", "0", "cc", "mirror", "devin")
+    assert other.exists() and not auth.exists()
+    other.unlink()
+    other.symlink_to(tmp_path / "jobctl.conf")
+    box("reap")
+    assert (tmp_path / "home" / "agents" / ".local/share/devin/credentials.toml").read_text() == "fixture"
+    box("acquire", "swarm", "60", "dd")
+    assert not list(home.iterdir())
+
+
+def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
+    ssh = swarm_stack({"x": lane()}).load("run").sandbox_ssh
+    calls = []
+    def probe(argv, **kwargs):
+        assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+        calls.append(argv[-1])
+        return subprocess.CompletedProcess(argv, int(argv[-1] != "codex"))
+    monkeypatch.setattr(ssh, "host", lambda: "fake")
+    monkeypatch.setattr(ssh, "_logins", {})
+    monkeypatch.setattr(subprocess, "run", probe)
+    for _ in range(2):
+        assert ssh.signed_in("codex") and not ssh.signed_in("devin")
+        assert not ssh.signed_in("grok")
+    assert calls == ["codex", "devin"]
+
+
+@pytest.mark.parametrize("tool", ["codex", "devin"])
+def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, monkeypatch):
+    cfg = lane(tool=tool, model="full", light_model="light", trailer_by_model={"full": "Full"})
+    st = swarm_stack({"cli": cfg})
+    r, boxes, execute = map(st.load, ("run", "swarm.boxes.offload", "swarm.core.execute"))
+    ssh = r.sandbox_ssh
+    repo = str(mkrepo(tmp_path / "repo"))
+    tree = repo, repo, "lane/test-swarm", r.git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(ssh, "signed_in", lambda _: False)
+    assert r.box_block_reason("cli") == f"lane cannot run on box: {tool} CLI needs sign-in"
+    monkeypatch.setattr(ssh, "signed_in", lambda name: name == tool)
+    monkeypatch.setattr(ssh, "host", lambda: "fake")
+    monkeypatch.setattr(ssh, "available", lambda: True)
+    monkeypatch.setattr(boxes.mirror, "manifest", lambda _: {})
+    monkeypatch.setattr(r, "brief_private", lambda *a: False)
+    monkeypatch.setattr(r, "api_key", lambda: "fake-scrub-key")  # local result scrubber
+    monkeypatch.setattr(ssh, "put", lambda *a: pytest.fail("host key uploaded"))
+    monkeypatch.setattr(boxes.job, "prepare", lambda *a, **kw: None)
+    monkeypatch.setattr(r, "receipt", lambda *a: "done")
+    calls = []
+    def ctl(*args):
+        calls.append(args)
+        return "job1"
+    monkeypatch.setattr(ssh, "_jobctl", ctl)
+    commands = []
+    def run_job(did, tid, path, cmd, *args, **kw):
+        assert kw["backend"] is ssh and kw["env"] is None
+        kw["before_run"]()
+        commands.append(shlex.split(cmd))
+        return 0, "VERDICT PASS", b"", b""
+    monkeypatch.setattr(boxes.job, "run_job", run_job)
+    task = dict(id="rv-test", cwd=repo, brief="Check 'quoted' $(example)", opts={}, box_only=True)
+    assert r.box_block_reason("cli") == "" and boxes.box_guards("cli")
+    assert r.offload("cli", task, tree, task["brief"], 60)[0] == "ok"
+    assert calls[0][-2:] == ("mirror", tool) and calls[1] == ("release", "job1", calls[0][3])
+    argv, = commands
+    assert task["brief"] in argv[-1]
+    if tool == "devin":
+        assert argv[1:] == execute.devin_argv(cfg, {}, True, argv[-1])[1]
+        assert task["model_eff"] == "light"
+    else:
+        assert argv == ["codex", *execute.codex_argv(cfg, argv[-1])[1:]]

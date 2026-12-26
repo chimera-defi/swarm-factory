@@ -54,6 +54,7 @@ def test_a_fresh_clone_installs_and_runs_one_job(tmp_path):
     brief = tmp_path / "brief.md"
     brief.write_text(f"cwd: {target}\nlane: any\nAdd proof.txt and commit it.\n")
     assert "queued hello" in sh(swarm, "add", brief, "--id", "hello", cwd=clone)
+    os.utime(clone / "queue/hello.md", (time.time() - 60,) * 2)
 
     with open(tmp_path / "run.log", "w") as log:
         runner = subprocess.Popen([sys.executable, str(clone / "current/run.py")], cwd=clone, env=env, stdout=log, stderr=log)

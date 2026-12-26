@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys, tempfile, time, urllib.request
 
+from swarm.addons import bench
 from swarm.boxes import hamster
-from swarm.core import config, secrets
+from swarm.core import config, secrets, telemetry, telemetry_parse as _tp
 
 # ---- 6 upgrades (daily, quiet hours)
 def restartable(sessions, version, protect, todo, used_chrome, idle_s):
@@ -279,8 +280,9 @@ def due(st, now=None, *, env):
             needs.append(text)
             if key not in asked:   # once per episode: a ticked line is not re-added until the check has passed again
                 asked[key] = now; out.append(f"{key}: {env.todo(key, text)}: {text}")
-        elif text and fired.get(key) != (now[:10] if when == "*" else None):
-            if when == "*": fired[key] = now[:10]
+        elif text and fired.get(key) != (now[:13 if key == "rule-3" else 10] if when == "*" else None):
+            if when == "*": fired[key] = now[:13 if key == "rule-3" else 10]   # idle slots are told again each hour, not each day
+            if key == "rule-3": env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
             if who != "-": env.post(st, who, f"ops-loop due {key}: {text}")
             out.append(f"{key}: {text[:200]}")
     st["needs"] = needs
@@ -386,6 +388,18 @@ def pulse_snapshot(st, *, env):
         except Exception:
             pass
     return "dry: would refresh PULSE.md" if env.DRY else ""
+
+
+def lane_bench(st, now=None, *, env):
+    """Once per UTC day, on the first tick: rewrite out/LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md from telemetry (windowed lane_day rows, the study text); no model calls."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    day = f"{now:%F}"
+    if st.get("lane_bench") == day: return ""
+    if env.DRY: return "dry: would refresh out/LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md"
+    tm, out = env.tele(), env.ROOT / "out"
+    bench.bench_write(tm, out); bench.study_write(tm, out)
+    st["lane_bench"] = day
+    return f"lane bench refreshed for {day}: out/LANE_BENCH.md, LANE_BENCH.tsv, TOKEN_STUDY.md"
 
 
 def digest(st, now=None, *, env):
@@ -558,11 +572,13 @@ def drops_neverland(st, now=None, *, env):
     done, reported, acts = st.setdefault("drops_lost_done", {}), st.setdefault("drops_lost_reported", {}), []
     failed, tell = st.setdefault("drops_add_failed", {}), {}
     briefs, taken, queued = env.drops_audit.read_briefs(env.ROOT), env.drops_audit.known_ids(env.ROOT), 0
-    seen = set()   # dropped.tsv may hold a branch twice
+    seen, bases = set(), set()   # dropped.tsv may hold a branch twice; branch-suffix rows share one redo base
     for r in sorted((x for x in rows if x["class"] == "LOST" and x["time"] and x["time"] > now - 14 * 86400), key=lambda x: (-x["time"], x["branch"])):
         key = r["branch"] if r["branch"] != "-" else (r["brief"] or r["reason"])
         if key in done or key in reported or key in seen: continue
         seen.add(key); rec = env.drops_audit.row_record(r, briefs)
+        base = env.drops_audit._redo_base(r.get("brief") or r.get("branch") or "")
+        if base and base in bases: done[key] = now; continue
         why = "research/doc-only" if r.get("report_only") else r["detail"] if r["detail"].startswith("successor") else r["reason"]
         tries, err, _at = failed.get(key, (0, "", 0))
         if tries >= 2: why = f"redo refused twice: {err}"
@@ -570,8 +586,10 @@ def drops_neverland(st, now=None, *, env):
             tell.setdefault(env.recipient.resolve(None, rec["text"] if rec else "", config.role("swarm")), []).append((key, why)); continue
         if not rec: acts.append(f"skip {key}: no brief"); done[key] = now; continue
         if queued >= 3: continue
-        tid, rtext = env.drops_audit.build_redo(r, rec, taken)
-        if env.DRY: acts.append(f"would queue {tid}"); queued += 1; continue
+        res = env.drops_audit.build_redo(r, rec, taken, briefs=briefs, root=env.ROOT)
+        if res is None: acts.append(f"skip {key}: replaced or redo exists"); done[key] = now; bases.add(base); continue
+        tid, rtext = res; bases.add(base)
+        if env.DRY: acts.append(f"would queue {tid}"); queued += 1; taken.add(tid); continue
         with tempfile.TemporaryDirectory() as d:
             f = pathlib.Path(d) / f"{tid}.md"; f.write_text(rtext)
             rc, out = env.swarm("add", str(f), "--id", tid)
@@ -623,7 +641,7 @@ def review_fixes(st, now=None, *, env):
         if t >= env.FIX_SINCE: logs.append((t, m[1], p))
     for t, tid, p in sorted(logs, key=lambda x: x[0], reverse=True):   # newest first: a job's older logs are never read once one has an outcome
         if tid in latest: continue
-        text = p.read_text(errors="replace")
+        text = _tp.oc2_plain(p.read_text(errors="replace"))
         if env.land_ready.review_outcome(text)[0]: latest[tid] = (t, p, text)
     dropped, out = env.land_ready.dropped_branches(env.ROOT), []
     for tid, (t, log, text) in sorted(latest.items(), key=lambda kv: kv[1][0]):
@@ -717,9 +735,8 @@ def balance_usd(root, gateway, now=None, max_age_s=24 * 3600, *, env):
     for r in rows:
         p = r.split("\t")
         if len(p) < 4 or p[1] != gateway or p[2] != "balance_usd": continue
-        try: ts = datetime.datetime.fromisoformat(p[0].replace("Z", "+00:00"))
+        try: ts = _when(p[0])
         except ValueError: continue
-        if ts.tzinfo is None: ts = ts.replace(tzinfo=datetime.timezone.utc)
         if now - ts.timestamp() > max_age_s: continue
         vals.append(p[3])
     try: v = float(vals[-1]) if vals else None
@@ -859,9 +876,20 @@ def costbench(root, summary):
     """Hourly (costbench.timer): provider usage and balances -> provider_costs.tsv, opencode tokens/s -> SPEED.tsv, runway warnings."""
     now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"
     read_providers(now.isoformat(), out)
+    zen_spend_rows(root, now.isoformat(), out)
     print(summary())
     if warn := runway_warnings(out.read_text() if out.exists() else "", now):
         print("costbench EXCEPTION runway: " + "; ".join(warn), file=sys.stderr)   # exit 0 (the service must not fail)
+
+def _append_costs(out, ts, name, got, source):
+    with out.open("a") as f: f.writelines(f"{ts}\t{name}\t{k}\t{v}\t{source}\n" for k, v in got.items())
+
+def zen_spend_rows(root, ts, out):
+    """Daily spend rows for the pay-as-you-go provider with no balance API (zen), appended to provider_costs.tsv from served jobs."""
+    if not telemetry.db_path(root).exists(): return
+    try: _append_costs(out, ts, "zen", usage_rows(telemetry.zen_days(root), _when(ts)), telemetry.db_path(root).name)
+    except (SystemExit, Exception) as e:
+        print(f"costbench: zen not read: {type(e).__name__}", file=sys.stderr)
 
 def read_providers(ts, out):
     """Read-only usage and billing API calls, 1.5 s apart, appended to provider_costs.tsv. Keys are never printed."""
@@ -871,26 +899,23 @@ def read_providers(ts, out):
     go, a37, use = "https://opencode.ai/inference/go/v1/usage", "https://api.agent37.com/v1/billing", "https://api.agent37.com/v1/usage"
     def ham(tool): return hamster.call(tool, {"organizationId": hamster.ORG}, url=hamster.ACCOUNT, key="token.json")
     now = _when(ts)
-    a37_get = lambda u: get(u, (pathlib.Path.home() / "secrets/agent37_api.key").read_text().strip())
+    a37_get = lambda u: get(u, config.site_path("agent37_key").read_text().strip())
     a37_days = {}
     def a37_usage():
         if "days" not in a37_days: a37_days["days"] = [(d["date"], d["total_micros"] / 1e6) for d in a37_get(use)["days"]]
         return a37_days["days"]
     def ham_bill():
-        b = ham("get_billing")
-        return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
-    for name, url, read in (
+        b = ham("get_billing"); return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
+    bal = lambda v: {"balance_usd": v}
+    for name, source, read in (
             ("opencode", go, lambda: go_rows(get(go, secrets.file_value(pathlib.Path("~/secrets/opencode_api.key").expanduser().read_text()))["usage"])),
-            ("agent37", a37, lambda: {"balance_usd": a37_get(a37)["balance_usd"]}),
+            ("agent37", a37, lambda: bal(a37_get(a37)["balance_usd"])),
             ("agent37", use, lambda: usage_rows(a37_usage(), now)),
             ("agent37_day", use, lambda: {day: round(usd, 6) for day, usd in a37_usage()}),
-            ("prime", PRIME_WALLET, lambda: {"balance_usd": get(PRIME_WALLET, prime_key_path().read_text().strip())["balance_usd"]}),
+            ("prime", PRIME_WALLET, lambda: bal(get(PRIME_WALLET, prime_key_path().read_text().strip())["balance_usd"])),
             ("hamster", hamster.ACCOUNT, ham_bill),
             ("hamster", hamster.ACCOUNT, lambda: usage_rows([(d["day"], float(d["amount"])) for d in ham("get_usage")["daily"]], now))):
-        try:
-            got = read()
-            with out.open("a") as f:
-                f.writelines(f"{ts}\t{name}\t{k}\t{v}\t{url}\n" for k, v in got.items())
+        try: _append_costs(out, ts, name, read(), source)
         except (SystemExit, Exception) as e:
             print(f"costbench: {name} not read: {type(e).__name__}", file=sys.stderr)
         time.sleep(1.5)

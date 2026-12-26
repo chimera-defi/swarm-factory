@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 
+from swarm.core import brief as _brief
 from swarm.core import config as _config
 from swarm.core import secrets as _secrets
 
@@ -26,6 +27,7 @@ def configure(load=None, path=None):
 # A hit marks the text private; names only are ever reported, never the matched value.
 PRIVACY_MARKERS = (
     ("operator-chat", re.compile(r"(?i)\boperator[ -]chat\b")),
+    ("ledger-row", re.compile(r"\|\s*\d{1,4}[a-zA-Z]?\s*\|\s*~?\d{2}-\d{2}\b")),   # a pasted ASKS row: operator asks and status notes
     ("telegram", re.compile(r"(?i)\btelegram\b")),
     ("money-figure", re.compile(r"(?:\$|\u20ac|\u00a3)\s?\d[\d,]*(?:\.\d+)?|\b\d{1,3}(?:,\d{3}){2,}\b")),
     ("money-word", re.compile(r"(?i)\b(?:cash|nav|balances?|positions?|stakes?|aum|equity|pnl|notional|collateral)\b(?![A-Za-z0-9-])[^\n]{0,40}?\d[\d,.]*")),
@@ -36,7 +38,7 @@ PRIVACY_MARKERS = (
     # NAME = VALUE with a literal value: OPENAI_API_KEY=…, "password": "…". A path, a call, a dotted or upper-case name is where a key is, not a key.
     ("key-assign", re.compile(r"(?:(?i:(?:api[_-]?key|secret(?:[_-]access[_-]key)?|passphrase|private[_-]?key|access[_-]?key(?:[_-]?id)?|token|password|passwd))[\"'`]?\s{0,3}(?:[:=]|=>)\s{0,3}|\b(?i:api[_ -]?key|secret(?:[_ -]?key)?|passphrase|private[_ -]?key|access[_ -]?token|auth[_ -]?token|password)\b[^\n:=]{0,30}[:=]\s{0,3})[\"'`]?(?=[A-Za-z0-9_\-+/=]*\d)(?=[\d_\-+/=]*[A-Za-z])(?![~/.$]|[A-Z][A-Z0-9_]*\b(?![\-+/=])|[\w-]*(?:/[\w-]+)*\.\w|\w+\()[A-Za-z0-9_\-+/=]{12,}")),
     ("jwt", re.compile(r"(?i)\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")),
-    ("secret-path", re.compile(r"(?:~|/home/[^/\s]+)/secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/|~/agent-memory/agents/[^/\s]+/private|agent-memory/agents/[^/\s]+/private" + "".join("|" + p for p in _config.site("private_paths")))),
+    ("secret-path", re.compile(r"(?:~|/home/[^/\s]+)/secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/|~/[^/\s]+/agents/[^/\s]+/private|[^/\s]+/agents/[^/\s]+/private" + "".join("|" + p for p in _config.site("private_paths")))),
 )
 PRIVACY_UNSAFE = {"key-token", "key-assign", "jwt"}   # a literal key/token cannot be made safe by marking private
 
@@ -52,6 +54,25 @@ def private_repo_names(conf=None):
             if s:
                 names.add(os.path.basename(os.path.normpath(os.path.expanduser(s))))
     return names
+
+
+def private_repo_paths(conf=None):
+    """Normalized absolute paths of the config's repos.private repos and repos.extra_private paths: a repo at or under one
+    is never public (private wins over public/safe), the rule private_repo_names() states for a name in text. Relative
+    entries resolve under repos.workspace, the same join the public/safe repo check uses."""
+    cfg = conf if conf is not None else (_load() if _load else {})
+    repos = (cfg or {}).get("repos") or {}
+    ws = str(repos.get("workspace") or "").rstrip("/")
+    out = set()
+    for key in ("private", "extra_private"):
+        for p in repos.get(key) or []:
+            s = os.path.expanduser(str(p).strip()).rstrip("/")
+            if not s:
+                continue
+            if not os.path.isabs(s) and ws:
+                s = os.path.join(ws, s)
+            out.add(os.path.normpath(s))
+    return out
 
 
 def _private_repo_rx(conf):
@@ -88,17 +109,43 @@ def privacy_scan(text, conf=None):
     """[(line number, marker name)] every private marker in brief/prompt text, in order; values are never returned.
     A repo listed private or extra_private in the config, named as a path in the text, counts as private."""
     rx = private_repo_marker(conf)
-    return list(_privacy_scan(text or "", rx.pattern if rx else ""))
+    return list(_privacy_scan(text or "", rx.pattern if rx else "", _coauthor_required(text or "")))
+
+
+
+
+def _coauthor_required(text):
+    """True when an AGENTS.md of the brief's repo asks for a Co-Authored-By trailer."""
+    if not (m := re.search(r"(?m)^cwd:[ \t]*(.+)$", text or "")): return False
+    try: start = pathlib.Path(os.path.expanduser(m[1].strip())).resolve()
+    except (OSError, ValueError): return False
+    for d in (start, *start.parents):
+        try: rules = (d / "AGENTS.md").read_text(errors="replace")
+        except OSError: rules = ""
+        if any(re.search(r"co-?authored?-?by", x, re.I) and not re.search(r"(?i)\b(?:do not|don't|does not|doesn't|never|must not|mustn't|should not|shouldn't|without|avoid)\b", x) for x in rules.splitlines()): return True
+        if (d / ".git").exists(): return False
+    return False
 
 
 @functools.lru_cache(maxsize=1024)   # every lane thread scans every queued brief on every look
-def _privacy_scan(text, repo_pat=""):
+def _privacy_scan(text, repo_pat="", coauthor_rule=False):
     markers = PRIVACY_MARKERS if not repo_pat else (*PRIVACY_MARKERS, ("private-repo", re.compile(repo_pat)))
+    write_files = _brief.body_write_files(text)
     out = []
     for i, line in enumerate(text.split("\n"), 1):
         for name, rx in markers:
-            if rx.search(line):
-                out.append((i, name))
+            for m in rx.finditer(line):
+                coauthor = False
+                if name == "email" and coauthor_rule and (ca := re.search(r"(?i)co-authored-by:", line)) and m.start() > ca.end():
+                    between = line[ca.end():m.start()]
+                    coauthor = ">" not in between and "@" not in between
+                tok = (m2[0][2:] if m2[0].startswith("./") else m2[0]) if name == "secret-path" and (m2 := _brief.FILE_TOKEN.match(line[m.start():])) else ""
+                raw = re.match(r"[^\s,;()\[\]{}\"'`]+", line[m.start():])
+                path_tok = raw[0] if raw else ""
+                output_path = (name == "secret-path" and "priv_reports" in m.group(0) and not re.search(r"(^|/)\.\.($|/)", path_tok)
+                               and (re.match(r"\s*output\s*:", line, re.I) or tok in write_files))
+                if not coauthor and not output_path:
+                    out.append((i, name)); break
     return tuple(out)
 
 
@@ -149,10 +196,43 @@ def public_only_line(public_only):
     return PUBLIC_ONLY_LINE if public_only else ""
 
 
+def has_private_header(text):
+    """True when the brief carries the exact `privacy: private` header line."""
+    return bool(re.search(r"(?m)^privacy:[ \t]*private[ \t]*$", text or ""))
+
+
+def private_path(path, conf=None):
+    """True when path is, or is inside, a repo/path listed in repos.private or repos.extra_private."""
+    s = str(path or "").strip()
+    if not s:
+        return False
+    try:
+        at = os.path.realpath(os.path.expanduser(s))
+    except (OSError, ValueError):
+        return False
+    for p in private_repo_paths(conf):
+        try:
+            root = os.path.realpath(os.path.expanduser(p))
+        except (OSError, ValueError):
+            continue
+        if at == root or at.startswith(root + os.sep):
+            return True
+    return False
+
+
+def source_private(text="", paths=(), conf=None):
+    """The shared source-privacy rule: an exact privacy header, the existing marker scan, or a private repo/path."""
+    if has_private_header(text) or privacy_scan(text, conf):
+        return True
+    if isinstance(paths, (str, os.PathLike)):
+        paths = (paths,)
+    return any(private_path(p, conf) for p in paths or ())
+
+
 def mark_private(text):
     """Auto-fix: carry the runner-honoured privacy header so public-only lanes refuse the brief, cwd notwithstanding."""
     text = text or ""
-    if re.search(r"(?m)^privacy:[ \t]*private[ \t]*$", text):
+    if has_private_header(text):
         return text
     lines = text.split("\n")
     head_ok = lines and lines[0].startswith("cwd:") and len(lines) > 1 and lines[1].startswith("lane:")

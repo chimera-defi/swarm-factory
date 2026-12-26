@@ -12,7 +12,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from swarm.core.landing import restack
+from swarm.core.landing import restack, state as landing_state
 
 ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -82,7 +82,7 @@ def test_running_guard_reads_taken(tmp_path):
 def test_ready_branches(tmp_path):
     repo = mkrepo(tmp_path)
     (tmp_path / "LAND_READY.tsv").write_text("repo\tlane/foo-swarm\t1\tland\tnone\tREADY\t\n")
-    assert restack._ready_branches(tmp_path, repo) == {"lane/foo-swarm"}
+    assert landing_state.ready_branches(tmp_path, repo) == {"lane/foo-swarm"}
 
 
 def test_rebase_branch_clean_conflict_noop(tmp_path):
@@ -198,3 +198,28 @@ def test_a_failing_git_command_leaves_the_worktree_as_it_was(tmp_path, monkeypat
     assert restack.rebase_branch(repo, "lane/wt-swarm", git(repo, "rev-parse", "main"))[0] == state
     assert git(wt, "rev-parse", "--abbrev-ref", "HEAD") == "lane/wt-swarm"
     assert git(wt, "rev-parse", "HEAD") == old and git(wt, "status", "--porcelain") == ""
+
+
+def test_tick_skips_a_repo_or_branch_under_an_active_hold(tmp_path):
+    repo = mkrepo(tmp_path, "held-repo")
+    other = mkrepo(tmp_path, "held-branch")
+    shas = {n: lane(repo, n, f"{n}.txt", n) for n in ("whole",)}
+    bsha = lane(other, "part", "p.txt", "p\n")
+    osha = lane(other, "free", "f.txt", "f\n")
+    for r in (repo, other):
+        (r / "m.txt").write_text("m\n")
+        git(r, "add", "-A")
+        git(r, "commit", "-qm", "main moves")
+    (tmp_path / "LAND_READY.tsv").write_text(
+        "held-repo\tlane/whole-swarm\t1\tland\tnone\tREADY\n"
+        "held-branch\tlane/part-swarm\t1\tland\tnone\tREADY\n"
+        "held-branch\tlane/free-swarm\t1\tland\tnone\tREADY\n")
+    cfg = {"auto": [str(repo), str(other)],
+           "hold": [{"repo": str(repo), "owner": "o", "why": "landing"},
+                    {"repo": str(other), "branch": "lane/part-swarm", "owner": "o", "why": "landing"}]}
+    line = restack.tick(root=tmp_path, cfg=cfg)
+    assert "2 held" in line, line
+    assert git(repo, "rev-parse", "lane/whole-swarm") == shas["whole"]
+    assert git(other, "rev-parse", "lane/part-swarm") == bsha
+    assert git(other, "rev-list", "--count", "lane/free-swarm..main") == "0"
+    assert osha != git(other, "rev-parse", "lane/free-swarm")

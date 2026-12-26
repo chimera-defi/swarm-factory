@@ -98,3 +98,21 @@ def test_a_groomed_brief_is_alive_while_its_batch_is(tmp_path):
         (tmp_path / place).mkdir(exist_ok=True); (tmp_path / place / f"{tid}.md").write_text("cwd: /x\n")
     (tmp_path / "queue-merged" / "INDEX.tsv").write_text("batch\tmember\tts\tby\nbatch\tmember\t-\tgroom\nold-batch\tspent\t-\tgroom\n")
     assert state.live_ids(tmp_path) == {"batch", "duet", "busy", "member"}
+
+
+def test_telemetry_tick_names_a_job_that_ended_without_a_result(tmp_path, monkeypatch):
+    import time, types
+    from swarm.core import state, telemetry
+    monkeypatch.setattr(state.importlib, "reload", lambda m: m)
+    db = tmp_path / "telemetry.db"; core.open_task(db, "lost", project="p"); core.set_step(db, "lost", "running")
+    con = sqlite3.connect(db); con.execute("UPDATE task SET changed='2000-01-01T00:00Z' WHERE id='lost'"); con.commit(); con.close()
+    class C:
+        def close(self): pass
+    tm = types.SimpleNamespace(db_path=lambda root: db, ingest=lambda: 1, observe=lambda: None, ingest_failures=lambda: 0,
+                               connect=lambda ro=True: C(), coverage_alarms=lambda con: {}, failures_report=lambda: "")
+    flags = []
+    env = types.SimpleNamespace(DRY=False, ROOT=tmp_path, sr=telemetry, tele=lambda: tm,
+                                flag=lambda st, text: flags.append(text), scorecard=types.SimpleNamespace(write_stats=lambda root: None))
+    state.telemetry_tick({"scorecard": time.time(), "failures_ts": time.time()}, env=env)
+    assert flags == ["1 job(s) ended without a result: lost"]
+    assert core.get_task(db, "lost")["state"] == "closed"
