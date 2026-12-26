@@ -113,10 +113,16 @@ def _guard(repo, clone, main_sha, last):
     tree = git(clone, "ls-tree", "-r", "-z", "HEAD")
     if tree.returncode:
         raise MirrorError("guard: " + _err(tree))
-    main_gi = None
-    r = git(repo, "show", f"{main_sha}:.gitignore")
+    gi_forms = set()
+    r = git(repo, "rev-list", main_sha, "--", ".gitignore")
     if r.returncode == 0:
-        main_gi = "\n".join(line for line in r.stdout.splitlines() if line != "!/INTERNALS.md")
+        for c in r.stdout.split():
+            s = git(repo, "show", f"{c}:.gitignore")
+            if s.returncode == 0:
+                gi_forms.add("\n".join(line for line in s.stdout.splitlines() if line != "!/INTERNALS.md"))
+    s = git(repo, "show", f"{main_sha}:.gitignore")
+    if s.returncode == 0:
+        gi_forms.add("\n".join(line for line in s.stdout.splitlines() if line != "!/INTERNALS.md"))
     bad = []
     for entry in tree.stdout.split("\0"):
         if not entry:
@@ -128,9 +134,9 @@ def _guard(repo, clone, main_sha, last):
         sha = parts[2]
         if sha in known:
             continue
-        if path == ".gitignore" and main_gi is not None:
+        if path == ".gitignore" and gi_forms:
             pub_gi = git(clone, "show", "HEAD:.gitignore")
-            if pub_gi.returncode == 0 and "\n".join(pub_gi.stdout.splitlines()) == main_gi:
+            if pub_gi.returncode == 0 and "\n".join(pub_gi.stdout.splitlines()) in gi_forms:
                 continue
         bad.append(path)
     if bad:
@@ -169,7 +175,7 @@ def _snapshot(clone, out, author, main_sha):
     return git(clone, "rev-parse", "HEAD").stdout.strip()
 
 
-def _tests(clone):
+def _tests(state, clone):
     env = {**os.environ, "SWARM_ROUTING": str(clone / "examples" / "routing.example.json")}
     cmd = os.environ.get("SWARM_MIRROR_TEST")
     if cmd:
@@ -178,6 +184,18 @@ def _tests(clone):
         r = subprocess.run(["uv", "run", "--frozen", "python", "-m", "pytest", "tests", "-q", "-n", "2",
                             "-p", "no:cacheprovider"], cwd=clone, env=env, capture_output=True, text=True)
     if r.returncode:
+        log = state / "mirror" / "tests.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("cmd: " + (cmd or "uv run --frozen python -m pytest tests -q -n 2")
+                       + "\n\n--stdout--\n" + (r.stdout or "") + "\n--stderr--\n" + (r.stderr or ""))
+        names = []
+        for line in ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines():
+            parts = line.strip().split()
+            if len(parts) > 1 and parts[0] in ("FAILED", "ERROR") and parts[1].startswith(("tests/", "test_")):
+                if parts[1] not in names:
+                    names.append(parts[1])
+        if names:
+            raise MirrorError("tests: FAILED " + ", ".join(names[:8]) + (" (+%d more)" % (len(names) - 8) if len(names) > 8 else ""))
         raise MirrorError("tests: " + _err(r))
 
 
@@ -185,6 +203,13 @@ def _push(clone, branch):
     r = git(clone, "push", "-q", "origin", branch)
     if r.returncode:
         raise MirrorError("push: " + _err(r))
+
+
+_LOCAL_RETRY = ("export:", "guard:", "tests:")
+
+
+def _waits_for_main(error):
+    return isinstance(error, str) and error.startswith(_LOCAL_RETRY)
 
 
 def _run(state):
@@ -200,6 +225,8 @@ def _run(state):
         sha = r.stdout.strip()
         if not last.get("error") and last.get("main_sha") == sha:
             return 0
+        if last.get("error") and last.get("main_sha") == sha and _waits_for_main(last["error"]):
+            return 0
         with tempfile.TemporaryDirectory() as td:
             out = pathlib.Path(td) / "o"
             env = {**os.environ, "SWARM_EXPORT_REF": sha, "SWARM_EXPORT_REPO": str(repo)}
@@ -213,7 +240,7 @@ def _run(state):
             _guard(repo, clone, sha, last)
             author = _author(clone, repo, sha, head)
             public_sha = _snapshot(clone, out, author, sha)
-            _tests(clone)
+            _tests(state, clone)
             _push(clone, branch)
         _record(state, last, sha, public_sha,
                 dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "")

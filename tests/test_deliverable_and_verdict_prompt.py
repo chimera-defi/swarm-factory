@@ -24,3 +24,8 @@ def test_review_prompts_require_final_land_fix_drop_line():
     assert "End with a final line: VERDICT: land | fix | drop" in H.RV_ASK
     assert "run its new tests on the base code" in H.RV_ASK
     assert "End with exactly: VERDICT: land | fix | drop" in claim.REVIEW
+
+
+def test_a_reviewer_that_commits_code_runs_the_whole_suite_before_land():
+    line = "If you commit code, run the whole suite before land."
+    assert line in H.RV_ASK and "cannot run tests" in claim.REVIEW   # subq and hamster only see the diff

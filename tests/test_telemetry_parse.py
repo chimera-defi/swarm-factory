@@ -35,6 +35,13 @@ def test_parse_classify_and_kept_causes_difference():
     assert P.classify("fail rc=1", "", "authentication failed", "j") == ("crash", "swarm")
 
 
+def test_a_bare_timeout_is_a_provider_stall_not_a_swarm_bug():
+    """rc=124 with no gateway/rate/5xx line: the swarm-side timeout causes surface as provider lines (0a25acfe), so a bare timeout is blamed on the provider and spawns no fix-swarm brief."""
+    assert P.classify("fail rc=124", "", "", "j") == ("job_timeout", "provider")
+    assert P.classify("fail rc=124", "", "stalled-no-output", "j") == ("job_timeout", "provider")
+    assert P.classify("fail rc=124", "", "HTTP 504 gateway timeout", "j") == ("gateway_timeout", "provider")
+
+
 def test_parse_media_receipt_and_roots(tmp_path, monkeypatch):
     (tmp_path / "out").mkdir()
     assert P.media_receipt("x-cont", tmp_path) is None

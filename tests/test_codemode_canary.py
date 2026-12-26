@@ -68,6 +68,19 @@ def test_codemode_config_sets_exa_websearch_and_plain_config_does_not():
     assert "websearch" not in pools.pool_config(L, codemode=False)
 
 
+def test_codemode_env_carries_exa_websearch_to_the_run(monkeypatch):
+    """The env worker hands a Code Mode job carries websearch.exa: OpenCode 2 then skips its interactive
+    Web Search provider ask, which a headless run cancels. A non-arm job's env has no such key."""
+    _wire_argv(monkeypatch)
+    binp = "/opt/oc2/node_modules/@opencode/cli-linux-x64/bin/opencode"
+    L = {"model": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex", "options": {"reasoningEffort": "low"}, "tool": "opencode",
+         "codemode": {"share": 1.0, "bin": binp}}
+    _, _, _, env = worker._opencode_attempt(L, None, {}, {"id": "job-1", "opts": {}}, "/w", "do it")
+    assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["websearch"] == {"provider": "exa"}
+    _, _, _, plain = worker._opencode_attempt({**L, "codemode": {"share": 0.0, "bin": binp}}, None, {}, {"id": "job-1", "opts": {}}, "/w", "do it")
+    assert "websearch" not in json.loads(plain["OPENCODE_CONFIG_CONTENT"])
+
+
 def test_hash_is_stable_independent_and_host_only():
     L = lane(codemode={"share": 0.5, "bin": "/opt/oc2/opencode"})
     ids = [f"job-{i}" for i in range(200)]

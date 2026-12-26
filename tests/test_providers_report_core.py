@@ -153,6 +153,12 @@ def test_value_rows_n_a_under_five_percent(tmp_path):
     assert p["used"] == 0.02 and p["projected_jobs"] is None and p["jobs_per_usd"] is None, p
 
 
+def test_save_value_keeps_older_weeks_across_year_end(tmp_path):
+    (tmp_path / "VALUE.tsv").write_text("week\tlane\n2026-W52\tx\n")
+    R.save_value({}, None, tmp_path, dt.datetime(2027, 1, 4, tzinfo=dt.timezone.utc))
+    assert (tmp_path / "VALUE.tsv").read_text().splitlines()[1:] == ["2026-W52\tx"]
+
+
 def test_save_value_and_value_lines(tmp_path):
     rows = {"planA": dict(lane="planA", plan_usd=40.0, period="month", win="monthly", used=0.25, jobs=40,
                           spend=0.0, projected_jobs=160.0, jobs_per_usd=4.0, tokens_per_usd=6000.0,

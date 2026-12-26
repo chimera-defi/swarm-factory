@@ -730,7 +730,7 @@ print("box-tokens in=%d out=%d cache=%d cr=%d cw=%d reason=%d model=%s variant=%
 
 
 def opencode_cmd(model, brief, stall=None, variant=None, keyed=False, config="{}"):
-    """Shell run on the box for one opencode job; exit status is opencode's, or 124 when the watc."""
+    """Shell run on the box for one opencode job; exit status is opencode's, or 124 when the watchdog kills a run whose output stopped growing (a live but idle child, e.g. a hung tool, does not count as progress)."""
     b64 = lambda t: base64.b64encode(t.encode()).decode()
     out, bp, stall, poll = "$D/oc.out", "$D/brief.txt", (stall or STALL_S), POLL_S   # D: a fresh dir per run
     oc_cfg = f"export OPENCODE_CONFIG_CONTENT={shlex.quote(config)}; "   # pools.pool_config: names the key's variable, never the key
@@ -739,9 +739,9 @@ def opencode_cmd(model, brief, stall=None, variant=None, keyed=False, config="{}
     args = " ".join(shlex.quote(a) for a in opencode_args(model, variant))
     ensure = "opencode run --help 2>&1 | grep -q -- --variant || { rm -f $HOME/.opencode/bin/opencode; npm install -g --prefix $HOME/.opencode opencode-ai@1.19.6 >/dev/null 2>&1; }; " if variant else ""
     return (f"{auth}{logenv}export PATH=$HOME/.opencode/bin:$HOME/.local/bin:$PATH; {oc_cfg}command -v opencode >/dev/null || (curl -fsSL https://opencode.ai/install | bash) >/dev/null 2>&1; "
-            f"{ensure}T0=$(date +%s); D=$(mktemp -d {OC_TMP}/oc.XXXXXX); echo {b64(brief)} | base64 -d > {bp}; (opencode {args} \"$(cat {bp})\" > {out} 2>&1 & P=$!; S=0; L=0; X=0; "
+            f"{ensure}T0=$(date +%s); D=$(mktemp -d {OC_TMP}/oc.XXXXXX); echo {b64(brief)} | base64 -d > {bp}; (opencode {args} \"$(cat {bp})\" > {out} 2>&1 & P=$!; S=0; L=0; X=0; CL=-1; "
             f"while kill -0 $P 2>/dev/null; do sleep {poll}; Z=$(stat -c %s {out}); if grep -qE '^timestamp=.* level=ERROR .*message=\"stream error\"' {out}; then kill -9 $P; X=1; break; fi; "
-            f"if [ \"$Z\" -gt 400 ] && [ \"$Z\" != \"$L\" ]; then S=0; elif [ \"$Z\" = \"$L\" ] || [ \"$Z\" -le 400 ]; then S=$((S+{poll})); fi; pgrep -P $P >/dev/null 2>&1 && S=0; L=$Z; "
+            f"if [ \"$Z\" -gt 400 ] && [ \"$Z\" != \"$L\" ]; then S=0; elif [ \"$Z\" = \"$L\" ] || [ \"$Z\" -le 400 ]; then S=$((S+{poll})); fi; C=0; for c in $(pgrep -P $P 2>/dev/null); do t=$(awk '{{print $14+$15}}' /proc/$c/stat 2>/dev/null); C=$((C+${{t:-0}})); done; [ \"$C\" != \"$CL\" ] && S=0; CL=$C; L=$Z; "
             f"[ $S -ge {stall} ] && {{ kill -9 $P; echo stalled-no-output; X=124; break; }}; done; [ $X = 0 ] && {{ wait $P; X=$?; }}; cat {out}; python3 -c \"$(echo {b64(BOX_TOKENS)} | base64 -d)\" $T0 2>/dev/null; rm -rf $D; exit $X)")
 
 

@@ -647,14 +647,12 @@ def _git(repo, *args, timeout=15):
 
 
 def default_branch(repo):
-    rc, ref = _git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
-    ref = ref if rc == 0 else ""
-    name = ref.removeprefix("origin/") if ref else ""
-    for b in (name, "main", "master"):
-        if b and _git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + b)[0] == 0: return b
-    if ref: return ref
-    rc, head = _git(repo, "symbolic-ref", "--short", "-q", "HEAD")
-    return head if rc == 0 and head else "HEAD"
+    from .config import default_branch as resolve  # proof imports history
+    return resolve(repo)
+
+
+def _default_refs(main):
+    return (main,) if main.startswith("origin/") else (main, f"origin/{main}")
 
 
 def parse_why(text):
@@ -674,7 +672,7 @@ def repo_of(cwd):
 
 def _on_default(repo, full):
     main = default_branch(repo)
-    for ref in ([main, "origin/" + (main.split("/", 1)[1] if main.startswith("origin/") else main)] if main else []):
+    for ref in _default_refs(main):
         if _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")[0] == 0 and _git(repo, "merge-base", "--is-ancestor", full, ref)[0] == 0:
             return True
     return False
@@ -732,7 +730,7 @@ def ahead_counts(cwd, branches):
     out = {}
     for br in branches or []:
         if not br or _git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + br + "^{commit}")[0]: continue
-        for base in (main, f"origin/{main}"):
+        for base in _default_refs(main):
             rc, cnt = _git(repo, "rev-list", "--count", f"{base}..{br}")
             if rc == 0:
                 try: n = int(cnt or "0")

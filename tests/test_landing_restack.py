@@ -70,6 +70,20 @@ def test_default_branch_prefers_local_tip(tmp_path):
     assert restack.default_branch(repo, pr_only=True) == "origin/main"
 
 
+def test_ahead_counts_excludes_commits_on_origin_when_main_lags(tmp_path):
+    from swarm.addons import rework
+    from swarm.core import history
+
+    repo = mkrepo(tmp_path)
+    landed = lane(repo, "landed", "b.txt", "merged")
+    git(repo, "update-ref", "refs/remotes/origin/main", landed)
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    lane(repo, "open", "c.txt", "pending", base="origin/main")
+    assert rework._repo_main(repo, {}) == "origin/main"
+    assert history.verify_landed_sha(repo, landed)[0] == landed
+    assert history.ahead_counts(repo, ["lane/landed-swarm", "lane/open-swarm"]) == {"lane/open-swarm": 1}
+
+
 def test_running_guard_reads_taken(tmp_path):
     root = tmp_path / "root"
     (root / "taken").mkdir(parents=True)

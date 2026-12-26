@@ -70,8 +70,22 @@ def _box_cmd(cmd, wt):
     except OSError: pass
     return box_cmd
 
+_FAILED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
+
+def _failed_lines(text, cap=8):
+    """The pytest short-summary FAILED/ERROR test ids, capped, so the note names the tests, not only the count line."""
+    seen = []
+    for line in text.splitlines():
+        m = _FAILED_LINE.match(line.strip())
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
+            if len(seen) >= cap: break
+    return ("; FAILED " + " ".join(seen)) if seen else ""
+
 def _box_verdict(rc, text):
-    lines = text.strip().splitlines(); gap = next((x for x in lines if "No module named" in x), None) if rc else None; return rc == 0, ((gap or lines[-1])[-200:] if lines else f"rc={rc}")   # pytest ends on a count: the missing module is further up
+    lines = text.strip().splitlines(); gap = next((x for x in lines if "No module named" in x), None) if rc else None   # pytest ends on a count: the missing module is further up
+    tail = (gap or lines[-1])[-200:] if lines else f"rc={rc}"
+    return rc == 0, (tail if rc == 0 else tail + _failed_lines(text))
 
 def _run_tests_ssh(cmd, wt):
     if not _SSH.take_slot(): raise RuntimeError("ssh box pool full")   # full pool falls through to the next provider
@@ -93,7 +107,7 @@ def _run_tests_boxrun(cmd, wt):
     if not r.returncode: return True, tail
     if r.returncode == 124: return None, "box test timeout 900 s"
     if r.returncode in (2, 3, 75) or r.returncode >= 128: raise RuntimeError(f"boxrun unavailable (rc {r.returncode})")
-    return False, tail
+    return False, tail + _failed_lines(r.stderr + r.stdout)
 
 def _run_tests_sandbox(cmd, wt):
     did = prepared = None
@@ -136,7 +150,8 @@ def _run_tests_host(cmd, wt):
     try: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired: return False, "timeout 900 s"
     lines = (r.stdout + r.stderr).strip().splitlines()
-    return r.returncode == 0, (lines[-1][-200:] if lines else f"rc={r.returncode}")
+    tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
+    return r.returncode == 0, (tail if r.returncode == 0 else tail + _failed_lines(r.stdout + r.stderr))
 
 def _sandbox_drain():
     try:

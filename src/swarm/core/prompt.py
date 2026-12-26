@@ -9,6 +9,7 @@ import ast, hashlib, json, os, pathlib, re, subprocess
 
 from swarm.core import config as _config
 from swarm.core.paths import CHAIN, CODE, ROOT  # noqa: F401
+from swarm.core.config import _tier_entries
 
 PATH = pathlib.Path(os.environ.get("SWARM_FRAMES") or CODE / "frames.json")
 KIND_OF = {"review": "rv", "scan": "scan", "plan": "plan", "build": "build"}   # telemetry.brief_type -> frame kind
@@ -158,21 +159,6 @@ def already(brief, frame):
 
 
 DS41 = re.compile(r"v4(\.|-|p)1")
-
-
-def _tier_entries(L):
-    """All attempt entries in a lane's `tiers` config, high and normal, in order."""
-    t = L.get("tiers")
-    if not isinstance(t, dict):
-        return []
-    out = []
-    for key in ("high", "standard", "normal", "default"):
-        raw = t.get(key)
-        if isinstance(raw, dict):
-            raw = [raw]
-        if isinstance(raw, list):
-            out.extend(a for a in raw if isinstance(a, (str, dict)))
-    return out
 
 
 def _lane_models(L):

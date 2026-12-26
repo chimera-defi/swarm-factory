@@ -130,12 +130,12 @@ def invariants(*, env):
     except Exception: pass
     return out
 
-BOX_HOST = "swarm@192.0.2.10"
-
 def boxload_read(runner=None):
     """swarm-box-1 load15/cores/disk-use%/mem-avail over ssh, or None when it fails; runner injects the ssh call (tests)."""
-    ssh = ["ssh", "-i", str(pathlib.Path.home() / ".ssh/swarm_box_key"), "-o", "IdentitiesOnly=yes", "-o",
-           "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", BOX_HOST,
+    host, key = _config.site("box_host"), _config.site("box_key")
+    if not host and not runner: return None
+    ssh = ["ssh", *(["-i", os.path.expanduser(key), "-o", "IdentitiesOnly=yes"] if key else []), "-o",
+           "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR", host,
            "cat /proc/loadavg; echo @@C@@; nproc; echo @@D@@; df -P / | tail -n1; echo @@M@@; free -m | awk '/^Mem:/{print $7}'"]
     try:
         r = runner(ssh) if runner else subprocess.run(ssh, capture_output=True, text=True, timeout=25, stdin=subprocess.DEVNULL)

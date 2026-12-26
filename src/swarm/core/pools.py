@@ -5,6 +5,7 @@ module itself (routing, feed, its callbacks and paths) arrives through configure
 import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
 from swarm.core import config as _config, quota as _quota
+from swarm.core.config import _tier_entries
 
 _run = None   # the runner module, injected by run.py: this module may not import a flat module
 
@@ -127,17 +128,6 @@ def boost_model(L):
     """The lane's boost model id with the lane provider prefix (normalised, never doubled)."""
     b = L.get("boost")
     return _prefixed_model(L, b["model"]) if isinstance(b, dict) and b.get("model") else None
-
-def _tier_entries(L):
-    """All attempt entries in a lane's `tiers` config, high and normal, in order (config-driven priority tiers)."""
-    t = L.get("tiers")
-    if not isinstance(t, dict): return []
-    out = []
-    for key in ("high", "standard", "normal", "default"):
-        raw = t.get(key)
-        if isinstance(raw, dict): raw = [raw]
-        if isinstance(raw, list): out.extend(a for a in raw if isinstance(a, (str, dict)))
-    return out
 
 def _tier_model(L, m):
     """Full provider-prefixed model id for a tier entry, using the lane's provider prefix when omitted."""

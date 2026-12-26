@@ -240,6 +240,27 @@ def test_boxrun_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
     assert ok is False and "host fail (host); box: 1 failed in 0.2s" == tail and host == [cmd]
 
 
+def test_failed_test_names_are_kept_beside_the_count_line(tmp_path, repo, monkeypatch):
+    """A red note names the failing tests (FAILED lines, capped) after the count line, so callers still read the count first."""
+    from types import SimpleNamespace
+    from swarm.core.landing import testrun
+
+    out = "FAILED tests/test_a.py::test_x - AssertionError: nope\nFAILED tests/test_b.py::test_y\nERROR tests/test_c.py::test_z\n2 failed, 1300 passed in 5s\n"
+    assert testrun._failed_lines(out) == "; FAILED tests/test_a.py::test_x tests/test_b.py::test_y tests/test_c.py::test_z"
+    assert testrun._failed_lines(out, cap=2) == "; FAILED tests/test_a.py::test_x tests/test_b.py::test_y"
+    assert testrun._failed_lines("1358 passed in 6s\n") == ""
+    assert testrun._failed_lines("FAILED tests/test_a.py::test_x\nFAILED tests/test_a.py::test_x\n") == "; FAILED tests/test_a.py::test_x"
+
+    fake = lambda reply: monkeypatch.setattr(testrun.subprocess, "run", lambda *a, **k: reply)
+    fake(SimpleNamespace(returncode=1, stdout=out, stderr=""))
+    ok, tail = testrun._run_tests_host("pytest", repo)
+    assert ok is False and tail.startswith("2 failed, 1300 passed in 5s") and "FAILED tests/test_a.py::test_x" in tail
+    fake(SimpleNamespace(returncode=0, stdout="1358 passed in 6s\n", stderr=""))
+    assert testrun._run_tests_host("pytest", repo) == (True, "1358 passed in 6s")
+    assert testrun._box_verdict(1, out) == (False, "2 failed, 1300 passed in 5s; FAILED tests/test_a.py::test_x tests/test_b.py::test_y tests/test_c.py::test_z")
+    assert testrun._box_verdict(0, "1358 passed in 6s\n") == (True, "1358 passed in 6s")
+
+
 def test_ssh_cleanup_failure_does_not_skip_snapshot_cleanup(tmp_path, repo, monkeypatch):
     from swarm.core.landing import testrun
 

@@ -17,6 +17,7 @@ from swarm.core.landing.restack import _active_holds, _branch_aliases
 
 from .reports import FLAT_PLAN_LANES, PLAN_PERIOD_DAYS, PULSE, UTC, columns, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, quota_report_rows, row, rows, scalar, study_lines
 from .unlanded import done_unlanded, done_unlanded_line
+from .weekly import weekly_line, weekly_trend
 
 # ---- the known bottlenecks, each measured now next to its first baseline and its target (`swarm pulse`); an unreadable figure is None ("?"), never zero
 # key: (label, unit, baseline 23 Dec 2026, target); every target is "at most" except the ones in BOTTLENECKS_MORE
@@ -421,7 +422,9 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
                 omp = (to or 0) / max(1, msgs or 0)
                 cl.append(dict(project=proj, cost=round(cost or 0, 6), share=(100.0 * (cost or 0) / cltot if cltot else None), sessions=sess.get(proj, 0), messages=msgs or 0, out_per_msg=omp))
         except Exception: cl = []
-        return dict(undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" or k == "haiku" for k, v in LC.items()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        try: weekly = weekly_trend(con, now)
+        except Exception: weekly = None
+        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" or k == "haiku" for k, v in LC.items()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):
@@ -489,6 +492,7 @@ def render(d):
         out.append(f"lane branches: {b['unmerged']} unmerged, oldest {b['oldest_days']:g}d | {b['superseded']} superseded (archived not counted)" + (" | per repo: " + per if per else ""))
     byc = collections.Counter({c: sum(bl.values()) for c, bl in d["failures"].items()}); byb = collections.Counter({b: sum(bl.get(b, 0) for bl in d["failures"].values()) for b in {k for bl in d["failures"].values() for k in bl}})
     out.append(f"-- failures 24h ({sum(byc.values())}) -- by cause: " + (", ".join(f"{k} {v}" for k, v in byc.most_common()) or "none") + " | by blame: " + (", ".join(f"{k} {v}" for k, v in byb.most_common()) or "none"))
+    if d.get("weekly"): out.append(weekly_line(d["weekly"]))
     if d.get("bottlenecks"): out.extend(bottleneck_lines(d["bottlenecks"]))
     if d.get("common_causes"): out += ["-- common causes 7d (short) --", *d["common_causes"]]
     if d.get("noop_sub"): out.append("-- noop sub-causes 24h -- " + ", ".join(f"{k} {v}" for k, v in sorted(d["noop_sub"].items())))

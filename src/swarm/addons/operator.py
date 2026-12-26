@@ -11,6 +11,7 @@ import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys,
 
 from swarm.addons import bench
 from swarm.boxes import hamster
+from swarm.core.config import default_branch
 from swarm.core import config, secrets, telemetry, telemetry_parse as _tp
 
 # ---- 6 upgrades (daily, quiet hours)
@@ -106,7 +107,7 @@ def deps_brief(st, *, env):
         repo = env.WS / name
         lock = next((l for l in ("uv.lock", "package-lock.json") if (repo / l).exists()), None)
         if not lock or time.time() - st.setdefault("deps", {}).get(name, 0) < 7 * 86400: continue
-        head = env.git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix("origin/") or "main"
+        head = default_branch(repo, pr_only=True).removeprefix("origin/")
         rc, out = env.run("gh", "run", "list", "-b", head, "-L", "1", "--json", "conclusion", cwd=repo)
         if rc or '"success"' not in out: continue
         cmd = "uv lock --upgrade, then uv run pytest -n 2" if lock == "uv.lock" else "npm update (lock file only, no new majors), then npm test"

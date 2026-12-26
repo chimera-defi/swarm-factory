@@ -8,6 +8,7 @@ A resolver's lane/<tid>-rs tip (or an existing rb-/res- resolver branch) is adop
 Never touches main, a dirty worktree, or a branch with a running job (taken/<id>.md)."""
 import os, pathlib, re, tempfile, time
 from swarm.core import config
+from swarm.core.config import _origin_default, default_branch
 from swarm.core.landing import proof, state as landing_state
 from swarm.core.paths import CHAIN, ROOT
 
@@ -35,21 +36,6 @@ def _restore_ref(repo, ref, prev):
         _g(repo, "update-ref", "-d", ref)
 
 
-def _origin_default(repo):
-    return git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD") or next(
-        (f"origin/{b}" for b in ("main", "master") if _g(repo, "rev-parse", "--verify", "-q", f"origin/{b}")[0] == 0), "")
-
-
-def default_branch(repo, pr_only=False):
-    """The repo's default branch tip. For a PR-only repo (landing.pr_only) always origin's default: local main there can be ahead
-    of origin with commits that must not travel. Otherwise origin's default when local main/master is behind it (repos landed by PR),
-    else local main/master when present, else origin/HEAD, else HEAD."""
-    ref = _origin_default(repo)
-    name = ref.removeprefix("origin/") if ref else ""
-    local = next((b for b in (name, "main", "master") if b and _g(repo, "rev-parse", "--verify", "-q", "refs/heads/" + b)[0] == 0), "")
-    if ref and (pr_only or (local and _g(repo, "merge-base", "--is-ancestor", local, ref)[0] == 0 and git(repo, "rev-parse", local) != git(repo, "rev-parse", ref))):
-        return ref
-    return local or ref or git(repo, "symbolic-ref", "--short", "-q", "HEAD") or "HEAD"
 
 
 def fetch_default(repo, timeout=120):

@@ -48,12 +48,12 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | core/flat.py | forwards an old flat module's attributes to the package modules that own them now; registered copies resolve state through their module, unregistered copies use their own globals | `forward(flat, *owners, ctx=())` | - | 90 |
 | core/paths.py | where state and code are | `ROOT, CODE, tool(name), job_config_home()` | - | 70 |
 | core/mirror.py | public mirror status line from mirror.json | `line(root)` | - | 60 |
-| core/config.py | read, check and save the one config file | `load(), save(change), lane(id), repo(name)` | core/paths | 720 |
+| core/config.py | read, check and save the one config file | `load(), save(change), lane(id), repo(name)` | core/paths | 733 |
 | core/secrets.py | turn `env:` and `file:` references into keys; remove keys from text | `get(ref), scrub(text)` | core/paths | 140 |
 | swarm/__init__.py | package root: what `swarm.*` imports | - | - | 30 |
 | core/__init__.py | package root of core | - | - | 30 |
 | core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/paths, core/config, core/secrets, core/task | 826 |
-| core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config | 514 |
+| core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config | 527 |
 | core/receipt.py | structured JSON job receipt writer | `Receipt, write_receipt(), receipt_path()` | - | 200 |
 | core/causes.py | single canonical failure cause classifier | `classify_error()` | - | 350 |
 | core/task.py | task and state rows in SQLite (telemetry.db WAL): tasks, attempts, messages | `open_task, set_step, land_task, archive_task, record_attempt, record_message, close_gone, get_task, find_tasks, init_schema` | - | 500 |
@@ -85,7 +85,7 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | core/execute.py | a job's finish in git and its closing: receipts, WIP continuation, restarts, recovery, stop hooks | `configure, activity, receipt, save_wip, restart_row, stop_job, on_term, recover_taken, close_job` | core/paths, core/brief, core/causes, core/history, core/pools, core/receipt, core/task, core/telemetry_parse, core/config, core/landing/archive | 500 |
 | core/jobproc.py | one job's process tree and systemd scope: resource sampling, OOM, start | `ResSampler, tree_stats, scope_name, scope_oom, job_popen` | - | 100 |
 | core/worker.py | one job's execution and the lane worker loop: sessions, media, prompt framing, host and box runs, receipts, closing | `configure, session_receipt, run_session, media_step, run, worker, _emit_receipt` | core/config, core/execute, core/paths, core/pools, core/receipt, core/causes, core/telemetry_parse, core/jobproc, core/brief, core/prompt, core/clean, core/landing/state | 1119 |
-| core/reviews.py | which reviews run: one review per change (two if the config asks; leak/export/money diffs get an adversarial second review), and the checks that keep it that way | `configure, review_exists, skip_reason, queue_tested_reviews` | core/brief, core/history, core/derived, core/prompt, core/config | 629 |
+| core/reviews.py | which reviews run: one review per change (two if the config asks; leak/export/money diffs get an adversarial second review), and the checks that keep it that way | `configure, review_exists, skip_reason, queue_tested_reviews` | core/brief, core/history, core/derived, core/prompt, core/config | 638 |
 | core/gates.py | is an ok job's output good enough, and did a build job really change nothing | `configure, output_gate, accept, requeue_once, build_noop` | core/history, core/reviews, core/telemetry_parse | 500 |
 | core/prompt.py | the text a job is given | `build(brief, lane)` | core/paths, core/config, core/state | 900 |
 | core/claim.py | queue choice: normalize, park, take, and the block reasons show reports | `configure, take, queued_block, blocked_detail, overlapping_taken` | core/brief, core/config, core/pools, core/history, core/landing/state, core/derived | 650 |
@@ -130,9 +130,10 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | adapters/probe.py | quota readings, the Fireworks dashboard meter and the FlyRouter spend guard | `read(lane), fw_meter, flyrouter_guard` | adapters/base, core/config, core/secrets, core/paths | 685 |
 | addons/__init__.py | package root of add-ons | - | - | 30 |
 | addons/reports.py | shared report helpers, the provider verdict, the daily scorecard and the routing blocks in the docs | `run, value_rows, daily_rows, render_doc` | core/config, core/state, core/telemetry, addons/rework | 900 |
-| addons/rework.py | the git-history rework walk behind swarm stats: one history read and one file read per repo, landed shas classed kept, fixed later or reverted | `rework_counts` | - | 120 |
-| addons/pulse.py | the one-screen swarm picture, with the done-but-not-landed count and box provider table | `collect, render, measure_bottlenecks, per_repo_line, landing_holds, box_table, box_table_lines` | addons/reports, addons/unlanded, core/config, core/history, core/release, core/landing/proof, core/landing/state, core/landing/restack | 540 |
+| addons/rework.py | the git-history rework walk behind swarm stats: one history read and one file read per repo, landed shas classed kept, fixed later or reverted | `rework_counts` | core/config, - | 120 |
+| addons/pulse.py | the one-screen swarm picture, with the done-but-not-landed count and box provider table | `collect, render, measure_bottlenecks, per_repo_line, landing_holds, box_table, box_table_lines` | addons/reports, addons/unlanded, addons/weekly, core/config, core/history, core/release, core/landing/proof, core/landing/state, core/landing/restack | 540 |
 | addons/unlanded.py | the done-but-not-landed count and the `swarm unlanded` rows, including reviewer branches holding unmerged code | `done_unlanded, done_unlanded_line, unlanded_rows, render, print_rows` | addons/reports, core/brief, core/config, core/history, core/state, core/telemetry, core/landing/archive, core/landing/proof, core/landing/ready, core/landing/review, core/landing/state | 220 |
+| addons/weekly.py | the weekly 'is the swarm getting better' read behind one pulse line: this 7 d against the previous 7 d, telemetry only | `weekly_trend, weekly_line` | - | 60 |
 | addons/scorecard.py | LANES, SPEED_SETTINGS and SETTINGS TSVs and STATS.json/md | `run, write_stats` | addons/reports, addons/pulse | 260 |
 | addons/tokens.py | token and quota report (`swarm tokens`) and the opencode tokens/s table | `main, run_summary` | addons/reports, core/config, core/state, core/telemetry, core/telemetry_parse | 460 |
 | addons/views.py | what the `swarm` read verbs print: job lists, one job, the telemetry views | `job_list, job_show, stats_view, coverage_warnings` | core/brief, core/history, core/prompt, addons/reports, addons/stats_calc, core/notify | 409 |

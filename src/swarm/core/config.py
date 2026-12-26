@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -71,6 +72,7 @@ SITE_NEUTRAL = {
     "supply_words": [],   # path regexes supply passes skip, on top of the generic ones
     "first_repos": [], "first_jobs": [],   # tier 0: words on a brief's first line, job id prefixes
     "usual_places": [], "project_prefixes": [],
+    "box_host": "", "box_key": "",   # ssh target and key of the CPU box the load alarm reads; empty host skips it
 }
 _ROLE_WARNED = set()
 
@@ -685,3 +687,43 @@ def unowned(cfg=None):
 def repo(cfg, repo_name):
     """The config entry for one repo, or None when absent."""
     return _section(cfg, "repos", repo_name)
+
+def _tier_entries(L):
+    """All attempt entries in a lane's `tiers` config, high and normal, in order (config-driven priority tiers)."""
+    t = L.get("tiers")
+    if not isinstance(t, dict): return []
+    out = []
+    for key in ("high", "standard", "normal", "default"):
+        raw = t.get(key)
+        if isinstance(raw, dict): raw = [raw]
+        if isinstance(raw, list): out.extend(a for a in raw if isinstance(a, (str, dict)))
+    return out
+
+def _git_rc(repo, *a, timeout=600):
+    """(returncode, stdout+stderr stripped) of one git command; (124, message) when it cannot run."""
+    try: r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired): return 124, "git unavailable or timed out"
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def _origin_default(repo):
+    rc, out = _git_rc(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+    if rc == 0 and out: return out
+    for b in ("main", "master"):
+        rc, _ = _git_rc(repo, "rev-parse", "--verify", "-q", f"origin/{b}")
+        if rc == 0: return f"origin/{b}"
+    return ""
+
+
+def default_branch(repo, pr_only=False):
+    """The repo's default branch tip. For a PR-only repo (landing.pr_only) always origin's default: local main there can be ahead
+    of origin with commits that must not travel. Otherwise origin's default when local main/master is behind it (repos landed by PR),
+    else local main/master when present, else origin/HEAD, else HEAD."""
+    ref = _origin_default(repo)
+    name = ref.removeprefix("origin/") if ref else ""
+    local = next((b for b in (name, "main", "master") if b and _git_rc(repo, "rev-parse", "--verify", "-q", "refs/heads/" + b)[0] == 0), "")
+    if ref and (pr_only or (local and _git_rc(repo, "merge-base", "--is-ancestor", local, ref)[0] == 0
+                           and _git_rc(repo, "rev-parse", local)[1] != _git_rc(repo, "rev-parse", ref)[1])):
+        return ref
+    rc, head = _git_rc(repo, "symbolic-ref", "--short", "-q", "HEAD")
+    return local or ref or (head if rc == 0 else "") or "HEAD"

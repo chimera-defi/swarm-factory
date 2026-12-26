@@ -243,7 +243,7 @@ def cmd_status(a):
     rows = list(status_rows(2, True)); run = running_by_lane(conf)
     print(f"queue {sum(q.values())} ({', '.join(f'{k} {v}' for k, v in q.most_common())})  load {open('/proc/loadavg').read().split()[0]}  up since {sh('systemctl', '--user', 'show', 'swarm.service', '-p', 'ActiveEnterTimestamp', '--timestamp=utc').split('=', 1)[-1]}")
     print(sr.saved_work_disk(ROOT))
-    try: print(next(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith("done but not landed")))   # counted by the tick's pulse: the git proof takes 30 s
+    try: print("\n".join(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith(("done but not landed", "-- weekly better?"))))   # pulse lines the status read needs
     except (OSError, StopIteration): pass
     for line in (host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT)):
         if line: print(line)

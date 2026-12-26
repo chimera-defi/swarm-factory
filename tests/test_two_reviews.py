@@ -102,3 +102,22 @@ def test_a_leak_export_or_money_diff_gets_one_adversarial_review(runner):
     git(r, "add", "export.sh"); git(r, "commit", "-qm", "touch export")
     assert run.queue_branch_review("y", str(r), "lane/y-swarm", str(r))
     assert "Adversarial review" in (root / "queue" / "rv2-y.md").read_text(), "a check path triggers too"
+
+
+def test_a_stale_first_review_is_due_again_when_only_the_second_covers_head(runner, monkeypatch):
+    run, root, r = runner
+    _rule(monkeypatch, two=True)
+    assert run.queue_branch_review("x", str(r), "lane/x-swarm", str(r))
+    old = git(r, "rev-parse", "HEAD").strip()
+    (r / "p.py").write_text("p = 2\n")
+    git(r, "add", "p.py")
+    git(r, "commit", "-qm", "second")
+    head = git(r, "rev-parse", "HEAD").strip()
+    (root / "done").mkdir(exist_ok=True)
+    (root / "done" / "rv-x.md").write_text(f"cwd: {r}\nlane: any\ncommit: {old}\nReview.\n")
+    (root / "done" / "rv2-x.md").write_text(f"cwd: {r}\nlane: any\ncommit: {head}\nSecond review.\n")
+    (root / "out").mkdir(exist_ok=True)
+    (root / "out" / "rv-x.a.log").write_text("VERDICT: land\n")
+    (root / "out" / "rv2-x.a.log").write_text("VERDICT: land\n")
+    body = f"Independent review of commits abc..{head} in this repo.\ncommit: {old}\n"
+    assert run.skip_reason("rv-x", str(r), body) is None, "the stale first review is due again"

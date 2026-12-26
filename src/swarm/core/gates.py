@@ -80,7 +80,7 @@ def review_unreadable(text, batched=False):
     return bool(UNREADABLE_REVIEW.search(text or ""))
 
 
-BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)")
+BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)", re.I)
 MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|NO HOST DATA")
 
 

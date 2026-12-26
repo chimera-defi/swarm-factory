@@ -97,34 +97,6 @@ class Pass:
         if brst.get("req_id") == rid: return True
         return any((self.root / d / f"{rid}.md").exists() or list((self.root / d).glob(f"{rid}-*.md"))
                    for d in ("queue", "taken", "done", "queue-merged", "queue-parked"))
-    def _close_dead_waiting(self, dropped):
-        """A waiting-resolver row that no gather lists and whose branch is gone, dropped or already on main gets a terminal state,
-        so it stops holding a place in the queue of waits; a row that is still open stays as it is."""
-        for branch, brst in list(self.st["branches"].items()):
-            if brst.get("state") != "waiting-resolver" or self._listed(branch): continue
-            repo = brst.get("repo", "")
-            if not (repo and os.path.isdir(repo)): state, note = "gone", "repo not found"
-            elif not git(repo, "rev-parse", "--verify", "-q", branch): state, note = "gone", "branch deleted"
-            elif branch in dropped: state, note = "parked", "branch dropped"
-            elif landing_state.is_ancestor(repo, branch, _main_ref(repo)): state, note = "merged", "already on main"
-            else: continue
-            _set(self.st, branch, state=state, note=f"waiting for a resolver ended: {note}")
-            self.results.append(f"{os.path.basename(repo)} {branch}: {state} (waiting resolver ended: {note})")
-
-
-    def _close_dead_waiting(self, dropped):
-        """A waiting-resolver row that no gather lists and whose branch is gone, dropped or already on main gets a terminal state,
-        so it stops holding a place in the queue of waits; a row that is still open stays as it is."""
-        for branch, brst in list(self.st["branches"].items()):
-            if brst.get("state") != "waiting-resolver" or self._listed(branch): continue
-            repo = brst.get("repo", "")
-            if not (repo and os.path.isdir(repo)): state, note = "gone", "repo not found"
-            elif not git(repo, "rev-parse", "--verify", "-q", branch): state, note = "gone", "branch deleted"
-            elif branch in dropped: state, note = "parked", "branch dropped"
-            elif landing_state.is_ancestor(repo, branch, _main_ref(repo)): state, note = "merged", "already on main"
-            else: continue
-            _set(self.st, branch, state=state, note=f"waiting for a resolver ended: {note}")
-            self.results.append(f"{os.path.basename(repo)} {branch}: {state} (waiting resolver ended: {note})")
 
     def _close_dead_waiting(self, dropped):
         """A waiting-resolver row that no gather lists and whose branch is gone, dropped or already on main gets a terminal state,

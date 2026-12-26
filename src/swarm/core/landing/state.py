@@ -246,13 +246,8 @@ def is_ancestor(repo, commit, ref):
 
 
 def brief_text(root, stem, dirs=("done", "queue", "taken", "queue-parked"), limit=None):
-    """The first brief file named stem in dirs, else ''."""
-    for d in dirs:
-        p = pathlib.Path(root) / d / f"{stem}.md"
-        if p.exists():
-            try: return p.read_text(errors="replace")[:limit] if limit else p.read_text(errors="replace")
-            except OSError: pass
-    return ""
+    """The first brief file named stem in dirs, else ''; the reader lives in core.brief."""
+    return _brief.brief_text(root, stem, dirs=dirs, limit=limit)
 
 
 def _git(repo_dir, *args, stdin=None):

@@ -1,5 +1,7 @@
 """Agent37 box provider: fake API only, and the moved warm pool."""
+import os
 import pathlib
+import subprocess
 import sys
 import time
 
@@ -159,3 +161,21 @@ def test_drs_records_the_real_exit_code_and_diags_a_dead_or_markerless_end(monke
     assert agent37._bg_code("box", "/tmp/bg1") == 137
     monkeypatch.setattr(agent37, "_exec", lambda did, cmd, timeout: "<<<124>>>")
     assert agent37._bg_code("box", "/tmp/bg1") == 124
+
+
+def test_opencode_watchdog_kills_a_live_but_idle_child(monkeypatch, tmp_path):
+    """A run whose only child is idle (a stalled tool) is progress only while that child consumes CPU: the watchdog must kill it at the stall window with its output, not let it burn the box time limit to an empty log."""
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    fake = home / ".local" / "bin" / "opencode"
+    fake.write_text('#!/bin/sh\necho "> build · fake"\nsleep 300 &\nwait\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(agent37, "OC_TMP", str(tmp_path))
+    monkeypatch.setattr(agent37, "POLL_S", 1)
+    cmd = agent37.opencode_cmd("opencode/fake", "Do it.\n", stall=2, keyed=True)
+    t0 = time.time()
+    r = subprocess.run(["bash", "-c", cmd], env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=25)
+    dt = time.time() - t0
+    assert r.returncode == 124, (r.returncode, r.stdout, r.stderr)
+    assert "stalled-no-output" in r.stdout and "> build · fake" in r.stdout, (r.stdout, r.stderr)
+    assert dt < 15, f"waited {dt:.1f}s instead of killing the idle-child stall"

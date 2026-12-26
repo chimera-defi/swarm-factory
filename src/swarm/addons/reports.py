@@ -553,13 +553,13 @@ def value_rows(conf=None, now=None, root=None, con=None, tele=None, route=None, 
 def save_value(rows_, band, root=None, now=None):
     """One row per lane per ISO week in VALUE.tsv (upserted: a week keeps one row per lane, older weeks stay for the trend)."""
     root = root or PULSE.get("ROOT")
-    root = pathlib.Path(root); now = now or dt.datetime.now(dt.timezone.utc); week = f"{now.year}-W{now.isocalendar()[1]:02d}"; p = root / "VALUE.tsv"; p.parent.mkdir(parents=True, exist_ok=True)
+    root = pathlib.Path(root); now = now or dt.datetime.now(dt.timezone.utc); week = f"{now.isocalendar()[0]}-W{now.isocalendar()[1]:02d}"; p = root / "VALUE.tsv"; p.parent.mkdir(parents=True, exist_ok=True)
     ls = p.read_text().splitlines() if p.exists() else []; body = [l for l in (ls[1:] if ls and ls[0].startswith("week\t") else ls) if not l.startswith(week + "\t")]
     cell = lambda r, k: "" if r.get(k) is None else f"{r[k]:.4f}" if isinstance(r[k], float) else str(r[k]); fmt = lambda v, s: "" if v is None else format(v, s)
     ro = [[week, lane, cell(r, "plan_usd"), r.get("period") or "", r.get("win") or "", fmt(None if r.get("used") is None else r["used"] * 100, ".1f"), str(r.get("jobs") or ""), cell(r, "spend"),
            fmt(r.get("projected_jobs"), ".1f"), fmt(r.get("jobs_per_usd"), ".2f"), fmt(r.get("tokens_per_usd"), ".0f"), fmt(r.get("cost_per_job"), ".4f"), "*" if r.get("band") else "",
            fmt(None if not band else band.get("standard"), ".2f"), str(r.get("landed") or 0), cell(r, "cost"), cell(r, "cost_per_ok"), cell(r, "cost_per_landed")] for lane, r in rows_.items()]
-    p.write_text(tsv(VALUE_COLS, body + ro))
+    p.write_text(tsv(VALUE_COLS, [l.split("\t") for l in body] + ro))
     return f"value: {len(ro)} rows -> {p.name} week {week}"
 
 

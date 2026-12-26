@@ -132,6 +132,18 @@ def test_save_and_load_round_trip(tmp_path):
     assert not [p for p in path.parent.iterdir() if p.name.startswith(".routing.json.")]
 
 
+def test_routing_config_has_one_source_path(monkeypatch):
+    """One per-user file is the single source of task routing: $SWARM_ROUTING, else $CRSS_HOME/routing.json, else ~/.config/crss/routing.json."""
+    monkeypatch.setenv("SWARM_ROUTING", "/tmp/one/routing.json")
+    assert config._env_path() == pathlib.Path("/tmp/one/routing.json")
+    monkeypatch.delenv("SWARM_ROUTING")
+    monkeypatch.setenv("CRSS_HOME", "/tmp/crsshome")
+    assert config._env_path() == pathlib.Path("/tmp/crsshome/routing.json")
+    monkeypatch.delenv("CRSS_HOME")
+    monkeypatch.setenv("HOME", "/tmp/user")
+    assert config._env_path() == pathlib.Path("/tmp/user/.config/crss/routing.json")
+
+
 def test_save_rejects_invalid_config_and_keeps_old_file(tmp_path):
     path = tmp_path / "routing.json"
     cfg = valid_cfg()

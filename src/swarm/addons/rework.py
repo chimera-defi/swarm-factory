@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 import subprocess
 
+from swarm.core.config import default_branch
+
 GIT = None   # addons.reports points this at its own _git_out so git-call spies see every call
 
 
@@ -21,12 +23,9 @@ _REVERT = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\b")
 
 def _repo_main(repo, cache):
     key = ("main", repo)
-    if key in cache: return cache[key]
-    ref = _git_out(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD").strip().removeprefix("origin/")
-    for b in (ref, "main", "master"):
-        if b and _git_out(repo, "rev-parse", "-q", "--verify", "refs/heads/" + b).strip(): cache[key] = b; return b
-    cache[key] = ""
-    return ""
+    if key not in cache:
+        cache[key] = default_branch(repo)
+    return cache[key]
 
 
 def _rework_history(repo, main, cache):

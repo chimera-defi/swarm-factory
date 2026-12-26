@@ -512,3 +512,11 @@ def repair_cwd(text, tid="", conf=None):
     if not repo: return text
     lines[0] = f"cwd: {repo}"
     return "\n".join(lines)
+
+def brief_text(root, stem, dirs=("done", "queue", "taken", "queue-parked"), limit=None):
+    """The first brief file named stem in dirs, else ''."""
+    for d in dirs:
+        try: t = (pathlib.Path(root) / d / f"{stem}.md").read_text(errors="replace")
+        except OSError: continue
+        return t[:limit] if limit else t
+    return ""

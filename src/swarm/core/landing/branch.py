@@ -42,12 +42,9 @@ _UP = {}   # repo -> upstream ref, one fetch per tick
 
 def _upstream(repo):
     """origin's default branch, freshly fetched: the base of a PR-only repo's train branch ("" without an origin)."""
-    if repo in _UP: return _UP[repo]
-    head = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or next(
-        (f"origin/{b}" for b in ("main", "master") if git(repo, "rev-parse", "--verify", "-q", f"origin/{b}")), "")
-    if head: _g(repo, "fetch", "-q", "origin", head.split("/", 1)[1], timeout=120)   # offline: the cached ref serves
-    _UP[repo] = head
-    return head
+    if repo not in _UP:
+        _UP[repo] = restack.fetch_default(repo)
+    return _UP[repo]
 
 def _fork(repo, branch, upstream):
     """Where the branch left local main or origin, whichever is nearer its tip: unpushed main commits stay out of the PR."""

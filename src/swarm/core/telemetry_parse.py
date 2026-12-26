@@ -503,7 +503,8 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if "sandbox" in e.lower(): return "sandbox_error", "swarm"
     if hit := _match_rules(both, _PROVIDER_RULES): return hit
     if e == "fail rc=124":
-        return ("gateway_timeout", "provider") if re.search(r"\b504\b|gateway|\b429\b|\b5\d\d\b", lt) else ("job_timeout", "swarm")
+        # a run that used its whole limit (or a box that stopped growing output) with no gateway/rate/5xx line is a model/provider stall: after 0a25acfe every swarm-side timeout surfaces as a provider line, so a bare timeout is not a swarm bug and must not spawn a fix-swarm brief
+        return ("gateway_timeout", "provider") if re.search(r"\b504\b|gateway|\b429\b|\b5\d\d\b", lt) else ("job_timeout", "provider")
     if hit := _match_rules(both, _LATE_RULES): return hit
     if e == "quota": return "billing_402", "provider"
     if re.search(r"rc=(2|127)\b|command not found|no such file|\bconfig\b|serializ|jsondecode|json decode|invalid json|expecting value|pathspec|uv bootstrap|bad paths|snapshot|upload size|worktree add failed|already checked out|requeue race|cannot lock|lock timeout|lock held", both): return "tool_error", "swarm"

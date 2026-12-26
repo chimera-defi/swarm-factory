@@ -98,6 +98,11 @@ def test_lane_models_and_caps_come_from_routing_json(tmp_path, cfg_module):
     assert m.lane(cfg, "spare")["max_cap"] == 2
 
 
+def test_prompt_shares_pools_tier_entries():
+    from swarm.core import pools, prompt
+    assert prompt._tier_entries is pools._tier_entries
+
+
 def test_cap_above_max_cap_is_rejected_from_file(tmp_path, cfg_module):
     def edit(r):
         r["lanes"]["local"]["cap"] = 5

@@ -454,8 +454,17 @@ def re_review_due(tid, cwd, body):
     reviewed = hm[1] if hm else (_run.git(cwd, "rev-parse", "-q", "--verify", end) or "" if end else "")
     if not reviewed:
         reviewed = next((s for tok in re.findall(r"\b[0-9a-f]{40}\b", body) if (s := _run.git(cwd, "rev-parse", "-q", "--verify", tok + "^{commit}"))), "")
-    got, changed = _run.land_ready.standing(repo, _run.land_ready.base_of(repo), head, rv_target(tid), _run.ROOT, dir_names(_run.OUT))
-    if got: return False   # a verdict already covers what the branch holds now
+    got, changed0 = _run.land_ready.standing(repo, _run.land_ready.base_of(repo), head, rv_target(tid), _run.ROOT, dir_names(_run.OUT))
+    if not own:
+        if got: return False
+        changed = changed0
+    else:
+        names = dir_names(_run.OUT); base = _run.land_ready.base_of(repo)
+        same, other = _run.land_ready.reviewed_as_is(repo, base, head, rv_target(tid), _run.ROOT)
+        only = same if other else None
+        covered = [p for p in ("rv", "rv2") if [x for x in _run.land_ready.verdict(p, rv_target(tid), _run.ROOT, names, only).split(",") if x != "none"]]
+        if len(covered) == 2: return False
+        changed = bool(other)
     return bool(reviewed and reviewed != head) or changed
 
 
