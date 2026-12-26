@@ -177,6 +177,9 @@ def _run_tmp():
             for key in ("TMPDIR", "TEMP", "TMP"):
                 patch.setenv(key, d)
             patch.setattr(tempfile, "tempdir", d)  # Python caches gettempdir() before fixtures start.
+            stub = pathlib.Path(d, "bin", "boxrun")   # a landing test in the swarm's own repo would take a real box slot, and wait 2 min for one when the box is full
+            stub.parent.mkdir(); stub.write_text("#!/bin/sh\nexit 75\n"); stub.chmod(0o755)
+            patch.setenv("PATH", f"{stub.parent}:{os.environ['PATH']}")
             yield d
     finally:
         if not owned:   # a full run leaves enough files to take minutes: delete once pytest, which still tidies in here, has exited (tidy is the backstop)

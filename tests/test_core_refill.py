@@ -102,6 +102,38 @@ def test_requeue_refuses_unowned_code(swarm_stack, monkeypatch, tmp_path):
     assert seen[0](o.ROOT, brief, "x-cont") == (1, "unowned repo")
 
 
+def test_unlanded_day_is_done_only_with_its_report(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    start = calendar.timegm((2026, 12, 26, 0, 0, 0))
+    step = 6 * 3600 + 60
+    unlanded = lambda: [b for b, _ in added if b.startswith("refill-unlanded-")]
+    refill.run(env=env, now=start)
+    assert len(unlanded()) == 1
+    added.clear()
+    live = env.ROOT / "taken" / "refill-unlanded-live.md"
+    live.write_text("x")
+    refill.run(env=env, now=start + 60)
+    assert unlanded() == []   # first one still queued or running
+    live.unlink()
+    for n in range(1, 3):
+        refill.run(env=env, now=start + n * step)
+        assert len(unlanded()) == 1
+        added.clear()
+    refill.run(env=env, now=start + 3 * step)
+    assert unlanded() == []   # at most 3 tries a day with no report
+    reports = env.LEDGER / "priv_reports" / "refill"
+    reports.mkdir(parents=True)
+    (reports / "unlanded-20261226.md").write_text("done\n")
+    nxt = calendar.timegm((2026, 12, 27, 1, 0, 0))
+    refill.run(env=env, now=nxt)
+    assert len(unlanded()) == 1   # next day queues; the old report is not for it
+    added.clear()
+    (reports / "unlanded-20261227.md").write_text("done\n")
+    refill.run(env=env, now=nxt + 7 * 3600)
+    assert unlanded() == []   # report exists -> day done
+
+
 def test_an_unmerged_job_holds_the_loop_for_a_day_only(tmp_path):
     from swarm.core import queue
     # the ledger's own row shape: time-only first cell, the dated stamp last

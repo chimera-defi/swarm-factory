@@ -685,7 +685,12 @@ def test_gone_submitter_is_not_woken_and_falls_back_to_owner(tmp_path, monkeypat
     wakes, posts = _push_case(tmp_path, monkeypatch, "ah_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n")
     assert wakes == ["owner-1"], wakes
     assert notify._target("gone-1", frozenset({"owner-1"})) is None
-    assert notify.wake_line("cwd: /w/repo\nlane: free\nby: owner-1\nDo it.\n") == "you will be woken: owner-1"
+    ask = "cwd: /w/repo\nlane: free\nby: owner-1\nDo it.\n"
+    assert notify.wake_line(ask) == "you will be woken: owner-1"
+    monkeypatch.setattr(notify, "live_sessions", lambda: frozenset())   # crss ls timed out: the session may well be live
+    assert "is not a live session" not in notify.wake_line(ask) and "owner-1 is tried" in notify.wake_line(ask)
+    monkeypatch.setattr(notify, "live_sessions", lambda: frozenset({"other"}))
+    assert notify.wake_line(ask) == "no wake: owner-1 is not a live session"
 
 
 def _automated_asker(monkeypatch, recorded):

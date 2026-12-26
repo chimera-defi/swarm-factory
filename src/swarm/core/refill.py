@@ -141,13 +141,19 @@ def leftovers(env, st, now, busy):
 def unlanded(env, st, now, stamp):
     """Once a day: one job that says what blocks each done-but-not-landed branch (a re-run would only duplicate the work)."""
     day, boss = time.strftime("%Y%m%d", time.gmtime(now)), fallback(env)
-    if st.get("unlanded") == day: return []
+    out = env.LEDGER / "priv_reports" / "refill" / f"unlanded-{day}.md"
+    if out.exists(): return []
+    live = {f.stem for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
+    if any(i.startswith("refill-unlanded-") for i in live): return []
+    book = st.get("unlanded")
+    if not isinstance(book, dict): book = st["unlanded"] = {}
+    if spent(book.get(day), now, MAX_TRIES): return []
     bid = f"refill-unlanded-{stamp}"
     ok = env.add_brief(bid, f"cwd: {env.ROOT}\nlane: any\nwhere: host\nby: {boss or 'swarm-refill'}\nprivacy: private\n"
                        "Read-only. `swarm status` counts build jobs done but not landed. List each (job, branch, repo) with what blocks it "
                        "(no review, verdict fix, conflict, owner lands, already on main) from the land ledgers and git. Change nothing, "
-                       f"do not search work/ or out/.\nWrite {env.LEDGER}/priv_reports/refill/unlanded-{day}.md, at most 30 lines, one per job with the next step and owner.\n")
-    if ok and not env.DRY: st["unlanded"] = day
+                       f"do not search work/ or out/.\nWrite {out}, at most 30 lines, one per job with the next step and owner.\n")
+    if ok and not env.DRY: mark(book, day, now, id=bid)
     return [bid] if ok else []
 
 

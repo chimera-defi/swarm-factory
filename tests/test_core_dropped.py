@@ -74,6 +74,24 @@ def test_lost_work_is_requeued_once_and_a_vetoed_drop_never(swarm_stack, tmp_pat
     assert sorted(adds) == [f"lost{i}-again" for i in range(4)]
 
 
+def test_a_job_its_own_asker_rejects_is_not_redone(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    (root / "done").mkdir(exist_ok=True)
+    status = ""
+    for tid, asker, who in (("mine", "kes-1", "ah_kes-1"), ("theirs", "kes-1", "ah_coorch"), ("nobody", "", "ah_kes-1"),
+                            ("tool", "run:ah_kes-1", "ah_kes-1"), ("later", "kes-1", "ah_kes-1")):
+        by = f"by: {asker}\n" if asker else ""
+        (root / "done" / f"{tid}.md").write_text(f"cwd: {repo}\nlane: any\n{by}fix {tid}\n")
+        status += f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())}\t-\t{tid}\tdropped\trejected:incomplete\tby={who}\n"
+    (root / "STATUS.tsv").write_text(status)
+    (root / "dropped.tsv").write_text("".join(f"lane/{t}-swarm\trejected:{why}\t\n" for t, why in (
+        ("mine", "incomplete"), ("theirs", "incomplete"), ("nobody", "incomplete"), ("tool", "incomplete"), ("later", "wrong"))))
+    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
+    assert got == {"mine": "closed", "theirs": "LOST", "nobody": "LOST", "tool": "closed", "later": "LOST"}   # later: the status row is about another drop
+
+
 def test_swarm_drop_needs_a_structured_reason(swarm_stack, tmp_path):
     root, repo = _root(swarm_stack, tmp_path)
     _brief(root, "queue", "b1", repo)

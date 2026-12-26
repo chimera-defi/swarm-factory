@@ -360,19 +360,21 @@ def groom_unreviewed(st, now=None, *, env):
         wt = env.ROOT / "work" / tid
         on_wt = wt.is_dir() and env.git(str(wt), "rev-parse", "--abbrev-ref", "HEAD") == br
         path, head = (str(wt), "HEAD") if on_wt else (str(repo), br)
-        ran = lambda r: (env.ROOT / "done" / f"{r}.md").exists() or ((env.ROOT / "queue-merged" / f"{r}.md").exists() and r not in env.swarm_run.batched_reviews())   # alone, or in a bundle that has ended
-        again = next(r for n in itertools.count(1) if not ran(r := f"rv-{fam}" + "-rq" * n)) if br in changed else ""
         if br in adv_wait:
+            if os.path.basename(os.path.realpath(repo)) in env.land_ready.config.unowned(): rec("unowned repo", name, br); continue
             mb = env.git(repo, "merge-base", base, br)
             if not mb or not env.swarm_run.reviewable_diff(path, mb, head): rec("no code to review", name, br); continue
             same = env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]
-            rv_stems = [s for s in same if s.startswith("rv-")] or [f"rv-{fam}"]
-            rv2_briefs = {f"rv2-{s[3:]}" for s in rv_stems}
-            if any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for r in rv2_briefs) \
-                    or env.land_ready.verdict("rv2", fam, env.ROOT, only=rv2_briefs) != "none":
-                rec("review already queued or run", name, br); continue
-            todo.append((min(rv2_briefs), name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
+            rounds = {re.sub(r"(?:-cont|-retry)+$", "", s) for s in same if s.startswith("rv-")} or {f"rv-{fam}"}
+            rid = "rv2-" + min(rounds)[3:]
+            tip, stem = env.git(repo, "rev-parse", br), re.compile(rf"rv2-{re.escape(fam)}(?:-cont|-retry|-rq|-nodiff)*")
+            briefs = [f for d in ("queue", "taken") for f in (env.ROOT / d).glob(f"rv2-{fam}*.md") if stem.fullmatch(f.stem)]
+            current = lambda f: not (m := re.search(r"(?m)^commit: ([0-9a-f]{40})\b", env.read(f))) or m[1] == tip or env._gr(repo, "diff", "--quiet", m[1], tip)[0] == 0
+            if any(s.startswith("rv2-") for s in same) or any(current(f) for f in briefs): rec("review already queued or run", name, br); continue
+            todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
             continue
+        ran = lambda r: (env.ROOT / "done" / f"{r}.md").exists() or ((env.ROOT / "queue-merged" / f"{r}.md").exists() and r not in env.swarm_run.batched_reviews())   # alone, or in a bundle that has ended
+        again = next(r for n in itertools.count(1) if not ran(r := f"rv-{fam}" + "-rq" * n)) if br in changed else ""
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
         if again and any(re.fullmatch(rf"rv-{re.escape(fam)}-rq(-rq|-retry|-cont)*", f.stem) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob(f"rv-{fam}-rq*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
@@ -382,13 +384,14 @@ def groom_unreviewed(st, now=None, *, env):
         mb = env.git(repo, "merge-base", base, br)
         if not mb or not env.swarm_run.reviewable_diff(path, mb, head, fam): rec("no code to review", name, br); continue
         todo.append((again or f"rv-{fam}", name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
+    todo.sort(key=lambda t: not t[0].startswith("rv2-"))
     for i, (rid, name, br, repo, on_wt, tid, fam, mb, base, conflict) in enumerate(todo):
         if i >= env.UNREVIEWED_PER_RUN: deferred.append([name, br]); continue
         rec("to review" + (" (conflicts with main)" if conflict else ""), name, br)
         if dry or (env.ROOT / "queue" / f"{rid}.md").exists(): continue
         if rid.startswith("rv2-"):
-            path = str(env.ROOT / "work" / tid) if on_wt else str(env.ROOT / "work" / rid)
-            if env.swarm_run.queue_review(rid[4:], path, br, mb, "", repo): queued_rv.append(rid)
+            wpath = str(env.ROOT / "work" / tid) if on_wt else str(repo)
+            if env.swarm_run.queue_review(rid[4:], wpath, br, mb, "", repo): queued_rv.append(rid)
             else: rec("could not queue review", name, br)
             continue
         tip = env.git(repo, "rev-parse", br)

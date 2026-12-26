@@ -52,7 +52,7 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | core/secrets.py | turn `env:` and `file:` references into keys; remove keys from text | `get(ref), scrub(text)` | core/paths | 140 |
 | swarm/__init__.py | package root: what `swarm.*` imports | - | - | 30 |
 | core/__init__.py | package root of core | - | - | 30 |
-| core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/paths, core/config, core/secrets, core/task | 830 |
+| core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/paths, core/config, core/secrets, core/task | 826 |
 | core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config | 514 |
 | core/receipt.py | structured JSON job receipt writer | `Receipt, write_receipt(), receipt_path()` | - | 200 |
 | core/causes.py | single canonical failure cause classifier | `classify_error()` | - | 350 |
@@ -77,7 +77,7 @@ Code lives in `src/swarm/` (the root already holds the `swarm` command, so the p
 | core/groom.py | queue groom: drop dead briefs, dedupe, batch and park queued ones | `groom, groom_conf` | core/brief, core/config, core/history, core/paths, core/landing/proof, core/landing/restack, core/landing/state, core/landing/batch | 780 |
 | core/requeue.py | terminal rows against the landed ledger: rebuild a lost brief and queue one continuation | `scan, requeue_needs, repo_candidates` | core/history, core/queue, core/successors, core/config | 654 |
 | core/successors.py | which job ids name the same work as an earlier one | `successor_job, sandbox_series` | core/queue | 110 |
-| core/dropped.py | class every dropped.tsv row for `swarm drops` and the lost-work duty | `classify_dropped, render_dropped, build_redo` | core/requeue | 480 |
+| core/dropped.py | class every dropped.tsv row for `swarm drops` and the lost-work duty | `classify_dropped, render_dropped, build_redo` | core/requeue | 490 |
 | core/rules.py | shared mapping lookup helpers used by the slot allocator | `_val, _u` | - | 80 |
 | core/allocator.py | slots per lane inside the fixed total | `allocate, caps, rebalance` | core/config, core/state, core/queue, core/rules | 800 |
 | core/quota.py | plan quota windows, reset math, and meter readings | `quota_windows, quota_target, next_window_reset, go_meter` | core/paths, core/config | 650 |

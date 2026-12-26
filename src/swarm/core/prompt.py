@@ -42,6 +42,7 @@ def conf():
     if isinstance(dl, dict): dl = dl.get("text", "") if dl.get("enabled", True) else ""
     return {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
             "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
+            "build_good": rt.get("build_good", base.get("build_good", True)),
             "context_pack": rt.get("context_pack", base.get("context_pack", True)),
             "deepseek_line": str(dl or "") if dl is not False and dl is not None else "",
             "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
@@ -308,7 +309,7 @@ def context_pack(brief, cwd):
 
 
 def good_arm(tid):
-    """True when this job id hash puts a DeepSeek build job in the build-good arm; half and half, stable across -cont/-retry/-rq chains."""
+    """True when this job id hash puts a framed build job in the build-good arm; half and half, stable across -cont/-retry/-rq chains."""
     return _hash_arm(tid, 0.5, ":build-good")
 
 
@@ -397,7 +398,7 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
     if fr:
         k = KIND_OF.get(kind, kind)
-        if not over and k == "build" and ds_flash(L):
+        if not over and k == "build" and c.get("build_good", True):
             good = build_good_frame(c)
             if good and good_arm(task_id) and not already(brief, (c.get("frames") or {}).get("build") or {}):
                 fr = (good, good.get("name") or "build-good")

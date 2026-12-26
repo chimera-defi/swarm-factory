@@ -191,3 +191,19 @@ def test_idle_floor_fills_to_sixty_in_one_tick(tmp_path):
     assert len(ids) + env.queued_count() == 60
     config["fill"]["surge_max"] = 0
     assert "want=" in supply.supply({}, now, env=env)
+
+
+def test_floor_fills_past_repo_open_limit_without_retaking_live_path(tmp_path):
+    from swarm.core import supply as QS
+    now = time.time()
+    files = {f"m{i}.py": "x" * 3000 for i in range(10)}
+    repo = _mkrepo(tmp_path, files)
+    env, root, R, fm = _replay_env(tmp_path, repo, now)
+    R["schedule"]["total"] = 10
+    live = root / "taken" / "supply-live-20260101.md"
+    live.write_text(f"cwd: {repo}\npaths: m0.py\n")
+    added = []
+    env.add_brief = lambda tid, text: added.append(text) is None
+    out = QS.supply({}, now, env=env)
+    assert len(added) == 9, (out, len(added))
+    assert not any("paths: m0.py" in t for t in added), out

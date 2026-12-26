@@ -255,6 +255,7 @@ SECTION_RULES = {
         ("enabled", bool, None, "frames.enabled must be true or false"),
         ("ab", "number?", lambda v: v is None or 0 <= v <= 1, "frames.ab must be a number 0..1"),
         ("off_lanes", list, None, "frames.off_lanes must be a list of lanes"),
+        ("build_good", bool, None, "frames.build_good must be true or false"),
     ),
     "privacy": (
         ("redact", "strlist", None, "privacy.redact must be a list of marker names"),

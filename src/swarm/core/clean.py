@@ -49,11 +49,16 @@ TMP_SIGS = {"crss-no-live-model.*": (("claude", "codex", "agy"),), "wr-redirects
             "feed-*": (("feed.xml",),),
             "tmp*": (("c.csv", "d.json", "monthly.csv", "o.csv"), ("bin", "m.log", "w"), ("ARMS.csv", "QUEUE.md", "STATUS.json", "out.md"), ("boxes.json",),
                      ("A37_BOXES.tsv", "boxes.json", "boxes.json.lock"), (".a37_peak", "AGENT37_WATCH.log"), ("LANE_BENCH.tsv", "LANE_BENCH.md", "lane_bench.json"))}
+TMP_EMPTY_PREFIXES = ("com.google.Chrome.chrome_",)   # Chrome's own unpacker dirs: empty and this exact prefix
 TMP_CHROME_FILE = re.compile(r"^\.com\.google\.Chrome\.[A-Za-z0-9]{6}$")
 TMP_NO_GIT = ("crss-no-live-model.*", "wr-redirects-*", "ct-*", "sync-*", "refresh-json-*", "apply-activity-*", "feed-race-*")
 
 
 def _tmp_sig_ok(name, p, mode):
+    """True when the entry carries its writer's signature (or is an allowed empty/fixed-prefix leftover)."""
+    if name.startswith(TMP_EMPTY_PREFIXES):
+        try: return stat.S_ISDIR(mode) and not os.listdir(p)
+        except OSError: return False
     if name.startswith("com.google.Chrome."):
         return stat.S_ISDIR(mode) and os.path.lexists(os.path.join(p, "SingletonCookie"))
     if name.startswith(".com.google.Chrome."): return bool(TMP_CHROME_FILE.match(name)) and stat.S_ISREG(mode)

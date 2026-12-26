@@ -388,6 +388,9 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
             cls, detail = "closed", "review job: its product is a verdict"
         elif cls == "LOST" and not rec.get("report") and _VERDICT.match(reason) and (_NO_VALUE.search(reason) or not _open_work(br, raw, snaps, cache)):
             cls, detail = "closed", "nothing left to land: " + reason
+        elif cls == "LOST" and kind == "rejected" and src and (asker := dr.owner_part(src["header"].get("by")).removeprefix("ah_")):
+            if (ev := drop_ev.get(raw, ("",))[0]).startswith(reason) and re.search(rf"\tby=(?:ah_)?{re.escape(asker)}(?:\t|$)", ev):
+                cls, detail = "closed", "rejected by its own asker, who decides on a redo"
         rec["class"], rec["detail"] = cls, detail
     valid = {f"{rp}\0{br}\0{tip}\0{msha}" for rp, (_main, msha, tips, _in) in snaps.items() for br, tip in tips.items()}
     for k in list(cache):

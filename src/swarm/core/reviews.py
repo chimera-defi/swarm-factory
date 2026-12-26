@@ -189,11 +189,11 @@ SENSITIVE_PATHS = frozenset({
     "src/swarm/core/privacy.py", "src/swarm/core/secrets.py", "src/swarm/core/telemetry_export.py", "export.sh",
 })
 SENSITIVE_SYMBOLS = re.compile(
-    r"(?<![\w-])(?:PRIVACY_MARKERS|PRIVACY_UNSAFE|PRIVACY_REDACT|privacy_scan|privacy_unsafe|privacy_redact_markers|redact|"
+    r"(?:\.export\b|(?:==|,)\s*[\"']export[\"']|(?<![\w-])export(?![\w-])(?!\s+(?:const|let|var|default|function|class|async|type|interface|enum)\b|\s+[A-Za-z_]\w*=)|(?<![\w-])(?:PRIVACY_MARKERS|PRIVACY_UNSAFE|PRIVACY_REDACT|privacy_scan|privacy_unsafe|privacy_redact_markers|redact|"
     r"mark_private|private_repo_names|private_repo_paths|file_value|scrub|key_in_tree|priv_report_in_tree|PRIV_REPORT_PATH|"
-    r"report_commit_line|output_line|public_brief|public_reason|brief_private|export|_export_cost|_summarize_export|"
+    r"report_commit_line|output_line|public_brief|public_reason|brief_private|def\s+export\b|export(?=\s*\()|import\s+export\b|_export_cost|_summarize_export|"
     r"_export_provider|_safe_label|paid_halted|paid_guard|paid_stops|is_paid|is_promo|under_floor|daily_spend|"
-    r"NEVER_QUARANTINE|Budget|daily_usd|floor_usd|promo_usd|money-figure|money-word|PAID_STOP)(?![\w-])")
+    r"NEVER_QUARANTINE|Budget|daily_usd|floor_usd|promo_usd|money-figure|money-word|PAID_STOP))(?![\w-])")
 ADVERSARIAL_QUESTION = "What input does the new check now let through that the old one stopped?"
 REVIEW_SHRINK_SALT = ":974-review"
 HOLDOUT_SHARE = 0.25
@@ -275,7 +275,7 @@ def repo_unowned(repo):
 def queue_review(tid, path, branch, base_tip, by="", repo=""):
     """Queue the review brief of a finished branch (two with review.count 2; sensitive diffs always get one adversarial second review), atomically and only once."""
     if repo_unowned(repo or path): return False
-    tip = _run.git(path, "rev-parse", "HEAD") or _run.git(repo, "rev-parse", branch)
+    tip = (_run.git(repo or path, "rev-parse", branch) if branch else "") or _run.git(path, "rev-parse", "HEAD")
     sensitive = sensitive_diff(repo or path, base_tip, tip or branch)
     tiny = not sensitive and tiny_review(repo or path, base_tip, tip or branch, tid)
     prefixes = (("rv", "Independent"), ("rv2", "Second independent"))
