@@ -189,7 +189,7 @@ def tick_sync(root, script, home=None):
         if not sync_needed(state, sig) or sync_recent(state): return
         with sync_lock(root) as got:
             if not got or not sync_needed(state, sig) or sync_recent(state): return
-            cmd = ["systemd-run", "--user", "--property", f"TimeoutStartSec={SYNC_TIMEOUT_S}", "--property", f"RuntimeMaxSec={SYNC_TIMEOUT_S}", "--", sys.executable, str(script), "--from-tick", "--state-root", str(root)]
+            cmd = ["systemd-run", "--user", "--collect", "--property", f"TimeoutStartSec={SYNC_TIMEOUT_S}", "--property", f"RuntimeMaxSec={SYNC_TIMEOUT_S}", "--", sys.executable, str(script), "--from-tick", "--state-root", str(root)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             if getattr(r, "returncode", 1) != 0:
                 tail = (getattr(r, "stderr", "") or getattr(r, "stdout", "") or "").strip().splitlines()
