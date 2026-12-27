@@ -175,6 +175,14 @@ def _model_family_ok(lane, model):
     low = m.lower()
     return low == str(lane).lower() or any(low in x.lower() for x in pms)
 
+def _pin_family_may_take(model, tid, cwd, body, opts):
+    """True when some lane of the brief pin's model family may take this brief's repo under the public-only rule claim uses (lane_refuses_brief's privacy gate); busy or capped lanes still may, so only a family whose every lane is refused forever counts."""
+    for k in pools.LANES:
+        if not _model_family_ok(k, model): continue
+        if pools.LANES[k][2] and public_start_reason(tid, cwd, body, opts): continue
+        return True
+    return False
+
 
 def wrong_type(L, tid):
     """The lane's `only` (rv or build) rules this brief out."""
@@ -424,6 +432,15 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
                 opts = _brief.options(headers)
                 if priv_hit: opts["privacy"] = "private"
+                if (mp := opts.get("model")) and not _pin_family_may_take(mp, f.stem, cwd, body, opts):
+                    old = f.stat()
+                    fixed = re.sub(r"(?m)^model: .*$\n?", "", text, count=1)
+                    if fixed != text:
+                        with pools.lock: f.write_text(fixed)
+                        os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
+                        _run.note(want, f.stem, "relaned", f"model pin {mp} has no lane that may take this repo: any")
+                        text = fixed; headers, body = _run._parse_brief(text); opts = _brief.options(headers)
+                        if priv_hit: opts["privacy"] = "private"
                 if want in pools.LANES and settings.lane(pools.R["lanes"].get(want, {}), "keep_pins") != "always" and age >= 600 and not pools.R["lanes"].get(want, {}).get("pinned_only") \
                         and (not pools.cap.get(want, 0) or pools.active.get(want, 0) < pools.cap[want]) \
                         and not _delivery_ready(want, f.stem, want, cwd, body, opts, f.name.startswith("rv"), tiers[f], age):

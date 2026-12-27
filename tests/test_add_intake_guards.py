@@ -183,6 +183,34 @@ def test_oversized_brief_with_a_literal_key_is_rejected_before_it_is_split(swarm
     assert not list((st.root / "queue").glob("secretbig*"))
 
 
+def test_a_brief_with_a_fake_key_leaves_no_file_containing_it(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    fake = "sk-fake-" + "abcdefgh12345678"
+    body = f"Call the service with the literal key {fake} and run the narrow test.\n"
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "fakekey", _brief(repo, body))
+    assert "private literal key/token" in str(e.value)
+    carried = [str(p.relative_to(st.root)) for p in st.root.rglob("*")
+               if p.is_file() and fake in p.read_text(errors="replace")]
+    assert not carried, carried
+
+    # a rejection that carries the brief text through bounce() copies no secret either
+    unclosed = f"---\ncwd: {repo}\nlane: free\n--- no close\nUse the key {fake} and run the check.\n"
+    with pytest.raises(SystemExit):
+        _add(sw, tmp_path, "fakeunclosed", unclosed)
+    carried = [str(p.relative_to(st.root)) for p in st.root.rglob("*")
+               if p.is_file() and fake in p.read_text(errors="replace")]
+    assert not carried, carried
+
+    # other bounces keep their rejected copy, text and all
+    gone = "cwd: /nonexistent-xyz\nlane: free\nDo the thing and run the check.\n"
+    with pytest.raises(SystemExit):
+        _add(sw, tmp_path, "gonekey", gone)
+    assert (st.root / "queue-rejected" / "gonekey.md").exists()
+    assert gone in (st.root / "queue-rejected" / "gonekey.md").read_text()
+
+
 def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_removes(swarm_stack, tmp_path, capsys, monkeypatch):
     monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"payroll": r"(?i)\bpayroll\b"}, ""))
     st, sw = _cli(swarm_stack, {"pub": lane(privacy="public"), "free": lane(privacy="any")})

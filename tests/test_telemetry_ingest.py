@@ -415,21 +415,26 @@ def test_repair_undated_keeps_a_row_whose_log_was_pruned(tmp_path, monkeypatch):
         con.close()
 
 
-def test_box_failure_header_at_log_head_classifies_sandbox_error(tmp_path, monkeypatch):
+def test_box_failure_header_at_log_head_is_sandbox_error_only_without_job_output(tmp_path, monkeypatch):
     root = tmp_path
     for n in ("done", "out", "taken", "queue", "work"):
         (root / n).mkdir()
     (root / "routing.json").write_text(json.dumps({"lanes": LANES}))
     (root / "done" / "boxlong.md").write_text("cwd: /w\nlane: fw\nfix the thing\n")
     (root / "out" / "boxlong.fw.log").write_text("sandbox devin dev-9 rc=1\n" + "output line\n" * 1000)
+    (root / "out" / "boxquota.fw.log").write_text("sandbox devin dev-9 rc=1\n" + "output line\n" * 1000)
     (root / "STATUS.tsv").write_text(
+        "2026-12-20T11:20Z\tfw\tboxhead\tstart\n"
+        "2026-12-20T11:25Z\tfw\tboxhead\tfail rc=1\tcommits=0\t300s\tboxhead.fw.log\n"
         "2026-12-20T11:30Z\tfw\tboxlong\tstart\n"
-        "2026-12-20T11:35Z\tfw\tboxlong\tfail rc=1\tcommits=0\t300s\tboxlong.fw.log\n")
+        "2026-12-20T11:35Z\tfw\tboxlong\tquota\tno-change\t300s\tboxlong.fw.log\n")
+    (root / "out" / "boxhead.fw.log").write_text("sandbox devin dev-9 rc=1\n")
     monkeypatch.setattr(T, "ROOT", root)
     monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
-    assert T.ingest_failures(NOW, LANES) == 1
+    assert T.ingest_failures(NOW, LANES) == 2
     con = sqlite3.connect(root / "telemetry.db")
     try:
-        assert con.execute("SELECT cause, blame FROM failures WHERE job='boxlong'").fetchone() == ("sandbox_error", "swarm")
+        assert con.execute("SELECT cause, blame FROM failures WHERE job='boxhead'").fetchone() == ("sandbox_error", "swarm")
+        assert con.execute("SELECT cause, blame FROM failures WHERE job='boxlong'").fetchone() == ("billing_402", "provider")
     finally:
         con.close()

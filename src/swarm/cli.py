@@ -122,7 +122,8 @@ def bounce_reason(errs):
 
 def bounce(tid, errs, text="", root=None, post=None):
     """Never silently drop a rejected brief: one bus line to its submitter (key = brief id) and a copy in queue-rejected/.
-    A duplicate id is labelled duplicate and logged apart, never counted as a bounce."""
+    A duplicate id is labelled duplicate and logged apart, never counted as a bounce.
+    A rejection for a private key or token never copies the brief text: queue-rejected/ stays free of it."""
     root = pathlib.Path(root or ROOT)
     reason = bounce_reason(errs)
     scrub_text = _telemetry.scrub   # same rule as the runner's note(): text quoted from a brief is scrubbed before it leaves this host
@@ -137,10 +138,13 @@ def bounce(tid, errs, text="", root=None, post=None):
         me = _history.current_session() or os.environ.get("CRSS_SESSION_NAME", "").strip()
         if not me or recipient.mailbox_of(me) != recipient.mailbox_of(to): (post or post_bus)(summary, f"brief-{tid}", to=to, sender="swarm-intake")
         brief_note("bounced", tid, summary, root=root)
-        try:
-            d = root / "queue-rejected"; d.mkdir(exist_ok=True)
-            (d / f"{tid}.md").write_text(text or "\n".join(errs) + "\n")
-        except OSError: pass
+        refused = "\n".join(str(e) for e in errs)
+        secret = bool(privacy.privacy_unsafe(text or "")) or bool(privacy.privacy_unsafe(refused)) or any(re.search(r"private literal (?:key|token)", e or "", re.I) for e in errs)   # a literal key/token never lands in queue-rejected/, in the brief text or in the refusal itself
+        if not secret:
+            try:
+                d = root / "queue-rejected"; d.mkdir(exist_ok=True)
+                (d / f"{tid}.md").write_text(text or "\n".join(errs) + "\n")
+            except OSError: pass
     return summary
 
 def splice_context(text, tid, root=None):

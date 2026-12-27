@@ -56,6 +56,12 @@ def test_box_and_hamster_sandbox_failures_are_not_worker_crashes():
     assert P.classify("fail rc=1", "", "sandbox agent37 box rc=1\nHTTP 403 Forbidden", "j") == ("forbidden_403", "provider")
 
 
+def test_a_box_header_with_job_output_does_not_hide_the_real_cause():
+    """A box header marks a delivery failure only when the log has no job output; quota output and test results keep their own cause."""
+    assert P.classify("quota", "no-change", "sandbox ssh job1 rc=1\nrunning the brief hit its quota\n", "j") == ("billing_402", "provider")
+    assert P.classify("fail rc=1", "", "sandbox ssh job1 rc=1\n8 failed, 1508 passed in 740s\n", "j") != ("sandbox_error", "swarm")
+
+
 def test_parse_media_receipt_and_roots(tmp_path, monkeypatch):
     (tmp_path / "out").mkdir()
     assert P.media_receipt("x-cont", tmp_path) is None
