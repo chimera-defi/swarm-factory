@@ -337,6 +337,21 @@ def test_a_taken_session_name_is_never_spawned_or_reaped(swarm_stack, tmp_path, 
     assert "spawn" not in fake_bin.calls() and "reap" not in fake_bin.calls(), "that session is someone's live work"
 
 
+def test_a_taken_session_name_from_another_cwd_spawns_under_a_fresh_suffix(swarm_stack, tmp_path, fake_bin):
+    stack = swarm_stack(LANES); run = stack.load("run")
+    repo = mkrepo(tmp_path / "repo"); other = mkrepo(tmp_path / "other"); out = tmp_path / "done.md"; out.write_text("done\n")
+    run.CRSS = str(fake_bin.add("crss", f"""case "$1" in ls) printf '[{{"name":"owner-1","dir":"%s"}}]' {other};; esac"""))
+    task = {"id": "t1", "cwd": str(repo), "brief": "x", "t_start": 1.0, "opts": {"session": "owner-1", "output": str(out)}}
+    state, _got, _log = run.run_session("any", task, None, "x", 60, "owner-1")
+    assert state == "ok"
+    calls = fake_bin.calls()
+    assert "spawn owner-1-t1 " in calls and "reap owner-1-t1 --force" in calls and "reap owner-1 --force" not in calls
+    run.CRSS = str(fake_bin.add("crss", f"""case "$1" in ls) printf '[{{"name":"owner-1","dir":"%s"}}]' {repo};; esac"""))
+    before = fake_bin.calls()
+    state, _got, _log = run.run_session("any", task, None, "x", 60, "owner-1")
+    assert state == "stopped" and not [l for l in fake_bin.calls()[len(before):].splitlines() if l.startswith(("spawn", "reap"))]
+
+
 def test_a_private_report_in_the_diff_is_seen(swarm_stack, tmp_path):
     stack = swarm_stack(LANES)
     run = stack.load("run")

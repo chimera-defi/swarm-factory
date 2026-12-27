@@ -135,6 +135,11 @@ def _crss_has(name, timeout, default):
         if r.returncode: return default
         return any(s.get("name") == name for s in json.loads(r.stdout))
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError): return default
+def _crss_own(name, cwd):
+    try: r = _run.recipient.run_notice([_run.CRSS, "ls", "--json"], strict=True, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError): return True
+    try: return bool(r.returncode) or next((not s.get("dir") or not cwd or os.path.realpath(s["dir"]) == os.path.realpath(cwd) for s in json.loads(r.stdout) if s.get("name") == name), True)
+    except (ValueError, TypeError, AttributeError, KeyError): return True
 def keeps_session(task):
     return str((task.get("opts") or {}).get("keep", "")).strip().lower() == "yes"
 def session_live(name):
@@ -171,6 +176,9 @@ def run_session(lane, task, tree, brief, limit, name):
     except OSError as e: return f"fail session setup {e}", "-", log.name
     rc, owned, state = None, False, None; started = time.time(); t_start = task.get("t_start") or started
     taken = _crss_has(opts.get("session") or name, 30, False)
+    if taken and not _crss_own(name, task.get("cwd", "")):
+        base = f"{name}-{task['id']}"; name = base; i = 2; taken = False
+        while _crss_has(name, 30, False): name = f"{base}-{i}"; i += 1
     try:
         if taken: log.write_text(f"crss: {name} already exists\n")
         else:

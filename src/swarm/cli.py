@@ -1640,6 +1640,17 @@ def cmd_queue(a):
 
 def cmd_unlanded(a): unlanded.print_rows(ROOT, fresh=bool(getattr(a, "fresh", False)))
 
+def cmd_unlanded_rv(_):
+    """Dry run of the reviewer-branch land rule: what the train would take, changed by nothing."""
+    from swarm.core import config as _cfg
+    from swarm.core.landing import restack, ready as _ready
+    cfg = (_cfg.load() or {}).get("landing") or {}
+    repos = restack.landing_repos(cfg, ROOT)
+    rows = _ready.rv_land_candidates(ROOT, repos, None)
+    print("\t".join(("branch", "repo", "ahead", "rv", "rv2")))
+    for r in rows: print("\t".join(str(x) for x in (r[1], r[0], r[2], r[3], r[4])))
+    print(f"count: {len(rows)} reviewer branches the rule would land")
+
 def cmd_ls(a):
     out = views.job_list(ROOT)
     if getattr(a, "json", False): print(json.dumps(out))
@@ -1968,6 +1979,7 @@ COMMANDS = [
     ("send", "send TEXT to a session: NAME job (batch jobs get a swarm add hint): swarm send ID TEXT...", cmd_send, ("id", "text*")),
     ("queue", "queued-brief counts: swarm queue --by", cmd_queue, ("--by!",)),
     ("unlanded", "list done-but-not-landed work (id, repo, branch, age, verdict, reason), including reviewer branches holding code", cmd_unlanded, ("--fresh!",)),
+    ("unlanded-rv", "dry run: reviewer branches with a land verdict the train would land (fix/drop never), changes nothing", cmd_unlanded_rv, ()),
     ("ls", "jobs across queue, taken and done: swarm ls [--json]", cmd_ls, ("--json!",)),
     ("show", "one job: state/lane/branch/age: swarm show ID", cmd_show, ("id",)),
     ("edit", "open a queued brief in place ($EDITOR) and re-lint: swarm edit ID", cmd_edit, ("id",)),

@@ -25,6 +25,7 @@ setpriv() { echo "${1#--reuid=}" >> "$USERS_LOG"; shift 3; "$@"; }
 find() { [[ $1 == "$PWD"/jobs/* ]] && command find "$@"; }
 devin() { echo "${STATUS:-Logged in as test}"; }
 codex() { echo "fake account"; return "${RC:-0}"; }
+claude() { echo "{\"loggedIn\": ${CLAUDE_IN:-true}}"; }
 ''')
     script = helper.read_text().replace("/etc/jobctl.conf", str(conf))
     for path in ("/jobs", "/home/$admin_user"):
@@ -33,7 +34,7 @@ codex() { echo "fake account"; return "${RC:-0}"; }
         for d in ("home", f"tmp-inst/{u}", f"vartmp-inst/{u}"):
             (tmp_path / "jobs" / u / d).mkdir(parents=True)
     admin = tmp_path / "home" / "swarm"
-    for path in (".codex/auth.json", ".local/share/devin/credentials.toml"):
+    for path in (".codex/auth.json", ".local/share/devin/credentials.toml", ".claude/.credentials.json"):
         (admin / path).parent.mkdir(parents=True)
         (admin / path).write_text("fixture")
 
@@ -52,6 +53,8 @@ def test_status_is_silent_and_rejects_signed_out_even_on_zero_exit(box):
     box("signed-in", "devin")
     box("signed-in", "codex", RC="1", rc=1)
     box("signed-in", "codex")
+    box("signed-in", "claude", CLAUDE_IN="false", rc=1)
+    box("signed-in", "claude")
     box("acquire", "swarm", "60", "aa", "-", "../bad", rc=2)
 
 
@@ -98,7 +101,7 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
     assert calls == ["codex", "devin"]
 
 
-@pytest.mark.parametrize("tool", ["codex", "devin"])
+@pytest.mark.parametrize("tool", ["codex", "devin", "claude"])
 def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, monkeypatch):
     cfg = lane(tool=tool, model="full", light_model="light", trailer_by_model={"full": "Full"})
     st = swarm_stack({"cli": cfg})

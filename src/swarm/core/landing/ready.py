@@ -456,4 +456,63 @@ def _rows(repos=(), skip_no_code=True):
                 elif "land" not in cur["rv"]: ready, warn = "", "waits for its review"
         if ready and newest_verdict(vtid, ROOT, out_names) == "drop": ready, warn = "", NEWEST_DROP   # an older land does not outrank a newer drop or fix
         out.append((pathlib.Path(repo).name, br, ahead, v1, v2, ready, warn, repo, tid))
+    out.extend(rv_land_candidates(ROOT, repos, out_names) if not skip_no_code else ())
     return out
+
+
+def _rv_job(br):
+    """(reviewed build job id, its chain-stripped verdict id, the branch it reviewed) of an rv branch, else None."""
+    rev = br.removeprefix("lane/").removesuffix("-swarm")
+    m = re.match(r"rv\d*-(.+)$", rev or "")
+    if not m: return None
+    target = m[1].removesuffix("-nodiff")
+    vtid = restack.CHAIN.sub("", target)
+    cands = [f"lane/{target}-swarm"]
+    stripped = re.sub(r"(-(?:cont|retry\d*|r\d+|rq))+$", "", target)
+    if stripped != target: cands.append(f"lane/{stripped}-swarm")
+    return target, vtid, cands
+
+
+def rv_land_candidates(root, repos, out_names):
+    """Reviewer branches whose own code commits beyond the branch they reviewed must land.
+
+    A reviewer job that ended land with fix commits on its lane/rv* branch leaves them orphaned when the branch it
+    reviewed is already on main or gone: the train never listed rv branches, so the commits sat until cherry-picked by hand.
+    Listed only when the verdict is land (fix and drop never land), the reviewed branch is merged or gone (an unmerged one
+    lands with the fixes taken onto it), the branch itself is unmerged and its code commits beyond the reviewed branch are
+    not on main. Dropped branches never land."""
+    rows, dropped = [], dropped_branches(root)
+    tstates = train_states(root)
+    skip = config.unowned()
+    from swarm.core import state as core_state
+    for repo in repos:
+        rp = str(repo)
+        if os.path.basename(os.path.realpath(rp)) in skip: continue
+        base = base_of(rp)
+        if not git(rp, "rev-parse", "--verify", "-q", base): continue
+        names = [n for n in landing_state.git_output(rp, "for-each-ref", "--format=%(refname:short)", "refs/heads/lane/rv*")[1].split()
+                 if n.startswith(("lane/rv-", "lane/rv2-"))]
+        for br in names:
+            if br in dropped or tstates.get(br) in ("merged", "empty") or br in lp.landed_set(root): continue
+            if landing_state.git_output(rp, "merge-base", "--is-ancestor", br, base)[0] == 0: continue
+            got = _rv_job(br)
+            if not got: continue
+            target, vtid, cands = got
+            parent = next((c for c in cands if landing_state.git_output(rp, "rev-parse", "--verify", "-q", c + "^{commit}")[0] == 0), cands[0])
+            gone = landing_state.git_output(rp, "rev-parse", "--verify", "-q", parent + "^{commit}")[0] != 0
+            merged_parent = gone or landing_state.git_output(rp, "merge-base", "--is-ancestor", parent, base)[0] == 0
+            if not merged_parent: continue   # the branch it reviewed still lands, fixes ride onto it
+            if newest_verdict(vtid, root, out_names) != "land": continue   # fix and drop never land
+            excl = ["^" + base]
+            if not gone:
+                ptip = landing_state.git_output(rp, "rev-parse", parent)[1]
+                if ptip: excl.append("^" + ptip)
+            rc, out = landing_state.git_output(rp, "log", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", br, *excl)
+            if rc: continue
+            code = [c for c in out.split() if any(not core_state.NOT_CODE.search(p) for p in
+                     landing_state.git_output(rp, "diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+            if not code: continue
+            ahead = landing_state.git_output(rp, "rev-list", "--count", f"{base}..{br}")[1] or "?"
+            rows.append((pathlib.Path(rp).name, br, ahead, verdict("rv", vtid, root, out_names), verdict("rv2", vtid, root, out_names),
+                         "READY", "", rp, target))
+    return rows

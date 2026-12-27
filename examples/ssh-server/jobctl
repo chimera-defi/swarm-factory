@@ -1,6 +1,6 @@
 #!/bin/bash
 # Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
-# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex] prints a free, wiped job user; release <user> <token> (a no-op unless the
+# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude] prints a free, wiped job user; release <user> <token> (a no-op unless the
 # token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (leases past their time).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -24,6 +24,7 @@ login_path() {
   case "$1" in
     devin) rel=.local/share/devin/credentials.toml ;;
     codex) rel=.codex/auth.json ;;
+    claude) rel=.claude/.credentials.json ;;
     *) return 2 ;;
   esac
   admin_file=$admin_home/$rel
@@ -36,6 +37,7 @@ login_status() (
     # Devin also exits zero for "Not logged in."
     devin) as_user "$2" devin auth status | grep -Ei '^[[:space:]]*Logged in([ .]|$)' ;;
     codex) as_user "$2" codex login status ;;
+    claude) as_user "$2" claude auth status | grep -E '"loggedIn":[[:space:]]*true' ;;
   esac
 )
 signed_in() (
