@@ -253,6 +253,25 @@ def test_a_steady_supply_of_briefs_cannot_starve_a_waiting_restart(swarm_stack, 
     assert claim(4) is None and cli.restart_waits() == [], "the restart goes through"
 
 
+def test_a_box_job_starting_during_the_drain_does_not_hold_a_waiting_restart(swarm_stack, tmp_path):
+    """27 Dec: box jobs kept starting through the drain and each still setting up held the restart again: six deferred cycles in an hour."""
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=9)})
+    cli = st.load("swarm.cli")
+    live = st.root / "live"; drain = st.root / "DRAIN"
+    drain.write_text("restart\n"); since = time.time() - 60; os.utime(drain, (since,) * 2)
+    def taken(tid, started):
+        (st.root / "taken" / f"{tid}.md").write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
+        (live / f"{tid}.start").write_text(f"{started}\n")
+    taken("before-1", since - 30)
+    assert cli.restart_waits(cli.drain_since()) == ["before-1"], "a job from before the drain still holds the restart"
+    for n in range(1, 4):   # a new box job starts in every cycle and is still setting up
+        taken(f"new-{n}", time.time())
+        waited = cli.restart_waits(cli.drain_since())
+        assert waited == ["before-1"], "a box job that started during the drain must not hold the restart for ever"
+    (st.root / "taken" / "before-1.md").unlink()
+    assert cli.restart_waits(cli.drain_since()) == [], "the restart goes through while the new box jobs are still setting up"
+
+
 def test_a_restart_drain_starts_the_child_a_running_job_waits_for(swarm_stack, tmp_path, monkeypatch):
     """27 Dec: a nightly job waited for its own queued children, the drain held them and the restart waited for the job: 50 minutes without a start."""
     from swarm.core import notify

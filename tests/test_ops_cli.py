@@ -288,7 +288,7 @@ def test_restart_now_overtakes_a_waiting_restart_which_stands_down(tmp_path, mon
 
 
 def test_a_restart_waits_only_for_jobs_it_would_cut_off(tmp_path, monkeypatch):
-    """Only a recorded box job the next runner adopts is skipped; a job started during the drain without a record (devin box, group, or still setting up) holds the restart up."""
+    """Only a recorded box job the next runner adopts is skipped; a job from before the drain without a record (devin box, group, or still setting up) holds the restart up, and one that started during the drain does not."""
     import json, os, time as _time, types
     sw = _load_swarm_cli(tmp_path, monkeypatch)
     now = _time.time(); live = tmp_path / "live"; live.mkdir()
@@ -298,11 +298,11 @@ def test_a_restart_waits_only_for_jobs_it_would_cut_off(tmp_path, monkeypatch):
         (tmp_path / "taken" / f"{tid}.md").write_text("cwd: /tmp\nlane: any\nwork\n")
         if start: (live / f"{tid}.start").write_text(f"{start}\n")
         if box: (live / f"{tid}.box.json").write_text(json.dumps({}))
-    job("box-old", now - 3000, box=True); job("box-setup", now - 60)
+    job("box-old", now - 3000, box=True); job("box-setup", now - 900); job("box-new", now - 60)
     assert sw.restart_waits(sw.drain_since()) == ["box-setup"] and sw.drain_wait(5) is False
     (live / "box-setup.box.json").write_text(json.dumps({}))   # setup finished: adopted on restart now
     assert sw.restart_waits(sw.drain_since()) == [] and sw.drain_wait(5) is True
-    job("host-old", now - 3000); job("host-edge", now - 595); job("unknown", None)
+    job("host-old", now - 3000); job("host-edge", now - 605); job("unknown", None)
     assert sorted(sw.restart_waits(sw.drain_since())) == ["host-edge", "host-old", "unknown"]
     monkeypatch.setattr(sw, "drain_limit", lambda: 0)
     assert sw.drain_wait() is False

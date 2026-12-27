@@ -2,7 +2,7 @@
 runs there over ssh with a private /tmp, and the user is wiped on release.
 Config: the sandbox.ssh block of the routing config (host, admin, port, key, slots, lease_s); off while host is unset.
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
-import base64, contextlib, fcntl, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
+import base64, contextlib, fcntl, logging, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 from swarm.boxes import agent37 as sandbox_a37
 from swarm.core import settings, tools
 
@@ -11,6 +11,11 @@ ACQUIRE_WAIT_S, ACQUIRE_STEP_S = 120.0, 10.0
 class BoxFull(RuntimeError): """jobctl acquire found no free job user on the box"""
 _probe = {"host": None, "at": 0.0, "ok": False}
 PROBE_S = 30
+log = logging.getLogger(__name__)
+LOGIN_SLOW_S, LOGIN_MAX_S = 20.0, 150.0
+RESTART_EVERY_S = 600.0
+_restart_next = {}                            # host -> monotonic clock of the next allowed restart
+_restart_lock = threading.Lock()
 _logins = {}
 _login_lock = threading.Lock()
 
@@ -63,9 +68,49 @@ def _placeless(line, h):
 
 def down():
     """Why the configured box is not usable, from the last probe; "" when it answers or none is set."""
+    if host(): _retry_pending()
     if not host() or reachable(): return ""
     why = _probe.get("error", "")
     return ("ssh box not ready: " if why == "jobctl missing" else "ssh box unreachable: ") + why
+
+
+def _logind_cause():
+    """True when systemd-logind is the sick part of a slow login: loginctl fails or hangs on the box."""
+    try:
+        r = subprocess.run([*_ssh_base(), "timeout", "5", "loginctl", "list-sessions"], capture_output=True, text=True, timeout=15)
+        return r.returncode != 0
+    except subprocess.TimeoutExpired:
+        return True
+    except Exception:
+        return False
+
+
+def _restart_logind(h):
+    """sudo systemctl restart systemd-logind on the box, at most once per 10 minutes; one log line per call."""
+    with _restart_lock:
+        due = _restart_next.get(h, 0.0)
+        if time.monotonic() < due:
+            log.warning("ssh box %s: logind restart skipped, %d s left of the 10-minute hold", h, int(due - time.monotonic()))
+            return
+        _restart_next[h] = time.monotonic() + RESTART_EVERY_S
+    try:
+        r = subprocess.run([*_ssh_base(), "sudo", "-n", "systemctl", "restart", "systemd-logind"], capture_output=True, timeout=60)
+        if r.returncode == 0:
+            log.warning("ssh box %s: slow login, logind restarted", h)
+        else:
+            log.warning("ssh box %s: slow login, logind restart refused (exit %d)", h, r.returncode)
+    except Exception as e:
+        log.warning("ssh box %s: slow login, logind restart failed: %s", h, _clean_msg(str(e)))
+
+
+def _slow_login(h, ok, took):
+    """A login slower than LOGIN_SLOW_S: evidence first, restart only then, one log line each time."""
+    if took <= LOGIN_SLOW_S: return
+    if not ok and took >= LOGIN_MAX_S:
+        log.warning("ssh box %s: no login within %d s, nothing restarted", h, int(LOGIN_MAX_S)); return
+    if not _logind_cause():
+        log.warning("ssh box %s: slow login (%.0f s) but logind answers, nothing restarted", h, took); return
+    _restart_logind(h)
 
 
 def reachable():
@@ -75,19 +120,29 @@ def reachable():
         _probe.update(host=None, at=0, ok=False); return False
     if _probe["host"] == h and time.time() - _probe["at"] < PROBE_S: return _probe["ok"]
     err = ""
+    t0 = time.monotonic()
+    no_login = False
     try:
-        r = subprocess.run([*_ssh_base(), "test", "-x", JOBCTL], capture_output=True, text=True, timeout=12)
+        r = subprocess.run([*_ssh_base(), "test", "-x", JOBCTL], capture_output=True, text=True, timeout=LOGIN_MAX_S)
         ok = r.returncode == 0
         if not ok: err = (r.stderr.strip().splitlines() or ["jobctl missing" if r.returncode == 1 else f"ssh exit {r.returncode}"])[-1]
     except subprocess.TimeoutExpired:
-        ok, err = False, "no answer within 12 s"
+        ok, err, no_login = False, f"no answer within {int(LOGIN_MAX_S)} s", True
     except Exception as e:
         ok, err = False, str(e)
+    took = time.monotonic() - t0
     _probe.update(host=h, at=time.time(), ok=ok, error=_placeless(err, h))
+    if host() == h:
+        if no_login:
+            log.warning("ssh box %s: no login at all within %d s, cannot restart anything", h, int(LOGIN_MAX_S))
+        else:
+            _slow_login(h, ok, took)
+        _retry_pending()
     return ok
 
 
 def available():
+    if host(): _retry_pending()
     return bool(host()) and reachable()
 
 
@@ -159,6 +214,7 @@ def release_slot():
 
 _LIVE = None          # () -> the runner's live dir: a leased box id is recorded under live/ssh_dids until its release
 DIDS_FILE = "ssh_dids"
+PENDING_FILE = "ssh_release_pending"
 
 
 def set_live(get):
@@ -209,6 +265,64 @@ def _unrecord(did):
         if did in ids: ids.remove(did)
 
 
+def _pending_path():
+    p = _dids_path()
+    return p.parent / PENDING_FILE if p else None
+
+
+def _read_pending(p):
+    try: return [l.split() for l in p.read_text().splitlines() if l.strip()]
+    except OSError: return []
+
+
+def _write_pending(p, rows):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text("".join(f"{u} {t}\n" for u, t in rows))
+    os.replace(tmp, p)
+
+
+@contextlib.contextmanager
+def _edit_pending(p):
+    """The pending release rows, changed in place under one file lock, like _edit_ids."""
+    with open(p.with_name(p.name + ".lock"), "a") as lock:   # closing it lets go
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rows = _read_pending(p); before = [list(r) for r in rows]
+        yield rows
+        if rows == before: return
+        _write_pending(p, rows)
+
+
+def record_pending(user, token):
+    """A release that failed keeps its user and token until jobctl takes it back."""
+    p = _pending_path()
+    if p is None: return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with _edit_pending(p) as rows:
+        if [user, token] in rows: return
+        rows.append([user, token])
+
+
+def _retry_pending():
+    """Every failed release is retried with its own user and token until it succeeds; persisted, so a restart keeps it."""
+    p = _pending_path()
+    if p is None or not p.exists(): return 0
+    before = dict(_probe)
+    rows = _read_pending(p)
+    ok, done = set(), 0
+    for user, token in rows:
+        try:
+            _jobctl("release", user, token, timeout=60); done += 1; ok.add((user, token))
+        except Exception:
+            pass
+    try:
+        with _edit_pending(p) as now:
+            now[:] = [r for r in now if tuple(r) not in ok]
+    finally:
+        _probe.clear(); _probe.update(before)
+    return done
+
+
 def _ssh(did, argv, what, data=None, timeout=120):
     """One ssh call as the job user, with its lease token first; admin calls (did None) carry no token.
     An unreachable box marks the probe so the next job goes elsewhere."""
@@ -243,6 +357,7 @@ def _jobctl(*args, timeout=180):
 def create(job_id="job", env=None, mirror=False, stop=None, login=None, **kw):
     """Lease a wiped, unprivileged job user for this job; the id carries the user and the lease token."""
     if not host(): raise RuntimeError("ssh box unavailable: sandbox.ssh.host is unset")
+    _retry_pending()
     if login and not tools.of(login).box_login: raise ValueError("unsupported login")
     grants = ["mirror"] if mirror else []
     if login: grants = ["mirror" if mirror else "-", login]
@@ -413,7 +528,8 @@ def cleanup(did):
         try:
             _jobctl("release", user, token); _unrecord(did); _CLEANED.add(did); return
         except RuntimeError:
-            time.sleep(5)   # a release that failed leaves the id recorded, so the next runner start gives it back
+            time.sleep(5)
+    record_pending(user, token)   # retried by the next readiness check or lease operation
 
 
 def delete(did):
@@ -435,7 +551,7 @@ def release_leftovers(live_dir=None, keep=()):
         try:
             _jobctl("release", m.group(1), m.group(2)); released.append(did)
         except Exception:
-            failed.append(did)
+            failed.append(did); record_pending(m.group(1), m.group(2))
     with _edit_ids(p) as now: now[:] = [i for i in now if i not in released]   # a lease recorded meanwhile stays
     return len(released), failed
 

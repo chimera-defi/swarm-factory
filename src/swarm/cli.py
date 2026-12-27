@@ -460,9 +460,17 @@ def drain_limit():
     return _claim.drain_limit()
 
 def restart_waits(since=None):
-    """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 or SSH). A job started during the drain holds it too until its record exists, and a box job with no record (other provider, group, or still setting up) is never skipped."""
+    """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 or SSH).
+    With `since` (a drain's start), a job taken after it is not waited for: a box job still setting up only loses its
+    setup when requeued, and one starting every cycle would otherwise hold the restart for ever. A job from before the
+    drain with no adoptable record still holds it."""
     def cut(tid):
-        return not runner().box_record(tid)
+        if runner().box_record(tid): return False
+        if since is not None:
+            try: started = float((ROOT / "live" / f"{tid}.start").read_text())
+            except (OSError, ValueError): started = None
+            if started is not None and started >= since: return False
+        return True
     return [f.stem for f in (ROOT / "taken").glob("*.md") if cut(f.stem)]
 
 def drain_since():
