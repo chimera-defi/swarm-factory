@@ -243,6 +243,14 @@ def box_table(con, cfg, now, hours=24):
                       cost_per_job=(sum(x[10] for x in items) / len(items) if all(x[10] is not None for x in items) else None))
     return out
 
+def box_group_lines(con, win="24h"):
+    """Grouped vs ungrouped box jobs over one window: jobs, setup s/brief, tokens per landed brief, box share."""
+    try: rows = con.execute("SELECT grouping, jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct FROM v_box_group WHERE win=?", (win,)).fetchall()
+    except Exception: return ["box groups: view missing (old db)"]
+    f2 = lambda v: "unknown" if v is None else f"{v:.1f}"
+    out = [f"-- box groups {win}: grouping jobs setup_s/brief tok/landed share% --"] + [f"{g:9}{j:>5} {f2(s):>12} {f2(t):>13} {sh if sh is None else round(sh,1):>6}" for g, j, s, t, sh in sorted(rows, key=lambda r: -r[1])]
+    return out
+
 def box_table_lines(bt, hours):
     fmt = lambda v, d=1: "unknown" if v is None else f"{v:.{d}f}"
     out = [f"-- box table ({hours:g}h: provider jobs ok landed wall_min cpu_s mem_mb tps tool_calls setup_fail $/job) --"]
@@ -427,7 +435,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         except Exception: cl = []
         try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):
@@ -511,6 +519,7 @@ def render(d):
         else:
             out.append(base + f"cost {cost} plan {plan} tok/$ {num_or_dash(v['tokens_per_plan_dollar'],0)} jobs/$ {num_or_dash(v['jobs_per_plan_dollar'],1)} $/success {cs} $/landed {cl} q {_pct(v['quota_pct'])} burn {burn} renew {v['renewal'] or '-'}")
     if d.get("box_table"): out.extend(box_table_lines(d["box_table"], d.get("hours", 24)))
+    out.extend(d.get("box_group") or [])
     out.extend(d.get("study_lines") or []); out.extend(d.get("compare") or [])
     c5 = d.get("claude_top5") or []
     if c5 or d.get("claude_lane"):

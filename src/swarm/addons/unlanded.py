@@ -98,9 +98,11 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
     Git takes tens of seconds, so last (the tick state's copy of the previous answer) is reused for every_s. Rows the ledger
     marks landed, and jobs an earlier count found on main, are not re-read. Not counted: jobs that rebase, review or land another job's
     work (that job is counted itself), repos nobody owns, branches archived with no live head (closed as landed or dropped),
-    report-only branches (the train never merges report files), and jobs whose newest review verdict for that commit is drop. Work
-    main holds under another sha (same_tree or copied) is landed. A job whose cwd is gone (a removed worktree) is checked in every known repo holding its commit, and counts as landed if
-    any has it on main. unread counts jobs with no brief, or a commit no repo here holds or can read.
+    report-only branches (the train never merges report files), branches recorded in dropped.tsv, and jobs whose newest review
+    verdict for that commit is drop. Work main holds under another sha (same_tree or copied) is landed. A job whose cwd is gone (a
+    removed worktree) is checked in every known repo holding its commit, and counts as landed if any has it on main. Scratch
+    scan/report copies (self-improve folders, stage copies whose owner applies the diff) are not landable and are not unread.
+    unread counts jobs with no brief, or a commit no repo here holds or can read.
     Returns the summary, its rows, the facts of the repos read and the dropped jobs."""
     last = last or {}
     if 0 <= now.timestamp() - last.get("at", 0) < every_s: return last, [], {}, set()
@@ -112,15 +114,20 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
     ended = {r[0]: r[4] for r in raw}
     found = proof.done_found([r[:4] for r in raw], sr.status_file(root))
     dropped = {r.job_id for r in sr.latest_by_id(sr.status_file(root)).values() if r.status == "dropped"}
+    dropped_branches = sr.dropped_branches(root)
     repos, todo, gone, unread = {}, {}, [], 0
     seen = landed_before & {f"{job} {sha}" for job, sha, _landed in found}   # jobs out of the window are forgotten
     def checkout(cwd): return _checkout(repos, cwd)
+    def not_landable(cwd):
+        return ready.throwaway_repo(cwd) or bool(re.search(r"/\.sessions/[^/]+/stage/", os.path.normpath(cwd or "")))
     for job, sha, landed in found:
         if landed or job in dropped or f"{job} {sha}" in seen or landing_state.OPERATIONAL.match(job): continue
         if _review_owner(root, job): continue
         if _review_dropped(root, job, sha): continue
+        if f"lane/{job}-swarm" in dropped_branches: continue
         try: cwd = re.search(r"^cwd:\s*(\S+)", (pathlib.Path(root) / "done" / f"{job}.md").read_text(errors="replace"), re.M)[1]
         except (OSError, TypeError): unread += 1; continue
+        if not_landable(cwd): continue
         if repo := checkout(cwd): todo[job, sha] = [repo]
         else: gone.append((job, sha))
     if gone:
@@ -134,7 +141,7 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
     for (job, sha), where in todo.items():
         if not (where := [r for r in where if os.path.basename(r) not in unowned]): continue
         for repo in where:
-            if repo not in read: read[repo] = proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root)
+            if repo not in read: read[repo] = proof.done_facts(repo, config.default_branch(repo), root)
         pairs = [(r, read[r]) for r in where if read[r] is not None]
         if not pairs: unread += 1; continue
         facts = [f for _, f in pairs]
