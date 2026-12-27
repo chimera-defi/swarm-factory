@@ -408,7 +408,8 @@ def best(results):
 
 
 def dropped_counts(rows):
-    return {k: sum(1 for r in rows if r["class"] == k) for k in CLASSES}
+    # One job can leave several rows (its branch, its brief, each retry's line): count the job once per class.
+    return {k: len({r.get("brief") or _brief_id(r.get("branch", "")) for r in rows if r["class"] == k}) for k in CLASSES}
 
 
 def render_dropped(rows, all_rows=False, actions=None):

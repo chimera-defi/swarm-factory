@@ -167,6 +167,7 @@ def main(round=None, kinds=None):
     check_args([a for a in (round, kinds) if a])
     only_installed("fill.py")
     ONLY, ROUND = set(kinds.split(",")) if kinds else None, round
+    if unknown := sorted((ONLY or set()) - set(KIND) - {""}): raise SystemExit(f"fill.py: unknown kind {', '.join(unknown)} (kinds: {', '.join(KIND)})")
     OWNED = owned()
     REFUSED.clear(); WHY.clear()
     n = sum(add(f"{k}-{r}", os.path.join(W, r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in PUBLIC for k in KIND if k not in skip_kinds())

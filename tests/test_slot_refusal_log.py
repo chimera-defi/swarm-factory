@@ -64,3 +64,33 @@ def test_no_log_when_the_oldest_brief_is_takable_or_the_queue_is_empty(swarm_sta
     worker._refusal_throttle["at"] = 0.0
     assert worker.record_slot_refusal() is False, "an empty queue refuses nothing"
     assert not log.exists()
+
+
+def test_taken_during_scan_does_not_end_tick(swarm_stack, monkeypatch):
+    stack = swarm_stack(LANES)
+    stack.load("run")
+    worker = stack.load("swarm.core.worker")
+    f = _old(stack.root, "taken", "lane: any\nFix foo.py.\n")
+    glob = pathlib.Path.glob
+
+    def claim_after_listing(path, pattern):
+        yield from glob(path, pattern)
+        if path == f.parent and f.exists():
+            f.rename(path.parent / "taken" / f.name)
+
+    monkeypatch.setattr(pathlib.Path, "glob", claim_after_listing)
+    assert worker.record_slot_refusal() is False
+    assert not f.exists()
+
+
+def test_oldest_waiting_on_after_is_logged(swarm_stack, tmp_path):
+    repo = mkrepo(tmp_path / "repo")
+    stack = swarm_stack(LANES, repos={"safe": [str(repo)]})
+    run = stack.load("run")
+    worker = stack.load("swarm.core.worker")
+    _old(stack.root, "dependent", f"cwd: {repo}\nlane: any\nafter: input\nEdit foo.py.\n")
+    _old(stack.root, "input", f"cwd: {repo}\nlane: any\nprivacy: private\nEdit bar.py.\n")
+    assert run.take("pub") is None
+    assert worker.record_slot_refusal()
+    line = (stack.root / "SLOT_REFUSALS.log").read_text()
+    assert "id=dependent" in line and "refusals=after" in line

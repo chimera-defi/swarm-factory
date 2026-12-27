@@ -24,6 +24,19 @@ def repo(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_deploy_outside_a_checkout_says_so(tmp_path):
+    """An installed wheel has no commits to release from: say that, not a traceback about the state folder."""
+    with pytest.raises(SystemExit, match="not a git checkout"):
+        deploy.main(types.SimpleNamespace(list=False, back=False, sha="HEAD"), root=tmp_path / "new")
+
+
+def test_a_wheel_install_is_the_installed_swarm(tmp_path, monkeypatch):
+    """A wheel has no release tree to name its state folder; refusing it as a copy would leave it unable to run."""
+    from swarm.core import paths
+    monkeypatch.setattr(paths, "ROOT", tmp_path); monkeypatch.setattr(paths, "WHEEL", True)
+    assert paths.installed()
+
+
 def test_deploy_back_and_state(repo):
     shas = [commit(repo, f"import sys; sys.path.insert(0, 'src')\nfrom swarm.core.paths import CODE, ROOT\nV = {n}\n", str(n)) for n in (1, 2, 3)]
     for s in shas: deploy.point(deploy.build(s, repo), "deploy", repo)

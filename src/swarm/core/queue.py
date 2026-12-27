@@ -752,14 +752,35 @@ def _allow_nochange_answered_job(env, jid, row, text):
     return _config.allow_nochange_answered(text or "", lg or "")
 
 
+def _tried_lanes(env):
+    """{base id: lanes it already failed on}, as the runner counts them (worker.load_tried), over all of STATUS."""
+    tried = {}
+    for row in env.sw.status_rows(1e9):
+        if _config.failed_attempt(row) or _config.fast_nowork_row(row):
+            tried.setdefault(base(row[2]), set()).add(row[1])
+    return tried
+
+
+def _lane_left(R, done_on):
+    """True when a lane that has not tried the brief could still take it as lane: any. The kinds lists do not decide that."""
+    return any(k not in done_on and not L.get("pinned_only") and settings.lane(L, "only") != "rv" for k, L in R["lanes"].items())
+
+
 def requeue(st, *, env):
     """A brief that failed with no later ok runs once more on any lane; a queued brief pinned to a closed lane re-pins; a no-op/stalled job with no follow-up for over 2 h requeues once as <id>-rq on another lane."""
     R, out = env.sw.load(), []
     last = {r[2]: r[3] for r in env.sw.status_rows(6) if len(r) > 3 and r[2] != "-" and (r[3] in ("ok", "dropped") or r[3].startswith("fail"))}
+    tried, stuck_text = None, env.read(env.ROOT / "STUCK.md")
     for jid, status in last.items():
         f = env.ROOT / "done" / f"{jid}.md"
         if len(out) >= 3 or status in ("ok", "dropped") or re.search(r"rc=-(9|15)\b", status) or re.search(r"retry|^(rv|cover|docs2?|lint|gaps|slim|perf|edge|audit|bundle|draft)", jid) or not f.exists(): continue
-        if env._has_successor(jid) or env.covered(jid): continue
+        if env._has_successor(jid) or env.covered(jid) or f"`{jid}`" in stuck_text: continue
+        if R.get("lanes"):
+            if tried is None: tried = _tried_lanes(env)
+            done_on = tried.get(base(jid), set())
+            if done_on and not _lane_left(R, done_on):   # no lane would ever take the retry: say so once instead
+                env._stuck_line(jid, "-", f"{status}; every lane that could take it has tried it")
+                continue
         if env.DRY or env.swarm_run.requeue_once({"id": jid, "file": f}, f"Previous attempt ended {status}; satisfy it before ok.", "any", root=env.ROOT, on_stuck=lambda t, l, w: env._stuck_line(t["id"], l, w)):
             out.append(f"{jid}-retry")
     for f in (env.ROOT / "queue").glob("*.md"):
@@ -770,7 +791,6 @@ def requeue(st, *, env):
             out.append(f"{f.stem} {lane}->any")
     now = time.time()
     latest = {r[2]: r for r in env.sw.status_rows(48) if len(r) > 3 and r[2] != "-"}
-    tried = None
     stuck_text, landed_ids, stale = env.read(env.ROOT / "STUCK.md"), None, 0
     for jid, r in latest.items():
         if stale >= 5: break
@@ -782,7 +802,7 @@ def requeue(st, *, env):
         if noop_row and env.routing.noop_expected(jid): continue
         age = env._row_age_h(r, now)
         if age is None or age <= 2: continue
-        if env._has_successor(jid) or re.search(rf"`{re.escape(jid)}`", stuck_text): continue
+        if env._has_successor(jid) or f"`{jid}`" in stuck_text: continue
         text = _landing_state.brief_text(env.ROOT, jid, dirs=("done", "taken", "queue"))
         if not text or env.routing.report_only(jid, text): continue
         if noop_row and _allow_nochange_answered_job(env, jid, r, text): continue
@@ -795,11 +815,7 @@ def requeue(st, *, env):
             else: continue
         elif jid.endswith("-rq"): reason = " on retry"
         else:
-            if tried is None:  # Match worker.load_tried, including failures before the stale window.
-                tried = {}
-                for row in env.sw.status_rows(1e9):
-                    if _config.failed_attempt(row) or _config.fast_nowork_row(row):
-                        tried.setdefault(base(row[2]), set()).add(row[1])
+            if tried is None: tried = _tried_lanes(env)
             if not (nxt := env.routing.retry_lane(R, lane, tried.get(base(jid), ()))):
                 reason = "; no other build lane"
         if reason:

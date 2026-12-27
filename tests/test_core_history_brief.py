@@ -432,7 +432,7 @@ def test_brief_bounces_posts_once_per_brief(tmp_path):
 def test_add_warns_when_a_brief_names_no_ask(swarm_stack, tmp_path, capsys):
     import argparse
     from swarm import cli as swarm_cli
-    st = swarm_stack({"free": lane()})
+    st = swarm_stack({"free": lane()}, site={"asks_file": str(tmp_path / "ASKS.md")})
     sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"; repo.mkdir()
@@ -491,3 +491,9 @@ def test_a_resolver_brief_joins_no_campaign_by_the_commits_it_quotes(tmp_path, m
         (tmp_path / "queue" / f"{tid}.md").write_text(f"cwd: /r\nlane: any\n{head}{quoted}")
     assert camp.members("104", tmp_path) == ["bf-104-a", "fx-2", "res-y"]
     assert camp.auto_campaign("res-x", {"by": "merge_train:desk"}, quoted) == "" and camp.auto_campaign("fx-2", {"by": "desk"}, quoted) == "104"
+
+
+def test_no_ask_warning_when_no_asks_file_is_set(swarm_stack):
+    from swarm import cli as swarm_cli
+    swarm_stack({"free": lane()}, site={"asks_file": ""})
+    assert swarm_cli.ask_warning("noask", {}, "Edit a.py.") == ""

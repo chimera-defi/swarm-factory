@@ -4,11 +4,13 @@ Where it goes is the export.* settings. A file named HOLD in <state>/mirror stop
 import datetime as dt
 import fcntl
 import hashlib
+import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from swarm.addons import export_guard
@@ -18,7 +20,11 @@ HERE = _paths.CODE
 
 
 class MirrorError(Exception):
-    pass
+    """The one-line reason that mirror.json keeps; detail is every line of it, for the terminal."""
+
+    def __init__(self, reason, detail=""):
+        super().__init__(reason)
+        self.detail = detail.strip()
 
 
 def git(cwd, *args, env=None):
@@ -49,9 +55,17 @@ def _destination(remote):
     return hashlib.sha256(str(remote or "").encode()).hexdigest()[:16]
 
 
+def _config_hash():
+    """What a user edits to get past a failed sync, so that the edit is tried without waiting for main to move."""
+    used = [settings.get(key) for key in sorted(settings.SETTINGS) if key.startswith("export.")]
+    used += [os.environ.get(name) for name in ("SWARM_MIRROR_TEST", "SWARM_EXPORT_PRIVATE_NAMES")]
+    return hashlib.sha256(json.dumps(used).encode()).hexdigest()[:16]
+
+
 def _record(state, last, sha, public_sha, synced_at, error):
     _paths.json_save(state / "mirror.json", {
         "destination": last.get("destination") or "",
+        "config": last.get("config") or "",
         "main_sha": sha or last.get("main_sha") or "",
         "public_sha": public_sha if public_sha is not None else (last.get("public_sha") or ""),
         "synced_at": synced_at if synced_at is not None else (last.get("synced_at") or ""),
@@ -73,20 +87,20 @@ def _alert(error, previous):
 
 
 def _clone(clone, remote):
-    if not remote:
-        raise MirrorError("remote: export.remote is not set")
     clone.parent.mkdir(parents=True, exist_ok=True)
-    if not (clone / ".git").exists() or git(clone, "config", "remote.origin.url").stdout.strip() != remote:   # never push to a former destination
-        if clone.exists():
-            shutil.rmtree(clone)
-        r = subprocess.run(["git", "clone", "-q", remote, str(clone)], capture_output=True, text=True)
-        if r.returncode:
-            raise MirrorError("clone: " + _err(r))
-        git(clone, "remote", "set-url", "origin", remote)   # as written, so the next run compares equal
-    else:
+    if (clone / ".git").exists() and git(clone, "config", "remote.origin.url").stdout.strip() == remote:   # never push to a former destination
         r = git(clone, "fetch", "-q", "--prune", "origin")
         if r.returncode:
             raise MirrorError("fetch: " + _err(r))
+        if git(clone, "for-each-ref", "refs/remotes").stdout.strip():
+            return
+        # nothing was ever published: any commit here is a snapshot that a run refused, and must not go out under the next one
+    if clone.exists():
+        shutil.rmtree(clone)
+    r = subprocess.run(["git", "clone", "-q", remote, str(clone)], capture_output=True, text=True)
+    if r.returncode:
+        raise MirrorError("clone: " + _err(r))
+    git(clone, "remote", "set-url", "origin", remote)   # as written, so the next run compares equal
 
 
 def _prepare(clone):
@@ -151,7 +165,8 @@ def _guard(repo, clone, main_sha, last):
                 continue
         bad.append(path)
     if bad:
-        raise MirrorError("guard: public HEAD has content main never had: " + ", ".join(sorted(bad)[:8]))
+        reason = "guard: public HEAD has content main never had: "
+        raise MirrorError(reason + ", ".join(sorted(bad)[:8]), "\n".join(reason + path for path in sorted(bad)))
 
 
 def _author(clone, head):
@@ -210,22 +225,25 @@ def _second_check(state, repo, sha, added):
                       + "".join(f"\n## {p}\n" + "".join(f"+{line}\n" for line in lines) for p, lines in added.items() if lines))
     try:
         scan = export_guard.scanner(export_guard.private_env(repo, sha), strict=True)
-        bad = [f"{kind} in {p}" for p, lines in added.items() for kind, _ in sorted(scan.lines("\n".join([p, *lines])))]
+        bad = [f"{kind} in {scan.masked(p)}" for p, lines in added.items() for kind, _ in sorted(scan.lines("\n".join([p, *lines])))]
         with tempfile.TemporaryDirectory() as td:
             pathlib.Path(td, "added.txt").write_text("\n".join(line for lines in added.values() for line in lines))
             bad += export_guard.gitleaks(td)
     except export_guard.Refused as e:
         raise MirrorError(f"check: {e}") from None
     if bad:
-        raise MirrorError("check: " + ", ".join(sorted(set(bad))[:8]))
+        found = sorted(set(bad))
+        raise MirrorError("check: " + ", ".join(found[:8]), "\n".join("check: " + f for f in found))
     if cmd := settings.get("export.review_cmd"):
         r = subprocess.run([str(report) if part == "{file}" else part for part in cmd], capture_output=True, text=True)
         if r.returncode:
-            raise MirrorError("review: " + _err(r))
+            raise MirrorError("review: " + _err(r), r.stderr.strip() or r.stdout)
 
 
 def _tests(state, clone):
-    env = {**os.environ, "SWARM_REQUIRE_EXPORT_GATE": "1", "SWARM_ROUTING": str(clone / "examples" / "routing.example.json")}
+    # without this installation's mirror and state: a test that syncs would otherwise push to the real mirror
+    env = {**{k: v for k, v in os.environ.items() if not k.startswith("SWARM_MIRROR_") and k != "SWARM_ROOT"},
+           "SWARM_REQUIRE_EXPORT_GATE": "1", "SWARM_ROUTING": str(clone / "examples" / "routing.example.json")}
     cmd = _setting("SWARM_MIRROR_TEST", "export.test_cmd")
     if cmd:
         r = subprocess.run(cmd, shell=True, cwd=clone, env=env, capture_output=True, text=True)
@@ -244,8 +262,9 @@ def _tests(state, clone):
                 if parts[1] not in names:
                     names.append(parts[1])
         if names:
-            raise MirrorError("tests: FAILED " + ", ".join(names[:8]) + (" (+%d more)" % (len(names) - 8) if len(names) > 8 else ""))
-        raise MirrorError("tests: " + _err(r))
+            reason = "tests: FAILED " + ", ".join(names[:8]) + (" (+%d more)" % (len(names) - 8) if len(names) > 8 else "")
+            raise MirrorError(reason, "\n".join(["tests: FAILED " + n for n in names] + [f"full output: {log}"]))
+        raise MirrorError("tests: " + _err(r), f"tests: {_err(r)}\nfull output: {log}")
 
 
 def _push(clone, branch):
@@ -268,6 +287,14 @@ def _run(state):
     if not isinstance(last, dict):
         last = {}
     remote = _setting("SWARM_MIRROR_REMOTE", "export.remote")
+    if not remote:
+        print("export.remote is not set; nothing published")
+        if last.get("error"):   # a failure from before: with nowhere to publish to, it would stand on every status line
+            if last.get("public_sha"):
+                _paths.json_save(state / "mirror.json", {**last, "error": "", "main_sha": ""})
+            else:
+                (state / "mirror.json").unlink(missing_ok=True)
+        return 0
     if last.get("destination") not in (None, "", _destination(remote)): last = {}   # what was sent elsewhere says nothing about this one
     last["destination"] = _destination(remote)
     sha = ""
@@ -277,10 +304,13 @@ def _run(state):
         if r.returncode:
             raise MirrorError("main sha: " + _err(r))
         sha = r.stdout.strip()
-        if not last.get("error") and last.get("main_sha") == sha:
+        config_hash, same_main = _config_hash(), last.get("main_sha") == sha
+        if same_main and not last.get("error"):
             return 0
-        if last.get("error") and last.get("main_sha") == sha and _waits_for_main(last["error"]):
-            return 0
+        if same_main and last.get("config") == config_hash and _waits_for_main(last["error"]):
+            print("not retried: " + last["error"], file=sys.stderr)
+            return 1
+        last["config"] = config_hash
         if not shutil.which("gitleaks"):
             raise MirrorError("scanner: gitleaks not found: refusing")
         with tempfile.TemporaryDirectory() as td:
@@ -289,7 +319,7 @@ def _run(state):
             r = subprocess.run(["bash", str(repo / "scripts" / "export.sh"), str(out)], cwd=repo, env=env,
                                capture_output=True, text=True)
             if r.returncode:
-                raise MirrorError("export: " + _err(r))
+                raise MirrorError("export: " + _err(r), r.stderr)
             clone = state / "mirror" / "public"
             _clone(clone, remote)
             branch, head = _prepare(clone)
@@ -304,6 +334,7 @@ def _run(state):
         return 0
     except Exception as e:
         error = str(e).strip() or type(e).__name__
+        print(getattr(e, "detail", "") or error, file=sys.stderr)
         _record(state, last, sha, None, None, error)
         _alert(error, last.get("error") or "")
         return 1

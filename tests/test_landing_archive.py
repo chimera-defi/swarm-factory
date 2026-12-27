@@ -64,6 +64,21 @@ def test_sweep_retires_an_empty_finished_branch(swarm_stack):
     assert items[0]["how"] == "empty, no code" and not items[0]["landing"]
 
 
+def test_a_git_diff_error_does_not_archive_an_unmerged_branch(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _job(root, "giterr", merge=False)
+    real = A._git
+    def fake(repo, *a):
+        if "diff" in a: return None
+        return real(repo, *a)
+    monkeypatch.setattr(A, "_git", fake)
+    items, skips = A.plan(root, str(root))
+    assert items == [] and skips["git-error"] == 1, (items, dict(skips))
+    assert not _archived(root, "lane/giterr-swarm")
+    A.sweep(root, R={})
+    assert _ref(root, "lane/giterr-swarm") and not _archived(root, "lane/giterr-swarm")
+
+
 def test_a_branch_that_moved_after_the_plan_stays(swarm_stack):
     root = _swarm(swarm_stack)
     _job(root, "mv")

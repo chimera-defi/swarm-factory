@@ -60,6 +60,7 @@
   "owners": {},
   "desks": {},
   "workspace_roots": [],
-  "private_paths": []
+  "private_paths": [],
+  "session_cli": ""
  }
 }

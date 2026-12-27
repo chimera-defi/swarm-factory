@@ -1,6 +1,8 @@
 """Merge train throughput: READY branches stack even when reviewed, and a fast repo is not left behind a slow one."""
 import time
 
+import pytest
+
 from conftest import git, mkrepo, point_root
 from fixtures_land import add_worktree, land_cfg, make_branch, ready
 
@@ -30,13 +32,18 @@ def test_ready_branches_with_reviews_stack_into_one_test(swarm_stack, tmp_path):
     assert len(runs.read_text().splitlines()) == 1, "both READY branches share one stack test"
 
 
-def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, tmp_path):
+@pytest.mark.parametrize("clean_first", [False, True])
+def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, tmp_path, clean_first):
     """A stack keeps scanning past branches that conflict with main so clean READY branches still share one test."""
     root = swarm_stack({}).root
     from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     runs = tmp_path / "runs"
+    if clean_first:
+        make_branch(repo, "a0", [("a0.txt", "a0\n")])
+        add_worktree(root, repo, "a0")
+        ready(root, "a0")
     for tid, text in (("aa", "aa\n"), ("ab", "ab\n")):
         make_branch(repo, tid, [("shared.txt", text)])
         add_worktree(root, repo, tid)
@@ -44,14 +51,36 @@ def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, t
     (repo / "shared.txt").write_text("main\n")
     git(repo, "add", "shared.txt")
     git(repo, "commit", "-qm", "main moves shared.txt")
-    for tid in ("ba", "bb"):
+    for tid in (("bb",) if clean_first else ("ba", "bb")):
         make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
         add_worktree(root, repo, tid)
         ready(root, tid)
     cfg = {**land_cfg(repo, tests=f"echo run >> {runs}"), "per_tick": 2}
+    if clean_first: cfg["pass_budget_s"] = 0
     out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
-    assert "lane/ba-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
+    first = "a0" if clean_first else "ba"
+    assert f"lane/{first}-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
     assert len(runs.read_text().splitlines()) == 1, "clean branches behind conflicting ones share one stack test"
+    assert "lane/aa-swarm: conflict -> resolving res-aa" in out, out
+    assert (root / "queue" / "res-aa.md").exists()
+
+
+def test_a_stack_conflict_that_applies_to_main_gets_no_extra_test_slot(swarm_stack, tmp_path):
+    """aa is tested but cannot merge, so ab, which only conflicted with aa in the stack, applies to main: with both slots used it waits."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "shared.txt").write_text("base\n")
+    git(repo, "add", "shared.txt")
+    git(repo, "commit", "-qm", "base")
+    for tid, name in (("aa", "shared.txt"), ("ab", "shared.txt"), ("ac", "ac.txt")):
+        make_branch(repo, tid, [(name, tid + "\n")])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    (repo / "shared.txt").write_text("unsaved\n")
+    out = merge_train.run_tick(root=root, cfg={**land_cfg(repo), "per_tick": 2}, now=time.time())
+    assert "lane/ab-swarm: waiting (no test slot left this pass)" in out, out
 
 
 def test_a_fast_repo_does_not_wait_behind_a_slow_one_when_the_budget_is_spent(swarm_stack, tmp_path):

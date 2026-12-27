@@ -572,9 +572,9 @@ def _plan_list_prices(con):
         AND coalesce(tok_cache_write,0)=0""")
     filled = 0
     for jid, model, ti, cr, to in rows:
-        rates = prices.get(model) or prices.get((model or "").partition("/")[2])
+        rates = _tp.claude_rate(model)
         if not rates: continue
-        lane = dict(billing="plan", price_in=rates.get("in"), price_cache_read=rates.get("cache"), price_out=rates.get("out"))
+        lane = dict(billing="plan", price_in=rates[0], price_cache_read=rates[3], price_out=rates[1])
         _, _, price = job_cost(lane, ti, to, cache_read=cr)
         filled += _ingest.enrich(con, jid, {"list_usd": price}, "computed")
     return filled

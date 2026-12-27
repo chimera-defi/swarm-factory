@@ -22,7 +22,7 @@ Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swar
 | Undo grooming | Restores the small jobs that grooming combined, if none has started. | `swarm queue-unmerge ID` | optional |
 | Edit the queue | Change, reorder, move or remove a job. | `swarm edit`, `bump`, `cancel ID --why ...`, `drop ID --why ...` | optional |
 | Look at the queue | Count, list, show and follow jobs. | `swarm status`, `queue`, `ls`, `show`, `peek`, `wait ID` | on |
-| Web search | Searches the web through the configured OMP search key. | `swarm search WORDS` | optional |
+| Web search | Searches the web through the configured search key. | `swarm search WORDS` | optional |
 
 ## Lanes, plans and quota
 
@@ -137,6 +137,7 @@ A lane is one tool plus one model plus one plan.
 | Repos left alone | Listed repos are never built or landed. | `repos.unowned` | optional |
 | Memory limit | Caps memory per job. | `limits.job_mem_max` | optional |
 | Sandbox deny list | Keeps sensitive repos off the SSH sandbox. | `sandbox.ssh.deny` | on |
+| [Public copy](REFERENCE.md#public-copy) | Publishes `main` to a second repository and refuses it when something private is in it. Needs gitleaks. | `swarm sync-public`, `export.remote` | off |
 
 ## Working with agents
 

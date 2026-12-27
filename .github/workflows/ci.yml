@@ -29,5 +29,5 @@ jobs:
         run: |
           uv build --wheel --out-dir "$RUNNER_TEMP/dist"
           uv venv "$RUNNER_TEMP/clean" && uv pip install --python "$RUNNER_TEMP/clean/bin/python" "$RUNNER_TEMP"/dist/*.whl
-          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME/.config/crss" && cp examples/routing.example.json "$HOME/.config/crss/routing.json"
+          export HOME="$RUNNER_TEMP/home" && mkdir -p "$HOME/.config/swarm" && cp examples/routing.example.json "$HOME/.config/swarm/routing.json"
           cd "$HOME" && "$RUNNER_TEMP/clean/bin/swarm" --help > /dev/null && "$RUNNER_TEMP/clean/bin/swarm" status

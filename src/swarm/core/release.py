@@ -59,11 +59,15 @@ def lock(root=ROOT):
         fcntl.flock(f, fcntl.LOCK_EX); yield
 
 
-def _check(name, cmd, cwd):
+def _as_timer(cmd, cwd):
     """Run cmd as a timer would: none of our own uv environment, or a release that cannot build its own would pass."""
     env = {k: v for k, v in os.environ.items() if k not in ("SWARM_ROOT", "PYTHONPATH", "SWARM_UV_RUN", "VIRTUAL_ENV")}
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if sys.prefix == sys.base_prefix or p != os.path.join(sys.prefix, "bin"))
-    try: r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=300)
+
+
+def _check(name, cmd, cwd):
+    try: r = _as_timer(cmd, cwd)
     except subprocess.TimeoutExpired: raise SystemExit(f"deploy: {name} did not start in 300 s, nothing changed")
     if r.returncode: raise SystemExit(f"deploy: {name} does not start, nothing changed: {(r.stderr.strip().splitlines() or ['?'])[-1]}")
 
@@ -149,9 +153,18 @@ def snapshot(name, prev="", root=ROOT, config_path=None):
     (dst / "routing.snapshot.sha256").write_text("\n".join(lines) + "\n")
 
 
+def _reads(release, config):
+    """True when the release's own code loads this config file, False when it refuses it, None when that cannot be asked."""
+    if not (release / "src/swarm/core/config.py").exists(): return None
+    code = "import sys; sys.path.insert(0, 'src'); from swarm.core import config; config.load(sys.argv[1], strict=True)"
+    try: return _as_timer([python(release), "-c", code, str(config)], release).returncode == 0
+    except subprocess.TimeoutExpired: return None
+
+
 def restore_routing(target, cur, root=ROOT, config_path=None):
     """Put the target release's routing.snapshot.json back on the live path, but only while the live file is byte-for-byte what it
-    was when the current release was deployed: an edit by hand since then is left in place and named so an operator can compare."""
+    was when the current release was deployed, and only when the target release cannot read it (a schema change). Otherwise it
+    stays, and the saved copy is named: an edit made before the current deploy looks untouched and must not be undone."""
     root = pathlib.Path(root)
     snap = root / "releases" / target / "routing.snapshot.json"
     if not snap.exists(): return
@@ -165,9 +178,14 @@ def restore_routing(target, cur, root=ROOT, config_path=None):
         if _sha256(live) != want:
             print(f"deploy: {live} was edited since release {cur} was deployed; NOT restoring {snap}: compare the two files by hand", file=sys.stderr)
             return
+        if _sha256(snap) == want: return   # nothing to change
+        if _reads(snap.parent, live):
+            print(f"deploy: {live} left as it is, release {target} reads it; its copy from that deploy is {snap}")
+            return
+        kept = live.with_name(f"{live.name}.before-back"); shutil.copy2(live, kept)
         tmp = live.with_name(f"{live.name}.tmp.{os.getpid()}"); tmp.write_bytes(snap.read_bytes())
         shutil.copymode(live, tmp); os.replace(tmp, live)
-    print(f"deploy: restored {live.name} from release {target} ({snap})")
+    print(f"deploy: restored {live.name} from release {target} ({snap}); the replaced file is {kept}")
 
 
 def back(root=ROOT, config_path=None):
@@ -187,6 +205,7 @@ def main(a, root=ROOT, config_path=None):
     if a.list:
         for r in history(root): print("\t".join(r))
         return print(f"current: {current(root) or 'checkout'}")
+    if not (pathlib.Path(root) / ".git").exists(): raise SystemExit(f"deploy: {root} is not a git checkout; releases are built from its commits (a wheel install is upgraded with pip)")
     for d in ("queue", "taken", "done", "out", "work"): (pathlib.Path(root) / d).mkdir(exist_ok=True)   # a fresh clone has no state yet
     with lock(root):
         old = current(root)

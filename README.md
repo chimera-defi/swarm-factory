@@ -23,6 +23,16 @@ Swarm Factory is a work queue for AI coding agents. Your agent writes a short br
 
 You talk to your agent. Your agent talks to the swarm. The command is `swarm`.
 
+## 📦 Install
+
+```sh
+git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm
+./swarm doctor                # every outside program: found, or missing with its install command and what is off without it
+./swarm doctor --install      # install the missing needed ones and those of your configured lanes (--dry-run shows them, --all takes every one)
+```
+
+`doctor` needs only Python 3.12 or newer.
+
 ## 🚀 Quick start: give your agent this
 
 Paste this into Claude Code, Codex, OpenCode or any agent that can run shell commands on your Linux machine:
@@ -131,7 +141,7 @@ These are our defaults. Each one is a setting.
 | One build job per repo at a time | Let several run side by side (`repos.parallel`) |
 | Every branch is reviewed | Skip it for small text changes (`review: none`) |
 
-[Exact settings for each](docs/FEATURES.md#choices-you-can-change). Everything about your installation is in one file, `~/.config/crss/routing.json`. `SWARM_ROUTING` names another file and `SWARM_ROOT` another state folder.
+[Exact settings for each](docs/FEATURES.md#choices-you-can-change). Everything about your installation is in one file, `~/.config/swarm/routing.json`. `SWARM_ROUTING` names another file and `SWARM_ROOT` another state folder.
 
 ## ⚠️ Know before you run it
 

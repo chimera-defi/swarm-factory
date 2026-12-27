@@ -170,6 +170,22 @@ def _moved_main(repo):
     return git(repo, "rev-parse", "main")
 
 
+def test_resolution_branch_accepts_a_commit_on_top_of_main_not_an_ancestor_of_it(tmp_path):
+    repo = mkrepo(tmp_path)
+    old = git(repo, "rev-parse", "main")
+    main = _moved_main(repo)
+    git(repo, "branch", "lane/rb-x-swarm", old)
+    git(repo, "checkout", "-q", "-b", "lane/res-x-swarm", main)
+    (repo / "r.txt").write_text("r\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "resolution")
+    git(repo, "checkout", "-q", "main")
+    branches = {"lane/x-swarm": "", "lane/rb-x-swarm": "", "lane/res-x-swarm": ""}
+    assert restack._resolution_branch(repo, "lane/x-swarm", main, tmp_path, branches) == "lane/res-x-swarm"
+    del branches["lane/res-x-swarm"]
+    assert restack._resolution_branch(repo, "lane/x-swarm", main, tmp_path, branches) is None
+
+
 def test_tick_never_moves_a_branch_held_by_a_review_or_resolver_job(tmp_path):
     repo = mkrepo(tmp_path)
     shas = {n: lane(repo, n, f"{n}.txt", n) for n in ("revd", "solved")}
@@ -239,7 +255,8 @@ def test_a_failing_git_command_leaves_the_worktree_as_it_was(tmp_path, monkeypat
     assert git(wt, "rev-parse", "HEAD") == old and git(wt, "status", "--porcelain") == ""
 
 
-def test_tick_skips_a_repo_or_branch_under_an_active_hold(tmp_path):
+def test_tick_skips_a_repo_or_branch_under_an_active_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(restack.config, "load", lambda: {"repos": {"workspace": str(tmp_path)}})
     repo = mkrepo(tmp_path, "held-repo")
     other = mkrepo(tmp_path, "held-branch")
     shas = {n: lane(repo, n, f"{n}.txt", n) for n in ("whole",)}
@@ -255,7 +272,7 @@ def test_tick_skips_a_repo_or_branch_under_an_active_hold(tmp_path):
         "held-branch\tlane/free-swarm\t1\tland\tnone\tREADY\n")
     cfg = {"auto": [str(repo), str(other)],
            "hold": [{"repo": str(repo), "owner": "o", "why": "landing"},
-                    {"repo": str(other), "branch": "lane/part-swarm", "owner": "o", "why": "landing"}]}
+                    {"repo": other.name, "branch": "lane/part-swarm", "owner": "o", "why": "landing"}]}
     line = restack.tick(root=tmp_path, cfg=cfg)
     assert "2 held" in line, line
     assert git(repo, "rev-parse", "lane/whole-swarm") == shas["whole"]

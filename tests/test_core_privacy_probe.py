@@ -224,6 +224,18 @@ def test_apply_ultrafast_boosts_only_a_free_source(tmp_path, monkeypatch):
     assert json.loads(rp.read_text())["lanes"]["fireworks"]["boost"] == {"model": base["ultrafastModel"], "until": end, "cap": 1}
 
 
+def test_apply_ultrafast_respects_auto_boost_false(tmp_path, monkeypatch):
+    from conftest import lane, write_routing
+    _configure_probe({})
+    rp = write_routing(tmp_path / "routing.json", {"fireworks": lane(model="fireworks/auto", gateway="fireworks", auto_boost=False)})
+    monkeypatch.setenv("SWARM_ROUTING", str(rp))
+    now = calendar.timegm((2026, 12, 22, 6, 0, 0)); end = "2026-12-23T00:00:00Z"
+    d = {"monthly": 10, "session": 5, "ultrafast_active": True, "ultrafast_end": end, "ultrafast_source": "free",
+         "ultrafastModel": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"}
+    assert PR.apply_ultrafast("fireworks", d, now) is None
+    assert "boost" not in json.loads(rp.read_text())["lanes"]["fireworks"]
+
+
 def test_fw_meter_parse_handle_and_main(tmp_path):
     from swarm.adapters import probe
     assert probe.parse_reply('blah {"monthly":43.53,"session":21.66,"monthly_reset_ms":1,"session_reset_ms":2}')["monthly"] == 43.53

@@ -55,6 +55,7 @@ def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack
     monkeypatch.setattr(agent37, "available", lambda: True)
     monkeypatch.setattr(agent37, "create", create)
     monkeypatch.setattr(agent37, "put", put)
+    monkeypatch.setattr(agent37, "KEY_FILE", str(r.ROOT / "oc-key"))   # the fake box writes on this machine
     monkeypatch.setattr(agent37, "get", lambda did, path: pathlib.Path(path).read_bytes())
     monkeypatch.setattr(agent37, "drs", drs)
     monkeypatch.setattr(agent37, "delete", lambda did: True)
@@ -113,6 +114,7 @@ def _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=None, spy
     monkeypatch.setattr(agent37, "available", lambda: True)
     monkeypatch.setattr(agent37, "create", create)
     monkeypatch.setattr(agent37, "put", put)
+    monkeypatch.setattr(agent37, "KEY_FILE", str(r.ROOT / "oc-key"))   # the fake box writes on this machine
     monkeypatch.setattr(agent37, "get", lambda did, path: pathlib.Path(path).read_bytes())
     monkeypatch.setattr(agent37, "drs", drs or plain)
     monkeypatch.setattr(agent37, "delete", lambda did: True)

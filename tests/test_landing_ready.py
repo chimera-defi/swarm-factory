@@ -179,3 +179,46 @@ def test_an_installations_own_verdict_word_is_recorded_as_given(tmp_path, monkey
     (tmp_path / "out" / "rv-kes.a.log").write_text("**NOT SHIP-OK.** Report committed.\n")
     ready._STATES.clear()
     assert ready.verdict("rv", "kes", root=tmp_path) == "NOT SHIP-OK"
+
+
+def test_second_approval_on_an_old_commit_does_not_make_a_changed_branch_ready(tmp_path, monkeypatch):
+    """With review.count == 2 a changed branch needs both rv and rv2 on the current tip, not one plus an old approval."""
+    from conftest import git, mkrepo
+    repo, root = mkrepo(tmp_path / "repo"), tmp_path / "root"
+    for d in ("done", "queue", "queue-merged", "taken", "out", "work"):
+        (root / d).mkdir(parents=True)
+    git(repo, "checkout", "-q", "-b", "lane/a-1-swarm", "main")
+    (repo / "f").write_text("1\n")
+    git(repo, "add", "f")
+    git(repo, "commit", "-qm", "old work")
+    git(repo, "checkout", "-q", "main")
+    wt = root / "work" / "a-1"
+    git(repo, "worktree", "add", "-q", str(wt), "lane/a-1-swarm")
+    old = git(repo, "rev-parse", "lane/a-1-swarm").strip()
+
+    def review(rid, sha, verdict="land"):
+        (root / "done" / f"{rid}.md").write_text(f"cwd: {repo}\nlane: any\ncommit: {sha}\nReview.\n")
+        (root / "out" / f"{rid}.x.log").write_text(f"VERDICT: {verdict}\n")
+
+    review("rv-a-1", old)
+    review("rv2-a-1", old)
+    (root / "STATUS.tsv").write_text("12:00Z\tx\ta-1\tok\tcommits=1\t2026-12-23T12:00Z\n")
+    ready = _ready()
+    monkeypatch.setattr(ready, "ROOT", root)
+    monkeypatch.setattr(ready, "LANDED", set())
+    monkeypatch.setattr(ready.config, "review_rule", lambda: (True, False))
+    monkeypatch.setattr(ready.config, "unowned", lambda: set())
+
+    def row():
+        return next(r for r in ready.rows([str(repo)]) if r[1] == "lane/a-1-swarm")
+
+    assert row()[5] == "READY"
+    (wt / "f").write_text("2\n")
+    git(wt, "add", "f")
+    git(wt, "commit", "-qm", "new work")
+    new = git(repo, "rev-parse", "lane/a-1-swarm").strip()
+    review("rv-a-1-rq", new)
+    got = row()
+    assert got[5] == "" and got[6] == ready.ONE_OF_TWO, got
+    review("rv2-a-1-rq", new)
+    assert row()[5] == "READY", row()

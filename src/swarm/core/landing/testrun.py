@@ -1,5 +1,5 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
-import base64, os, pathlib, re, shlex, shutil, subprocess, threading, time
+import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.boxes import agent37, job
 from swarm.core import history
@@ -11,7 +11,6 @@ from swarm.core.paths import ROOT
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
-_ROUTING_PATH = None                                                  # routing.PATH
 _A37 = agent37                                                        # the flat sandbox_a37 module (a box job's backend)
 _SSH = None                                                           # boxes.ssh, the flat-cost ssh box backend
 _WORKTREE = lambda *a, **k: None                                      # branch._worktree
@@ -67,11 +66,8 @@ def _box_setup(cmd, wt, backend):
     return branches, prepared
 
 def _box_cmd(cmd, wt):
-    cmd = re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd); box_cmd, rp = cmd, pathlib.Path(_ROUTING_PATH) if _ROUTING_PATH else None   # a box's system python3 has no pytest and sees none of the synced .venv; uv is on every box and sees both
-    try:
-        if rp and rp.is_file(): b64, dest = base64.b64encode(rp.read_bytes()).decode(), f"~/.config/swarm/{rp.name}"; box_cmd = f"mkdir -p ~/.config/swarm && printf %s {shlex.quote(b64)} | base64 -d > {dest} && export SWARM_ROUTING={dest}; {cmd}"
-    except OSError: pass
-    return box_cmd
+    """The command as a box runs it: its system python3 has no pytest and does not see the synced .venv, uv sees both. The config stays here."""
+    return re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd)
 
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
 
@@ -192,7 +188,7 @@ def _review_changes_code(repo, ref, tip):
     rc, paths = _run(repo, "diff", "--no-renames", "--name-only", ref, tip)
     return rc or any(not landing_state.REPORT_FILE.search(f) for f in paths.splitlines())
 
-def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
+def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
     Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test."""
     stack, ran, base = [], set(), _git(repo, "rev-parse", main)
@@ -210,6 +206,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
             continue
         prev = _git(wt, "rev-parse", "HEAD")
         if _run(wt, "merge", "--no-ff", "-q", "-m", f"stack {branch}", ref)[0]:
+            if conflicts is not None: conflicts.add(branch)
             _run(wt, "merge", "--abort"); continue
         head = _git(wt, "rev-parse", "HEAD")
         stack.append((branch, head, _tests_for(repo, wt, prev, head, tests, name)))   # each step's own command: one without tests keeps its syntax check

@@ -491,6 +491,8 @@ def value_rows(conf=None, now=None, root=None, con=None, tele=None, route=None, 
     root = pathlib.Path(root or tele.ROOT)
     now = now or dt.datetime.now(dt.timezone.utc)
     own = con is None
+    if own and not tele.db_path().exists():   # no job has run yet: nothing to weigh, and not an error
+        return {}, dict(median_used=None, band=[], standard=None, box_usd_per_hour=conf.get("agent37", {}).get("usd_per_hour"))
     con = con or tele.open_ro()
     per = lambda a, b: a / b if a and b else None
     try:

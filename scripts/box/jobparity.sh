@@ -44,7 +44,7 @@ if [[ ${1:-} == --compare ]]; then
 fi
 
 [[ -r $TYPES ]] || { echo "job types list missing: $TYPES" >&2; exit 2; }
-routing_path=${SWARM_ROUTING:-${CRSS_HOME:-$HOME/.config/crss}/routing.json}
+routing_path=$(PYTHONPATH=$root/src python3 -c 'from swarm.core import config; print(config.PATH)') || exit 2
 deny_txt=$(python3 - "$routing_path" <<'PY'
 import json, sys
 try:

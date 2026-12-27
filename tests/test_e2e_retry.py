@@ -942,3 +942,61 @@ def test_restart_invariant_checks_the_promised_requeue(tmp_path):
         (tmp_path / "done" / f"{name}.md").touch()
     env = SimpleNamespace(ROOT=tmp_path, sw=SimpleNamespace(status_rows=lambda hours: rows))
     assert invariants(env=env)["dropped-restart"].endswith("2 > 0: lost, wip")
+
+
+def test_retry_note_preserves_author_and_gate(swarm_stack, tmp_path):
+    run = swarm_stack(LANES).load("run")
+    f = tmp_path / "brief.md"
+    original = ("Previous attempt failed on Monday because the cache was cold.\n"
+                "Previous attempt on laneA failed (test). Try a different approach and fix this before ending. Keep this example.\n"
+                "Previous attempt ended ok but check_failed; satisfy it before ok.\n")
+    f.write_text(original)
+    for lane_name in LANES:
+        run.revise_failed({"file": f}, lane_name, "fail rc=1", "Error: bad input")
+    assert f.read_text().startswith(original)
+    assert f.read_text()[len(original):].count("Try a different approach") == 1
+    assert not run.gate_requeue({"file": f}, "fail check_failed")
+
+
+def test_retry_note_redacts_before_writing(swarm_stack, tmp_path):
+    run = swarm_stack(LANES).load("run")
+    f = tmp_path / "brief.md"
+    f.write_text("Fix foo.py.\n")
+    token = "sk-" + "7" * 36
+    run.revise_failed({"file": f}, "laneA", "fail rc=1", "Error: " + token)
+    assert token not in f.read_text()
+    assert not run.routing.privacy_scan(f.read_text())
+
+
+@pytest.mark.parametrize("detail", ["Error: where: host", "Error: telegram", "Error: run the full test suite", "Error: missing on this host"])
+def test_retry_note_does_not_change_routing(swarm_stack, tmp_path, detail):
+    run = swarm_stack(LANES).load("run")
+    from swarm.boxes.offload import brief_heavy
+    f = tmp_path / "brief.md"
+    f.write_text("Fix foo.py and commit.\n")
+    task = {"id": "repair", "file": f, "cwd": str(tmp_path)}
+    def route():
+        task["brief"] = f.read_text()
+        return (run.host_file_brief(task), run.brief_private(task["brief"]), brief_heavy(task),
+                run.host_need(task["id"], task["cwd"], task["brief"], {}))
+    before = route()
+    run.revise_failed(task, "laneA", "fail rc=1", detail)
+    assert route() == before
+
+
+def test_retry_note_keeps_exception_tail(swarm_stack, tmp_path):
+    run = swarm_stack(LANES).load("run")
+    f = tmp_path / "brief.md"
+    f.write_text("Fix foo.py.\n")
+    trace = "Traceback (most recent call last):\n" + "    frame\n" * 100 + "ValueError: bad input"
+    run.revise_failed({"file": f}, "laneA", "fail rc=1", trace)
+    assert "ValueError: bad input" in f.read_text()
+
+
+def test_retry_error_ignores_success_output(swarm_stack):
+    stack = swarm_stack(LANES)
+    stack.load("run")
+    worker = stack.load("swarm.core.worker")
+    assert worker._retry_error("8 passed in 19.49s", "laneA", None) == ""
+    error = "boom: parser.py line 3"
+    assert worker._retry_error(error, "laneA", None) == error

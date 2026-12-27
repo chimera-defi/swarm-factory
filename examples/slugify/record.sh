@@ -4,7 +4,7 @@
 set -eu
 src=$(cd "$(dirname "$0")/../.." && pwd); out=$(realpath -m "${1:?usage: record.sh OUT.cast MODEL}"); model=${2:-${MODEL:?usage: record.sh OUT.cast MODEL}}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-home=$tmp/home; mkdir -p "$home/bin" "$home/.config/crss" "$home/workspace"
+home=$tmp/home; mkdir -p "$home/bin" "$home/.config/swarm" "$home/workspace"
 exec 3>&1; log() { echo "record: $*" >&3; }
 
 uv=$(command -v uv); ln -s "$uv" "$home/bin/uv"
@@ -28,7 +28,7 @@ import json, os, sys
 c = json.load(open(sys.argv[1])); c["lanes"]["local"].update(model=os.environ["MODEL"], gateway="opencode", cost="free")
 c["landing"] = {"auto": ["~/workspace/project"], "tests": {"project": "python3 -m pytest -q"}}
 c["schedule"].update(load_stop=1e9, load_resume=1e9); c.setdefault("tuning", {})["max_attempts"] = 1   # one try per brief
-json.dump(c, open(os.path.expanduser("~/.config/crss/routing.json"), "w"), indent=1)
+json.dump(c, open(os.path.expanduser("~/.config/swarm/routing.json"), "w"), indent=1)
 E
 
 cat > "$tmp/scene.sh" <<'E'

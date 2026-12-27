@@ -34,6 +34,7 @@ IPV6 = re.compile(r"(?<![\w:.])(?:[0-9a-f]{1,4}:+){2,7}[0-9a-f]{0,4}(?![\w:])", 
 NUMBER_ADDRESS = re.compile(r"(?:://|\w@|(?:ip_address|IPv4Address|inet_ntoa)\(\s*[\"']?)(0x[0-9a-f]{8}|\d{8,10})(?!\w)", re.I)
 INTERNAL_HOST = re.compile(r"(?<![\w.-])(?:[a-z0-9][\w-]*\.)+(?:internal|intranet|corp|lan|home\.arpa|ts\.net)(?![\w(-]|\.\w)", re.I)
 KEY_FILE = re.compile(r"(?<!\w)\.ssh/+([\w.-]*\w)")
+KEY_PATH = re.compile(r"(?<![\w.-])((?:~|\$HOME|\.{1,2}|(?:keys?|ssh)(?=/))?(?:/[\w.@+-]+)*/id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)(?![\w.-])")
 KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:\\n|[\s\"'+,])*[A-Za-z0-9+/=]{16,}")
 HOME_PATH = re.compile(r"/(?:home|Users)/(?!(?:\w+/)?[<{$*]|\.)[\w.-]+|/jobs/[\w.-]+/home\b|~/\.sessions/[\w.-]+|(?:HOME|home\(\))\s*[/+]\s*[\"']/?\.sessions/[\w.-]+")
 PLAIN_HOMES = {"/home/you", "/home/user", "/home/dev", "/home/me", "/Users/you"}
@@ -50,14 +51,15 @@ PIECE = re.compile(r"([+/,]?)\s*[rbfu]{0,2}(?:\"([^\"\n]*)\"|'([^'\n]*)')", re.I
 PUBLIC_KEYS = re.compile(r"^(?:kinds|limits|frames|schedule|prices|groom|quota|bounds|export|brief|fill|templates|tick\.offload_heavy_re|tidy\.tmp_globs|media\.(?:default_models|price_units)"
                          r"|landing\.(?:hold\.until|requirements_file|scan_private_files|visual_proof)|ops\.(?:addons|due_\w+|units)|repos\.public|sandbox\.(?:provider|ssh\.pools)"
                          r"|site\.(?:automated_prefixes|noop_ok_prefixes|supply_words)"
-                         r"|agent37\.box_types|lanes\.[^.]+\.(?:tool|models?|light_model|fast_model|keep_pins|meter|gateway|privacy|billing|only|pool|reset|options|variant|effort|boost"
-                         r"|tiers|trailer|trailer_by_model|windows|plan_period|provider|label|quota_windows|free_models|service_tier))(?:\.|$)")
+                         r"|agent37\.box_types|lanes\.[^.]+\.(?:tool|cost|models?|light_model|fast_model|keep_pins|meter|gateway|privacy|billing|only|pool|reset|options|variant|effort|boost"
+                         r"|tiers|trailer|trailer_by_model|windows|plan_period|provider|label|quota_windows|free_models|service_tier|spotlight))(?:\.|$)")
 COMMAND_KEYS = re.compile(r"_cmd$|_install$|^site\.passthrough|^landing\.tests|^review\.ask_cmd")
 NAME_KEYS = {"site.owners", "site.desks", "site.retired", "site.supply_only", "landing.tests"}   # objects whose keys are names too
 REPO_KEYS = {"repos.private", "repos.extra_private", "repos.unowned"}
 PLAIN_WORDS = {"host", "server", "localhost", "127.0.0.1", "agents", "user", "root", "swarm", "home", "true", "false", "none", "main", "master", "test", "tests", "secrets", "swarm-", "-swarm"}
 BIN_DIRS = (".local/bin", "/usr/bin", "/usr/local/bin", "/bin")   # where a tool stands says nothing; its name may
-PLAIN_TAILS = {".claude/CLAUDE.md", ".local/bin", ".local/state", "workspace", "secrets"}
+PLAIN_TAILS = {".claude/CLAUDE.md", ".local/bin", ".local/state", "workspace", "secrets",
+               "workspace/project"}   # the example repo of the docs, so a config copied from them names nothing
 
 
 class Refused(Exception):
@@ -117,6 +119,7 @@ def private_values(cfg, env_text=""):
     plain = PLAIN_WORDS | {str(v).lower() for v in settings.get("export.public", cfg)}
     plain |= {os.path.basename(str(v).rstrip("/")).lower() for v in (cfg.get("repos") or {}).get("public") or []}
     plain |= {str(n).lower() for n in cfg.get("lanes") or {}}   # a lane is named after a public product
+    plain |= {str(n).lower() for n in cfg.get("kinds") or {}}   # the kinds of work: build, review, scan
     plain |= {word for key in settings.SETTINGS for word in key.split(".")} | set(config.SITE_NEUTRAL)   # the names of the settings themselves
     example = paths.CODE / "examples" / "routing.example.json"   # what the published example says is public
     if example.is_file(): plain |= {str(v).lower() for _, v in _leaves(json.loads(example.read_text()))}
@@ -205,6 +208,8 @@ def _shapes(text):
     for m in INTERNAL_HOST.finditer(text): yield "internal host name", *m.span()
     for m in KEY_FILE.finditer(text):
         if m.group(1) not in PLAIN_KEYS: yield "ssh key file name", *m.span(1)
+    for m in KEY_PATH.finditer(text):
+        if "/.ssh/" not in m.group(1): yield "ssh key file name", *m.span(1)
     for m in KEY_BLOCK.finditer(text): yield "private key", *m.span()
     for m in HOME_PATH.finditer(text):
         if m.group(0) not in PLAIN_HOMES: yield "home path", *m.span()
@@ -242,14 +247,18 @@ class Scanner:
             found |= {(kind, line(pos)) for kind, _, _ in self.text(joined) if not (listed and kind in ("email", "home path", "login of this machine"))}
         return found
 
+    def masked(self, rel):
+        """A path as a finding may name it: a path can be the leak itself."""
+        spans = [(s, e) for _, s, e in self.text(rel)]
+        return "".join("*" if any(s <= i < e for s, e in spans) else c for i, c in enumerate(rel))
+
     def tree(self, out):
         """Findings of a whole directory, as "kind in file:line"."""
         bad = set()
         for p in sorted(out.rglob("*")):
             rel = p.relative_to(out).as_posix()
-            spans = [(s, e) for _, s, e in self.text(rel)]
-            shown = "".join("*" if any(s <= i < e for s, e in spans) else c for i, c in enumerate(rel))   # a path can be the leak itself
-            if spans: bad |= {(shown, 0, kind) for kind, _, _ in self.text(rel)}
+            shown = self.masked(rel)
+            bad |= {(shown, 0, kind) for kind, _, _ in self.text(rel)}
             if p.is_dir() and not p.is_symlink(): continue
             if BAD_FILES.search(rel): bad.add((shown, 0, "file that is never published"))
             text = os.readlink(p) if p.is_symlink() else p.read_bytes().decode("utf-8", "replace")

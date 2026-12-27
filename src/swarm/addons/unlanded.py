@@ -6,6 +6,8 @@ import functools
 import os
 import pathlib
 import re
+import sys
+import time
 
 from swarm.core import brief as brief_core, config, history as sr, telemetry
 from swarm.core import state as core_state
@@ -14,6 +16,8 @@ from swarm.core.landing import archive, proof, ready, review, state as landing_s
 from .reports import iso_minute, parse_ts
 
 HEADER = ("id", "repo", "branch", "age", "verdict", "reason")
+ROWS_FILE = "unlanded_rows.json"
+ROWS_TTL = 600
 
 
 def _review_dropped(root, job, sha):
@@ -23,7 +27,7 @@ def _review_dropped(root, job, sha):
     for d in ("done", "queue-merged"):
         names = ready.listing(root / d)
         for pre in ("rv-", "rv2-"):
-            stems.update(n[:-3] for n in ready.starting(names, f"{pre}{job}") if n.endswith(".md") and pat.fullmatch(n[:-3]) and ready._reads(root, n[:-3]) == sha)
+            stems.update(n[:-3] for n in ready.starting(names, f"{pre}{job}") if n.endswith(".md") and pat.fullmatch(n[:-3]) and brief_core.same_commit(ready._reads(root, n[:-3]), sha))
     if not stems: return False
     out, states, logs = root / "out", ready._log_states(root), []
     names = ready.listing(out)
@@ -178,19 +182,25 @@ def _rv_commits(repo, f, br, build):
 def _rv_rows(root, now, read, dropped, checkout, days=3):
     """Reviewer branches an hour to days old whose own code commits main does not have."""
     out, unowned, dropped_branches = [], config.unowned(), sr.dropped_branches(root)
-    scratch, repos = os.path.realpath(root) + os.sep, dict(read)
+    scratch, repos = os.path.realpath(root) + os.sep, list(read)
     for d in archive.configured_repos(root):
         if (r := checkout(d)) and not os.path.realpath(r).startswith(scratch) and os.path.basename(r) not in unowned and r not in repos:
-            repos[r] = proof.done_facts(r, "main", root) or proof.done_facts(r, "master", root)
-    for repo, f in sorted(repos.items()):
-        if f is None or os.path.basename(repo) in unowned: continue
+            repos.append(r)
+    for repo in sorted(repos):
+        if os.path.basename(repo) in unowned: continue
+        cand = []
         for l in landing_state.git_output(repo, "for-each-ref", "--format=%(committerdate:unix) %(refname:short)", "refs/heads/lane/rv*")[1].splitlines():
             ts, br = l.split(" ", 1)
             tid = br.removeprefix("lane/").removesuffix("-swarm")
             job = re.sub(r"^rv2?-|(?:-(?:cont|retry|rq|nodiff))+$", "", tid)
             if not 3600 <= now.timestamp() - int(ts) <= days * 86400 or not re.match(r"rv2?-", tid) or br in dropped_branches or tid in dropped or job in dropped: continue
+            cand.append((int(ts), br, tid, job))
+        if not cand: continue
+        f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
+        if f is None: continue
+        for ts, br, tid, job in cand:
             if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm")): continue
-            out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - int(ts)) / 3600:.1f}h", verdict=_verdict(root, job),
+            out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
                             reason=f"reviewer's own code not on main: {len(own)} commit{'s' * (len(own) > 1)}, last {own[0][:9]}"))
     return out
 
@@ -208,5 +218,27 @@ def render(rows):
     for r in rows: print("\t".join(str(r[k]) for k in HEADER))
 
 
-def print_rows(root):
-    render(unlanded_rows(root))
+def _cached_rows(path, now):
+    d = landing_state.json_read(path, None)
+    if not isinstance(d, dict) or not isinstance(d.get("rows"), list) or not all(isinstance(r, dict) for r in d["rows"]): return None
+    at = d.get("at")
+    if not isinstance(at, (int, float)) or not 0 <= now - at < ROWS_TTL: return None
+    return d["rows"], max(0.0, now - at)
+
+
+def print_rows(root, fresh=False):
+    root = pathlib.Path(root)
+    state = root / ROWS_FILE
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with landing_state.try_lock(root / ".unlanded.lock", wait=True):
+        got = None if fresh else _cached_rows(state, time.time())
+        if got is not None:
+            rows, age = got
+            print(f"unlanded: rows from {age:.0f}s ago (use --fresh to rescan)", file=sys.stderr)
+        else:
+            try: rows = unlanded_rows(root)
+            except Exception as e:
+                print(f"unlanded: {e}", file=sys.stderr)
+                raise
+            landing_state.json_write(state, {"at": time.time(), "rows": rows})
+        render(rows)

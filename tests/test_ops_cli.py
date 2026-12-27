@@ -93,6 +93,7 @@ def test_tick_land_skip_by_land_ready_age(tmp_path, monkeypatch):
         sw.cmd_land = lambda a: calls.append("land")
         sw.cmd_nudge = lambda a: calls.append("nudge")
         sw.cmd_status = lambda a: None
+        monkeypatch.setattr(sw.nudge, "CRSS", "sh")   # a session command that exists
         monkeypatch.setattr(sw.subprocess, "run", lambda *a, **k: None)
         f = tmp_path / "LAND_READY.tsv"
         if age_s is not None:
@@ -612,3 +613,246 @@ def test_nudge_maps_a_retired_submitter_to_its_successor(tmp_path, monkeypatch, 
 
     assert nudge_to("old-seat") == "new-seat"
     assert nudge_to("live-seat") == "live-seat"
+
+
+def test_doctor_runs_the_lane_tool_in_the_empty_doctor_folder(tmp_path, monkeypatch, capsys):
+    import argparse, types
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    monkeypatch.setattr(sw, "load", lambda: {"lanes": {"a": {"tool": "opencode", "model": "m/x", "cap": 1}}})
+    seen = []
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: seen.append(kw.get("cwd")) or types.SimpleNamespace(stdout="OK\n", stderr="", returncode=0))
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    sw.cmd_doctor(argparse.Namespace(lanes=["a"]))
+    assert seen == [str(sw._config.site_path("doctor_cache"))]
+
+
+def _held_stack(swarm_stack, lanes):
+    st = swarm_stack(lanes)
+    sw = st.load("swarm.cli")
+    sw.ROOT = st.root
+    (st.root / "queue" / "t-fail-retry.md").write_text(f"cwd: {st.root}\nlane: any\nFix it.\n")
+    return st, sw
+
+
+def _three_views(sw, capsys):
+    import argparse
+    ns = lambda ids: argparse.Namespace(ids=ids, json=False, all=False)
+    sw.cmd_status(ns(["t-fail-retry"])); one = capsys.readouterr().out
+    sw.cmd_show(argparse.Namespace(id="t-fail-retry")); show = capsys.readouterr().out
+    return one, show
+
+
+def test_drain_is_named_as_the_hold_and_no_eta_is_given(swarm_stack, capsys, monkeypatch):
+    import argparse
+    st, sw = _held_stack(swarm_stack, {"free": lane()})
+    (st.root / "DRAIN").write_text("manual\n")
+    for out in _three_views(sw, capsys):
+        assert "held: drain on (swarm resume)" in out and "ETA" not in out, out
+    monkeypatch.setattr(sw, "sh", lambda *a: "")
+    sw.cmd_status(argparse.Namespace(ids=[], json=False, all=False))
+    assert "held: drain on (swarm resume)" in capsys.readouterr().out
+
+
+def test_a_waiting_restart_is_not_called_a_manual_drain(swarm_stack, capsys):
+    st, sw = _held_stack(swarm_stack, {"free": lane()})
+    (st.root / "DRAIN").write_text("restart\n")
+    for out in _three_views(sw, capsys):
+        assert "held: a restart is waiting; only box jobs start until then" in out and "swarm resume" not in out, out
+
+
+def test_a_job_every_lane_already_tried_says_so(swarm_stack, capsys):
+    st, sw = _held_stack(swarm_stack, {"free": lane()})
+    (st.root / "STATUS.tsv").write_text("12:00Z\tfree\tt-fail\tfail rc=1\t-\t90s\t-\n")
+    for out in _three_views(sw, capsys):
+        assert "held: every lane already tried it" in out and "ETA" not in out, out
+
+
+def test_model_sets_any_known_lane(swarm_stack, capsys):
+    import argparse, json
+    st = swarm_stack({"free": lane(), "pick": lane(tool="claude", model="h-old", trailer_by_model={"h-old": "1"})})
+    sw = st.load("swarm.cli")
+    sw.ROUTING = st.routing
+    sw.cmd_model(argparse.Namespace(pair="free=fake/m2"))
+    assert json.loads(st.routing.read_text())["lanes"]["free"]["model"] == "fake/m2"
+    for pair, says in (("nope=x", "unknown lane"), ("free=", "needs a model"), ("pick=bogus", "h-old")):
+        with pytest.raises(SystemExit):
+            sw.cmd_model(argparse.Namespace(pair=pair))
+        assert says in capsys.readouterr().err, pair
+
+
+def test_restart_timer_names_follow_the_service_unit(tmp_path, monkeypatch):
+    import subprocess
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(sw._settings, "get", lambda key, conf=None: "second.service")
+    sw.restart_timers_stop()
+    assert [c[-1] for c in calls] == ["second-restart-later.timer", "second-restart-retry.timer"]
+
+
+def test_eta_is_unknown_on_a_small_sample(tmp_path, monkeypatch):
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    (tmp_path / "queue" / "j-new.md").write_text("cwd: /tmp\nlane: any\nWait.\n")
+    monkeypatch.setattr(sw, "median_wait", lambda kind: None)
+    monkeypatch.setattr(sw, "drain_rate", lambda: 1.0)   # two jobs in two hours
+    assert sw.queue_eta("j-new") == "queue position 1 of 1, ETA unknown (too few finished jobs)"
+    monkeypatch.setattr(sw, "drain_rate", lambda: 6.0)
+    assert "ETA ~10 min" in sw.queue_eta("j-new")
+
+
+def test_median_wait_needs_a_sample(tmp_path, monkeypatch):
+    import sqlite3, time
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    db = tmp_path / "t.db"
+    monkeypatch.setattr(sw, "db_path", lambda root=None: db)
+    con = sqlite3.connect(db)
+    con.execute("create table jobs (kind text, wait_s int, ended text)")
+    row = ("work", 60, time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()))
+    con.executemany("insert into jobs values (?,?,?)", [row] * 2); con.commit()
+    assert sw.median_wait("work") is None
+    con.executemany("insert into jobs values (?,?,?)", [row] * 3); con.commit(); con.close()
+    assert sw.median_wait("work") == 60
+
+
+@pytest.mark.parametrize("editor,says", [("true --wait", "lint ok"), ("no-such-editor", "edit: cannot run"), ("'open", "edit: cannot run")])
+def test_edit_takes_an_editor_with_arguments_and_names_a_missing_one(tmp_path, monkeypatch, capsys, editor, says):
+    import argparse
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    (tmp_path / "queue" / "j-ed.md").write_text("cwd: /tmp\nlane: any\nFix.\n")
+    monkeypatch.setattr(sw, "problems", lambda text, tid=None: [])
+    monkeypatch.setenv("EDITOR", editor)
+    try:
+        sw.cmd_edit(argparse.Namespace(id="j-ed"))
+        out = capsys.readouterr().out
+    except SystemExit as e:
+        out = str(e.code)
+    assert says in out, out
+
+
+def test_add_names_a_file_it_cannot_read(tmp_path, monkeypatch):
+    import argparse
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_add(argparse.Namespace(file=str(tmp_path / "gone.md"), id=None))
+    assert str(e.value).startswith("add: cannot read")
+
+
+def test_add_applies_header_flags_to_a_file_brief(swarm_stack, tmp_path, monkeypatch):
+    import sys as _sys
+    from conftest import mkrepo
+    st = swarm_stack({"free": lane(), "other": lane()})
+    sw = st.load("swarm.cli")
+    sw.ROOT = st.root
+    monkeypatch.setattr(sw, "only_installed", lambda *a, **k: None)
+    repo = mkrepo(tmp_path / "repo")
+    f = tmp_path / "flags.md"
+    f.write_text(f"cwd: {repo}\nlane: free\nwhere: sandbox\nEdit a.py and run the narrow test.\n")
+    monkeypatch.setattr(_sys, "argv", ["swarm", "add", str(f), "--lane", "other", "--where", "host", "--model", "m/y", "--run", "make check"])
+    sw._main()
+    head = (st.root / "queue" / "flags.md").read_text()
+    for line in ("lane: other", "where: host", "model: m/y", "run: make check"):
+        assert line + "\n" in head, head
+    assert "where: sandbox" not in head and "lane: free" not in head, head
+
+
+@pytest.mark.parametrize("brief", ["---\ncwd: {repo}\nlane: free\n---\nEdit a.py and run the narrow test.\n",
+                                   "\ufeff\ncwd: {repo}\nlane: free\nEdit a.py and run the narrow test.\n"])
+def test_add_header_flags_keep_a_brief_that_is_rewritten_first(swarm_stack, tmp_path, monkeypatch, brief):
+    import sys as _sys
+    from conftest import mkrepo
+    st = swarm_stack({"free": lane(), "other": lane()})
+    sw = st.load("swarm.cli")
+    sw.ROOT = st.root
+    monkeypatch.setattr(sw, "only_installed", lambda *a, **k: None)
+    repo = mkrepo(tmp_path / "repo")
+    f = tmp_path / "front.md"
+    f.write_text(brief.format(repo=repo))
+    monkeypatch.setattr(_sys, "argv", ["swarm", "add", str(f), "--lane", "other"])
+    sw._main()
+    head = (st.root / "queue" / "front.md").read_text()
+    assert head.startswith(f"cwd: {repo}\nlane: other\n"), head
+
+
+def test_show_status_json_and_ls_for_scripts(tmp_path, monkeypatch, capsys):
+    import argparse, json
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    (tmp_path / "STATUS.tsv").write_text("12:00Z\tfree\tj-1\tok\t-\t2s\t-\n")
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_show(argparse.Namespace(id="nosuch"))
+    assert e.value.code == "no job nosuch"
+    sw.cmd_status(argparse.Namespace(ids=["j-1", "gone"], json=True, all=False))
+    rows = json.loads(capsys.readouterr().out)
+    assert [r["id"] for r in rows] == ["j-1", "gone"] and rows[0]["status"] == "ok" and rows[1]["note"] == "no STATUS row"
+    monkeypatch.setattr(sw.views, "job_list", lambda root: [{"id": "j-1", "lane": "free", "state": "done", "wait": None, "run": None}])
+    sw.cmd_ls(argparse.Namespace(json=False))
+    assert capsys.readouterr().out.splitlines()[1] == "j-1\tfree\tdone\t-\t-"
+
+
+def test_fill_and_ab_reject_unknown_names(swarm_stack, monkeypatch, capsys):
+    import argparse
+    st = swarm_stack({"free": lane()})
+    sw, fill = st.load("swarm.cli"), st.load("swarm.fill")
+    monkeypatch.setattr(fill, "only_installed", lambda *a: None)
+    with pytest.raises(SystemExit) as e:
+        fill.main("abc", "hunt,def")
+    assert "unknown kind def" in str(e.value)
+    monkeypatch.setattr(fill, "owned", lambda: (_ for _ in ()).throw(LookupError("past the check")))
+    with pytest.raises(LookupError):   # a trailing comma names no kind
+        fill.main("abc", "hunt,")
+    with pytest.raises(SystemExit):
+        sw.cmd_ab(argparse.Namespace(lane="nolane", lever="boost", json=False))
+    assert "unknown lane 'nolane'" in capsys.readouterr().err
+
+
+def test_ask_queued_without_bus_or_session_tool_says_how_to_follow(swarm_stack, tmp_path, monkeypatch, capsys):
+    import argparse
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    st = swarm_stack({"priv": lane()}, kinds={"scan": ["priv"]})
+    sw = st.load("swarm.cli")
+    sw.ROOT = st.root
+    monkeypatch.setattr(sw, "ask_lane_free", lambda *a: False)
+    monkeypatch.setattr(sw, "ask_queue_fallback", lambda prompt: "ask-1")
+    (tmp_path / "q.txt").write_text("Count to five.\n")
+    sw.cmd_ask(argparse.Namespace(prompt_file=str(tmp_path / "q.txt"), lane="scan", max_lines=5, timeout=0, public=False))
+    out = capsys.readouterr().out
+    assert "follow it with: swarm wait ask-1" in out and "wakes you" not in out, out
+
+
+def test_nudge_reports_the_number_it_sent(tmp_path, monkeypatch, capsys):
+    import argparse, json, types
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    monkeypatch.setattr(sw.shutil, "which", lambda name: name)
+    answers = iter([True, False])
+    monkeypatch.setattr(sw.recipient, "crss_send", lambda *a, **k: next(answers))
+
+    def main():
+        ctx = sw._nudge_ctx()
+        return sum(map(bool, (ctx.send_fn("a", "one"), ctx.send_fn("b", "refused"))))
+
+    monkeypatch.setattr(sw, "nudge", types.SimpleNamespace(CRSS="crss", NOW=sw.time.time, main=main, ROOT=tmp_path))
+    sw.cmd_nudge(argparse.Namespace(id=None, json=True))
+    assert json.loads(capsys.readouterr().out)["sent"] == 1
+    monkeypatch.setattr(sw.nudge, "main", lambda: None)
+    sw.cmd_nudge(argparse.Namespace(id=None, json=False))
+    assert capsys.readouterr().out == "nudge: 0 sent\n"
+
+
+@pytest.mark.parametrize("argv,says", [
+    (["score", "nope", "1"], "unknown research question"),
+    (["round", "q1", "abc"], "research round: VALUE must be a number"),
+    (["round", "q1"], "research round: need QID VALUE"),
+    (["new", "q2", "why", "--objective", "o", "--direction", "sideways"], "max or min"),
+    (["new", "Bad ID", "why", "--objective", "o"], "bad question id"),
+])
+def test_research_bad_input_is_one_line(tmp_path, monkeypatch, capsys, argv, says):
+    import sys as _sys
+    from swarm import cli
+    from swarm.addons import research
+    research.new_question(tmp_path, "q1", "which?", "more")
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setattr(cli, "only_installed", lambda *a, **k: None)
+    monkeypatch.setattr(_sys, "argv", ["swarm", "research", *argv])
+    with pytest.raises(SystemExit) as e:
+        cli._main()
+    assert says in str(e.value.code) + capsys.readouterr().err
+    assert research.load_ledger(tmp_path)["questions"]["q1"]["rounds"] == []

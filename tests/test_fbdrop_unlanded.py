@@ -1,9 +1,12 @@
 """The unlanded listing: rows behind the count, plus reviewer branches holding code."""
 import datetime as dt
+import json
 import os
 import subprocess
 import sys
 import time
+
+import pytest
 
 from conftest import REPO, commit, git, lane, mkrepo
 
@@ -59,3 +62,93 @@ def test_swarm_unlanded_lists_the_counted_jobs_and_unmerged_rv_branches(swarm_st
     assert "waiting" in body and "lane/waiting-swarm" in body and "fix" in body, r.stdout
     assert "rv-hold-count-1226" in body and "lane/rv-hold-count-1226-swarm" in body, r.stdout
     assert "rv-report-only" not in body, r.stdout
+
+
+def _ready_root(tmp_path):
+    from swarm.core import telemetry as T
+    root = tmp_path / "swarm"; root.mkdir()
+    con = T.connect(path=root / "telemetry.db")
+    con.close()
+    return root
+
+
+def _run_swarm_unlanded(root, *args):
+    return subprocess.run([sys.executable, str(REPO / "swarm"), "unlanded", *args],
+                          capture_output=True, text=True, env={**os.environ, "SWARM_ROOT": str(root)})
+
+
+def test_concurrent_callers_share_one_unlanded_scan(tmp_path):
+    root = tmp_path / "swarm"; root.mkdir()
+    counter = tmp_path / "scans.txt"
+    script = """
+import pathlib, sys, time
+from swarm.addons import unlanded
+root, counter = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+row = {"id": "shared", "repo": "r", "branch": "lane/shared-swarm", "age": "1.0h", "verdict": "none", "reason": "test"}
+def scan(r, now=None):
+    with open(counter, "a") as fh: fh.write("scan")
+    time.sleep(0.5)
+    return [row]
+unlanded.unlanded_rows = scan
+unlanded.print_rows(root)
+"""
+    env = {**os.environ, "SWARM_ROOT": str(root), "PYTHONPATH": str(REPO / "src")}
+    first = subprocess.Popen([sys.executable, "-c", script, str(root), str(counter)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    deadline = time.time() + 10
+    while not counter.exists() and time.time() < deadline: time.sleep(0.02)
+    assert counter.exists(), "first caller did not start its scan"
+    second = subprocess.Popen([sys.executable, "-c", script, str(root), str(counter)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    out1, err1 = first.communicate(timeout=15)
+    out2, err2 = second.communicate(timeout=15)
+    assert counter.read_text().splitlines() == ["scan"], "one scan for both callers"
+    assert "shared" in out1 and "shared" in out2
+    assert "ago" not in err1 and "ago" in err2
+
+
+def test_unlanded_serves_fresh_cached_rows_with_age_on_stderr(tmp_path):
+    root = tmp_path / "swarm"; root.mkdir()
+    rows = [{"id": "cached", "repo": "r", "branch": "lane/cached-swarm", "age": "2.0h", "verdict": "none", "reason": "cached row"}]
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": time.time() - 30, "rows": rows}))
+    r = _run_swarm_unlanded(root)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "cached" in r.stdout and "old" not in r.stdout
+    assert len(r.stderr.splitlines()) == 1 and "ago" in r.stderr, r.stderr
+
+
+def test_unlanded_old_rows_rescan_and_broken_state_rescans(tmp_path):
+    root = _ready_root(tmp_path)
+    rows = [{"id": "oldrow", "repo": "r", "branch": "lane/oldrow-swarm", "age": "2.0h", "verdict": "none", "reason": "old"}]
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": time.time() - 601, "rows": rows}))
+    r = _run_swarm_unlanded(root)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "oldrow" not in r.stdout
+    state = json.loads((root / "unlanded_rows.json").read_text())
+    assert state["rows"] == [] and time.time() - state["at"] < 60
+    (root / "unlanded_rows.json").write_text("{broken")
+    r = _run_swarm_unlanded(root)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert json.loads((root / "unlanded_rows.json").read_text())["rows"] == []
+
+
+def test_unlanded_fresh_scans_again(tmp_path):
+    root = _ready_root(tmp_path)
+    rows = [{"id": "stale", "repo": "r", "branch": "lane/stale-swarm", "age": "2.0h", "verdict": "none", "reason": "fresh cache"}]
+    old_at = time.time() - 5
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": old_at, "rows": rows}))
+    r = _run_swarm_unlanded(root, "--fresh")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "stale" not in r.stdout and r.stderr == ""
+    state = json.loads((root / "unlanded_rows.json").read_text())
+    assert state["rows"] == [] and state["at"] > old_at
+
+
+def test_unlanded_failed_scan_keeps_old_state_and_shows_error(tmp_path, monkeypatch, capsys):
+    from swarm.addons import unlanded
+    root = tmp_path / "swarm"; root.mkdir()
+    old = json.dumps({"at": time.time() - 100, "rows": [{"id": "keep", "repo": "r", "branch": "lane/keep-swarm", "age": "1.0h", "verdict": "none", "reason": "old"}]})
+    (root / "unlanded_rows.json").write_text(old)
+    monkeypatch.setattr(unlanded, "unlanded_rows", lambda root, now=None: (_ for _ in ()).throw(RuntimeError("scan boom")))
+    with pytest.raises(RuntimeError, match="scan boom"):
+        unlanded.print_rows(root, fresh=True)
+    assert "scan boom" in capsys.readouterr().err
+    assert (root / "unlanded_rows.json").read_text() == old

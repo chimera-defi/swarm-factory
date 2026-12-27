@@ -86,6 +86,14 @@ def test_tests_failure_names_the_failed_tests_and_keeps_tests_log(tmp_path, monk
     assert "test_a.py::test_x" in text and "Installed 8 packages" in text and "boom" in text
 
 
+def test_the_copy_test_run_cannot_reach_this_installation(tmp_path, monkeypatch):
+    """A test in the public copy that syncs would otherwise push to the real mirror, or write the real state."""
+    for key in ("SWARM_MIRROR_REMOTE", "SWARM_MIRROR_REPO", "SWARM_ROOT"):
+        monkeypatch.setenv(key, str(tmp_path / "real"))
+    monkeypatch.setenv("SWARM_MIRROR_TEST", "env | grep -E '^SWARM_(MIRROR_|ROOT=)' && exit 1; exit 0")
+    sync_public._tests(tmp_path, tmp_path)
+
+
 def test_tests_failure_falls_back_to_the_tail_without_summary(tmp_path, monkeypatch):
     clone = tmp_path / "clone"
     clone.mkdir()
@@ -110,14 +118,16 @@ def _fake_run(record, sha="deadbee"):
     return run
 
 
-def test_a_tests_error_skips_the_tick_until_main_moves(tmp_path, monkeypatch):
+def test_a_tests_error_skips_the_tick_until_main_moves(tmp_path, monkeypatch, capsys):
     state = tmp_path / "state"
     state.mkdir()
     sha = "deadbee"
-    (state / "mirror.json").write_text(json.dumps({"main_sha": sha, "error": "tests: FAILED tests/test_a.py::test_x"}))
+    monkeypatch.setenv("SWARM_MIRROR_REMOTE", str(tmp_path / "public.git"))
+    (state / "mirror.json").write_text(json.dumps({"main_sha": sha, "config": sync_public._config_hash(), "error": "tests: FAILED tests/test_a.py::test_x"}))
     record = []
     monkeypatch.setattr(sync_public.subprocess, "run", _fake_run(record, sha))
-    assert sync_public._run(state) == 0
+    assert sync_public._run(state) == 1
+    assert "not retried: tests: FAILED tests/test_a.py::test_x" in capsys.readouterr().err
     assert not any("export.sh" in x for x in record)
     assert json.loads((state / "mirror.json").read_text())["error"].startswith("tests:")
 
@@ -126,6 +136,7 @@ def test_a_push_error_still_retries_each_tick(tmp_path, monkeypatch):
     state = tmp_path / "state"
     state.mkdir()
     sha = "deadbee"
+    monkeypatch.setenv("SWARM_MIRROR_REMOTE", str(tmp_path / "public.git"))
     (state / "mirror.json").write_text(json.dumps({"main_sha": sha, "error": "push: rejected"}))
     record = []
     monkeypatch.setattr(sync_public.shutil, "which", lambda name: name)
@@ -215,3 +226,78 @@ def test_nothing_is_published_without_the_scanner_or_while_held(world, monkeypat
     monkeypatch.setattr(sync_public.shutil, "which", lambda name: None)
     assert sync_public._run(world.state) == 1
     assert "gitleaks not found" in world.result()["error"] and world.published() == []
+
+
+def test_a_failed_run_prints_every_finding_line_but_no_value(world, capsys):
+    """The reason used to sit in mirror.json only: the terminal showed nothing at all."""
+    (world.main / "a.txt").write_text("ask seat-launcher-77\n")
+    (world.main / "seat-launcher-77.txt").write_text("seat-launcher-77\n")
+    commit_all(world.main, "leak")
+    assert sync_public._run(world.state) == 1
+    err = capsys.readouterr().err
+    assert "check: private value (site.launcher) in a.txt\n" in err and "in ****************.txt" in err
+    assert "seat-launcher-77" not in err + world.result()["error"]
+
+
+def test_every_export_finding_is_printed_not_only_the_last(world, capsys):
+    (world.main / "scripts/export.sh").write_text('echo "export: email in a.txt:1" >&2; echo "export: home path in b.txt:2" >&2; exit 1\n')
+    commit_all(world.main, "two findings")
+    assert sync_public._run(world.state) == 1
+    assert capsys.readouterr().err == "export: email in a.txt:1\nexport: home path in b.txt:2\n"
+
+
+def test_a_fixed_export_setting_is_tried_again_without_a_new_commit(world, capsys):
+    cfg = json.loads(world.routing.read_text())
+    good, cfg["export"]["test_cmd"] = cfg["export"]["test_cmd"], "false"
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 1
+    capsys.readouterr()
+    assert sync_public._run(world.state) == 1   # nothing changed: not run again, and not reported as fine
+    assert capsys.readouterr().err.startswith("not retried: tests: ") and world.published() == []
+    cfg["export"]["test_cmd"] = good
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 0, world.result()
+    assert len(world.published()) == 1
+
+
+def test_without_a_remote_nothing_is_published_and_nothing_fails(world, capsys):
+    cfg = json.loads(world.routing.read_text())
+    remote, cfg["export"]["remote"] = cfg["export"]["remote"], ""
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 0
+    assert capsys.readouterr().out == "export.remote is not set; nothing published\n"
+    assert not (world.state / "mirror.json").exists() and not (world.main.parent / "order").exists()
+    (world.state / "mirror.json").write_text(json.dumps({"main_sha": "x", "error": "export: old"}))   # left by an earlier release
+    assert sync_public._run(world.state) == 0 and not (world.state / "mirror.json").exists()
+    cfg["export"]["remote"] = remote
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 0 and len(world.published()) == 1
+
+
+def test_a_failed_first_sync_leaves_nothing_in_the_public_history(world, monkeypatch):
+    """With an empty public copy the refused snapshot stayed in the local clone and was pushed under the next good one."""
+    (world.main / "a.txt").write_text("not ready\n")
+    commit_all(world.main, "rough")
+    monkeypatch.setenv("TESTS_FAIL", "1")
+    assert sync_public._run(world.state) == 1
+    monkeypatch.delenv("TESTS_FAIL")
+    (world.main / "a.txt").write_text("ready\n")
+    commit_all(world.main, "fixed")
+    assert sync_public._run(world.state) == 0, world.result()
+    assert len(world.published()) == 1 and "not ready" not in git(world.public, "log", "-p", "main")
+
+
+def test_the_guard_prints_every_path_it_refuses(tmp_path, world, capsys):
+    """The stored line names eight; the terminal gets them all."""
+    assert sync_public._run(world.state) == 0, world.result()
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(world.public), str(other)], check=True)
+    for i in range(11):
+        (other / f"extra{i:02}.txt").write_text(f"only here {i}\n")
+    commit_all(other, "extra")
+    git(other, "push", "-q", "origin", "main")
+    (world.main / "a.txt").write_text("next\n")
+    commit_all(world.main, "next")
+    capsys.readouterr()
+    assert sync_public._run(world.state) == 1
+    assert "extra10.txt" in capsys.readouterr().err and "extra10.txt" not in world.result()["error"]

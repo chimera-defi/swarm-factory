@@ -18,6 +18,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 from conftest import git, lane, mkrepo, point_root
 from fixtures_land import (FAKE_LANE, LANE, add_worktree, land_cfg, make_branch, put_brief, ready,
                            res_briefs, row_for, rv_briefs, train_state)
@@ -279,37 +281,38 @@ def test_second_train_pass_with_main_unchanged_does_no_rebase_or_test(swarm_stac
 
 
 
-def test_owner_pr_branch_is_not_retested_when_main_changed_other_files(swarm_stack, tmp_path):
-    """Main moving in files the branch does not touch keeps the owner-PR test result; a touched file retests."""
-    st = _stack(swarm_stack)
-    root = st.root
+@pytest.mark.parametrize("change", ["dependency", "rename", "unrelated", "same-file"])
+def test_owner_pr_retests_on_changed_main(swarm_stack, tmp_path, change):
+    root = _stack(swarm_stack).root
     from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
-    lines = "".join(f"l{i}\n" for i in range(20))
-    (repo / "a.txt").write_text(lines)
-    (repo / "b.txt").write_text("base\n")
-    git(repo, "add", "a.txt", "b.txt")
+    lines = "# base\n" * 20
+    (repo / "use.py").write_text(lines)
+    (repo / "lib.py").write_text("f = 1\n")
+    git(repo, "add", "use.py", "lib.py")
     git(repo, "commit", "-qm", "base")
-    make_branch(repo, "gg", [("a.txt", "first\n" + "".join(lines.splitlines(True)[1:]))])
+    branch = make_branch(repo, "gg", [("use.py", "from lib import f\n" + lines)])
     add_worktree(root, repo, "gg")
     ready(root, "gg", "land")
     counter = tmp_path / "test-runs"
-    cfg = {"pr_only": [str(repo)], "tests": {repo.name: f"sh -c 'echo run >> {counter}; true'"}}
-    def move(name, text):
-        (repo / name).write_text(text)
-        git(repo, "add", name)
-        git(repo, "commit", "-qm", "main moves")
-
-    merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+    cfg = {"pr_only": [str(repo)], "tests": {repo.name: f"sh -c 'echo run >> {counter}; python3 -B use.py'"}}
+    assert "ready for owner PR" in merge_train.run_tick(root=root, cfg=cfg, now=time.time())
     assert counter.read_text().count("run") == 1
-    move("b.txt", "other\n")
+    if change == "rename":
+        git(repo, "mv", "use.py", "moved.py")
+    elif change == "same-file":
+        (repo / "use.py").write_text(lines + "# end\n")
+    else:
+        (repo / ("lib.py" if change == "dependency" else "other.txt")).write_text("g = 2\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "main moves")
     out = merge_train.run_tick(root=root, cfg=cfg, now=time.time() + 1)
-    assert counter.read_text().count("run") == 1, out
-    assert "ready for owner PR" in out and train_state(root, "lane/gg-swarm").get("state") == "tested"
-    move("a.txt", "".join(lines.splitlines(True)[:-1]) + "main\n")
-    merge_train.run_tick(root=root, cfg=cfg, now=time.time() + 2)
-    assert counter.read_text().count("run") == 2
+    assert counter.read_text().count("run") == 2, out
+    passed = change in ("unrelated", "same-file")
+    assert ("ready for owner PR" in out) == passed
+    assert train_state(root, branch)["state"] == ("tested" if passed else "test-failed")
+
 
 def test_swarm_run_takes_a_brief_stops_on_sigterm_and_a_restart_keeps_the_job(swarm_stack, tmp_path, fake_bin):
     """`swarm run` started as swarm.service starts it: it takes a brief, stops on SIGTERM with the job back in queue/, and the
@@ -337,6 +340,33 @@ def test_swarm_run_takes_a_brief_stops_on_sigterm_and_a_restart_keeps_the_job(sw
     serve_until(lambda: "\twork\tok\tcommits=1" in status())
     assert "worker died" not in status() and "\tfail" not in status(), status()   # a stop and its worker may both try to move the brief; the loser only notes it
     assert (st.root / "done" / "work.md").exists()
+
+
+def test_a_second_runner_is_refused_and_jobs_never_hold_the_runner_lock(swarm_stack, tmp_path):
+    """One queue, one runner; a job outlives the runner, so it must not inherit the lock and keep the next start out."""
+    st = _stack(swarm_stack)
+    from swarm.app import runner
+    run = runner()
+    point_root(st.root, run)
+    lock = run._take_runner_lock()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], close_fds=True)
+    try:
+        assert not os.get_inheritable(lock.fileno())
+        env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_UV_RUN": "1"}
+        r = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parent.parent / "swarm"), "run"], env=env, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and "a runner is already active" in r.stderr, r.stdout + r.stderr
+        lock.close()
+        run._take_runner_lock().close()   # free at once, though the child is still running
+    finally:
+        child.kill(); child.wait()
+
+
+def test_the_first_start_makes_the_state_folder(tmp_path):
+    """The lock comes before everything else a start does, so it also has to make a folder that is not there yet."""
+    new = tmp_path / "deep" / "state"
+    env = {**os.environ, "SWARM_ROOT": str(new), "PYTHONPATH": str(pathlib.Path(__file__).resolve().parent.parent / "src")}
+    r = subprocess.run([sys.executable, "-c", "import swarm.cli, swarm.app; swarm.app.runner()._take_runner_lock().close()"], env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and (new / "runner.lock").exists(), r.stderr
 
 
 def test_worktree_reuses_existing_linked_worktree(swarm_stack, tmp_path):

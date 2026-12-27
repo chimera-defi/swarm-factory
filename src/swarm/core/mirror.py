@@ -50,7 +50,8 @@ def line(root, now=None):
     age = _age((now or time.time()) - ts) if ts is not None else "?"
     ahead = "?"
     try:
-        r = subprocess.run(["git", "-C", str(root), "rev-list", "--count", f"{rec.get('main_sha')}..main"],
+        # With no recorded commit, "..main" would count from HEAD and read as up to date.
+        r = subprocess.run(["git", "-C", str(root), "rev-list", "--count", f"{rec.get('main_sha') or 'unknown'}..main"],
                            capture_output=True, text=True, timeout=10)
         if r.returncode == 0 and r.stdout.strip().isdigit():
             ahead = r.stdout.strip()

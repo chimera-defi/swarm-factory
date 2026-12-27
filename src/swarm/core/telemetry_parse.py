@@ -486,6 +486,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if e == "fail check_failed": return "check_failed", "brief"
     if e == "fail shared-checkout": return "shared_checkout", "swarm"   # before the text rules: the log's prose would blame a provider
     if e == "fail priv-report-in-diff": return "priv_report_in_diff", "swarm"
+    if e == "stopped" and d.startswith("cancelled"): return "cancelled", "self"   # someone stopped it on purpose
     if e == "stopped": return ("provider_retry", "provider") if d.startswith("provider-retry") else ("stopped_requeued", "restart")
     if re.search(causes.KEY_IN_DIFF.pattern, f"{e} {d}"): return "key_in_diff", "swarm"
     if e in ("oom", "fail rc=-9", "fail rc=137") or re.search(r"out of memory|cannot allocate memory|memoryerror", both): return "oom", "host"
@@ -524,6 +525,7 @@ def job_cost(L, ti, to, reported=None, *, cache_read=0):
         if tok is None: return None, "unknown", None
         return tok, "estimated", None
     if L.get("plan_usd") and L.get("plan_period"): return 0.0, "plan", None
+    if not (ti or to or rep or cache_read): return None, "unknown", None
     return 0.0, "free", None
 
 # ---- opencode.db messages: tokens and generation time of each assistant message

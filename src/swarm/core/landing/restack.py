@@ -252,6 +252,8 @@ def _active_holds(entries, now):
             continue
         val = {"owner": owner or "operator", "why": why.strip() or "held", "until": until}
         if isinstance(e, dict) and e.get("since") not in (None, ""): val["since"] = _until_ts(e.get("since"))
+        if not os.path.dirname(repo) and not repo.startswith("~"):
+            repo = os.path.join(config.load().get("repos", {}).get("workspace") or "", repo)
         rp = os.path.realpath(os.path.expanduser(repo))
         if branch:
             out[(rp, branch)] = {**val, "branch": branch}
@@ -270,8 +272,9 @@ def _resolution_branch(repo, branch, main, root, branches):
     for c in found:
         if c.endswith("-rs"):
             return c
+    main_tip = git(repo, "rev-parse", main)
     for c in found:
-        if _g(repo, "merge-base", "--is-ancestor", c, main)[0] == 0:
+        if _g(repo, "merge-base", "--is-ancestor", main, c)[0] == 0 and git(repo, "rev-parse", c) != main_tip:
             return c
     return None
 

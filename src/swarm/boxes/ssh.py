@@ -54,18 +54,36 @@ def _user(did):
     return _lease(did)[0]
 
 
+def _placeless(line, h):
+    """ssh's message without the host name or any address: status lines are read and shared."""
+    name = h.split("@")[-1]
+    line = re.sub(r"\S+@[^\s:]+|\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,}\b", "<box>", line.strip())
+    return line.replace(name, "<box>")[:160]
+
+
+def down():
+    """Why the configured box is not usable, from the last probe; "" when it answers or none is set."""
+    if not host() or reachable(): return ""
+    why = _probe.get("error", "")
+    return ("ssh box not ready: " if why == "jobctl missing" else "ssh box unreachable: ") + why
+
+
 def reachable():
     """True while ssh answers `true` (cached briefly); off with no host."""
     h = host()
     if not h:
         _probe.update(host=None, at=0, ok=False); return False
     if _probe["host"] == h and time.time() - _probe["at"] < PROBE_S: return _probe["ok"]
+    err = ""
     try:
         r = subprocess.run([*_ssh_base(), "test", "-x", JOBCTL], capture_output=True, text=True, timeout=12)
         ok = r.returncode == 0
-    except Exception:
-        ok = False
-    _probe.update(host=h, at=time.time(), ok=ok)
+        if not ok: err = (r.stderr.strip().splitlines() or ["jobctl missing" if r.returncode == 1 else f"ssh exit {r.returncode}"])[-1]
+    except subprocess.TimeoutExpired:
+        ok, err = False, "no answer within 12 s"
+    except Exception as e:
+        ok, err = False, str(e)
+    _probe.update(host=h, at=time.time(), ok=ok, error=_placeless(err, h))
     return ok
 
 

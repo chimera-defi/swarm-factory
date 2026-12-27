@@ -166,9 +166,10 @@ def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
             if blocked:
                 try: _run.BOX_FAILS[tid] = 2
                 except Exception: pass
-                try: _run.reset_tree(tree[1], task.get("start") or start)
-                except Exception: pass
-                (_run.OUT / f"{tid}.patch").unlink(missing_ok=True)
+                if blocked == "all":
+                    try: _run.reset_tree(tree[1], task.get("start") or start)
+                    except Exception: pass
+                    (_run.OUT / f"{tid}.patch").unlink(missing_ok=True)
                 _run.note(lane, tid, "offload blocked, needs host", bline[:200])
                 _run._finish(lane, task, "fail blocked", bline[:200] or "blocked", log.name, start, slot_release=False)
                 closed.append(tid); continue

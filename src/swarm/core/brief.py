@@ -166,6 +166,10 @@ def _brief_cache_trim(cache):
     while len(cache) > BRIEF_CACHE_LIMIT:
         cache.pop(next(iter(cache)))
 
+def without_retry_note(text):
+    return re.sub(r"(?m)^Previous attempt on \S+ failed \(.+?\)(?:: .*)?\. Try a different approach and fix this before ending\.$\n?", "", text)
+
+
 def _read_brief_entry(path):
     p = pathlib.Path(path); key = _brief_cache_key(p)
     with _BRIEF_CACHE_LOCK:
@@ -363,7 +367,7 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     if headers.get("output") is not None and not headers["output"].strip():
         err.append("output: needs a path")
     elif (out := headers.get("output")) and (out in (".", "..") or out.endswith("/") or ("/" not in out and "." not in pathlib.PurePosixPath(out).name)):
-        err.append(f"output: {out} is not a file path; name the file to write, for example reports/{out}.md")
+        err.append(f"output: {out} is not a file path; " + ("leave the line out when the job writes no file" if out.lower() in ("none", "no", "n/a", "stdout") else f"name the file to write, for example reports/{out}.md"))
     if headers.get("session") and (why := session_reason(headers["session"])):
         err.append(why)
     b = _body.strip()

@@ -52,6 +52,27 @@ def test_back_restores_an_unedited_routing_file(repo):
     assert live.stat().st_mode & 0o777 == 0o600   # the restore keeps the live file's mode
 
 
+@pytest.mark.parametrize("key,restored", [("lanes", False), ("new_key", True)])
+def test_back_leaves_a_config_the_older_release_can_read(repo, capsys, key, restored):
+    """An edit made between two deploys is in the newer snapshot too: the older one goes back only when the older code cannot read the live file."""
+    (repo / "src/swarm/core").mkdir(parents=True)
+    (repo / "src/swarm/core/config.py").write_text(
+        "import json\ndef load(path, strict):\n    if 'new_key' in json.load(open(path)): raise SystemExit('unknown key')\n")
+    live = repo / "routing.json"; live.write_text('{"lanes": 1}\n')
+    a = commit(repo, "V = 1\n", "a"); deploy_once(repo, sha=a)
+    edited = '{"%s": 2}\n' % key
+    live.write_text(edited)
+    b = commit(repo, "V = 2\n", "b"); deploy_once(repo, sha=b)
+    deploy_once(repo, back=True)
+    said = "".join(capsys.readouterr())
+    assert deploy.current(repo) == a
+    if restored:
+        kept = live.with_name("routing.json.before-back")
+        assert live.read_text() == '{"lanes": 1}\n' and kept.read_text() == edited and str(kept) in said
+    else:
+        assert live.read_text() == edited and str(repo / "releases" / a / "routing.snapshot.json") in said
+
+
 def test_back_keeps_and_warns_about_an_edited_routing_file(repo, capsys):
     live = repo / "routing.json"; live.write_text('{"v": 1}\n')
     a = commit(repo, "V = 1\n", "a"); deploy_once(repo, sha=a)

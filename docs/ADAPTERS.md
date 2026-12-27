@@ -10,7 +10,7 @@ A lane names the program that does its jobs: `"tool": "claude"`. That program ne
 4. Add a lane with `"tool": "NAME"` and `"cap": 1`.
 5. Check it: `swarm config --check` reports a file that does not load, and `swarm doctor LANE` asks the tool one real question.
 6. Restart the runner (`swarm restart`). It reads adapter files once, when it starts.
-7. Queue one small brief with `lane: LANE` and read `out/ID.LANE.log`.
+7. Queue one small brief with `lane: LANE` and read `out/ID.LANE.log`. A pinned lane is only a preference, so give the test lane `"keep_pins": "always"`: then no other free lane takes the brief.
 
 A file in your folder wins over a built-in one with the same name. An adapter is code that runs with your rights: read one before you copy it from somebody else.
 
@@ -52,7 +52,7 @@ The lane, in `routing.json`:
 "aider": {"tool": "aider", "model": "provider/model-name", "gateway": "provider", "privacy": "any", "cap": 1, "time_limit_s": 3600, "cost": "my key"}
 ```
 
-Add the lane to `kinds.build` and `kinds.review` too if `lane: any` jobs should reach it. Compare the patterns with what your version of the tool prints.
+A free lane takes `lane: any` jobs and reviews by itself; [`kinds`](REFERENCE.md#kinds-and-repos) does not decide that. Compare the patterns with what your version of the tool prints.
 
 ## What you can set
 
@@ -72,6 +72,9 @@ Facts about the tool, as class attributes:
 | `delivers` | `False` | it can build in its own remote sandbox and push a branch, on a lane with `sandbox: true`; this machine carries no load. Set `connected()` too |
 | `needs_repo` | `False` | it cannot work outside a git repository |
 | `box_overflow` | `False` | its slots are scarce: it leaves a job to a lane that can use a box |
+| `program` | `""` | the program on this machine its jobs run; empty: the adapter's name (a lane's `bin` wins); `"-"`: none |
+| `install` | `""` | the public command that installs the program, shown by `swarm doctor` |
+| `loss` | `""` | what is off without the program; empty: "NAME lanes cannot run" |
 | `diff_max` | `""` | no checkout: most bytes of diff it takes |
 | `silent` | `False` | it prints nothing until the end, so silence does not mean stuck |
 | `rate_wait` | `False` | a rate limit goes away if the command waits and runs again |
@@ -118,4 +121,4 @@ A tool that knows returns it from `quota()`. For a provider with an address that
 
 ## Share it
 
-Put the same file in `src/swarm/adapters/` and add one row for it to the table in [ARCHITECTURE.md](ARCHITECTURE.md). `tests/test_adapters.py` finds it by itself and checks the interface; add its command line to `COMMANDS` there. Run `python -m pytest tests/test_adapters.py tests/test_architecture.py`, then open a pull request. Leave out names of your lanes, accounts, servers and paths: those belong in the config.
+Put the same file in `src/swarm/adapters/` and add one row for it to the table in [ARCHITECTURE.md](ARCHITECTURE.md). `tests/test_adapters.py` finds it by itself and checks the interface; there, add a lane for it to `LANES` and its command line to `COMMANDS`. Run `uv run --frozen pytest -q tests/test_adapters.py tests/test_architecture.py`, then open a pull request. Leave out names of your lanes, accounts, servers and paths: those belong in the config.

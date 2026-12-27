@@ -5,6 +5,8 @@ import pathlib
 import sys
 import types
 
+import pytest
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
@@ -321,6 +323,33 @@ def test_requeue_never_brings_back_a_dropped_job(tmp_path):
     )
     assert core_queue.requeue({}, env=env) == "transient-fix-retry"
     assert not (tmp_path / "queue" / "obsolete-fix-retry.md").exists()
+
+
+@pytest.mark.parametrize("others,stuck,retried", [
+    ({}, "", False),                                      # the only lane tried it: a retry could never start
+    ({"two": {}}, "- 01-01 00:08Z `bad-fix` (w) 1 attempts\n", False),   # already parked
+    ({"two": {}}, "", True),                              # a lane has not tried it yet, listed in kinds.build or not
+    ({"two": {"only": "rv"}}, "", False),                 # reviews only
+    ({"two": {"pinned_only": True}}, "", False),          # takes no lane:any brief
+])
+def test_requeue_skips_a_retry_no_lane_would_take(tmp_path, others, stuck, retried):
+    from swarm.core import config, queue as core_queue
+    for d in ("queue", "taken", "done"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "done" / "bad-fix.md").write_text("lane: any\nTask\n")
+    (tmp_path / "STUCK.md").write_text(stuck)
+    asked, parked = [], []
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, routing=config,
+        sw=types.SimpleNamespace(load=lambda: {"lanes": {"one": {}, **others}, "kinds": {"build": ["one"]}}, status_rows=lambda hours: iter([["00:07Z", "one", "bad-fix", "fail rc=1"]])),
+        swarm_run=types.SimpleNamespace(requeue_once=lambda task, *a, **k: asked.append(task["id"]) or True),
+        read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
+        _has_successor=lambda jid: False, covered=lambda jid: False,
+        _stuck_line=lambda jid, lane, why: parked.append(jid), _row_age_h=lambda r, now: None,
+    )
+    core_queue.requeue({}, env=env)
+    assert asked == (["bad-fix"] if retried else [])
+    assert parked == ([] if retried or stuck else ["bad-fix"])
 
 
 def test_auto_fix_briefs_are_only_for_swarm_faults_and_at_most_three(tmp_path):

@@ -45,12 +45,13 @@ def diff_limit(tool):
 def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False):
     """(mine, the diff a tool without a checkout would get): whether lane's family may claim this brief, owned here for both the scan and the waiting answer."""
     M = pools.R["lanes"].get(lane, {}); tool, diff = tools.of(M), None
-    same_pool = want in pools.R["lanes"] and _run.pooled(lane) and pools.R["lanes"][want].get("pool") == M.get("pool")
+    same_pool = want != "free" and want in pools.R["lanes"] and _run.pooled(lane) and pools.R["lanes"][want].get("pool") == M.get("pool")
     open_to_all = want == "any" and settings.lane(M, "any")
+    free_pool = want == "free" and _run.routing.is_free_lane(M, lane)
     if not tool.checkout:
-        if rv and (tool.any_review or open_to_all or want == lane and not tool.builds): diff = _run.subq_diff(cwd, body, diff_limit(tool))
-        mine = (want == lane and tool.builds) or diff is not None or delivery_brief(lane, tid, want, cwd, body, opts, rv)
-    else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or (rv and tool.any_review))
+        if rv and (tool.any_review or open_to_all or free_pool or want == lane and not tool.builds): diff = _run.subq_diff(cwd, body, diff_limit(tool))
+        mine = (want == lane and tool.builds) or (free_pool and (tool.builds or tool.any_review)) or diff is not None or delivery_brief(lane, tid, want, cwd, body, opts, rv)
+    else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or free_pool or (rv and tool.any_review))
     if settings.lane(M, "reserve") and want != lane: mine = tier == 0 and not rv and (long_wait or age > 1800)
     if mine and want != lane and delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age): mine = False
     if pinned_only: mine = mine and want == lane
@@ -66,7 +67,8 @@ def box_may_take(want, lane, sbxbrief):
     return bool(sbxbrief and pools.LANES[lane][0] and _run.box_available())
 
 def left_to_pool(L, tid, want, cwd, body, opts, rv, tier, age):
-    """A public brief that waited wait_s is left to the pool named in the lane's defer_to while a lane there can start it, for its first 30 minutes."""
+    """A public brief that waited wait_s is left to the pool named in the lane's defer_to while a member there can really start it, for its first 30 minutes. A free lane never defers."""
+    if _run.routing.is_free_lane(L): return False
     pool = settings.lane(L, "defer_to")
     return bool(pool and want == "any" and settings.lane(L, "wait_s") < age < 1800 and _run.public_brief(cwd, body, opts, tid)
                 and pools.pool_can_take(pool, tid, want, cwd, body, opts, rv, tier, age))
@@ -168,6 +170,7 @@ def wrong_type(L, tid):
 
 def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief):
     if kept_pin(want, lane): return "pinned", ""
+    if want == "free" and not _run.routing.is_free_lane(pools.R["lanes"].get(lane, {}), lane): return "pinned", ""
     if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return "tried", "tried"
     if (own and not mine) or (not own and (not pools.LANES[lane][0] or (pinned_only and want != lane))):
         return ("pinned" if pinned_only else "kind"), ""
@@ -552,7 +555,7 @@ def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     return next((q for q in pools.LANES if q != lane and _delivery_ready(q, tid, want, cwd, body, opts, rv, tier, age)), "")
 
 
-def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True):
+def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False):
     if k not in pools.LANES: return "unknown lane"
     M = pools.R["lanes"].get(k, {}); Lk = pools.LANES[k]; tool = tools.of(M); now = time.time()
     if k in _run.tried.get(_run.base(tid), ()) or k in _run.fast_tried.get(_run.base(tid), ()): return "already tried"
@@ -560,6 +563,9 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if kept_pin(want, k): return f"pinned to {want}"
     pinned_only = bool(M.get("pinned_only"))
     if pinned_only and want != k: return "pinned_only lane"
+    if want == "any" and not settings.lane(M, "any"): return "any off"
+    if M.get("boxes_only") and (not _run.box_available() or not _run.box_slot_free(k) or _run.box_block_reason(k)
+                                or _run.host_only(tid, opts, cwd, body)): return "no box"
     if Lk[2] and (pw := public_start_reason(tid, cwd, body, opts)): return pw
     if now < _run.cooling.get(tid, 0): return "cooling"
     if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
@@ -586,7 +592,11 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     own_false = bool(Lk[0]) and not (settings.lane(M, "reserve") and want != k) and not (pinned_only and want != k)
     if not box_may_take(want, k, sbxbrief): own_false = False
     if not mine and not own_false: return "not pinned to lane"
-    if left_to_pool(M, tid, want, cwd, body, opts, rv, tier, age): return f"left to pool {M['defer_to']}"
+    if want in ("any", "free") and age < 120 and _run.routing.is_free_lane(M, k):
+        for q in pools.pool_yield_targets(k):
+            if not _run.lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=check_host):
+                return f"share to {q}"
+    if not as_pool_member and left_to_pool(M, tid, want, cwd, body, opts, rv, tier, age): return f"left to pool {settings.lane(M, 'defer_to')}"
     return ""
 
 def small_edit_brief(tool, cwd, body, opts):

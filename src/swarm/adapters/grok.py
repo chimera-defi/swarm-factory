@@ -3,6 +3,7 @@ from swarm.core.tools import Tool
 
 
 class Grok(Tool):
+    install = "npm install -g @xai-official/grok"
     needs_model = False
     sign_in = rate_wait = asks = True
 

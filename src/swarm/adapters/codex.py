@@ -3,6 +3,7 @@ from swarm.core.tools import Tool
 
 
 class Codex(Tool):
+    install = "npm install -g @openai/codex"
     sign_in = box_login = True
 
     def command(self, job, sandbox="danger-full-access"):

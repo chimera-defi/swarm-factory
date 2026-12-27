@@ -18,12 +18,16 @@ def test_with_two_reviews_both_must_say_land(repo, monkeypatch):   # noqa: F811
     assert repo.ready() == ("READY", ""), "one review is the default"
     _rule(monkeypatch, two=True)
     assert repo.ready() == ("READY", ""), "reviewed before the setting was on: nothing to wait for"
+    tip = repo.commit("g", "a fix\n"); repo.review("rv-a-1-rq", tip)
+    assert repo.ready() == ("READY", ""), "no second review was ever asked for, so the change waits for none"
     (repo.root / "queue" / "rv2-a-1.md").write_text("cwd: /x\nlane: any\nReview.\n")
     assert repo.ready() == ("", "waits for its second review")
     repo.review("rv2-a-1", tip, "drop - loses data"); assert repo.ready() == ("", "a reviewer said drop")
     repo.review("rv2-a-1", tip); assert repo.ready() == ("READY", "")
     late = repo.commit("h", "a fix\n"); assert repo.ready()[0] == "", "a changed branch is reviewed again"
-    repo.review("rv-a-1-rq", late); assert repo.ready() == ("READY", ""), "one fresh review covers the change"
+    repo.review("rv-a-1-rq", late)
+    assert repo.ready() == ("", "waits for its second review"), "both fresh approvals are needed after a change"
+    repo.review("rv2-a-1-rq", late); assert repo.ready() == ("READY", ""), "both fresh reviews cover the change"
 
 
 @pytest.fixture

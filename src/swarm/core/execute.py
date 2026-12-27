@@ -1,5 +1,5 @@
 """A job's finish and close: git result, WIP, restarts, recovery, stop hooks and close_job for every end (a cancel still uses end_cancelled); runner helpers and state arrive through configure(); never imports the runner."""
-import os, pathlib, re, subprocess, threading, time
+import logging, os, pathlib, re, subprocess, threading, time
 from swarm.core import config as _config
 from swarm.core import paths as _paths
 from swarm.core import brief as _brief
@@ -203,7 +203,7 @@ def receipt(task, tree, lane=None, state="ok"):
         try: point_resolver_src(top, src, path)
         except Exception: pass
     if ok and moved and not tid.startswith("rv") and o.get("review") not in ("none", "owner") and _run.reviewable_diff(path, base, tid=tid):
-        _run.queue_branch_review(_paths.CHAIN.sub("", tid), path, branch, top, spawn_by_line(task))
+        _run.queue_branch_review(_paths.job_of(ROOT, tid), path, branch, top, spawn_by_line(task))
     return f"commits={n} sha={_run.git(path, 'rev-parse', '--short', 'HEAD')} dirty={dirty}" + (f" model={model}" if model else "") + (f" patch={pp}" if pp.exists() else "") + (f" {brought}" if brought else "")
 def status_rows():
     return [r.cells for r in _history.rows(_history.status_file(ROOT))]
@@ -284,8 +284,8 @@ def _record_states(task):
     try:
         from swarm.core.landing import archive as _ar
         _ar.finish_branches(ROOT, task)
-    except Exception:
-        pass
+    except Exception as exc:
+        logging.getLogger(__name__).warning("branch state job=%s failed: %s", task.get("id"), type(exc).__name__)
 
 
 def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, row=True, row_state=None, row_detail=None,

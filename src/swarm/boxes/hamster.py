@@ -17,7 +17,8 @@ GIT_TIMEOUT = 300
 
 def call(tool, args, url=URL, key="instance.json"):
     """One MCP tool call, returned as parsed JSON. HTTP errors (401 expired token, 429) raise; no retry."""
-    token = json.loads((SEC / key).read_text())["access_token"]
+    try: token = json.loads((SEC / key).read_text())["access_token"]
+    except OSError: raise SystemExit(f"hamster: no login file {SEC / key}; see docs/SANDBOXES.md") from None
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}}
     status, raw = http("POST", url, json.dumps(body).encode(), {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {token}", "User-Agent": "generic-client/1"}, 120)
     if status >= 400: raise SystemExit(f"hamster: HTTP {status} on {tool}: {raw.decode(errors='replace')[:300]}")

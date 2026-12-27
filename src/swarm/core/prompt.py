@@ -310,7 +310,7 @@ def _lane_models(L):
     if isinstance(b, dict) and b.get("model"):
         cands.append(b["model"])
     for a in _tier_entries(L):
-        cands.append(a if isinstance(a, str) else (a or {}).get("model"))
+        cands.append(a if isinstance(a, str) else ((a or {}).get("model") or L.get("model")))
     out = []
     for c in cands:
         s = str(c or "").rstrip("/").rsplit("/", 1)[-1].lower()

@@ -11,6 +11,7 @@ def run_args(model, variant=None):
 
 
 class OpenCode(Tool):
+    install = "npm install -g opencode-ai"
     any_model = any_review = retry_errors = asks = True
 
     def command(self, job):

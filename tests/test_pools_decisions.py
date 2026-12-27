@@ -224,6 +224,17 @@ def test_timed_lane_boost(swarm_stack):
     assert r.boost_of(H, now=calendar.timegm((2026, 6, 21, 11, 59, 59))) and not r.boost_of(H, now=calendar.timegm((2026, 6, 21, 12, 0, 1)))
 
 
+def test_model_less_tier_entry_runs_the_lane_pin_and_retries_429(swarm_stack):
+    st = swarm_stack({"a": lane(model="fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex")})
+    r = st.load("run")
+    L = {"model": "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex",
+         "tiers": {"priority": 1000, "normal": [{"fallback_on_429": True}, {}]}}
+    plan = r.tier_plan(L, {})
+    assert [p["model"] for p in plan] == [L["model"], L["model"]]
+    assert plan[0]["fallback_on_429"] is True and plan[1]["fallback_on_429"] is False
+    assert r.pool_models(L) == [L["model"]]
+
+
 def test_cmd_zdr_header_guard_and_422_retry(swarm_stack, tmp_path):
     sec = tmp_path / "secrets"; sec.mkdir()
     cc_key, fw_key = "sk-commandcode-SENTINEL==", "sk-fireworks-SENTINEL="

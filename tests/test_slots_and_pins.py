@@ -1545,3 +1545,17 @@ def test_a_new_home_output_is_written_under_the_box_home_and_comes_back_clean(re
     assert not secret.exists() and not dot.exists(), "secret and dot-directory paths never take a box file"
     keyed = tar_of("priv_reports/r.md", b"token sk-KEYVALUE123")
     assert offload._tar_has_secret(keyed, ["sk-KEYVALUE123"]), "a returned write holding a key is caught by the key check before any host write"
+
+def test_host_pins_take_the_session_tool_and_private_reports_folder_from_config(repo, monkeypatch):
+    repo_dir, run = repo
+    from swarm.core import settings
+    monkeypatch.setitem(settings.SETTINGS, "site.session_cli", ("/usr/bin/mytool", ""))
+    monkeypatch.setitem(settings.SETTINGS, "site.priv_reports", ("~/.swarm/my_private_notes", ""))
+    assert run.host_tool_hit("Run mytool status now.")
+    home = repo_dir.parent
+    p = home / "my_private_notes" / "report.md"; p.parent.mkdir(); p.write_text("plain\n")
+    assert not run.box_ships_file(p)
+    monkeypatch.setitem(settings.SETTINGS, "site.session_cli", ("", "")); monkeypatch.setitem(settings.SETTINGS, "site.priv_reports", ("", ""))
+    assert run.host_tool_hit("Run crss status now.") and not run.host_tool_hit("Run mytool status now."), "nothing configured: the built-in names still count"
+    q = home / "priv_reports" / "report.md"; q.parent.mkdir(exist_ok=True); q.write_text("plain\n")
+    assert not run.box_ships_file(q)

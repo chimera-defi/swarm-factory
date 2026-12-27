@@ -5,6 +5,7 @@ from swarm.core import causes as _causes
 from swarm.core import clean as _clean
 from swarm.core import config as _config
 from swarm.core import execute as _execute
+from swarm.core import needs
 from swarm.core.jobproc import ResSampler, _proc_stat, cgroup_dir, cgroup_stats, job_popen, scope_name, scope_oom, scope_rc, tree_stats  # noqa: F401
 from swarm.core import paths as _paths
 from swarm.core import pools, prompt
@@ -361,6 +362,10 @@ def _command(lane, task, cwd, brief, limit):
     try: pools.zdr_guard(L)
     except RuntimeError as e:
         note(lane, tid, "refused", pools.scrub(str(e))[:160]); return None, ("fail zdr_refused", "-", "-")
+    if mis := needs.lane_missing(L):
+        task["no_retry"] = True; return None, (f"fail missing tool {mis[0]}: {mis[1]}", "-", "-")
+    if kind.checkout and not needs.systemd_user_ok():
+        task["no_retry"] = True; return None, ("fail " + needs.SYSTEMD_FIX, "-", "-")
     variant = None; base_env = None; tier_plans = pools.tier_plan(L, task) if kind.any_model else []
     brief += _execute.search_hint(L)
     try:
@@ -485,6 +490,8 @@ def run(lane, task):
     task["template_arms"] = arms
     brief = job_prompt(framed, cwd, tree, limit, pools.LANES[lane][2], brief, fixed_tail=fixed_tail, output=opts.get("output") or "")
     name = opts.get("session")
+    if name and not needs.available(_run.CRSS):
+        task["no_retry"] = True; return "fail " + needs.session_missing(_run.CRSS), "-", "-"
     if not name and (done := _run.offload(lane, task, tree, brief, limit)): return done
     task.pop("box_refs", None); task.pop("box_moves", None)
     api_tool = not tools.of(cfg).checkout
@@ -664,10 +671,11 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         _execute.close_job(lane, task, "cancelled", got, log, start=start); release(); return
     ltext = _execute.log_text(log)
     box_job = task.get("box_only") or task.get("box_id") or task.get("ssh_only")
-    if not box_job and (marker := _run.stray_shared_change(task, log)):
-        note(lane, tid, "fail shared-checkout", marker)
+    shared_error = "" if box_job else _run.stray_shared_change(task, log)
+    if shared_error:
+        note(lane, tid, "fail shared-checkout", shared_error)
         if state == "ok":
-            state = "fail shared-checkout"; _drop_reviews(_paths.CHAIN.sub("", tid))
+            state = "fail shared-checkout"; _drop_reviews(_paths.job_of(ROOT, tid))
     if state == "ok" and log != "-" and task.get("tree") and not base(tid).startswith(("rv", "split-")) and not task.get("box_refs"):
         head = task.get("start") or task["tree"][3]
         blocked, line = _run.blocked_report(ltext, task["tree"], head)
@@ -778,7 +786,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             if cont: cont_f.unlink(missing_ok=True)
             stuck(task, lane, state, log)
         elif state != "ok" and not cont:
-            _run.revise_failed(task, lane, state, tool_errors(ltext, lane, task.get("model_eff")) or ltext)
+            _run.revise_failed(task, lane, state, shared_error or _retry_error(ltext, lane, task.get("model_eff")))
             retry = True
         target = queue if retry else done_dir
     if target is not None: _run.move(file, target)
@@ -877,6 +885,14 @@ def provider_error_lines(text, lane, model):
     if fin := final_process_error(text):
         if not tools.of(_lane_conf(lane)).any_model or _model_match(OC_MODEL.search(fin), pid, mid): out.append(fin)
     return out
+def _retry_error(text, lane, model):
+    if error := final_process_error(text): return error
+    if errors := provider_error_lines(text, lane, model): return errors[-1]
+    lines = _tp.oc2_plain(text).strip().splitlines()
+    if lines and re.match(r"^(?:[\w.]+(?:Error|Exception):|\w+: .+\bline \d+\b)", lines[-1]):
+        return lines[-1]
+    return ""
+
 def tool_errors(text, lane, model):
     text = _tp.oc2_plain(text)
     if not tools.of(_lane_conf(lane)).any_model: return text[-2000:]
@@ -1100,19 +1116,24 @@ def record_slot_refusal(now=None):
         if now - _refusal_throttle["at"] < 60: return False
         _refusal_throttle["at"] = now
     try:
-        files = [f for f in QUEUE.glob("*.md") if f.exists() and now - f.stat().st_mtime >= 5]
+        files = []
+        for f in QUEUE.glob("*.md"):
+            try: mtime = f.stat().st_mtime
+            except FileNotFoundError: continue
+            if now - mtime >= 5: files.append((mtime, f))
     except OSError: return False
     if not files: return False
-    oldest = min(files, key=lambda f: (f.stat().st_mtime, f.name))
+    mtime, oldest = min(files)
     try:
         _text, headers, body = _run._read_brief_entry(oldest)
         cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
         opts = _brief_mod.options(headers)
     except (OSError, ValueError, AttributeError): return False
     rv = oldest.stem.startswith("rv")
-    try: tier = _run.tier_of(oldest)
+    try: tier = _run.tier_of(oldest, text=_text)
     except Exception: tier = 1
-    age = now - oldest.stat().st_mtime
+    age = now - mtime
+    waiting = opts.get("after") and _run.after_block(oldest.stem, opts["after"])
     reasons, free, per = set(), 0, []
     total = sum(pools.active.values())
     for k in sorted(list(pools.LANES)):
@@ -1120,7 +1141,7 @@ def record_slot_refusal(now=None):
         bound = sk if pools.pooled(k) else max(sk, pools.LANES[k][3] or 0)
         if pools.active.get(k, 0) >= bound or total >= _run.TOTAL: continue
         free += 1
-        try: why = _run.lane_refuses_brief(k, oldest.stem, want, cwd, body, opts, rv, tier, age)
+        try: why = "after" if waiting else _run.lane_refuses_brief(k, oldest.stem, want, cwd, body, opts, rv, tier, age)
         except Exception as e: why = f"error: {type(e).__name__}"
         if not why: return False   # a free lane would take the oldest brief now: nothing was refused
         reasons.add(why); per.append(f"{k}:{why}")

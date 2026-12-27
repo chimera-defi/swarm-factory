@@ -20,7 +20,9 @@ free -m                                   # at least 4 GB available for host job
 command -v opencode claude devin          # at least one, already signed in
 ```
 
-[uv](https://docs.astral.sh/uv/) is the only extra tool. The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). The first `./swarm` command needs the network: `uv` downloads the build backend (hatchling) from PyPI, and Python 3.12 if you do not have it. Nothing is downloaded later.
+After cloning (step 2), `./swarm doctor` lists every outside program as found or missing, with the install command and what is off without it. `./swarm doctor --install` installs the missing needed ones and the tools of the lanes in your config (ask your user first; `--dry-run` shows the commands).
+
+[uv](https://docs.astral.sh/uv/) is the only extra tool the swarm needs to run; [publishing a public copy](REFERENCE.md#public-copy) (`scripts/export.sh`, `swarm sync-public`) also needs [gitleaks](https://github.com/gitleaks/gitleaks). The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). The first `./swarm` command needs the network: `uv` downloads the build backend (hatchling) from PyPI, and Python 3.12 if you do not have it. Nothing is downloaded later.
 
 ## 2. Install
 
@@ -42,7 +44,7 @@ Edit `~/.config/swarm/routing.json`:
 | `lanes.*.gateway`, `lanes.*.cost` | The provider's name, and a short note such as `flat plan` or `free`. Both are for reports. |
 | `lanes.*.privacy` | `any` lets the lane see every repo. Use `public` for a provider that may train on what it sees. |
 | `lanes.*.cap` | Jobs at once on that plan. Start with 1. |
-| `kinds.build`, `kinds.review`, `kinds.scan` | Your lane names. |
+| `kinds.build`, `kinds.review`, `kinds.scan` | Your lane names, best first. `swarm ask KIND`, the reports and the pick of a second-try lane read them; they do not decide which lane takes a job or a review. |
 | `review` | Optional. `{"other_model": true}` has another model review each branch; `{"count": 2}` asks for two reviews. |
 | `repos.workspace` | The folder that holds your user's repos. |
 | `landing` | See below. Leave it out and nothing merges into their repos. |
@@ -112,6 +114,7 @@ So that later sessions use the swarm, install the skill and note where the check
 
 ```sh
 mkdir -p ~/.claude/skills && cp -r skills/swarm ~/.claude/skills/     # Claude Code
+mkdir -p ~/.local/bin && ln -s "$PWD/current/swarm" ~/.local/bin/swarm  # the skill runs `swarm`; ~/.local/bin must be on PATH
 ```
 
 For other agents, add this to the instructions file they read, such as `AGENTS.md`, with the real path:

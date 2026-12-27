@@ -169,3 +169,36 @@ def test_a_pass_asks_github_once_per_repo(tmp_path, monkeypatch):
         assert not R.rejected(root, repo, "lane/b0-swarm", ask=True)[0], "reopened since the list was read: the merge asks and goes on"
     monkeypatch.setattr(R, "CLOSED_S", -1); answer[0] = (1, ""); R._CACHE.clear()
     assert bad() == {"b0", "copy"} and len(calls) == 2, "gh failing keeps the last list"
+
+
+def test_two_commit_branch_still_matches_rejected_commit(tmp_path):
+    import swarm.core.landing.reject as R
+    from conftest import commit as c
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "main").strip()
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    xtip = git(repo, "rev-parse", "lane/x-swarm").strip()
+    git(repo, "checkout", "-q", "-b", "lane/y-swarm", "main")
+    (repo / "b.txt").write_text("feature\n")
+    git(repo, "add", "b.txt")
+    git(repo, "commit", "-qm", "copy of x")
+    (repo / "c.txt").write_text("more\n")
+    git(repo, "add", "c.txt")
+    git(repo, "commit", "-qm", "second commit")
+    ytip = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    assert R.log_ids(repo, base, ytip) & R.log_ids(repo, base, xtip), "per-commit patch ids must match despite a second commit"
+    assert R.branch_ids(repo, "main", ytip) & R.branch_ids(repo, "main", xtip)
+
+
+def test_closed_pr_cache_strips_remote_credentials(tmp_path, monkeypatch):
+    import swarm.core.landing.reject as R
+    repo = mkrepo(tmp_path / "repo"); root = tmp_path / "root"; root.mkdir()
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    prs = [{"number": 1, "headRefName": "lane/x-swarm", "state": "CLOSED", "isCrossRepository": False}]
+    monkeypatch.setattr(R, "gh_run", lambda repo, *a, **k: (0, json.dumps(prs)))
+    url = "https://user:secret-token@example.com/o/r.git"
+    assert R.closed_heads(root, repo, url) == {"lane/x-swarm"}
+    cached = "".join(p.read_text() for p in (root / "pr_closed").glob("*.json"))
+    assert "secret-token" not in cached and "user@" not in cached
+    assert json.loads(cached)["url"] == "https://example.com/o/r.git"

@@ -1,7 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
-import argparse, collections, functools, os, pathlib, re, sqlite3, time
+import argparse, collections, functools, logging, os, pathlib, re, sqlite3, time
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
@@ -230,7 +230,10 @@ def plan(root, repo, trains=True, keep=(), only=None, lists=None):
                 if state:
                     how_item, copy_item = f"copy of {state} source {src}" + (f" ({evidence})" if evidence else ""), True
                 elif finished:
-                    files = [f for f in (_git(repo, "diff", "--no-renames", "--name-only", f"{main}...{sha}") or "").splitlines() if f]
+                    diff_out = _git(repo, "diff", "--no-renames", "--name-only", f"{main}...{sha}")
+                    if diff_out is None:
+                        skips["git-error"] += 1; continue
+                    files = [f for f in diff_out.splitlines() if f]
                     if not files: how_item = "empty, no code"
                     elif job and _REVIEW_JOB.match(job):
                         if any(not _non_code(f) for f in files):
@@ -279,15 +282,19 @@ def _target(repo, item):
     return ref, have
 
 
-def _record(root, item):
-    """the landed ledger first, then one ledger row per (name, sha): both outlive the reflog this deletes."""
+def _record(root, item, ref):
+    """the landed ledger first, then one ledger row per (ref, sha): both outlive the reflog this deletes."""
     if item["landing"] and not item["name"].endswith("-train"):
         _APPEND_LANDED(root, item["name"], item["repo"], None, rebase.default_branch(item["repo"]))
+    _record_ref(root, item, ref)
+
+
+def _record_ref(root, item, ref):
     key = lp.repo_key(item["repo"])
-    if not any(r[1:4] == [key, item["name"], item["sha"]] and r[6] == item["landing"] for r in lp.ledger(root)):
+    if not any(r[1:5] == [key, item["name"], item["sha"], ref] and r[6] == item["landing"] for r in lp.ledger(root)):
         with open(root / lp.LEDGER, "a") as f:
             f.write("\t".join((time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), key, item["name"], item["sha"],
-                                _target(item["repo"], item)[0], item["how"], item["landing"], item["job"] or "-")) + "\n")
+                                ref, item["how"], item["landing"], item["job"] or "-")) + "\n")
 
 
 def _job_of_branch(name):
@@ -406,9 +413,10 @@ def finish_branches(root, task):
         status, dropped = history.status_file(root), _dropped_map(root)
         for name in sorted(branches):
             try: _finish_one(root, task, name, job, status, dropped)
-            except Exception: pass
-    except Exception:
-        pass
+            except Exception as exc:
+                logging.getLogger(__name__).warning("branch state job=%s branch=%s failed: %s", job, name, type(exc).__name__)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("branch state job=%s failed: %s", task.get("id"), type(exc).__name__)
 
 
 def _open_owner(root, name, job):
@@ -433,13 +441,13 @@ def _finish_one(root, task, name, job, status, dropped):
             lp.landed_add(root, name, repo, main, tip=tip, status_file=status)
             if not any(r[1:4] == [key, name, tip] for r in ledger):
                 _record(root, {"repo": repo, "name": name, "sha": tip, "how": how or "landed",
-                               "landing": commit, "job": job or "-", "trained": False, "keep": ()})
+                               "landing": commit, "job": job or "-", "trained": False, "keep": ()}, ref="refs/heads/" + name)
         else:
             reason = dropped.get(name) or dropped.get(job) or ""
             if reason:
                 if not any(r[1:4] == [key, name, tip] for r in ledger):
                     _record(root, {"repo": repo, "name": name, "sha": tip, "how": reason,
-                                   "landing": "", "job": job or "-", "trained": False, "keep": ()})
+                                   "landing": "", "job": job or "-", "trained": False, "keep": ()}, ref="refs/heads/" + name)
             else:
                 _open_owner(root, name, job)
         return
@@ -459,7 +467,7 @@ def _finish_one(root, task, name, job, status, dropped):
             reason = msg or "archived"
         if not any(r[1:4] == [key, name, ash] for r in ledger):
             _record(root, {"repo": repo, "name": name, "sha": ash, "how": reason or "archived",
-                           "landing": commit or "", "job": job or "-", "trained": False, "keep": ()})
+                           "landing": commit or "", "job": job or "-", "trained": False, "keep": ()}, ref=arch)
 
 
 def _archive_task(root, item):
@@ -476,7 +484,7 @@ def _move(root, repo, item):
     """Archive one branch; '' when moved, else why it stays. A rerun finishes a crashed one."""
     name, sha = item["name"], item["sha"]
     if why := _stale(root, repo, item): return why
-    _record(root, item)
+    _record(root, item, "refs/heads/" + name)
     mark_siblings(root, item)
     if name in checked_out(repo): _TIDY_REAP(repo, [name], root=root)
     if why := _stale(root, repo, item): return why
@@ -493,6 +501,7 @@ def _move(root, repo, item):
     if name in checked_out(repo):   # a worktree added since that listing now points at nothing: put the head back
         _refs(repo, f"create refs/heads/{name} {sha}\n" + ("" if have else f"delete {ref} {sha}\n"))
         return "checked-out"
+    _record_ref(root, item, ref)
     _archive_task(root, item)
     return ""
 

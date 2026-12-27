@@ -35,6 +35,11 @@ def test_parse_classify_and_kept_causes_difference():
     assert P.classify("fail rc=1", "", "authentication failed", "j") == ("crash", "swarm")
 
 
+def test_a_cancel_is_not_a_restart():
+    assert P.classify("stopped", "cancelled: stop", "", "j") == ("cancelled", "self")
+    assert P.classify("stopped", "requeued", "", "j") == ("stopped_requeued", "restart")
+
+
 def test_a_bare_timeout_is_a_provider_stall_not_a_swarm_bug():
     """rc=124 with no gateway/rate/5xx line: the swarm-side timeout causes surface as provider lines (0a25acfe), so a bare timeout is blamed on the provider and spawns no fix-swarm brief."""
     assert P.classify("fail rc=124", "", "", "j") == ("job_timeout", "provider")

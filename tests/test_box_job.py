@@ -447,6 +447,7 @@ def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
     monkeypatch.setattr(agent37, "release", lambda did: None)
     monkeypatch.setattr(agent37, "delete", lambda did: None)
     monkeypatch.setattr(agent37, "put", b.put)
+    monkeypatch.setattr(agent37, "KEY_FILE", str(tmp_path / "oc-key"))   # the fake box writes on this machine
     monkeypatch.setattr(agent37, "get", b.get)
     monkeypatch.setattr(agent37, "drs", b.drs)
     monkeypatch.setattr(agent37, "MAX_IN", None, raising=False)

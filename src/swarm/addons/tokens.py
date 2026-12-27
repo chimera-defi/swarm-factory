@@ -304,6 +304,7 @@ def write_tsv(db=None, out=None, now=None):
 
 def run_summary(db=None, out=None):
     db, out = _speed_paths(db, out)
+    if not pathlib.Path(db).is_file(): return f"speed: skipped, no OpenCode database at {db}"
     try: rs = write_tsv(db, out)
     except Exception as e: return f"speed: not written: {type(e).__name__}"
     return f"speed: {sum(r['n'] for r in rs)} messages, {len(rs)} provider/model rows -> {out}"

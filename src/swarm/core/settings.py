@@ -36,7 +36,6 @@ _SITE = {
     "supply_only": "Repo name -> regular expression of the only paths automatic module passes may read.",
     "supply_words": "Regular expressions of paths automatic module passes skip, besides vendored, test and build files.",
     "opencode_key": "Key file of the OpenCode lanes.",
-    "omp_key": "Key file of the media and search service.",
     "agent37_key": "Key file of the Agent37 sandboxes.",
     "hamster_secrets": "Folder of the Hamster login files.",
     "hamster_instance": "Hamster instance to use.",
@@ -184,7 +183,6 @@ SETTINGS = {
     # limits
     "limits.min_free_mem_kb": (0, "Free memory needed to start a job. 0: a tenth of this machine's memory, at most 4 GB."),
     "limits.surge_load_per_core": (0.7, "Load per core below which extra jobs may start."),
-    "limits.lane_cap_ceiling": (0, "Highest cap a lane may be given. 0: no ceiling."),
     **{f"tuning.{k}": (config.TUNING_DEFAULTS[k], why) for k, why in _TUNING.items()},
     "tuning.token_cap_arm": (False, "Trial: only half the jobs run with tuning.job_token_cap."),
     # git identity
@@ -230,7 +228,6 @@ SETTINGS = {
     "tidy.tmp_globs": ([], "Extra name patterns in the temp directory that clean-up may delete after a day. \"name-*/file\": only when that file is inside. The swarm's own are built in."),
     "tidy.tmp_dirs": ([], "Folders in the temp directory whose entries clean-up may delete after three days, for example one a tool keeps its scratch files in."),
     "tidy.archive_dirs": ([], "Extra folders in the swarm directory whose week-old briefs move to done/."),
-    "tidy.keep_dirs": ([], "Folder names in the swarm directory that clean-up leaves alone."),
     "privacy.markers": ({}, "Extra private words: name -> regular expression. A brief that matches never goes to a public lane."),
     "review.sensitive": ([], "Regular expressions. A change with a matching path or changed line always gets a full review and a second, adversarial one, for example \"(^|/)auth/\"."),
     "review.shrink_low_risk": (False, "Skip the review of docs-only changes and shorten the review of tiny ones."),
@@ -324,14 +321,13 @@ LANE_SETTINGS = {
     "any": (True, "false: takes only jobs that name this lane (or a lane in also_takes), never `lane: any`."),
     "also_takes": ([], "Lanes whose pinned jobs this lane may take too."),
     "keep_pins": ("", "What happens to a job pinned to this lane while it is busy. wait: no other lane takes it for the first ten minutes; always: never, except a sandbox command on a lane that can use boxes. Empty: a lane that is free may take it."),
-    "defer_to": ("", "Pool that gets a public `lane: any` job first when it has a free lane, from wait_s until the job is 30 minutes old."),
+    "defer_to": ("free", "Pool that gets a public `lane: any` job first when it has a free lane, from wait_s until the job is 30 minutes old. Default: free (every free lane); empty turns it off; a free lane never defers."),
     "brief_max": (0, "Longest brief in bytes. 0: no limit."),
     "spacing_s": (0, "Least seconds between two starts, when more than the schedule's."),
     "stall_s": (0, "Seconds without output before a job counts as stuck. 0: the default for its type."),
     "wait_s": (0, "Seconds a job waits here before it is left to the pool in defer_to."),
     "offload_key": (False, "Its key may be sent to a rented sandbox."),
     "meter": ("", "How its quota is read: prime, vercel, stencil, go or commandcode; or browser, which starts a Claude session on the signed-in Fireworks page. Empty: by its gateway, when that is one of these names."),
-    "stop_percent": ({}, "Quota use that stops new jobs, per window."),
     "quota_target": (0.5, "Share of its plan window to aim for."),
     "quota_windows": ([], "Quota windows of its plan: rolling, daily, weekly, monthly."),
     "free_models": ([], "Models of this lane that cost nothing."),
@@ -354,8 +350,9 @@ LANE_SETTINGS = {
     "options": ({}, "Request options for its model, for example {\"reasoningEffort\": \"high\"}."),
     "effort": ("", "Thinking effort, for a tool that takes one. Empty: medium."),
     "limit": ({}, "Its model's limits, {context, output} in tokens, so that long jobs are compacted in time."),
-    "tiers": ({}, "Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high."),
+    "tiers": ({}, "Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high; an entry without model uses the lane's model."),
     "boost": ({}, "Another model for a while: {model, until, cap, variant}. It ends by itself, or after three provider errors in a row."),
+    "auto_boost": (True, "Let a meter read write this lane's timed boost. false: never write one; a pinned lane stays on its model."),
     "zdr": (False, "Ask the provider for zero data retention, where it takes the x-cmd-zdr header. Unset: judged by base_url."),
     "light_model": ("", "Model for reviews, for a tool that runs its own models."),
     "trailer": ("", "Commit trailer of its jobs, Name <address>. Empty: none."),
@@ -367,7 +364,7 @@ LANE_SETTINGS = {
     "windows": ([], "Quota windows as in quota_windows, or price windows: {days, utc, price_mult}."),
     "budget_jobs": (0, "Jobs it may start before its reset. 0: not counted."),
     "meter_url": ("", "Address that tells what is left of its quota."),
-    "max_cap": (0, "Highest cap it may be given, 1 to 8. Unset: limits.lane_cap_ceiling."),
+    "max_cap": (0, "Highest cap it may be given, 1 to 8."),
     "backlog_offpeak": (False, "Queue more work for it while its price window is cheap."),
     "price_in": (0.0, "Dollars per million input tokens."),
     "price_out": (0.0, "Dollars per million output tokens."),
@@ -419,6 +416,11 @@ def path(key, cfg=None):
     """A setting that is a path, ~ expanded; None when unset."""
     value = get(key, cfg)
     return pathlib.Path(os.path.expanduser(value)) if value else None
+
+
+def session_cli(cfg=None):
+    """The command that lists and messages sessions: site.session_cli, else $CRSS; "" means no messaging, whatever is on PATH."""
+    return os.path.expanduser(get("site.session_cli", cfg) or os.environ.get("CRSS") or "")
 
 
 def alert_cmd(subject, text, cfg=None):

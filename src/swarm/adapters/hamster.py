@@ -21,6 +21,7 @@ def closing(text):
 
 
 class Hamster(Tool):
+    program = "-"   # it runs through `swarm hamster`: nothing to install here
     checkout = False
     retry_errors = log_usage = delivers = True
     diff_max, log_exposes = "HAMSTER_MAX", "cost/wall/model"

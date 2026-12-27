@@ -99,7 +99,8 @@ def new_question(root, qid: str, question: str, objective: str, *, metric: str =
         raise ValueError("question is required")
     if not str(objective or "").strip():
         raise ValueError("objective is required")
-    direction = "min" if str(direction).lower() in ("min", "minimize", "lower") else "max"
+    if direction not in ("max", "min"):
+        raise ValueError(f"--direction must be max or min, got {direction!r}")
     if baseline is not None:
         baseline = float(baseline)
     ledger = load_ledger(root)
@@ -480,7 +481,7 @@ def cli(a, root=None) -> str:
         baseline = getattr(a, "baseline", None)
         rec = new_question(root, qid, question, objective, metric=getattr(a, "metric", None) or "score",
                            direction=getattr(a, "direction", None) or "max", baseline=baseline)
-        write_artifacts(root, qid)
+        write_artifacts(root)
         return f"{qid}: {rec['status']} ({rec['direction']} {rec['metric']})"
     if act in ("relay", "arms", "referee"):
         if not args:
@@ -522,13 +523,15 @@ def cli(a, root=None) -> str:
         return text
     if act in ("score", "round"):
         if len(args) < 2:
-            raise SystemExit("research score: need QID VALUE")
+            raise SystemExit(f"research {act}: need QID VALUE")
         qid, value = args[0], args[1]
+        if _score_value(value) is None:
+            raise SystemExit(f"research {act}: VALUE must be a number, got {value!r}")
         rec = record_round(root, qid, score=value, objective=getattr(a, "objective", None),
                            relay_brief=getattr(a, "brief", None) or "", receipt=getattr(a, "receipt", None) or "",
                            outcome=getattr(a, "outcome", None) or "", artifact=getattr(a, "artifact", None) or "",
                            arm=getattr(a, "arm", None) or "")
-        write_artifacts(root, qid)
+        write_artifacts(root)
         p = rec["plateau"]
         return (f"{qid} r{rec['round']}: score={rec['score']} outcome={rec['outcome'] or '-'} "
                 f"best={p['best']} plateau={p['plateau']} ({p['reason']})")

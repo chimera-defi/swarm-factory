@@ -41,10 +41,10 @@ JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|[^/]+-\d{4}/.*\.(?:png|jpe
 JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
 
 
-def try_lock(path):
-    """The open lock file when no other process holds it (closing it lets go), else None."""
+def try_lock(path, wait=False):
+    """The open lock file when no other process holds it (closing it lets go), else None; wait blocks until it is free."""
     f = open(path, "a+")
-    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try: fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         f.close(); return None
     return f

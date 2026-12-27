@@ -454,7 +454,9 @@ def _build_request(s, job, cwd, conf=None):
     prompt = prompt.strip()
     default = str(_setting(conf, "default_models").get(kind) or "")
     model = str(s.get("model") or default).strip()
-    if not model: raise Refused(f"no {kind} model: name one in the brief or in media.default_models")
+    if not model:
+        where = "in the brief or in media.default_models"
+        raise Refused(f"no {kind} model: name one {where}" if _setting(conf, "base_url") else f"media jobs are off: set media.base_url, then name a {kind} model {where}")
     if model == default.partition("@")[0]: model = default   # the bare name of the default model keeps its version
     model = _safe_cell(model, f"{kind} model")
     seconds = _positive(s.get("seconds", s.get("duration", DEFAULT_SECONDS[kind])), "seconds")

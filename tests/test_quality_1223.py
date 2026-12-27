@@ -126,6 +126,7 @@ def test_no_resolver_is_queued_for_a_repo_the_train_does_not_land(tmp_path, monk
 def test_host_hold_line_and_save_wip_keep_where_host(tmp_path, monkeypatch):
     sw = _swarm()
     monkeypatch.setattr(sw, "host_held", lambda root: True); (tmp_path / "queue").mkdir()
+    monkeypatch.setattr(sw.offload, "boxes_configured", lambda: True)   # the box counts below are about a host with a box backend
     line = sw.host_hold_line({"lanes": {}}, tmp_path, {})
     assert line.startswith("held: host load ") and "box eligible" in line, line
 

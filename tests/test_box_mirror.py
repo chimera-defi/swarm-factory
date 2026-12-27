@@ -190,6 +190,7 @@ def _tick_env(tmp_path, monkeypatch):
     sw.ROOT = root
     calls = []
     sw.load = lambda: {"tick": {}, "lanes": {}}
+    sw.nudge.CRSS = shutil.which("git")   # any program that exists: the tick nudges only when a session tool is installed
     sw.cmd_land = lambda a: calls.append("land")
     sw.cmd_nudge = lambda a: calls.append("nudge")
     sw.cmd_status = lambda a: calls.append("status")

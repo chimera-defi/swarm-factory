@@ -107,6 +107,21 @@ def test_plan_jobs_get_the_configured_list_price(tmp_path, configure):
         con.close()
 
 
+def test_router_model_gets_list_price_by_longest_substring(tmp_path, configure):
+    configure({"prices.models": {"deepseek-v4p1-flash": {"in": 0.30, "cache": 0.006, "out": 1.20}}})
+    model = "fireworks/accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"
+    lanes = {"fireworks": {"billing": "plan", "model": model}}
+    con = T.connect(path=tmp_path / "telemetry.db")
+    try:
+        con.execute("""INSERT INTO jobs (id, lane, model, cost_source, cost_usd, list_usd,
+            tok_in_fresh, tok_cache_read, tok_output, tok_reasoning)
+            VALUES ('a', 'fireworks', ?, 'plan', 0, NULL, 100000, 900000, 8000, 2000)""", (model,))
+        assert T.backfill_costs(con, lanes) == 1
+        assert con.execute("SELECT cost_source, list_usd FROM jobs WHERE id='a'").fetchone() == ("plan", 0.0474)
+    finally:
+        con.close()
+
+
 def test_ingest_tables_match_main_golden(tmp_path, monkeypatch):
     root = build(tmp_path)
     monkeypatch.setattr(T, "ROOT", root)
@@ -134,6 +149,39 @@ def test_job_run_in_its_own_folder_gets_its_tokens(tmp_path, monkeypatch):
     finally: con.close()
 
 
+def test_claude_tokens_are_read_from_the_home_transcripts_not_the_swarm_checkout(tmp_path, monkeypatch):
+    """A swarm root that is a plain git checkout (no .claude folder) is not where Claude keeps its transcripts."""
+    from swarm.core import telemetry_parse as P
+
+    (tmp_path / "swarm").mkdir(); root = build(tmp_path / "swarm"); (root / ".git").mkdir()
+    store = tmp_path / "home" / ".claude" / "projects" / "-w-b1"; store.mkdir(parents=True)
+    usage = {"input_tokens": 1111, "output_tokens": 222}
+    (store / "s1.jsonl").write_text(json.dumps({"type": "assistant", "timestamp": "2026-12-20T11:01:00Z", "sessionId": "s1", "cwd": "/w/b1",
+                                                "message": {"id": "m1", "role": "assistant", "model": "claude-sonnet-4-6", "usage": usage}}) + "\n")
+    monkeypatch.setattr(P, "CLAUDE_PROJECTS", store.parent)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    monkeypatch.setattr(P, "CLAUDE_MAX_AGE_D", 10_000)
+    lanes = {"fw": {**LANES["fw"], "tool": "claude"}}
+    T.ingest(NOW, lanes, db=root / "none.db")
+    con = sqlite3.connect(root / "telemetry.db")
+    try: assert con.execute("SELECT tokens_in, tokens_out FROM jobs WHERE job='b1'").fetchone() == (1111, 222)
+    finally: con.close()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_backfill_before_anything_was_recorded(tmp_path, monkeypatch, dry):
+    root = build(tmp_path)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    for made in (False, True):   # first no database file, then an empty one without the jobs table
+        if made: sqlite3.connect(root / "telemetry.db").close()
+        rep = T.backfill(dry=dry, root=root, db=root / "telemetry.db", ocdb=root / "oc.db", lanes=LANES, now=NOW)
+        assert rep["dry_run"] is dry and rep["rows"][0] == 0
+        if dry: assert (root / "telemetry.db").exists() is made
+        if not made: (root / "telemetry.db").unlink(missing_ok=True)
+
+
 def test_box_resources_survive_without_box_tokens(tmp_path, monkeypatch):
     root = build(tmp_path)
     t0 = int((NOW - dt.timedelta(minutes=20)).timestamp())
@@ -147,6 +195,32 @@ def test_box_resources_survive_without_box_tokens(tmp_path, monkeypatch):
         assert con.execute("SELECT box_mem_peak_kb, box_cpu_s FROM jobs WHERE job='box1'").fetchone() == (2048, 12.5)
     finally:
         con.close()
+
+
+def test_a_cancelled_job_is_not_listed_as_a_failure(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    with open(root / "STATUS.tsv", "a") as fh: fh.write("2026-12-20T11:55Z\tfw\tb1\tstopped\tcancelled: stop\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    con = T.connect()   # a row an earlier version filed as a restart goes too
+    con.execute("INSERT INTO failures (job, lane, ts, cause, detail, blame) VALUES ('b1','fw','2026-12-20T11:55Z','stopped_requeued','cancelled: stop','restart')")
+    con.commit(); con.close()
+    T.ingest_failures(NOW, LANES)
+    con = sqlite3.connect(root / "telemetry.db")
+    try: assert not con.execute("SELECT cause FROM failures WHERE detail LIKE 'cancelled%'").fetchall()
+    finally: con.close()
+
+
+def test_a_request_the_provider_cancelled_is_still_a_failure(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    (root / "out" / "b1.fw.log").write_text("Error: request was cancelled\n")
+    with open(root / "STATUS.tsv", "a") as fh: fh.write("2026-12-20T11:55Z\tfw\tb1\tfail rc=1\t-\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    T.ingest_failures(NOW, LANES)
+    con = sqlite3.connect(root / "telemetry.db")
+    try: assert ("cancelled", "provider") in con.execute("SELECT cause, blame FROM failures WHERE job='b1'").fetchall()
+    finally: con.close()
 
 
 def test_box_group_id_and_setup_seconds_ingest_from_settings(tmp_path, monkeypatch):

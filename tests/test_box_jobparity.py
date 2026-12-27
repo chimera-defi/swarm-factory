@@ -59,6 +59,17 @@ def test_deny_refusal_and_missing_list():
     assert run_refusal(json.dumps({"sandbox": {"ssh": {"deny": []}}})) == 2
 
 
+def test_the_documented_config_path_is_read():
+    """The config lives in ~/.config/swarm; a path built in the script missed it and refused to run."""
+    with tempfile.TemporaryDirectory() as d:
+        home = pathlib.Path(d)
+        (home / ".config" / "swarm").mkdir(parents=True)
+        (home / ".config" / "swarm" / "routing.json").write_text(json.dumps({"sandbox": {"ssh": {"deny": ["swarm"]}}}))
+        (home / "types").write_text(f"stop | {d}/missing | false\n")   # stops before any lease
+        r = subprocess.run([str(BOX / "jobparity.sh")], env={"PATH": "/usr/bin:/bin", "HOME": d, "JOBTYPES": str(home / "types")}, capture_output=True)
+        assert b"deny list missing" not in r.stderr
+
+
 if __name__ == "__main__":
     test_compare_same_and_different()
     test_deny_refusal_and_missing_list()

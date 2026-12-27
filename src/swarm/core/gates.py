@@ -7,6 +7,7 @@ from __future__ import annotations
 import os, pathlib, re, shutil, subprocess, tempfile
 
 from swarm.core import config as _config, history as _history, settings
+from swarm.core.brief import without_retry_note
 from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
 
@@ -22,15 +23,16 @@ def configure(run_module=None):
         RULINGS = run_module.routing.RULINGS
 
 
-def report_only_diff(path, base, head="HEAD"):
-    """True when base..head changes only report/notes files (merge_train.REPORT_FILE): no review needed."""
-    files = [f for f in (_run.git(path, "diff", "--no-renames", "--name-only", f"{base}..{head}") or "").splitlines() if f]
-    return bool(files) and all(_run.merge_train.REPORT_FILE.search(f) for f in files)
+def report_only_diff(path, base, head="HEAD", tid=""):
+    """True when base..head needs no review: the landing train's own report-only rule, so a branch it waits on gets one (a report the brief asks for is work to land)."""
+    train = _run.merge_train
+    brief = train._brief_text(_run.ROOT, train._base_tid(tid)) if tid else ""
+    return train._report_only_branch(path, head, base, train.requested_files(brief), brief)
 
 
 def reviewable_diff(path, base, head="HEAD", tid=""):
     """True when base..head changes anything beyond whitespace/blank-line-only content (renames, mode changes and empty-file create/delete included), or when a low-risk docs-only skip rejects it for tid."""
-    if report_only_diff(path, base, head): return False
+    if report_only_diff(path, base, head, tid): return False
     if tid and _reviews.docs_review_skip(str(path), base, head, tid): return False
     ns = _run.git(path, "diff", "-w", "--ignore-blank-lines", "--numstat", f"{base}..{head}") or ""
     for line in ns.splitlines():
@@ -80,32 +82,22 @@ def review_unreadable(text, batched=False):
     return bool(UNREADABLE_REVIEW.search(text or ""))
 
 
-BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)", re.I)
+BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)[*_]*[ \t]*(?::|[-–—](?=\s|$)|$)", re.I)
 MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|NO HOST DATA")
 
 
 def blocked_report(text, tree, head):
-    """("all", line) or ("part", line) when a box run reports a blocked/missing path it committed nothing about, else ("", "").
-    A blocked run whose missing data is absent even on this host never half-passes: undone, the host reruns it fresh."""
+    """Only an opening blocked verdict with no code changes permits a reset."""
     final = (text or "").rsplit("\x1b[0m", 1)[-1].strip()
-    commits = [f for f in (_run.git(tree[1], "diff", "--name-only", head) or "").splitlines() if f]
-    if BLOCKED_LINE.match(final) and all(f.endswith(".md") for f in commits):
-        return "all", " ".join(final.splitlines()[0].split())
-    absent = []
-    part_line = ""
-    for line in final.splitlines():
-        if BLOCKED_LINE.match(line) and MISSING.search(line):
-            paths = [p.rstrip(".") for p in re.findall(r"(?<![\w.~/])/\w[\w./+-]+", line)]
-            if any(os.path.exists(p) for p in paths):
-                part_line = part_line or line
-            else:
-                absent.append(line)
-    if absent:
-        return "all", " ".join(absent[0].split())
-    if part_line:
-        return "part", " ".join(part_line.split())
-    if BLOCKED_LINE.match(final) and commits and not all(f.endswith(".md") for f in commits):
-        return "part", " ".join(final.splitlines()[0].split())
+    lines = final.splitlines()
+    if lines and BLOCKED_LINE.match(lines[0]):
+        # A rename into a report also deletes the source. A failed diff proves nothing.
+        names = _run.git(tree[1], "diff", "--name-only", "--no-renames", head)
+        kind = "all" if names is not None and all(f.endswith(".md") for f in names.splitlines()) else "part"
+        return kind, " ".join(lines[0].split())
+    for line in lines[1:]:
+        if BLOCKED_LINE.match(line) and MISSING.search(line) and re.search(r"(?<![\w.~/])/\w[\w./+-]+", line):
+            return "part", " ".join(line.split())
     return "", ""
 
 
@@ -368,10 +360,11 @@ def revise_failed(task, lane, state, detail=""):
     """Revise a failed brief in place before its retry: keep its text, replace any older failure note with the latest error."""
     try: f = task["file"]; text = f.read_text()
     except (OSError, KeyError, AttributeError): return False
-    lines = [l for l in text.rstrip("\n").splitlines() if not re.match(r"^Previous attempt (?:on|failed|ended)\b", l)]
-    err = " ".join(_tp.oc2_plain(detail or "")[-600:].split())[:300]
+    text = without_retry_note(text)
+    clean = _run.routing.redact(_run.pools.scrub(_tp.oc2_plain(detail or "")), _run.pools.R)
+    err = "" if _run.routing.privacy_scan(clean, _run.pools.R) else " ".join(clean.split())[-300:]
     note = f"Previous attempt on {lane} failed ({state})" + (f": {err}" if err else "") + ". Try a different approach and fix this before ending."
-    f.write_text("\n".join(lines + [note]) + "\n")
+    f.write_text(text + ("" if text.endswith("\n") else "\n") + note + "\n")
     return True
 
 

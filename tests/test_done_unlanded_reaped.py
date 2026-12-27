@@ -1,6 +1,7 @@
 import datetime as dt
 import os
 import shutil
+import pytest
 
 from conftest import commit, git, lane, mkrepo
 
@@ -41,7 +42,8 @@ def test_a_job_whose_worktree_was_removed_is_checked_in_the_repo_that_holds_its_
     assert pulse.done_unlanded_line(got).endswith(": 1 (1 not checked: no brief, repo or commit found here)")
 
 
-def test_a_job_whose_newest_review_of_its_commit_is_drop_is_not_counted(swarm_stack, tmp_path, monkeypatch):
+@pytest.mark.parametrize("digits", [40, 10])
+def test_a_job_whose_newest_review_of_its_commit_is_drop_is_not_counted(swarm_stack, tmp_path, monkeypatch, digits):
     swarm_stack({"a": lane()})
     from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
@@ -61,7 +63,7 @@ def test_a_job_whose_newest_review_of_its_commit_is_drop_is_not_counted(swarm_st
     for job in shas:
         (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\n")
     def review(rid, job, verdict, age):
-        (root / "done" / f"{rid}.md").write_text(f"cwd: {repo}\nlane: any\ncommit: {shas[job]}\nReview.\n")
+        (root / "done" / f"{rid}.md").write_text(f"cwd: {repo}\nlane: any\ncommit: {shas[job][:digits]}\nReview.\n")
         p = root / "out" / f"{rid}.x.log"
         p.write_text(f"VERDICT: {verdict}\n")
         os.utime(p, (now.timestamp() - age, now.timestamp() - age))

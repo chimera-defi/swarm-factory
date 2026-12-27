@@ -103,6 +103,12 @@ LOOKS = [(plain(leak), kind) for leak, kind in [
     ("key = '~/.ssh/|corp_key'", "ssh key file name"),
     ("key = HOME / '.ssh|' / 'corp_key'", "ssh key file name"),
     ("key = os.path.join('.ssh|', 'corp_key')", "ssh key file name"),
+    ("key = '~/|id_rsa'", "ssh key file name"),
+    ("key = '/home/me/|id_ed25519_sk'", "ssh key file name"),
+    ("key = 'keys/|id_rsa'", "ssh key file name"),
+    ("key = 'x/../|id_rsa'", "ssh key file name"),
+    ("key = 'x//|id_rsa'", "ssh key file name"),
+    ("run('rm /|id_rsa*')", "ssh key file name"),
     ("mail = 'owner|@example.com.evil.dev'", "email"),
     ("mail = 'someone|@users.noreply.github.com'", "email"),
     ("-----BEGIN| OPENSSH PRIVATE KEY-----\n" + "b3BlbnNzaC1rZXktdjEAAAAA" * 2, "private key"),
@@ -163,8 +169,9 @@ def test_a_word_the_user_forbids_is_found_however_short_common_or_wrapped(tmp_pa
 
 
 def test_the_same_config_lets_public_text_through(tmp_path):
-    src = _repo(tmp_path, {"README.md": "public\n", "src/a.py": "x = 'acme-public opencode https://api.example.com/v1 site.launcher sandbox.ssh.host a desk'\n"})
-    r, _ = _export(tmp_path, src, conf=CONF, strict=True)
+    src = _repo(tmp_path, {"README.md": "public\n", "src/a.py": "x = 'acme-public opencode https://api.example.com/v1 site.launcher sandbox.ssh.host a desk'\ny = 'build a nightly review'\n"})
+    conf = {**CONF, "kinds": {"nightly": ["a"]}, "lanes": {"a": {**CONF["lanes"]["a"], "spotlight": {"types": ["build"]}, "note": "nightly"}}}   # job kinds are ordinary words
+    r, _ = _export(tmp_path, src, conf=conf, strict=True)
     assert r.returncode == 0, r.stderr
 
 

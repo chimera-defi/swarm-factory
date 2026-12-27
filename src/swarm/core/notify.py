@@ -17,7 +17,7 @@ from swarm.core import config as _config, settings, brief as _brief, history as 
 from swarm.core import paths as _paths
 from swarm.core import task
 from swarm.core.landing import state as landing_state
-from swarm.core.paths import CRSS, ROOT, json_load, json_save
+from swarm.core.paths import ROOT, json_load, json_save
 
 
 def git(cwd, *args, timeout=30):
@@ -39,6 +39,7 @@ def crss_live(crss=None, run_notice=None, timeout=5):
     """(names, records) from crss ls --json; no-arg call shares records with nudge and returns names."""
     flat = crss is None and run_notice is None
     if flat: crss, run_notice, timeout = CRSS, globals()["run_notice"], CALL_TIMEOUT_S   # the module's guarded runner, not the parameter
+    if not crss: return None if flat else (None, None)
     try:
         r = run_notice([crss, "ls", "--json"], strict=True, capture_output=True, text=True, timeout=timeout)
         data = json.loads(r.stdout) if r.returncode == 0 else None
@@ -49,7 +50,8 @@ def crss_live(crss=None, run_notice=None, timeout=5):
     return names, data
 
 def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False):
-    """True when `crss send` exits 0; missing crss or timeout is False."""
+    """True when `crss send` exits 0; no session command, a missing one or a timeout is False."""
+    if not crss: return False
     env = {"env": {**os.environ, "CRSS_NO_BUS_MIRROR": "1"}} if no_bus_mirror else {}
     try: r = run_notice([crss, "send", session, msg], strict=True, capture_output=True, text=True, timeout=timeout, **env)
     except (OSError, subprocess.TimeoutExpired): return False
@@ -258,12 +260,13 @@ def branch_sha(branch, repos, by_name, repo_name=""):
     return sha if rc == 0 else ""
 
 def wake_failures(live, parked, now, ctx):
-    """A failed job wakes its live repo owner on this run, once per job."""
+    """A failed job wakes its live repo owner on this run, once per job; returns how many messages were delivered."""
     root = pathlib.Path(ctx.root)
-    if not live or (root / "NO_NUDGE").exists(): return
+    if not live or (root / "NO_NUDGE").exists(): return 0
+    delivered = 0
     latest = latest_by_job(ctx.status_rows_fn())
     fails = recent_failures(now, latest, ctx.row_stamp)
-    if not fails: return
+    if not fails: return 0
     f = root / "nudged_fail.json"; woken = notify_load(f, {})
     if not isinstance(woken, dict): woken = {}
     by_owner = {}
@@ -279,19 +282,21 @@ def wake_failures(live, parked, now, ctx):
     for live_owner, items in by_owner.items():
         msg = "swarm failure: " + "; ".join(f"{tid} {row[3]} ({row[4] if len(row) > 4 else '-'})" for tid, row in items) + "; requeue or fix now"
         if ctx.send_fn(live_owner, msg):
+            delivered += 1
             for tid, _row in items:
                 woken[tid] = now; print(f"nudge: failure {tid} -> {live_owner} (at once)")
     notify_save(f, {t: at for t, at in woken.items() if now - at <= FAIL_WINDOW})
+    return delivered
 
 def nudge_main(ctx):
-    """One nudge run: pause check, failure wake, then per-owner READY digests."""
+    """One nudge run: pause check, failure wake, then per-owner READY digests; returns how many messages were delivered."""
     root = pathlib.Path(ctx.root)
     if (root / "NO_NUDGE").exists():
-        print("nudge: paused (NO_NUDGE)"); return
+        print("nudge: paused (NO_NUDGE)"); return 0
     live, data = crss_live(ctx.crss, ctx.resolve_recipient, timeout=120)
-    if live is None: print("nudge: crss ls --json unreadable; no owner checked"); return
+    if live is None: print("nudge: crss ls --json unreadable; no owner checked"); return 0
     parked, now = parked_names(data), ctx.now()
-    wake_failures(live, parked, now, ctx)   # failures/decisions/money wake their owner (job end normally did it); only routine READY lines go to the digest
+    sent_n = wake_failures(live, parked, now, ctx) or 0   # failures/decisions/money wake their owner (job end normally did it); only routine READY lines go to the digest
     seen_f, raw = root / "nudged.json", notify_load(root / "nudged.json", {})
     seen = {b: dict(v) if isinstance(v, dict) else {"at": v, "state": None} for b, v in (raw.items() if isinstance(raw, dict) else ((b, now) for b in raw))}
     own_f, owners = root / "nudge_owners.json", notify_load(root / "nudge_owners.json", {})
@@ -337,6 +342,7 @@ def nudge_main(ctx):
             msg = ("READY swarm branches for your repos, a land verdict each: " + ", ".join(waiting) + f". Full digest: swarm/DIGEST/{owner}.md. The merge train lands them (auto repos merge --no-ff on local main; product repos owner-PR on lane/<id>-train). Never hand-edit landed" + ".txt; "
                    "a deliberate close goes through swarm drop ID --why dup-of:<id>|landed:<sha>|superseded-by:<id>|operator:<reason>|void:<reason>|rejected:<reason>, recorded in dropped.tsv.")
             if ctx.send_fn(live_owner, msg):
+                sent_n += 1
                 st["last"], st["branches"] = now, list(waiting)
                 st["unanswered"] = int(st.get("unanswered") or 0) + 1
                 st["gap"] = BASE_GAP * (2 ** st["unanswered"])   # loops back off until the owner answers
@@ -346,6 +352,7 @@ def nudge_main(ctx):
         owners[owner] = st
     notify_save(seen_f, {b: rec for b, rec in seen.items() if b in ready})
     notify_save(own_f, owners)
+    return sent_n
 
 
 # ---- completion push: delivery tracking, asker resolution and the job-end failure wake (moved from flat done_push.py) ----
@@ -353,6 +360,7 @@ def nudge_main(ctx):
 # and telemetry's db_path). ROOT, CRSS and POST are module globals so a patch reaches the running code.
 HOOKS = {}   # {land_ready, campaign, nudge, history, landed_info, note, db_path}
 BUS = _config.site_path("bus")   # the message-bus CLI; None posts nothing
+CRSS = settings.session_cli()   # the session command; "" sends nothing
 
 def post_command(summary, key, to, kind="report"):
     """Run site.notify_cmd with {to}, {kind}, {subject} and {text} filled in; without one the line goes to the log."""
@@ -897,7 +905,8 @@ def _clean(name):
 def live_sessions(ttl=30):
     """Live crss session names (without the session prefix, cached for ttl s), or frozenset() when crss ls is unavailable."""
     global _live_cache
-    crss = CRSS or _REAL_CRSS
+    crss = CRSS
+    if not crss: return frozenset()
     now = time.monotonic()
     if _live_cache[2] is not None and _live_cache[1] == crss and now < _live_cache[0]:
         return _live_cache[2]

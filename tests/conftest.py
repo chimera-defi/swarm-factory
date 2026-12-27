@@ -23,14 +23,14 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 for p in (REPO / "src", REPO):
     if str(p) not in sys.path: sys.path.insert(0, str(p))
 
-if "SWARM_ROUTING" not in os.environ:   # never the machine's own config; a copy, since a test may write it
-    _cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
-    _r = json.loads((REPO / "examples/routing.example.json").read_text())
-    _r["site"] = {k: v for k, v in _r["site"].items() if v}   # an empty value in the example would hide a default a test sets
-    _r["site"].update(launcher="launcher-a", coordinator="coordinator-a", fallback="status-desk", session_prefix="mux_")   # the example leaves the seats empty
-    _cfg.write_text(json.dumps(_r))
-    os.environ["SWARM_ROUTING"] = str(_cfg)
-    atexit.register(shutil.rmtree, _cfg.parent, True)
+# Never the machine's own config, nor one the shell or a box set: a copy of the example, since a test may write it.
+_cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
+_r = json.loads((REPO / "examples/routing.example.json").read_text())
+_r["site"] = {k: v for k, v in _r["site"].items() if v}   # an empty value in the example would hide a default a test sets
+_r["site"].update(launcher="launcher-a", coordinator="coordinator-a", fallback="status-desk", session_prefix="mux_")   # the example leaves the seats empty
+_cfg.write_text(json.dumps(_r))
+os.environ["SWARM_ROUTING"] = str(_cfg)
+atexit.register(shutil.rmtree, _cfg.parent, True)
 import swarm.cli  # noqa: E402,F401  (it and swarm.app set the hooks between the modules, as every entry point does)
 for _k, _v in (("NAME", "t"), ("EMAIL", "t@t")):   # a clean machine has no git identity
     os.environ.setdefault("GIT_AUTHOR_" + _k, _v); os.environ.setdefault("GIT_COMMITTER_" + _k, _v)
@@ -171,6 +171,14 @@ def age_tree(root, when):
 
 
 @pytest.fixture(autouse=True)
+def _has_user_systemd(_operator_owner_restored, monkeypatch):
+    """Job tests run the same on a machine without a systemd user session; the test of that message turns it off again.
+    It asks for _operator_owner_restored so that monkeypatch undoes its patches first and the owner module is put back last."""
+    from swarm.core import needs
+    monkeypatch.setattr(needs, "systemd_user_ok", lambda: True)
+
+
+@pytest.fixture(autouse=True)
 def _own_snapshot_cache(tmp_path, monkeypatch):
     """Never write box snapshot bundles or slot locks into the live /var/tmp cache."""
     from swarm.boxes import job
@@ -215,6 +223,13 @@ def _own_box_tmp():
     old = job.TMP; job.TMP = str(d)
     try: yield
     finally: job.TMP = old
+
+
+@pytest.fixture(autouse=True)
+def _own_mirror(monkeypatch):
+    """A shell's mirror or state settings override a test's own config: a sync in a test would reach the real mirror."""
+    for key in [k for k in os.environ if k.startswith("SWARM_MIRROR_")] + ["SWARM_ROOT"]:
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -317,7 +332,6 @@ def swarm_stack(tmp_path, monkeypatch):
         monkeypatch.setenv("SWARM_ROUTING", str(routing))
         monkeypatch.setenv("SWARM_ROOT", str(root))
         monkeypatch.setattr(paths, "ROOT", paths.state_root())
-        monkeypatch.setattr(paths, "CRSS", os.environ.get("CRSS") or shutil.which("crss") or os.path.expanduser("~/.local/bin/crss"))
         _drop_runner_state()
         st = Stack(root, routing, cfg_dir, tmp_path)
         monkeypatch.setattr(st.load("swarm.boxes.agent37"), "available", lambda: False)   # no key read, no lookup: every brief runs on the host

@@ -44,7 +44,7 @@ def closed_heads(root, repo, url):
     else:
         last = {p["headRefName"]: p["state"] for p in sorted(prs, key=lambda p: (p["state"] == "OPEN", p["number"])) if not p["isCrossRepository"]}
         closed, at = sorted(b for b, s in last.items() if s == "CLOSED"), time.time()
-    try: f.parent.mkdir(exist_ok=True); json_save(f, {"at": at, "url": url, "closed": closed})
+    try: f.parent.mkdir(exist_ok=True); json_save(f, {"at": at, "url": re.sub(r"(?<=://)[^/@]*@", "", url), "closed": closed})
     except OSError: pass   # two passes wrote at once: either list is good
     return set(closed)
 
@@ -65,7 +65,7 @@ def whole_ids(repo, a, b):
 
 def log_ids(repo, a, b):
     """Per-commit patch ids of a..b: a rebased or cherry-picked copy of the same change matches commit by commit."""
-    text = _run(repo, "log", "-p", "--format=", f"{a}..{b}", timeout=300)
+    text = _run(repo, "log", "-p", "--format=commit %H", f"{a}..{b}", timeout=300)
     return _ids(text) if text else set()
 
 

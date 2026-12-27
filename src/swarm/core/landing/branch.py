@@ -6,7 +6,7 @@ from swarm.core.landing import proof, ready as _rd, restack, state as landing_st
 from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
 from swarm.core.landing.testrun import _tested_tids, _tested_verdicts
-from swarm.core.paths import ROOT
+from swarm.core.paths import ROOT, job_of
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}   # routing.load
@@ -51,12 +51,6 @@ def _fork(repo, branch, upstream):
     bases = [b for b in (git(repo, "merge-base", m, branch) for m in (_main_ref(repo), upstream)) if b]
     return min(bases, key=lambda b: int(git(repo, "rev-list", "--count", f"{b}..{branch}") or 0)) if bases else upstream
 
-def _moved_elsewhere(repo, src, base, main):
-    """True when main only gained commits since `base`, all in files the branch at `src` does not touch."""
-    if not base or base == main or _g(repo, "merge-base", "--is-ancestor", base, main)[0]: return False
-    mine, theirs = (set(git(repo, "diff", "--name-only", span).splitlines()) for span in (f"{base}...{src}", f"{base}..{main}"))
-    return bool(mine) and not mine & theirs
-
 REPORT_PATTERN = landing_state.REPORT_PATTERN
 REPORT_FILE = landing_state.REPORT_FILE   # a report unless the build changed the file
 _REPORT_NOTE = landing_state._REPORT_NOTE  # canonical notes classifier, not monkeypatched with REPORT_FILE
@@ -73,16 +67,16 @@ def _report_only_branch(repo, branch, main=None, requested=(), brief=""):
 def _prep_repo(repo):
     """Once per repo per tick: rerere on, language-scoped mergiraf attributes, and the checksum-verified driver when git supports it."""
     for k in ("rerere.enabled", "rerere.autoupdate"): _g(repo, "config", k, "true")
+    # mergiraf's conflict fallback calls `git merge-file --diff-algorithm=histogram` (needs git >= 2.44); without it rerere replay fails
+    r = subprocess.run(["git", "merge-file", "--diff-algorithm=histogram", os.devnull, os.devnull, os.devnull], capture_output=True, text=True)
+    exe = _mergiraf_exe()
+    if not exe or "unknown option" in r.stdout + r.stderr: return False   # no driver: the attribute would name a missing program
     gd = pathlib.Path(git(repo, "rev-parse", "--git-common-dir") or ".git"); gd = gd if gd.is_absolute() else pathlib.Path(repo) / gd
     att = gd / "info" / "attributes"; t = att.read_text() if att.exists() else ""
     keep = [l for l in t.splitlines() if l != "* merge=mergiraf"]   # the old catch-all line this train wrote
     want = keep + [x for x in (f"{g} merge=mergiraf" for g in MERGIRAF_GLOBS) if x not in keep]
     if want != t.splitlines():
         att.parent.mkdir(parents=True, exist_ok=True); att.write_text("\n".join(want) + "\n")
-    # mergiraf's conflict fallback calls `git merge-file --diff-algorithm=histogram` (needs git >= 2.44); without it rerere replay fails
-    r = subprocess.run(["git", "merge-file", "--diff-algorithm=histogram", os.devnull, os.devnull, os.devnull], capture_output=True, text=True)
-    exe = _mergiraf_exe()
-    if not exe or "unknown option" in r.stdout + r.stderr: return False
     _g(repo, "config", "merge.mergiraf.name", "mergiraf")
     _g(repo, "config", "merge.mergiraf.driver", f"{exe} merge --git %O %A %B -s %S -x %X -y %Y -p %P")
     return True
@@ -147,9 +141,9 @@ def _ok_jobs(root):
     """Job ids with a finished ok row; unaudited WIP/failed branches are not train material."""
     return {r.job_id for r in history.rows(history.status_file(root)) if r.status == "ok"}
 
-def _base_tid(tid):
+def _base_tid(tid, root=None):
     """The logical job a continuation belongs to; one logical branch series gets one review."""
-    return re.sub(r"(-(?:cont|retry\d*|r\d+|rq))+$", "", tid or "")   # a -t<date> stamp is another day's job, not a round
+    return job_of(root or ROOT, tid, re.compile(r"(-(?:cont|retry\d*|r\d+|rq))+$"))   # a -t<date> stamp is another day's job, not a round
 
 def _resolver_id(tid):
     """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res-...
@@ -192,7 +186,7 @@ def _stale_base(repo, main, branch):
         net = max(0, dele - add)
         rc2, show = _g(repo, "show", f"{main}:{path}")
         existing = len(show.splitlines()) if rc2 == 0 and show else 0
-        if existing and net > 0.30 * existing: return f"{path} deletes {net}/{existing} lines"
+        if existing and net >= 10 and net > 0.30 * existing: return f"{path} deletes {net}/{existing} lines"
     return None
 
 RESTORED_MAX = 3   # this many files put back to an older main version is a roll-back, not a change

@@ -79,6 +79,7 @@ Settings live in `~/.config/swarm/routing.json`. The example config has no box s
 
 The server needs the root helper `/usr/local/sbin/jobctl`. [examples/ssh-server](../examples/ssh-server/README.md)
 installs it on a fresh Ubuntu or Debian server.
+Its `setup.sh` needs root on that server.
 
     {
       "sandbox": {
@@ -112,7 +113,8 @@ Scripts for the server, all run from this machine. They read `sandbox.ssh`; to u
   `sandbox.ssh.deny`, and runs nothing when that list is not in your config.
 - `scripts/box/mirror_sync.py` keeps a read-only copy of chosen repos and files on the server. It is off until you set
   `sandbox.ssh.mirror` (the directory there, `/srv/swarm-mirror` with `setup.sh`) and `sandbox.ssh.mirror_list` (a file
-  with lines `repo PATH` or `file PATH`, relative to your home). `swarm tick` then sends what changed. To give jobs those
+  with lines `repo PATH` or `file PATH`, relative to your home). It needs `rsync` on both machines and
+  [gitleaks](https://github.com/gitleaks/gitleaks) on this one, and sends nothing without gitleaks. `swarm tick` then sends what changed. To give jobs those
   files at the same paths as here, run `samepaths_install.sh` on the server once.
 
 The box needs your agent tool (`opencode`), or it downloads it in each job. `node` and `npm` are needed for

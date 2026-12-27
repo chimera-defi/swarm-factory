@@ -143,3 +143,8 @@ def test_download_refuses_local_and_private_addresses():
                 "http://localhost/a", "file:///etc/passwd"):
         with pytest.raises(media.MediaError):
             media.validate_download_url(url)
+
+
+def test_media_off_is_said_before_a_model_is_asked_for(tmp_path):
+    with pytest.raises(media.Refused, match="media jobs are off: set media.base_url"):
+        media.fetch("j", {"kind": "music", "prompt": "p"}, root=tmp_path, conf={})

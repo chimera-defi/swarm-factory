@@ -191,6 +191,23 @@ def test_cli_actions(tmp_path, capsys):
     assert "3h" in R.cli(ns, root=root)
 
 
+def test_cli_keeps_other_questions_in_shared_artifacts(tmp_path):
+    root = tmp_path / "swarm"
+    root.mkdir()
+    for qid in ("q1", "q2"):
+        ns = types.SimpleNamespace(action="new", args=[qid], question=f"Question {qid}?",
+                                   objective=f"max {qid} score", metric=None, direction=None,
+                                   baseline=None, root=root)
+        assert f"{qid}: open" in R.cli(ns, root=root)
+    ns = types.SimpleNamespace(action="score", args=["q2", "0.5"], objective=None, brief="b2",
+                               receipt="r2", outcome="ok", artifact="", arm="", root=root)
+    assert "q2 r1: score=0.5" in R.cli(ns, root=root)
+    d = R.research_dir(root)
+    for name in ("MAP.md", "LEDGER.md"):
+        text = (d / name).read_text()
+        assert "q1" in text and "q2" in text
+
+
 def test_referee_uses_saved_thresholds_unless_overridden(tmp_path):
     R.new_question(tmp_path, "q1", "Which design?", "maximize score", patience=7, min_delta=0.25)
     ref = R.referee_brief(tmp_path, "q1", cwd=str(tmp_path))

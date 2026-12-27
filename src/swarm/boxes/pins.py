@@ -1,7 +1,7 @@
 """Which briefs may run off this host: what a brief names that only this host holds, the files and done reports a box may be sent, and why a pin stays. The runner module arrives through configure()."""
 import functools, os, pathlib, re, time
 from swarm.core import settings
-from swarm.core.brief import allowed_text
+from swarm.core.brief import allowed_text, without_retry_note
 from . import mirror
 _run = None
 def configure(run_module=None):
@@ -11,18 +11,25 @@ def configure(run_module=None):
     _shippable.clear(); _needs.clear(); _gstate.clear(); live_file_named.cache_clear()
 PATH_END = ".,:;?!”’"
 HOME_PATH = re.compile(r"(?:~|/)[^\s'\"`<>|;,()\[\]]+")
-HOST_TOOLS = re.compile(r"(?i)(?<![\w/.-])(systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|origin|gh (?:pr|api|run)|merge into|you own landing|crss [a-z]+|swarm (?:add|status|pulse|drop|deploy|restart|train))\b|(\$HOME)\b")
+_HOST_TOOL_WORDS = r"systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|origin|gh (?:pr|api|run)|merge into|you own landing|swarm (?:add|status|pulse|drop|deploy|restart|train)"
+def _host_tools():
+    names = {"crss", pathlib.Path(settings.session_cli()).name} - {""}
+    extra = "".join(f"|{re.escape(n)} [a-z]+" for n in sorted(names))
+    return re.compile(rf"(?i)(?<![\w/.-])({_HOST_TOOL_WORDS}{extra})\b|(\$HOME)\b")
 BRANCH_MERGE = re.compile(r"(?i)\bgit\s+merge\s+(?:(?:--no-edit|--ff-only)\s+)?(?:lane|held|wt)/[A-Za-z0-9._/-]+")
 HOST_WORDS = re.compile(r"(?i)\b(?:on this host|on this server|this machine)\b")
 PRIVACY_HEADER = re.compile(r"(?im)^privacy:\s*private\b")
 def host_tool_hit(body):
     """First host-only tool in the brief: a branch merge a box can do itself is not one."""
-    return HOST_TOOLS.search(BRANCH_MERGE.sub("", body or ""))
+    return _host_tools().search(BRANCH_MERGE.sub("", body or ""))
 SCAN_ID = re.compile(r"(?:hunt|sec)-.+-(?:[rt]\d+|\d{8})(?:-|$)")   # the scans the swarm queues itself
 def kind_prefix(tid, kind):
     """The id starts with a prefix the config gives this kind of work (brief.kind_prefixes)."""
     return str(tid or "").startswith(tuple(settings.get("brief.kind_prefixes").get(kind) or ()))
-SECRET_PATH = re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|priv_reports|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
+def _secret_path():
+    names = {"priv_reports", pathlib.Path(str(settings.get("site.priv_reports") or "")).name} - {"", ".", ".."}
+    priv = "|".join(re.escape(n) for n in sorted(names))
+    return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
 SHIP_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
 def _git_state(cwd):
@@ -39,7 +46,7 @@ def box_ships_file(p, orig=None):
         if (orig or p).is_symlink() or not p.is_file(): return False
         st = p.stat(); key = (str(p), st.st_mtime_ns, st.st_size)
         if key in _shippable: return _shippable[key]
-        try: text = p.read_text(encoding="utf-8") if st.st_size <= SHIP_MAX and not SECRET_PATH.search(str(p)) else None
+        try: text = p.read_text(encoding="utf-8") if st.st_size <= SHIP_MAX and not _secret_path().search(str(p)) else None
         except UnicodeDecodeError: text = None
         ok = text is not None and _run.scrub(text) == text and not _run.routing.privacy_unsafe(text) and not SECRET_TEXT.search(text)
         if len(_shippable) > 5000: _shippable.clear()
@@ -55,6 +62,7 @@ def output_outside(cwd, opts):
     try: return not pathlib.Path(out).resolve().is_relative_to(pathlib.Path(_run.git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve())
     except (OSError, ValueError): return True
 def host_need(tid, cwd, body, opts, lane=None):
+    body = without_retry_note(body or "")
     a37 = bool(getattr(_run, "sandbox_a37", None) and _run.sandbox_a37.key())
     key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), lane, a37), time.time()
     if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
@@ -201,6 +209,8 @@ def same_path_brief(task, tree=None, home=None):
 def _paths(task, tree, home):
     """(needs this host, relies on the box's same paths), cached per brief while its repo state is unchanged, at most mirror.TTL_S."""
     cwd, body = task.get("cwd") or "", task.get("brief") or ""
+    body = without_retry_note(body)
+    task = dict(task, brief=body)
     st = _git_state(cwd)
     if _gstate.get(cwd) != st: _gstate[cwd] = st; live_file_named.cache_clear()
     named = []

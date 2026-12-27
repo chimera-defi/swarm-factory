@@ -2,7 +2,7 @@
 
 The helpers that still live at the top of the repository may not be imported from the package, so the composition
 root (the `swarm` script) hands them to wire(). The core modules read them as attributes of this module."""
-import os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
+import fcntl, os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 
 from swarm.core import brief as _brief, claim, execute as _execute, flat as _flat, gates, pools, reviews, jobproc as _jobproc, worker as _worker, worktree as _worktree
 from swarm.core import brief as brief_reason, prompt as frames, release as deploy, settings
@@ -72,7 +72,9 @@ def reload_routing():
     with pools.lock:
         old = pools.R["lanes"]
         gone = {k: {**v, "cap": 0} for k, v in old.items() if k not in new["lanes"]}   # a removed lane keeps its settings for running jobs and takes no more
-        S.update(new["schedule"]); pools.R.update(new, schedule=S, lanes={**gone, **new["lanes"]})
+        S.update(new["schedule"])   # in place, other threads hold it
+        for k in S.keys() - new["schedule"].keys(): del S[k]   # a removed key falls back to its default
+        pools.R.update(new, schedule=S, lanes={**gone, **new["lanes"]})
         if "tuning" not in new: pools.R.pop("tuning", None)   # a removed tuning block falls back instead of keeping stale values
         _load_globals()
         for k, l in pools.R["lanes"].items():
@@ -127,7 +129,8 @@ def serve():
             return
         dump_skip_counts()
         dump_idle_lanes()
-        record_slot_refusal()
+        try: record_slot_refusal()
+        except Exception as exc: print(f"slot refusal log: {type(exc).__name__}", file=sys.stderr)
         time.sleep(10)
         try: now = ROUTING.stat().st_mtime
         except OSError: continue
@@ -135,11 +138,24 @@ def serve():
             seen = now; reload_routing()
 
 
+def _take_runner_lock():
+    """One runner per queue. The kernel frees the lock when this process ends, and Python opens files close-on-exec, so no job keeps it."""
+    ROOT.mkdir(parents=True, exist_ok=True)   # a first start on a new state folder
+    lock = open(ROOT / "runner.lock", "a")
+    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close(); raise SystemExit("swarm run: a runner is already active")
+    return lock
+
+
 def main():
+    global _LOCK
     only_installed("swarm run")
+    _LOCK = _take_runner_lock()   # held for the life of the process
     signal.signal(signal.SIGTERM, on_term)   # before any startup work: a stop at any point saves WIP like a restart
     signal.signal(signal.SIGINT, on_term)
     threading.Thread(target=_execute.stop_watch, daemon=True).start()
+    for d in (QUEUE, TAKEN, DONE, OUT, WORK): d.mkdir(parents=True, exist_ok=True)   # the runner may start before any add, on a new state folder
     deploy.mark_running()
     sandbox.cleanup_snaps()
     sandbox_a37._load(_offload.attach_boxes())   # adopt boxes a previous process left; those with a recorded job stay with it

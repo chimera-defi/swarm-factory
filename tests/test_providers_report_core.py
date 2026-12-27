@@ -125,6 +125,14 @@ def test_lane_price_falls_back_to_plan_table():
     assert R.lane_price("fallback", {"lanes": {"fallback": {"plan_usd": 9, "plan_period": "week"}}}, con, "routing.json") == (9.0, "week")
 
 
+def test_value_rows_before_the_first_job_are_empty(tmp_path, monkeypatch):
+    """A fresh install has no telemetry.db; opening it read-only printed an error line instead of nothing."""
+    from swarm.addons import reports
+    from swarm.core import telemetry
+    monkeypatch.setattr(telemetry, "ROOT", tmp_path)
+    assert reports.value_rows({"lanes": {}}, NOW, tmp_path, tele=telemetry, route=object())[0] == {}
+
+
 def test_value_rows_plan_and_payg_math(tmp_path):
     con = make_db()
     add_jobs(con, "planA", 40)                 # 40 jobs, 60000 tokens, no cash cost
@@ -577,3 +585,13 @@ def test_line_keys_use_the_plus_and_minus_header_paths(tmp_path):
     cache = {}
     W._read_lines(str(repo), [sha, gone], cache)
     assert set(cache[(str(repo), sha)]) == set(cache[(str(repo), gone)]) == {"x b/list.md"}
+
+
+def test_quota_pulse_shows_a_hand_entered_reading_for_a_lane_with_no_meter(tmp_path):
+    from swarm.adapters import probe
+    conf = {"lanes": {"local": {"tool": "opencode", "model": "m/x", "cost": "free", "billing": "free"}}}
+    probe.operator_meter(tmp_path, conf, "local", "used=55")
+    line = next(l for l in probe.quota_pulse_lines(conf, tmp_path) if l.startswith("local"))
+    assert "daily 55%" in line and "(operator)" in line, line
+    later = probe.quota_pulse_lines(conf, tmp_path, now=__import__("time").time() + 3 * 86400)
+    assert "no reading" in next(l for l in later if l.startswith("local"))

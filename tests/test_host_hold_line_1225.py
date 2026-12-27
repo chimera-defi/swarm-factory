@@ -85,8 +85,16 @@ def test_box_eligible_briefs_counted_box_even_when_no_box_slot_is_free(tmp_path,
         box_guards=lambda lane: False, offload_why=lambda c, task, tree: "", host_only=lambda tid, opts, cwd, body: False,
         queued_block=lambda p, root=None: ""))
     (tmp_path / "live").mkdir(); (tmp_path / "queue").mkdir(); (tmp_path / "queue" / "plain.md").write_text(queue[0][1])
+    monkeypatch.setattr(cli.offload, "boxes_configured", lambda: True)   # a box backend exists, it just has no free slot
     monkeypatch.setattr(cli, "host_held", lambda root: True)
     monkeypatch.setattr(cli, "running_by_lane", lambda c, root: {"a": 0})
     monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="/r"))
     monkeypatch.setattr(cli.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
     assert cli.host_hold_line(conf, tmp_path, {}).endswith(", 0 host only (held by load), 1 box eligible")
+
+
+def test_no_box_configured_names_the_load_limit_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.offload, "boxes_configured", lambda: False)
+    monkeypatch.setattr(cli.offload, "_own_providers", lambda: [])
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}}, "schedule": {"total": 10, "load_stop": 24}, "sandbox": {"provider": []}}
+    assert _line(tmp_path, monkeypatch, conf, {"a": 0}, busy="0/4") == "held: host load 0 (schedule.load_stop 24)"

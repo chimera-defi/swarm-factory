@@ -80,11 +80,13 @@ def test_merge_train_refuses_listed_ref_and_lands_unlisted(swarm_stack, tmp_path
     repo = mkrepo(tmp_path / "repo")
     make_branch(repo, "undo", [("u.txt", "damaged work\n")])
     make_branch(repo, "good", [("g.txt", "fine work\n")])
-    for name in ("undo", "good"):
+    make_branch(repo, "dropped", [("d.txt", "superseded work\n")])
+    for name in ("undo", "good", "dropped"):
         add_worktree(root, repo, name)
         ready(root, name, "land")
     (root / "reports").mkdir(parents=True, exist_ok=True)
     (root / "reports" / "UNDO_BRANCHES.txt").write_text("# operator undo list\norigin/lane/undo-swarm\n")
+    (root / "dropped.tsv").write_text("lane/dropped-swarm\tsuperseded\n")
 
     out = ""
     for _ in range(3):
@@ -92,6 +94,7 @@ def test_merge_train_refuses_listed_ref_and_lands_unlisted(swarm_stack, tmp_path
     assert "refused (on the undo list)" in out and "lane/good-swarm" in out, out
     assert (repo / "g.txt").exists(), "an unlisted branch must land"
     assert not (repo / "u.txt").exists(), "a listed branch must not land"
+    assert not (repo / "d.txt").exists(), "a dropped branch must not land"
 
 
 def test_successful_merge_records_landing_in_task_table(swarm_stack, tmp_path):

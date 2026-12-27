@@ -7,7 +7,7 @@ from swarm.addons import export_guard, land_share
 from swarm.boxes import agent37, ssh
 from swarm.core import config, history, notify, privacy, quota, settings, telemetry, tools
 from swarm.core.landing import archive, branch, leaks, ready, resolve, testrun, train
-from swarm.core.paths import CODE, CRSS, ROOT, only_installed, tool
+from swarm.core.paths import CODE, ROOT, only_installed, tool
 
 OPS, FILL, REPORTS = "swarm.ops_loop", "swarm.fill", "swarm.addons.reports"   # loaded on first call: ops_loop and fill import the CLI, which imports this module
 
@@ -42,7 +42,7 @@ def wire():
     agent37._notice = notify.run_notice   # box alerts go through the guarded transport
 
     for mod in (testrun, branch, train, resolve, archive): mod._ROUTING_LOAD = lambda: config.load()
-    testrun._ROUTING_PATH, testrun._A37, testrun._SSH = config.PATH, agent37, ssh
+    testrun._A37, testrun._SSH = agent37, ssh
     testrun._WORKTREE, testrun._LANDED_SKIP, testrun._STALE_BASE = branch._worktree, branch._landed_skip, branch._stale_base
     testrun._SET, testrun._BASE_TID = branch._set, branch._base_tid
     branch._POST_HOOK = lambda *a, **k: notify.post_bus(*a, **k)
@@ -80,4 +80,4 @@ def runner():
     return core.wire(
         done_push=notify, feed=feed, hamster=hamster, land_ready=ready, media_jobs=media, merge_train=train, rebase=restack, recipient=notify,
         routing=routing, sandbox=job, sandbox_a37=agent37, sandbox_ssh=ssh, telemetry=telemetry, lp=proof, sr=history, ops_todo=ops_todo,
-        ROUTING=config.PATH, BUS=str(config.site_path("bus") or ""), CODE=CODE, CRSS=CRSS, ROOT=ROOT, only_installed=only_installed, tool=tool)
+        ROUTING=config.PATH, BUS=str(config.site_path("bus") or ""), CODE=CODE, CRSS=settings.session_cli(), ROOT=ROOT, only_installed=only_installed, tool=tool)

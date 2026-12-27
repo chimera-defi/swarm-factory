@@ -246,3 +246,8 @@ def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stac
     adds = _redo_env(o, root, monkeypatch)
     o.drops_neverland({}, time.time())
     assert adds == (["fx-foo-1225-again"] if redo else [])
+
+def test_one_dropped_job_is_counted_once():
+    from swarm.core import dropped
+    rows = [{"class": "LOST", "branch": "lane/a-swarm", "brief": "a"}, {"class": "LOST", "branch": "lane/a-swarm"}, {"class": "LOST", "branch": "lane/b-swarm"}]
+    assert dropped.dropped_counts(rows)["LOST"] == 2

@@ -63,7 +63,7 @@ SITE_NEUTRAL = {
     "priv_reports": "~/.swarm/priv_reports", "rulings": "~/.swarm/rulings", "workspace_roots": [],
     "opencode_key": "~/.config/swarm/secrets/opencode.key", "token_usage": "", "private_paths": [], "routing_docs": [],
     "mergiraf_bin": "~/.local/bin/mergiraf", "mailbox_usage": "",
-    "opencode_db": "~/.local/share/opencode/opencode.db", "omp_key": "~/.config/swarm/secrets/omp.key",
+    "opencode_db": "~/.local/share/opencode/opencode.db",
     "agent37_key": "~/.config/swarm/secrets/agent37.key", "hamster_secrets": "~/.config/swarm/secrets/hamster",
     "doctor_cache": "~/.cache/swarm-doctor", "mailbox_registry": "",
     "meters_file": "~/.config/swarm/meters.json", "sysstat_dir": "/var/log/sysstat",
@@ -136,7 +136,7 @@ def status_recipient():
 
 
 def review_rule():
-    """(two reviews, another model reviews): the `review` block, off by default. Both say land, but after a change one land on the current content is enough."""
+    """(two reviews, another model reviews): the `review` block, off by default. Both must say land, and after a change both must approve the current content."""
     r = _block("review")
     return r.get("count", 1) == 2, r.get("other_model", False) is True
 

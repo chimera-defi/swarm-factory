@@ -2,7 +2,7 @@
 import hashlib, os, pathlib, re, shlex, shutil, subprocess, time
 from swarm.core import config as _config, derived as _derived, history, settings as _settings
 from swarm.core.landing import proof, ready, state as landing_state
-from swarm.core.paths import CHAIN
+from swarm.core.paths import job_of
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _CFG = ("user.name=swarm-train", "user.email=swarm@localhost")
@@ -260,7 +260,7 @@ def _rv_conflict_needs_resolve(why):
 
 def _review_refs(repo, root, job_tid):
     """(branch, sha, stem, prefix) of every review branch of this job, whatever its verdict."""
-    vtid = CHAIN.sub("", job_tid)
+    vtid = job_of(root, job_tid)
     ids = {vtid, _BASE_TID(vtid)} - {""}
     alts = "|".join(re.escape(x) for x in sorted(ids, key=len, reverse=True))
     mine = re.compile(rf"lane/((rv2?)-(?:{alts})(?:-(?:cont|retry\d*|rq|r\d+|t\d+|nodiff))*)-swarm")
@@ -273,7 +273,7 @@ def _review_refs(repo, root, job_tid):
 
 def _review_branches(repo, root, job_tid):
     """(branch, sha) of each review branch of this job whose verdict is land."""
-    vtid = CHAIN.sub("", job_tid)
+    vtid = job_of(root, job_tid)
     out = []
     for br, sha, stem, p in _review_refs(repo, root, job_tid):
         own = [f.name for f in (root / "out").glob(f"{stem}.*.log")]   # this attempt's logs first

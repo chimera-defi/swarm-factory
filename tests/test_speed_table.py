@@ -40,3 +40,7 @@ def test_summary_and_tsv():
         assert cells[2:6] == ["opencode", "deepseek-v4.1-flash", "3", "30.00"], cells
     finally:
         shutil.rmtree(d)
+
+
+def test_no_database_is_said_plainly(tmp_path):
+    assert R.run_summary(tmp_path / "none.db", tmp_path / "SPEED.tsv") == f"speed: skipped, no OpenCode database at {tmp_path / 'none.db'}"

@@ -133,8 +133,8 @@ def boost_model(L):
     return _prefixed_model(L, b["model"]) if isinstance(b, dict) and b.get("model") else None
 
 def _tier_model(L, m):
-    """Full provider-prefixed model id for a tier entry, using the lane's provider prefix when omitted."""
-    return _prefixed_model(L, m)
+    """Full provider-prefixed model id for a tier entry: its own model, else the lane's model; provider prefix when omitted."""
+    return _prefixed_model(L, m if m else L.get("model") or "")
 
 def task_priority(task):
     """The brief's integer priority (default 5): priority:/pri: header or opts."""
@@ -157,10 +157,10 @@ def tier_plan(L, task):
     out = []
     for a in raw or []:
         if isinstance(a, str): a = {"model": a}
-        if not isinstance(a, dict) or not a.get("model"): continue
+        if not isinstance(a, dict): continue
         fo = a.get("fallback_on_429", a.get("fallback_on"))
         fb = bool(fo) if not isinstance(fo, (list, tuple)) else any(str(x) == "429" for x in fo)
-        out.append({"model": _tier_model(L, a["model"]), "body": dict(a.get("body") or {}), "fallback_on_429": fb})
+        out.append({"model": _tier_model(L, a.get("model")), "body": dict(a.get("body") or {}), "fallback_on_429": fb})
     return out
 
 def is_429(text):
@@ -170,7 +170,7 @@ def is_429(text):
 def pool_models(L):
     """Every full model id a pool lane may run: its model, its models list, each <speed>_model, boost and configured tier models."""
     return list(dict.fromkeys([L["model"], *L.get("models", []), *(L[k] for k in L if k.endswith("_model")), *([m] if (m := boost_model(L)) else []),
-                               *(_tier_model(L, a if isinstance(a, str) else a.get("model")) for a in _tier_entries(L) if isinstance(a, str) or a.get("model"))]))
+                               *(_tier_model(L, a if isinstance(a, str) else a.get("model")) for a in _tier_entries(L))]))
 
 def boost_of(L, now=None):
     """The lane's active timed boost {model, until (epoch s or ISO UTC), cap?}, else None. Expiry is judged here, so a boost ends on its own."""
@@ -706,9 +706,16 @@ def used_up(L, name=None):
         v = (plan_used(lane) or 0) >= 0.98; _used[(_run.ROOT, lane)] = (time.time(), v)
     return v
 
+def pool_members(pool):
+    """Lanes of a pool: the free pool is derived from the free test, every other pool from the lanes' own `pool` setting."""
+    if pool == "free":
+        return [k for k, M in R["lanes"].items() if k in LANES and _run.routing.is_free_lane(M, k)]
+    return [k for k, M in R["lanes"].items() if k in LANES and M.get("pool") == pool]
+
 def _pool_open(k, M, now):
-    """A pool lane that may take work now: unheld, under cap, not spent or paid-halted."""
-    return not hold_active(k, now) and active.get(k, 0) < eff_cap(k) and not used_up(M, k) and not paid_halted(k)
+    """A pool lane that may take work now: cap above zero, under cap, unheld, not spent or paid-halted."""
+    cap_k = eff_cap(k)
+    return cap_k > 0 and active.get(k, 0) < cap_k and not hold_active(k, now) and not used_up(M, k) and not paid_halted(k)
 
 
 def pool_fair(lane, now=None):
@@ -757,10 +764,14 @@ def pool_yield_targets(lane, now=None):
     L = R["lanes"].get(lane, {})
     lk = _run.routing.lane_kind(L, lane)
     billing_payg = str(L.get("billing", "")).lower() == "payg"
-    if "pool" not in L and not billing_payg: return set()
+    if "pool" not in L and not billing_payg and lk != "free": return set()
     now = time.time() if now is None else now
     if _lane_unavailable(lane, L, now): return set()
-    if lk == "free": return set()   # free lanes are unaffected by quota balancing
+    if lk == "free":   # free lanes balance by running/cap share: a busier free lane leaves the brief to a less busy open one
+        mine = active.get(lane, 0) / max(1, eff_cap(lane))
+        return {k for k in pool_members("free")
+                if k != lane and _pool_open(k, R["lanes"][k], now)
+                and active.get(k, 0) / max(1, eff_cap(k)) < mine - 1e-9}
     if billing_payg:
         return {k for k, M in R["lanes"].items() if k != lane and k in LANES
                 and (str(M.get("billing", "")).lower() in ("plan", "promo")
@@ -793,18 +804,25 @@ def pool_yield(lane):
     """True: take nothing (this lane is held or at its effective cap). "share": a plan lane or pool sibling should get the next brief. Else False."""
     L = R["lanes"].get(lane, {})
     lk = _run.routing.lane_kind(L, lane)
-    if "pool" not in L and str(L.get("billing", "")).lower() != "payg": return False
+    if "pool" not in L and str(L.get("billing", "")).lower() != "payg" and lk != "free": return False
     now = time.time()
     if _lane_unavailable(lane, L, now, slots=True): return True
-    if lk == "free": return False
     return "share" if pool_yield_targets(lane, now) else False
 
+def _pool_member_can_start(k, tid, want, cwd, body, opts, rv, tier, age, now):
+    """Cheap checks first, then the lane's own refusal: whether pool member k can really start this brief now."""
+    M = R["lanes"].get(k, {})
+    if not _pool_open(k, M, now): return False
+    if want == "any" and not settings.lane(M, "any"): return False
+    if M.get("boxes_only"):
+        if (not _run.box_available() or not _run.box_slot_free(k) or _run.box_block_reason(k)
+                or _run.host_only(tid, opts, cwd, body)): return False
+    return not _run.lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, as_pool_member=True)
+
 def pool_can_take(pool, tid, want, cwd, body, opts, rv, tier, age):
-    """True when a lane of this pool can actually start this brief now."""
-    for k, M in R["lanes"].items():
-        if k in LANES and M.get("pool") == pool and not _run.lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age):
-            return True
-    return False
+    """True when a member of this pool can really start this brief now."""
+    now = time.time()
+    return any(_pool_member_can_start(k, tid, want, cwd, body, opts, rv, tier, age, now) for k in pool_members(pool))
 
 def go_plan_lane(lane):
     """True when this lane draws on the OpenCode Go plan (its meter and hold are the Go one)."""

@@ -79,3 +79,46 @@ def test_close_job_wires_the_branch_state_recording(tmp_path, monkeypatch):
     finally:
         con.close()
     assert row and row[1] == "w" and row[3] == "open", row
+
+
+def test_finish_records_the_actual_ref_of_a_dropped_branch(tmp_path, monkeypatch):
+    from fixtures_land import make_branch
+    repo = mkrepo(tmp_path / "repo")
+    name = make_branch(repo, "d", [("d.txt", "work")])
+    (tmp_path / "dropped.tsv").write_text(f"{name}\tsuperseded\n")
+    A.finish_branches(tmp_path, _task("d", repo, name))
+    row, = proof.ledger(tmp_path)
+    assert row[5] == "superseded"
+    assert row[4] == proof.lane_ref(repo, name)
+    assert git(repo, "rev-parse", row[4]).strip() == row[3]
+    (tmp_path / "STATUS.tsv").write_text("2026-01-01T00:00Z\tplain\td\tdropped\t\n")
+    items, _ = A.plan(tmp_path, repo)
+    with monkeypatch.context() as patch:
+        patch.setattr(A.landing_state, "archive_branch", lambda *args, **kwargs: False)
+        assert A.apply(tmp_path, repo, items)[0] == []
+        assert proof.ledger(tmp_path)[-1][4] == proof.lane_ref(repo, name)
+    assert A.apply(tmp_path, repo, items)[0] == [name]
+    assert proof.ledger(tmp_path)[-1][4] == proof.lane_ref(repo, name) == "refs/archive/" + name
+
+
+def test_finish_logs_failed_branch_and_continues(tmp_path, monkeypatch, caplog):
+    seen = []
+    def record(root, task, name, *args):
+        seen.append(name)
+        if name == "lane/a-swarm": raise OSError()
+    monkeypatch.setattr(A, "_finish_one", record)
+    task = _task("build", tmp_path, "lane/a-swarm")
+    task["box_refs"] = ["lane/b-swarm"]
+    A.finish_branches(tmp_path, task)
+    assert seen == ["lane/a-swarm", "lane/b-swarm"]
+    assert all(word in caplog.text for word in ("build", "lane/a-swarm", "OSError"))
+
+
+def test_job_completion_logs_a_failed_branch_record_and_goes_on(tmp_path, monkeypatch, caplog):
+    from swarm.core import execute
+
+    def fail(root, task): raise OSError()
+    monkeypatch.setattr(A, "finish_branches", fail)
+    monkeypatch.setattr(execute, "ROOT", tmp_path, raising=False)
+    execute._record_states({"id": "build"})
+    assert "branch state job=build failed: OSError" in caplog.text

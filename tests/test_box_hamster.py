@@ -4,6 +4,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 for p in (str(ROOT / "src"), str(ROOT)):
     if p not in sys.path:
@@ -24,6 +26,12 @@ def test_a_patch_on_the_flat_module_reaches_the_moved_client(monkeypatch):
     monkeypatch.setattr(flat.time, "sleep", lambda _s: None)
     assert flat.ask(flat.call, "b", limit=0)[0] == 124
     assert seen == ["create", "update"]
+
+
+def test_no_login_file_is_said_plainly(tmp_path, monkeypatch):
+    monkeypatch.setattr(hamster, "SEC", tmp_path)
+    with pytest.raises(SystemExit) as e: hamster.balance(hamster.call)
+    assert str(tmp_path / "token.json") in str(e.value) and "login" in str(e.value)
 
 
 def test_an_answer_that_edits_outside_the_named_files_or_breaks_syntax_changes_nothing(tmp_path):

@@ -1,5 +1,5 @@
 """The merge train never puts main back to an older state (a rewritten branch did, 12-23: 104 files)."""
-import json, os, pathlib, subprocess, sys
+import pathlib, subprocess, sys
 
 import pytest
 
@@ -337,3 +337,8 @@ def test_trailer_rewrite_carries_the_lane_and_model_trailer_onto_every_commit(re
                                                     "trailer_by_model": {"swe-2-1": "Devin", "swe-2-1-max": "Devin Max"}}})
     assert execute.used_model("devin", {"opts": {"model": "swe-2-1-max"}}) == ("swe-2-1-max", "Devin Max")
     assert execute.used_model("devin", {"opts": {}})[1] == "Devin"
+
+
+def test_a_test_run_on_a_box_never_takes_the_config_along(tmp_path):
+    """It names servers, keys and private repos, and the suite makes its own from the example."""
+    assert testrun._box_cmd("python3 -m pytest -q", tmp_path) == f"{testrun._uv_pytest(tmp_path)} -q"

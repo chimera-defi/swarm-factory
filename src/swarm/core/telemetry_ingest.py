@@ -225,6 +225,7 @@ def ingest_failures(now=None, lanes=None, hours=72):
         no_sha_advance = det.startswith("no-change") or bool(re.search(r"\bcommits=0\b", det)) or bool(sha_m and prior_sha == sha_m[1])
         sigterm_self = e == "fail rc=-15" and bool(dur_m) and int(dur_m[1]) <= 600 and no_sha_advance
         cause, blame = ("noop", "lane") if ok_noop else _tp.classify(e, det, lg, job, nbytes, sigterm_self=sigterm_self)
+        if (cause, blame) == ("cancelled", "self"): continue   # our own cancel, not one the provider made. Not a failure: every reader of this table would count it, up to drafting a fix brief
         if blame == "restart": carry.add(b)
         if cause == "crash":   # the provider's refusal can sit far above the tail; only opencode's own error line counts
             try: full = logp.read_text(errors="replace")
@@ -255,6 +256,7 @@ def ingest_failures(now=None, lanes=None, hours=72):
             con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (f"{job}|{lane}|{ts}", sub, bid))
         except sqlite3.Error: pass
     con.execute("DELETE FROM failures WHERE cause='no_diff_rv'")   # stale rows from before rv no-change was a clean review
+    con.execute("DELETE FROM failures WHERE cause='stopped_requeued' AND detail LIKE 'cancelled%'")   # filed before a cancel was told apart
     con.execute("UPDATE failures SET blame='restart' WHERE cause='stopped_requeued' AND blame!='restart'"); con.commit()
     for job, in con.execute("SELECT DISTINCT job FROM failures WHERE submitter='rv'").fetchall():   # a review filed before its base job was known
         if (who := _known_submitter(con, _rv_base(job) or "")): con.execute("UPDATE failures SET submitter=? WHERE job=? AND submitter='rv'", (who, job))
@@ -397,7 +399,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
     has_claude = any(_tp.claude_lane(l) for l in lanes.values())   # no Claude lane (or a test lane set): never read the transcripts
     job_cwd, _cr = {}, []
     def claude_recs():
-        if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1, root=root))
+        if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1))
         return _cr[0]
     try:
         _T["sync_lanes"](con, lanes, now); con.commit()
@@ -483,9 +485,9 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         stamp = root / ".claude_usage_ts"   # the day/model table is rebuilt at most hourly: a scan reads recent multi-GB transcripts (~20 s)
         if has_claude and not (stamp.exists() and _time.time() - stamp.stat().st_mtime < 3600):
             cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
-            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3, root=root)])
+            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3)])
             con.commit()
-            prows, psess = _tp.claude_usage_proj(root=root)   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
+            prows, psess = _tp.claude_usage_proj()   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
             cp_cols = ("day", "project", *cu_cols[1:])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
@@ -625,13 +627,14 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
     con = None
     try:
         lanes = _T["_cfg_lanes"]() if lanes is None else lanes
-        src = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        n_before, before = _nulls(src)
-        if dry:
-            con = sqlite3.connect(":memory:"); src.backup(con); src.close()
+        if dry:   # a copy in memory; with no db yet it starts empty, and the schema is made in the copy
+            con = sqlite3.connect(":memory:")
+            if path.exists():
+                src = sqlite3.connect(f"file:{path}?mode=ro", uri=True); src.backup(con); src.close()
             con.create_aggregate("median", 1, _Median); migrate(con, T=_T)
         else:
-            src.close(); con = _T["connect"](path=path)
+            con = _T["connect"](path=path)
+        n_before, before = _nulls(con)
         changes = con.total_changes
         rep = dict(dry_run=dry, **_backfill(con, lanes, now, str(ocdb or _T["OCDB"])))
         rep["lands_ts_filled"] = _T["lands_backfill_ts"](con, root=_T["ROOT"])
@@ -687,7 +690,7 @@ def _backfill(con, lanes, now, ocdb):
     if need_claude:
         keys = sorted({k for job, _lane, _st, _en in need_claude.values() for k in (job.lower(), _tp._base(job).lower()) if k})
         oldest = min(_epoch(ended).timestamp() for _job, _lane, _started, ended in need_claude.values())
-        recs = _tp._claude_records(max_age_d=max(_tp.CLAUDE_MAX_AGE_D, (_time.time() - oldest) / 86400 + 1), keys=keys, root=_T["ROOT"])
+        recs = _tp._claude_records(max_age_d=max(_tp.CLAUDE_MAX_AGE_D, (_time.time() - oldest) / 86400 + 1), keys=keys)
         cl_rows = {rid: cl for rid, (job, lane, started, ended) in need_claude.items() if (cl := _tp.claude_job_records(recs, job, _epoch(started), _epoch(ended)))}
     for rid, job, lane, started, ended, sids, _miss in rows:
         st, en = _epoch(started), _epoch(ended)

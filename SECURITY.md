@@ -9,7 +9,7 @@ Use "Report a vulnerability" on the Security tab of the GitHub repository. It is
 - Agents run without asking for each step. On this machine they run as your user, and a git worktree is not a sandbox. Queue only repos you trust, or run jobs on [a separate server or box](docs/SANDBOXES.md).
 - A lane sends the brief and the repo to its provider. `lanes.NAME.privacy` and `repos.private` decide which lane may see what.
 - Keys stay in files or the environment. The config names them as `file:PATH` or `env:NAME`. Job logs are scrubbed of known key shapes, which is a net and not a promise.
-- Your addresses, hosts, names and paths belong in `~/.config/crss/routing.json` and nowhere else. That file is never part of the repository.
+- Your addresses, hosts, names and paths belong in `~/.config/swarm/routing.json` and nowhere else. That file is never part of the repository.
 
 ## If you publish your own copy
 

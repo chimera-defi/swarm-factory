@@ -1,6 +1,7 @@
 """Merge train refusals that protect main, unsaved work, money and the train lock. Temp dirs only."""
 import fcntl
 import json
+import os
 import pathlib
 import threading
 import time
@@ -22,8 +23,8 @@ def _requirements_file(monkeypatch):
 LINES = "".join(f"l{i}\n" for i in range(20))
 
 
-def _train(swarm_stack, tmp_path, files=()):
-    st = swarm_stack({"plain": lane()})
+def _train(swarm_stack, tmp_path, files=(), routing=None):
+    st = swarm_stack({"plain": lane()}, **(routing or {}))
     from swarm.core.landing import train as M
     point_root(st.root, M)
     repo = mkrepo(tmp_path / "repo")
@@ -135,6 +136,14 @@ def test_a_branch_that_guts_a_file_is_refused_as_stale(swarm_stack, tmp_path):
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert train_state(root, "lane/dd-swarm")["state"] == "stale-base"
     assert (repo / "big.txt").read_text() == LINES
+
+
+def test_a_small_fix_to_a_small_file_is_not_stale(swarm_stack, tmp_path):
+    """Three lines gone from a seven line file is a fix; a rebase cannot change that share, so refusing it never ends."""
+    M, root, repo = _train(swarm_stack, tmp_path, [("small.py", "".join(f"a{i} = {i}\n" for i in range(7)))])
+    _branch(root, repo, "sm", [("small.py", "".join(f"a{i} = {i}\n" for i in range(4)))])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/sm-swarm")["state"] == "merged"
 
 
 def _req_cfg(repo): return land_cfg(repo) | {"requirements_file": "REQUIREMENTS.md"}
@@ -696,6 +705,64 @@ def _seed_waiting(root, repo, branch, files="c.txt", since=None):
     st = json.loads(p.read_text()) if p.exists() else {"branches": {}}
     st["branches"][branch] = {"state": "waiting-resolver", "repo": str(repo), "tid": branch[5:-5], "job_tid": branch[5:-5], "attempts": 0, "note": f"conflict: {files}", "since": since}
     p.write_text(json.dumps(st))
+
+
+def _seed_state(root, branch, **kw):
+    p = root / "train.json"
+    st = json.loads(p.read_text()) if p.exists() else {"branches": {}}
+    st["branches"][branch] = kw
+    p.write_text(json.dumps(st))
+
+
+def _seed_done(root, name, text="brief\n"):
+    (root / "done" / f"{name}.md").write_text(text)
+
+
+@pytest.mark.parametrize("mode", ["drop", "newest-drop", "second-review", "sensitive", "lockfile"])
+def test_a_resolved_branch_the_policy_vetoes_is_not_reentered(swarm_stack, tmp_path, mode):
+    routing = {"review": {"count": 2}} if mode == "second-review" else None
+    M, root, repo = _train(swarm_stack, tmp_path, routing=routing)
+    edits = {"sensitive": [("f.txt", "host = 8.8.8.8\n")], "lockfile": [("uv.lock", "version = 1\n")]}.get(mode, [("f.txt", "x\n")])
+    branch = make_branch(repo, "aa", edits)
+    _seed_done(root, "res-aa")
+    _seed_state(root, branch, state="resolving", res_id="res-aa", repo=str(repo), job_tid="aa", tid="aa")
+    if mode == "drop":
+        ready(root, "aa", verdict="land")
+        (root / "out" / "rv2-aa.plain.log").write_text("VERDICT: drop\n")
+    elif mode == "newest-drop":
+        _seed_done(root, "rv-aa", f"commit: {git(repo, 'rev-parse', 'main')}\n")
+        _seed_done(root, "rv2-aa", f"commit: {git(repo, 'rev-parse', branch)}\n")
+        drop = ready(root, "aa", verdict="drop")
+        land = root / "out" / "rv2-aa.plain.log"
+        land.write_text("VERDICT: land\n")
+        (root / "out" / "rv2-aa.reviewed").write_text(git(repo, "rev-parse", branch) + "\n")
+        os.utime(land, (time.time() - 100,) * 2)
+        os.utime(drop, (time.time(),) * 2)
+    elif mode == "second-review":
+        ready(root, "aa", verdict="land")
+        _seed_done(root, "rv2-aa")
+    else:
+        ready(root, "aa", verdict="land")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert not (repo / "f.txt").exists() and not (repo / "uv.lock").exists(), "vetoed resolved branch was merged"
+    assert train_state(root, branch).get("state") != "merged"
+    if mode == "second-review": assert "waits for its second review" in train_state(root, branch).get("note", "")
+
+
+def test_a_scoped_pass_ignores_other_repos_waiting_and_resolving_rows(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    other = mkrepo(tmp_path / "repoB")
+    _branch(root, repo, "aa", [("a.txt", "a\n")])
+    branchB = make_branch(other, "bb", [("b.txt", "b\n")])
+    ready(root, "bb", verdict="land")
+    _seed_done(root, "res-bb")
+    _seed_state(root, branchB, state="resolving", res_id="res-bb", repo=str(other), job_tid="bb", tid="bb")
+    _seed_waiting(root, other, "lane/goneB-swarm")
+    cfg = land_cfg(repo) | {"auto": [str(repo), str(other)], "tests": {repo.name: "true", other.name: "true"}}
+    M.run_tick(root=root, cfg=cfg, now=time.time(), only_repo=repo, only_branch="lane/aa-swarm")
+    assert train_state(root, "lane/aa-swarm").get("state") == "merged"
+    assert not (other / "b.txt").exists() and train_state(root, branchB).get("state") == "resolving"
+    assert train_state(root, "lane/goneB-swarm").get("state") == "waiting-resolver"
 
 
 def _taken(root, repo, rid, files):

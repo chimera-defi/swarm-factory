@@ -6,7 +6,7 @@ import fcntl, os, pathlib, time, types
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
-from swarm.core.landing.branch import (_active_holds, _hold_for, _hook_files, _live_hook_hold, _append_landed, _base_tid, _drop_job_reports, _drop_swarm_work, _dropped, _fork, _landed_skip, _main_ref, _moved_elsewhere, _ok_jobs, _park, _prep_repo,
+from swarm.core.landing.branch import (_active_holds, _hold_for, _hook_files, _live_hook_hold, _append_landed, _base_tid, _drop_job_reports, _drop_swarm_work, _dropped, _fork, _landed_skip, _main_ref, _ok_jobs, _park, _prep_repo,
                                        _proof, _ready_rows, _report_only_branch, _resolver_id, _review_none, _review_owner, _save, _set, _stale_base, _state, _tree_gate,
                                        _repo_owner, _undo_blocklist, _upstream, _UP, _visual_proof_gap, _worktree, _write_landing, _g, git)
 from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_count, _conflict_hash, _conflict_text, _dropped_landed, _had_brief, _how, _main_intent,
@@ -89,19 +89,21 @@ class Pass:
             if r[1] in dropped or tstates.get(r[1]) == "merged": continue
             verdicts = [x for x in (r[3] + "," + r[4]).split(",") if x != "none"]
             if r[5] == "READY" or tstates.get(r[1]) == "empty" or (not verdicts and r[8] in ok_jobs and not r[8].startswith(OPERATIONAL)):   # test finished unaudited branches before spending review tokens; drop-only branches are dead
-                approved = not _review_owner(self.root, r[8]) and (r[5] == "READY" or _review_none(self.root, r[8]) or _report_only_branch(r[7], r[1], requested=requested_files(_brief_text(self.root, _base_tid(r[8]))), brief=_brief_text(self.root, _base_tid(r[8]))))
+                approved = not _review_owner(self.root, r[8]) and (r[5] == "READY" or _review_none(self.root, r[8]) or _report_only_branch(r[7], r[1], requested=requested_files(_brief_text(self.root, _base_tid(r[8], self.root))), brief=_brief_text(self.root, _base_tid(r[8], self.root))))
                 self.by_repo.setdefault(r[7], []).append((r[1], r[8], r[0], approved))
-        self._reenter_resolved(ok_jobs, dropped)
-        self._close_dead_waiting(dropped)
+        self._reenter_resolved(ok_jobs, dropped, only_repo, only_branch)
+        self._close_dead_waiting(dropped, only_repo, only_branch)
     def _listed(self, branch):
         return any(branch == it[0] for items in self.by_repo.values() for it in items)
 
-    def _close_dead_waiting(self, dropped):
+    def _close_dead_waiting(self, dropped, only_repo=None, only_branch=None):
         """A waiting-resolver row that no gather lists and whose branch is gone, dropped or already on main gets a terminal state,
         so it stops holding a place in the queue of waits; a row that is still open stays as it is."""
         for branch, brst in list(self.st["branches"].items()):
             if brst.get("state") != "waiting-resolver" or self._listed(branch): continue
+            if only_branch and branch != only_branch: continue
             repo = brst.get("repo", "")
+            if only_repo and (not repo or os.path.realpath(repo) != os.path.realpath(only_repo)): continue
             if not (repo and os.path.isdir(repo)): state, note = "gone", "repo not found"
             elif not git(repo, "rev-parse", "--verify", "-q", branch): state, note = "gone", "branch deleted"
             elif branch in dropped: state, note = "parked", "branch dropped"
@@ -110,24 +112,27 @@ class Pass:
             _set(self.st, branch, state=state, note=f"waiting for a resolver ended: {note}")
             self.results.append(f"{os.path.basename(repo)} {branch}: {state} (waiting resolver ended: {note})")
 
-    def _reenter_resolved(self, ok_jobs, dropped):
+    def _reenter_resolved(self, ok_jobs, dropped, only_repo=None, only_branch=None):
         """A resolving row whose resolver brief is already done must re-enter the train (or get a terminal state with the reason),
         even when its branch is no longer listed in LAND_READY/work/."""
         root = self.root
         for branch, brst in list(self.st["branches"].items()):
             if brst.get("state") != "resolving" and not (brst.get("state") == "rv-conflict" and brst.get("res_id")): continue
+            if only_branch and branch != only_branch: continue
+            repo = brst.get("repo")
+            if only_repo and repo and os.path.realpath(repo) != os.path.realpath(only_repo): continue
             rid = brst.get("res_id", "")
             if not rid or not _brief_done(root, rid): continue
-            repo = brst.get("repo")
             if not (repo and os.path.isdir(repo)):
                 repo = next((r for r in restack.landing_repos(self.cfg, root)
                              if os.path.isdir(r) and git(r, "rev-parse", "--verify", "-q", branch)), "")
+            if only_repo and (not repo or os.path.realpath(repo) != os.path.realpath(only_repo)): continue
             if not repo:
                 self.say("", branch, f"gone (resolver {rid} done; branch or repo not found)", state="gone", note=f"resolver {rid} done; branch/repo not found")
                 continue
             name = pathlib.Path(repo).name
-            job_tid = brst.get("job_tid") or (restack.tid(branch) if branch.startswith("lane/") else _base_tid(restack.tid(branch)))
-            tid = _base_tid(job_tid)
+            job_tid = brst.get("job_tid") or (restack.tid(branch) if branch.startswith("lane/") else _base_tid(restack.tid(branch), root))
+            tid = _base_tid(job_tid, root)
             # the resolver's own output: the branch its job ran on (lane/res-<id>-swarm), or a -rs tip it left.
             # A resolver brief has review: none, so no verdict will ever make it READY: the parent's re-entry is its only consumer.
             resolv = next((c for c in (f"lane/{rid}-swarm", f"lane/{tid}-rs") if git(repo, "rev-parse", "--verify", "-q", c)), "")
@@ -146,17 +151,18 @@ class Pass:
                 self.say(name, branch, f"parked (resolver {rid} done; branch dropped)", state="parked", note=f"resolver {rid} done; branch dropped")
                 continue
             if self._listed(branch): continue
-            verdicts, changed = _rd.standing(repo, _main_ref(repo), branch, _base_tid(tid), root)
-            land = "land" in verdicts
+            verdicts, changed = _rd.standing(repo, _main_ref(repo), branch, _base_tid(tid, root), root)
+            veto = "land" in verdicts and _rd.policy_block(repo, _main_ref(repo), branch, _base_tid(tid, root), verdicts, root)
+            land = "land" in verdicts and not veto
             if not (land or (not verdicts and not changed and (job_tid in ok_jobs or tid in ok_jobs))):
                 if trainable and not verdicts and not changed:   # no verdict exists and none is coming: land the resolver's output itself
                     self.say(name, branch, f"parked (resolver {rid} output {resolv} is trained)", state="parked", note=f"resolver {rid} done; parent not READY, its output {resolv} is trained")
                     train_output()
                 else:
                     self.say(name, branch, f"parked (resolver {rid} done; branch is not READY)", state="parked",
-                             note=f"resolver {rid} done; branch {_rd.CHANGED if changed and not verdicts else 'is not READY (no land verdict)'}")
+                             note=f"resolver {rid} done; branch {veto or (_rd.CHANGED if changed and not verdicts else 'is not READY (no land verdict)')}")
                 continue
-            approved = not _review_owner(root, job_tid) and (land or _review_none(root, job_tid) or _report_only_branch(repo, branch, requested=requested_files(_brief_text(root, _base_tid(job_tid))), brief=_brief_text(root, _base_tid(job_tid))))
+            approved = not _review_owner(root, job_tid) and (land or _review_none(root, job_tid) or _report_only_branch(repo, branch, requested=requested_files(_brief_text(root, _base_tid(job_tid, root))), brief=_brief_text(root, _base_tid(job_tid, root))))
             self.by_repo.setdefault(repo, []).append((branch, job_tid, name, approved))
     # ---- order
     def order(self):
@@ -230,7 +236,7 @@ class Pass:
             return (0, age, br)
         items = sorted(items, key=item_key)
         self.runs[repo] = run = types.SimpleNamespace(
-            repo=repo, name=name, is_pr=is_pr, main=base_ref, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green={}, pending=[],
+            repo=repo, name=name, is_pr=is_pr, main=base_ref, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green={}, pending=[], conflicts=set(),
             approved=[x for x in items if x[3]], untested=[x for x in items if not x[3]])
         return run
     # ---- pick
@@ -260,12 +266,15 @@ class Pass:
             if not held and time.monotonic() >= deadline and all(self._proven(repo, x) for x in self.by_repo[repo] if x[3]): continue   # a slow repo never delays another repo's stack test
             run = self._repo(repo) if any(x[3] for x in self.by_repo[repo]) else None
             if not run or not run.approved: continue
+            conflicts = run.conflicts
             if self.is_auto(repo):
-                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline)
-            run.approved.sort(key=lambda x: run.passed.index(x[0]) if x[0] in run.passed else len(run.passed))   # stack order, so each merge gives a tree already tested
-            while run.pending or run.approved and run.count < self.per_tick:
-                nxt = run.approved[0] if run.approved and run.count < self.per_tick else None
-                if run.count and time.monotonic() >= deadline and nxt and not self._main_moved(nxt) and nxt[0] not in run.passed: nxt = None
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts)
+            # stack order, so each merge gives a tree already tested; the stack's conflicts next: they need no test slot, so a full stack cannot starve a resolver
+            run.approved.sort(key=lambda x: run.passed.index(x[0]) if x[0] in run.passed else len(run.passed) + (x[0] not in conflicts))
+            fits = lambda: run.approved and (run.count < self.per_tick or run.approved[0][0] in conflicts)
+            while run.pending or fits():
+                nxt = run.approved[0] if fits() else None
+                if run.count and time.monotonic() >= deadline and nxt and not self._main_moved(nxt) and nxt[0] not in run.passed and nxt[0] not in conflicts: nxt = None
                 if run.pending and (not nxt or nxt[0] not in run.passed): self.settle(run)   # may put branches back at the front
                 elif not nxt: break
                 else: self.branch(run, run.approved.pop(0))
@@ -294,7 +303,7 @@ class Pass:
             else:
                 self.say(name, branch, "already landed", state="")
                 return
-        b = types.SimpleNamespace(run=run, repo=repo, name=name, branch=branch, job_tid=job_tid, tid=_base_tid(job_tid), approved=approved,
+        b = types.SimpleNamespace(run=run, repo=repo, name=name, branch=branch, job_tid=job_tid, tid=_base_tid(job_tid, self.root), approved=approved,
                                   item=item, is_pr=run.is_pr, wt=run.wt)
         b.ids = dict(repo=str(repo), tid=b.tid, job_tid=job_tid)
         b.brst = self.st["branches"].setdefault(branch, {})
@@ -474,9 +483,14 @@ class Pass:
             rc, _ = _g(wt, "commit", "-q", "--no-edit") if joins else _g(wt, "-c", "core.editor=true", "rebase", "--continue")
         b.rr = rr
         if rc: return self.conflict(b, joins)
+        if b.branch in b.run.conflicts and b.run.count > self.per_tick:   # let past the slot limit as a stack conflict, but it applies: it waits for a slot
+            b.run.count -= 1
+            self.say(b.name, b.branch, "waiting (no test slot left this pass)")
+            return True
 
     def conflict(self, b, joins):
         """A real conflict: one resolve per conflict, else park."""
+        if b.branch in b.run.conflicts: b.run.count -= 1   # skipped in the stack scan, no test slot used
         st, root, repo, wt, main, branch, candidate, brst, rr = self.st, self.root, b.repo, b.wt, b.main, b.branch, b.candidate, b.brst, b.rr
         files = git(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
         hunks = _conflict_text(wt, files)
@@ -605,8 +619,8 @@ class Pass:
         b.tcmd = tcmd = _tests_for(repo, wt, b.sha_main, train, self.tests, b.name)   # a sha: a test box has no origin/<default>
         b.sha = git(repo, "rev-parse", train)
         tree = git(repo, "rev-parse", f"{b.sha}^{{tree}}")
-        proven = brst.get("tested") == b.src and (brst.get("base") == b.sha_main and git(repo, "rev-parse", f"{brst.get('sha')}^{{tree}}") == tree
-            or not self.is_auto(repo) and brst.get("rv", "") == b.rvkey and _moved_elsewhere(repo, b.src, brst.get("base"), b.sha_main))   # an owner PR: main moved only in other files
+        proven = (brst.get("tested") == b.src and brst.get("base") == b.sha_main
+                  and git(repo, "rev-parse", f"{brst.get('sha')}^{{tree}}") == tree)
         b.certain = proven or b.run.green.get(tree, True)   # False: only a later tree of the stack was tested, so main may not stop here
         if tree in b.run.green or proven: ok, tail = True, ""
         elif b.run.pending:   # the stack broke before this branch

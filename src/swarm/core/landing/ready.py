@@ -2,7 +2,7 @@
 import bisect, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT   # noqa: F401  (callers read CODE here)
+from swarm.core.paths import CODE, ROOT, job_of   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 
@@ -119,10 +119,11 @@ def newest_verdict(tid, root=None, names=None):
     return max(got)[1] if got else ""
 
 
-def _asked(prefix, tid):
+def _asked(prefix, tid, root=None):
     """This review was asked for: a branch from before review.count was 2 has no second brief and waits for none."""
+    root = pathlib.Path(root or ROOT)
     name = re.compile(rf"{re.escape(prefix)}-{re.escape(tid)}(?:-cont|-retry|-rq|-nodiff)*\.md")
-    return any(name.fullmatch(n) for d in ("queue", "taken", "done") for n in starting(listing(ROOT / d), f"{prefix}-{tid}"))
+    return any(name.fullmatch(n) for d in ("queue", "taken", "done") for n in starting(listing(root / d), f"{prefix}-{tid}"))
 
 
 CHANGED = "changed after its review"
@@ -183,6 +184,27 @@ def standing(repo, main, br, tid, root=None, names=None):
     got = (verdict(p, tid, root, names, same if other else None) for p in ("rv", "rv2"))
     return [x for v in got for x in v.split(",") if x != "none"], bool(other)
 
+
+def policy_block(repo, base, br, tid, verdicts, root=None, names=None):
+    """Why a branch carrying a land verdict must not land, or "" (drop, second review, sensitive diff, lockfile-only, newest drop)."""
+    root = pathlib.Path(root or ROOT)
+    if names is None:
+        try: names = sorted(p.name for p in (root / "out").iterdir())
+        except OSError: names = []
+    if "drop" in verdicts: return "a reviewer said drop"
+    if config.review_rule()[0]:
+        v1, v2 = verdict("rv", tid, root, names), verdict("rv2", tid, root, names)
+        if any(v == "none" and _asked(p, tid, root) for p, v in (("rv", v1), ("rv2", v2))): return ONE_OF_TWO
+    if _lockfile_only(repo, base, br): return LOCKFILE_ONLY
+    if _rv.sensitive_diff(repo, base, br):
+        same, other = reviewed_as_is(repo, base, br, tid, root)
+        only = same if other else None
+        cur = {p: verdict(p, tid, root, names, only=only).split(",") for p in ("rv", "rv2")}
+        if "drop" in cur["rv"] or "drop" in cur["rv2"]: return "an adversarial reviewer said drop"
+        if "land" not in cur["rv2"]: return ADVERSARIAL_WAIT
+        if "land" not in cur["rv"]: return "waits for its review"
+    if newest_verdict(tid, root, names) == "drop": return NEWEST_DROP
+    return ""
 
 LANDED_F = lp.landed_file(ROOT)
 LANDED = lp.landed_set(ROOT)  # proven-landed receipts (a hint only; proof decides)
@@ -254,13 +276,13 @@ def _reap(root, repo, branch):
 def _tidied(repos, states, cache=None):
     """Unmerged branches whose worktree is gone and whose chain (a, a-cont, ...) ended ok, one per chain: still work to land.
     An earlier attempt's branch stands in only when the last attempt has none of its own."""
-    last, order = {restack.CHAIN.sub("", t): t for t in states}, {t: i for i, t in enumerate(states)}   # states run oldest to newest
+    last, order = {job_of(ROOT, t): t for t in states}, {t: i for i, t in enumerate(states)}   # states run oldest to newest
     dropped = dropped_branches()
     for repo in repos:
         found = {}
         for line in git(repo, "for-each-ref", "--no-merged", base_of(repo, cache), "--format=%(refname:short)%09%(worktreepath)", "refs/heads/lane/*-swarm").splitlines():
             br, _, wt = line.partition("\t")
-            tid = restack.tid(br); end = last.get(restack.CHAIN.sub("", tid))
+            tid = restack.tid(br); end = last.get(job_of(ROOT, tid))
             if br not in dropped and restack.OPEN.match(br) and states.get(end) == "ok" and f"lane/{end}-swarm" not in LANDED and (tid == end or not lp.lane_ref(repo, f"lane/{end}-swarm")):
                 found[end] = max(found.get(end, (-2, "", "")), (order.get(tid, -1), br, wt))
         yield from ((end, br, repo) for end, (_, br, wt) in found.items() if not wt)
@@ -400,7 +422,7 @@ def _rows(repos=(), skip_no_code=True):
             if (tid, br, repo) in tidied: continue   # nothing left to land
         if skip_no_code and landing_state.report_only_or_empty(repo, br, base): continue   # machinery output or no-op: nothing a landing owner may merge
         if os.path.basename(os.path.realpath(repo)) in unowned: continue   # after the landed checks, so a finished worktree is still cleared
-        vtid = restack.CHAIN.sub("", tid)   # continuations share the logical job's one review
+        vtid = job_of(ROOT, tid)   # continuations share the logical job's one review
         state = states.get(tid)
         owns = (state == "ok") if state is not None else (tid != vtid or len(attempts.get(vtid, [tid])) == 1)
         v1, v2 = (verdict_cached("rv", vtid), verdict_cached("rv2", vtid)) if owns else ("none", "none")   # a continuation's verdict never leaks onto its failed predecessor
@@ -418,6 +440,11 @@ def _rows(repos=(), skip_no_code=True):
         if ready:   # the train merges what was reviewed: a verdict on an older state of the branch does not count
             now, changed = standing(repo, base, br, vtid, names=out_names)
             if changed and "land" not in now: ready, warn = "", CHANGED
+            elif changed and two:
+                same, other = reviewed_as_is(repo, base, br, vtid)
+                cur = {p: verdict(p, vtid, names=out_names, only=same if other else None).split(",") for p in ("rv", "rv2")}
+                if "drop" in cur["rv"] or "drop" in cur["rv2"]: ready, warn = "", "a reviewer said drop"
+                elif any("land" not in v and _asked(p, vtid) for p, v in cur.items()): ready, warn = "", ONE_OF_TWO
             elif two and ("drop" in now or not changed and any(v != "none" and "land" not in v for v in (v1, v2))): ready, warn = "", "a reviewer said drop"
             elif _lockfile_only(repo, base, br): ready, warn = "", LOCKFILE_ONLY
             elif _rv.sensitive_diff(repo, base, br):

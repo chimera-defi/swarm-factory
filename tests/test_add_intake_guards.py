@@ -159,6 +159,18 @@ def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys
     assert "out/result.csv exists in" not in capsys.readouterr().out, "a named write target is not an input"
 
 
+def test_oversized_brief_with_a_literal_key_is_rejected_before_it_is_split(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack, {"free": lane(brief_max=500)})
+    repo = mkrepo(tmp_path / "repo")
+    token = "sk-" + "abcdefgh12345678"
+    body = f"Use the literal key {token} when calling the service.\n" + "".join(
+        f"part {i} has its own unique line of enough length to overflow the lane limit. " for i in range(20))
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "secretbig", _brief(repo, body))
+    assert "private literal key/token" in str(e.value)
+    assert not list((st.root / "queue").glob("secretbig*"))
+
+
 def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_removes(swarm_stack, tmp_path, capsys, monkeypatch):
     monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"payroll": r"(?i)\bpayroll\b"}, ""))
     st, sw = _cli(swarm_stack, {"pub": lane(privacy="public"), "free": lane(privacy="any")})

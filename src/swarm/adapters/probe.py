@@ -376,12 +376,21 @@ def quota_window_cell(q):
     head = " | ".join(parts) if parts else "no reading"
     return f"{head} | read {age_s} ago" if parts else head
 
+def _hand_reading(root, lane, now):
+    """Cell fields for a reading entered by hand on a lane with no meter (no window to file it under), shown for one day; display only."""
+    rec = read_meter_state(root or ".").get(lane)
+    if not isinstance(rec, dict) or rec.get("source") != "operator" or rec.get("windows"): return None
+    at, pct = rec.get("at"), rec.get("used_pct")
+    if at is None or pct is None or now >= reading_reset({"kind": "daily", "resets": "rolling"}, at): return None
+    return {"windows": [{"kind": "daily", "used_pct": pct}], "used_pct": pct, "age_s": now - at, "source": "operator"}
+
 def quota_pulse_lines(R, root=None, now=None):
     """Per-lane pulse rows: windows, used%, target, next reset, meter age and source."""
     now = _now(now); rows = []
     for lane in (R.get("lanes") or {}):
         q = lane_quota(R, lane, root, now)
         q["target_pct"] = q["target_pct"] if q["kind"] == "flat" else None
+        if q["used_pct"] is None and (said := _hand_reading(root, lane, now)): q.update(said)
         rows.append(q)
     target = quota_target(R)
     lines = [f"quota target {target * 100:.0f}%"]
@@ -563,6 +572,7 @@ def apply_ultrafast(name, d, now=None):
         def mut(r):
             lane = (r.get("lanes") or {}).get(name)
             if isinstance(lane, dict):
+                if not settings.lane(lane, "auto_boost"): return
                 if (gone := lane.get("boost_cleared") or {}).get("until") == end: return   # errors cleared this window's boost: wait for the next one
                 lane.pop("boost_cleared", None)
                 old = lane.get("boost") if isinstance(lane.get("boost"), dict) else gone
@@ -679,5 +689,7 @@ def flyrouter_guard():
     if not changed[0]:
         return 0
     text = f"FlyRouter charged (usage {used}); its swarm lane is off."; print(text)
-    if cmd := settings.alert_cmd("swarm", text): subprocess.run(cmd)
+    if cmd := settings.alert_cmd("swarm", text):
+        try: subprocess.run(cmd)
+        except OSError: print(f"flyrouter_guard: notify program {cmd[0]} is not installed")
     return 1

@@ -1,7 +1,7 @@
 """Where the swarm's code is (CODE) and where its state is (ROOT): queue, history and logs live in ROOT.
 The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory. Installed as a wheel, CODE is the
 package folder and ROOT is swarm-factory in the user's state folder. SWARM_ROOT overrides all of them."""
-import json, os, pathlib, re, shutil, sys, threading
+import json, os, pathlib, re, sys, threading
 
 _PKG = pathlib.Path(__file__).resolve().parents[1]
 WHEEL = _PKG.parent.name != "src"   # a checkout, a release and a box copy all hold src/swarm
@@ -11,6 +11,14 @@ if os.environ.get("SWARM_TEST") or os.path.basename(sys.argv[0]).startswith("tes
     try: import testguard; testguard.install()
     except ModuleNotFoundError: pass   # a test copied only some files, or a wheel
 CHAIN = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
+
+
+def job_of(root, tid, chain=CHAIN):
+    """tid without its chain suffixes. A job's own id may end in -rN: when no brief has the stripped name, the shortest -rN name that has one is the job."""
+    short, tid = chain.sub("", tid or ""), tid or ""
+    has = lambda name: any(os.path.exists(os.path.join(root, d, f"{name}.md")) for d in ("done", "queue", "taken", "queue-parked", "queue-merged"))
+    names = [tid[:m.end()] for m in re.finditer(r"-r\d+(?=-|$)", tid) if m.end() > len(short)]
+    return next((n for n in names if not has(short) and has(n)), short)
 
 
 def state_root(code=CODE):
@@ -24,11 +32,11 @@ def state_root(code=CODE):
 
 
 ROOT = state_root()
-CRSS = os.environ.get("CRSS") or shutil.which("crss") or os.path.expanduser("~/.local/bin/crss")   # units run with a short PATH
 
 
 def installed():
     """True when this code is what the swarm runs: the state directory's current release names that directory, and this file is in it."""
+    if WHEEL: return True   # a wheel is its own release: there is no current link to name it
     try:
         named = pathlib.Path((ROOT / "current" / "STATE_ROOT").read_text().strip()).resolve()
     except OSError:

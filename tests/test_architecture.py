@@ -10,7 +10,7 @@ PKG = TOP / "src" / "swarm"
 MOST = {"cycle": 0, "STATUS.tsv": 0, "landed.txt": 0, "routing.json": 0, "telemetry.db": 0}   # only ever lowered; 0 since the root modules moved into the package
 STATE_OWNER = {"STATUS.tsv": "core/history", "landed.txt": "core/landing", "LAND_READY.tsv": "core/landing", "train.json": "core/landing",
                "rebase.json": "core/landing", "routing.json": "core/config", "telemetry.db": "core/telemetry",
-               "queue/": "core/queue", "releases/": "core/release"}
+               "queue/": "core/queue", "releases/": "core/release", "unlanded_rows.json": "addons/unlanded"}
 
 
 def target():

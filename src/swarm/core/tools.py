@@ -25,6 +25,9 @@ class Job:
 class Tool:
     """The interface. A subclass sets what differs and writes command()."""
     name = ""                      # filled in from the file name
+    program = ""                 # the program of this machine its jobs run; None: the tool's name, "": none
+    install = ""                   # public shell command that installs that program; empty: none known
+    loss = ""                      # what is off without it; empty: "NAME lanes cannot run"
     problem = ""                   # why no adapter could be loaded, else empty
     # what it is
     checkout = True                # works in a git checkout; False: one prompt to a remote API (no nice, memory cap, stall watch or load hold)

@@ -22,7 +22,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 |---|---|
 | `lint-brief FILE` | Check a brief without queuing it. |
 | `add FILE [--id ID]` | Check and queue a brief. `--replace ID` cancels that job and queues the file instead. |
-| `status [ID...]` | Queue, lanes and recent results. With an ID, that job and its review verdict. `--json` for scripts, `--all` for detail. |
+| `status [ID...]` | Queue, lanes and recent results. With an ID, that job and its review verdict. `--json` for scripts, `--all` for detail, `--providers` for one row per lane (provider, model, free/plan/credit/pay per use/unknown, lane, private repos, run/cap, state). |
 | `queue` | Count queued briefs by submitter, repo and lane. |
 | `ls` | List jobs in `queue/`, `taken/` and `done/`, plus dropped jobs. |
 | `show ID`, `edit ID`, `bump ID [N]` | Read, edit or reprioritise a queued brief. |
@@ -40,8 +40,9 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | `land [ID] [--dry]` | Refresh the list of branches ready to land. With an ID, show its diff stat. It does not merge. |
 | `tidy [--dry-run]` | Remove finished worktrees, scratch paths and old logs. |
 | `groom [--dry-run]` | Clean the queue: drop dead briefs, merge duplicates. |
+| `sync-public` | Publish `main` to the [public copy](#public-copy), if it changed. |
 | `deploy [SHA]` | Build and smoke-test a release, then point `current` at it. Default is `main`. |
-| `deploy --list`, `deploy --back` | List releases, or return to the previous one. This rolls back swarm itself, not your repos. |
+| `deploy --list`, `deploy --back` | List releases, or return to the previous one. This rolls back swarm itself, not your repos. Your config file stays as it is, unless the older release cannot read it: then the one saved with that release is put back and yours is kept as `<config>.before-back`. |
 
 ### Look back
 
@@ -94,6 +95,20 @@ Swarm keeps state in its checkout. `SWARM_ROOT` overrides the location.
 | `LANDING.md` | What the last landing passes did. |
 | `STUCK.md` | Jobs given up after repeated attempts. |
 | `STOP`, `DRAIN` | Flag files: stop the runner, or start no new jobs. |
+
+## Public copy
+
+`swarm sync-public` publishes `main` to `export.remote` as one commit, after the checks below and the copy's own tests. `scripts/export.sh OUTDIR` builds and checks the same copy without publishing it. Both need [gitleaks](https://github.com/gitleaks/gitleaks) on `PATH` and refuse without it. Without `export.remote`, `sync-public` says that nothing is published and exits 0.
+
+The copy is refused for:
+
+- what looks private: a network address, an internal host name, a home path, an e-mail address, the name of a key under `.ssh`, a private key, a login of this machine;
+- a file that is never published (`.env` and key files, to-do and ledger notes), a dead link in a page, and any gitleaks finding;
+- a value of your config or of a `box.env` file, and each word of `export.private`.
+
+The shape checks have no off switch: no config key lets an address, a path or any other look through. For a false hit, change the text to a documentation value such as `192.0.2.1`, `example.com` or `/home/you`, or keep the file out of the copy by listing it in `scripts/export.private`. A `private value (KEY)` finding is different: when that value of your config may be public, add it to `export.public`. A word in `export.private` stays refused.
+
+A failed run prints its findings, keeps one line for `swarm status` and exits 1. After a refused export, check, review or test it is not retried until `main` or an `export.*` setting changes: until then it prints `not retried: ...` and exits 1. Other failures, such as a push, are retried on every run. After any other fix, delete `mirror.json` in the state folder to run it again.
 
 ## Config
 
@@ -217,7 +232,6 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `site.supply_only` | `{}` | Repo name -> regular expression of the only paths automatic module passes may read. |
 | `site.supply_words` | `[]` | Regular expressions of paths automatic module passes skip, besides vendored, test and build files. |
 | `site.opencode_key` | `"~/.config/swarm/secrets/opencode.key"` | Key file of the OpenCode lanes. |
-| `site.omp_key` | `"~/.config/swarm/secrets/omp.key"` | Key file of the media and search service. |
 | `site.agent37_key` | `"~/.config/swarm/secrets/agent37.key"` | Key file of the Agent37 sandboxes. |
 | `site.hamster_secrets` | `"~/.config/swarm/secrets/hamster"` | Folder of the Hamster login files. |
 | `site.hamster_instance` | `""` | Hamster instance to use. |
@@ -321,7 +335,6 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `archive.ledger_files` | `[]` | Files whose edit has to land: a branch that changes one is not archived as a report. |
 | `limits.min_free_mem_kb` | `0` | Free memory needed to start a job. 0: a tenth of this machine's memory, at most 4 GB. |
 | `limits.surge_load_per_core` | `0.7` | Load per core below which extra jobs may start. |
-| `limits.lane_cap_ceiling` | `0` | Highest cap a lane may be given. 0: no ceiling. |
 | `tuning.job_token_cap` | `0` | Tokens after which an OpenCode job is stopped; its work so far is kept. 0: no cap. |
 | `tuning.skip_superseded_reviews` | `true` | Skip the review of a commit that a newer one of its branch replaced. |
 | `tuning.max_attempts` | `4` | Attempts before a job is listed in STUCK.md. |
@@ -377,7 +390,6 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `tidy.tmp_globs` | `[]` | Extra name patterns in the temp directory that clean-up may delete after a day. "name-*/file": only when that file is inside. The swarm's own are built in. |
 | `tidy.tmp_dirs` | `[]` | Folders in the temp directory whose entries clean-up may delete after three days, for example one a tool keeps its scratch files in. |
 | `tidy.archive_dirs` | `[]` | Extra folders in the swarm directory whose week-old briefs move to done/. |
-| `tidy.keep_dirs` | `[]` | Folder names in the swarm directory that clean-up leaves alone. |
 | `privacy.markers` | `{}` | Extra private words: name -> regular expression. A brief that matches never goes to a public lane. |
 | `review.sensitive` | `[]` | Regular expressions. A change with a matching path or changed line always gets a full review and a second, adversarial one, for example "(^|/)auth/". |
 | `review.shrink_low_risk` | `false` | Skip the review of docs-only changes and shorten the review of tiny ones. |
@@ -460,14 +472,13 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `lanes.NAME.any` | `true` | false: takes only jobs that name this lane (or a lane in also_takes), never `lane: any`. |
 | `lanes.NAME.also_takes` | `[]` | Lanes whose pinned jobs this lane may take too. |
 | `lanes.NAME.keep_pins` | `""` | What happens to a job pinned to this lane while it is busy. wait: no other lane takes it for the first ten minutes; always: never, except a sandbox command on a lane that can use boxes. Empty: a lane that is free may take it. |
-| `lanes.NAME.defer_to` | `""` | Pool that gets a public `lane: any` job first when it has a free lane, from wait_s until the job is 30 minutes old. |
+| `lanes.NAME.defer_to` | `"free"` | Pool that gets a public `lane: any` job first when it has a free lane, from wait_s until the job is 30 minutes old. Default: free (every free lane); empty turns it off; a free lane never defers. |
 | `lanes.NAME.brief_max` | `0` | Longest brief in bytes. 0: no limit. |
 | `lanes.NAME.spacing_s` | `0` | Least seconds between two starts, when more than the schedule's. |
 | `lanes.NAME.stall_s` | `0` | Seconds without output before a job counts as stuck. 0: the default for its type. |
 | `lanes.NAME.wait_s` | `0` | Seconds a job waits here before it is left to the pool in defer_to. |
 | `lanes.NAME.offload_key` | `false` | Its key may be sent to a rented sandbox. |
 | `lanes.NAME.meter` | `""` | How its quota is read: prime, vercel, stencil, go or commandcode; or browser, which starts a Claude session on the signed-in Fireworks page. Empty: by its gateway, when that is one of these names. |
-| `lanes.NAME.stop_percent` | `{}` | Quota use that stops new jobs, per window. |
 | `lanes.NAME.quota_target` | `0.5` | Share of its plan window to aim for. |
 | `lanes.NAME.quota_windows` | `[]` | Quota windows of its plan: rolling, daily, weekly, monthly. |
 | `lanes.NAME.free_models` | `[]` | Models of this lane that cost nothing. |
@@ -488,8 +499,9 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `lanes.NAME.options` | `{}` | Request options for its model, for example {"reasoningEffort": "high"}. |
 | `lanes.NAME.effort` | `""` | Thinking effort, for a tool that takes one. Empty: medium. |
 | `lanes.NAME.limit` | `{}` | Its model's limits, {context, output} in tokens, so that long jobs are compacted in time. |
-| `lanes.NAME.tiers` | `{}` | Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high. |
+| `lanes.NAME.tiers` | `{}` | Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high; an entry without model uses the lane's model. |
 | `lanes.NAME.boost` | `{}` | Another model for a while: {model, until, cap, variant}. It ends by itself, or after three provider errors in a row. |
+| `lanes.NAME.auto_boost` | `true` | Let a meter read write this lane's timed boost. false: never write one; a pinned lane stays on its model. |
 | `lanes.NAME.zdr` | `false` | Ask the provider for zero data retention, where it takes the x-cmd-zdr header. Unset: judged by base_url. |
 | `lanes.NAME.light_model` | `""` | Model for reviews, for a tool that runs its own models. |
 | `lanes.NAME.trailer` | `""` | Commit trailer of its jobs, Name <address>. Empty: none. |
@@ -500,7 +512,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `lanes.NAME.windows` | `[]` | Quota windows as in quota_windows, or price windows: {days, utc, price_mult}. |
 | `lanes.NAME.budget_jobs` | `0` | Jobs it may start before its reset. 0: not counted. |
 | `lanes.NAME.meter_url` | `""` | Address that tells what is left of its quota. |
-| `lanes.NAME.max_cap` | `0` | Highest cap it may be given, 1 to 8. Unset: limits.lane_cap_ceiling. |
+| `lanes.NAME.max_cap` | `0` | Highest cap it may be given, 1 to 8. |
 | `lanes.NAME.backlog_offpeak` | `false` | Queue more work for it while its price window is cheap. |
 | `lanes.NAME.price_in` | `0.0` | Dollars per million input tokens. |
 | `lanes.NAME.price_out` | `0.0` | Dollars per million output tokens. |

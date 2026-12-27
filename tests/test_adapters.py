@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from conftest import REPO, git, lane, mkrepo
+from swarm.core import needs
 
 BRIEF = "cwd: /x\nlane: any\n\nFix the parser.\n"
 JOB = ["nice", "-n", "10", "ionice", "-c3"]
@@ -38,8 +39,9 @@ def built(stack, name, repo, tid="fix-x", limit=1200, **opts):
 
 
 @pytest.fixture
-def stack(swarm_stack, fake_bin, tmp_path):
+def stack(swarm_stack, fake_bin, tmp_path, monkeypatch):
     fake_bin.add_runner_fakes()
+    monkeypatch.setattr(needs, "lane_missing", lambda lane: None)   # these tests build commands; no tool has to be installed
     s = swarm_stack(LANES); s.repo = mkrepo(tmp_path / "repo")
     git(s.repo, "checkout", "-q", "-b", "lane/x"); (s.repo / "a.txt").write_text("changed\n"); git(s.repo, "commit", "-qam", "change")
     return s

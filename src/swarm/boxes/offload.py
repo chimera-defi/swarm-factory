@@ -2,7 +2,7 @@
 import contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, sys, threading, time, urllib.request
 from swarm.core import config as _config, history, pools, secrets as _secrets, settings, tools
 from swarm.core.execute import CommitError
-from swarm.core.brief import options, parse_headers
+from swarm.core.brief import options, parse_headers, without_retry_note
 from . import agent37, job, mirror, outputs, providers
 from .outputs import _tar_has_secret
 from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, box_brief, box_report, done_reports_named, host_file_brief, host_need, kind_prefix, live_file_named, read_only_job, same_path_brief, write_ok, write_targets
@@ -43,7 +43,8 @@ def host_wait(tid, opts, cwd="", body="", lane=None):
     return host_only(tid, opts, cwd, body) and ((_run.busy[0] and not _run.host_floor()) or _run.host_full() or not _run.host_mem_ok(settings.get("limits.job_mem_max", pools.R), 1))
 def job_slice():
     pct = int(_sched("host_cpu_pct")) or (os.cpu_count() or 1) * 50
-    r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", _run.JOB_SLICE, f"CPUQuota={pct}%"], capture_output=True, text=True)
+    try: r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", _run.JOB_SLICE, f"CPUQuota={pct}%"], capture_output=True, text=True)
+    except OSError as e: return _run.note("host", "-", "job CPU ceiling not set", str(e)[:160])   # no systemctl: jobs then say what is missing themselves
     if r.returncode: _run.note("host", "-", "job CPU ceiling not set", r.stderr.strip()[:160])
 _TEST_FILE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*test_[\w.-]+\.py\b")
 _BIG_SUITE = re.compile(r"(?i)\b(?:whole|entire|full)\s+(?:test\s+)?suite\b|\ball\s+(?:the\s+)?tests\b|\bevery\s+test\b")
@@ -57,7 +58,7 @@ def _negated(text, pos):
     if _NEGATED.search(before): return True
     return bool(_NOT_NEEDED.search(re.split(r"[.;\n!?]", text[pos:])[0][:48]))
 def brief_heavy(task):
-    text = (task or {}).get("brief") or ""
+    text = without_retry_note((task or {}).get("brief") or "")
     files = {m.group(0).rsplit("/", 1)[-1] for m in _TEST_FILE.finditer(text) if not _negated(text, m.start())}
     if len(files) > 1 or any(not _negated(text, m.start()) for m in _BIG_SUITE.finditer(text)): return "big brief"
     if not files and any(not _negated(text, m.start()) for rx in (_RUN_TESTS, _BARE_PYTEST) for m in rx.finditer(text)): return "big brief"
@@ -83,14 +84,23 @@ def a37_only(task, tree):
     private = bp(task.get("brief", ""), opts, task.get("id", "")) if bp else opts.get("privacy") == "private"
     ssh = getattr(_run, "sandbox_ssh", None)
     return bool(private or (tree and tree[1] and ssh and not ssh.allowed(tree[1])))
+def ssh_down():
+    """The unreachable-box reason for a status line, else ""."""
+    down = getattr(getattr(_run, "sandbox_ssh", None), "down", None)
+    return down() if down else ""
+def no_box_answers():
+    """True when a box backend is configured and none of them answers: waiting for one would only delay the job."""
+    ssh = getattr(_run, "sandbox_ssh", None)
+    if not ((ssh and ssh.host()) or agent37.key()): return False
+    return not ((ssh and ssh.available()) or agent37.available() or _own_providers())
 def heavy_host_hold(lane, task, tree):
-    """True when a heavy brief can go to a configured box but no slot is free: starting it inside the host job's memory cap gets it SIGKILLed and reads as oom. The wait ends after sandbox.box_wait_s, so a box that stays full or unreachable never holds a brief for good."""
+    """True when a heavy brief can go to a configured box but no slot is free: starting it inside the host job's memory cap gets it SIGKILLed and reads as oom. The wait ends after sandbox.box_wait_s, so a box that stays full never holds a brief for good; boxes that do not answer are not waited for."""
     if task.get("opts", {}).get("where") == "host" or task.get("box_only") or task.get("box_id") or task.get("ssh_only"): return False
     if not tools.of(pools.R["lanes"].get(lane) or {}).checkout: return False   # one prompt to a remote API: no local agent, no cgroup cap to hit
     if BOX_FAILS.get(task["id"], 0) >= 2: return False   # two failed boxes fall back to the host, as documented
     only = a37_only(task, tree)
     if (only and (not agent37.available() or A37_SLOTS.free())) or (not only and box_slot_free(lane)) or not boxes_configured(): BOX_WAIT.pop(task["id"], None); return False   # a slot is free, or there is no box backend to wait for
-    if box_block_reason(lane): return False
+    if box_block_reason(lane) or no_box_answers(): return False
     if host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree)): return False   # this brief can never run on a box
     return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < settings.get("sandbox.box_wait_s", pools.R)
 def ssh_open():
@@ -342,7 +352,7 @@ def _provider_order(job, only, restart):
         if p is None: why.append(f"{n}: " + broken.get(n, "no such provider file"))
         elif restart and not p.SURVIVES_RESTART: why.append(f"{n}: restart drain")   # the next runner could not adopt the job
         elif not p.PRIVATE and a37_only(job.task, job.tree): why.append(f"{n}: may not hold private code")
-        elif not p.ready(job): why.append(f"{n}: not ready" + (f" ({agent37.HALT[0] or 'no key or low balance'})" if n == "agent37" else ""))
+        elif not p.ready(job): why.append(f"{n}: not ready" + (f" ({agent37.HALT[0] or 'no key or low balance'})" if n == "agent37" else f" ({down})" if n == "ssh" and (down := ssh_down()) else ""))
         else: order.append(p)
     if not order: raise RuntimeError("no sandbox provider: " + "; ".join(why))
     return order
@@ -568,9 +578,12 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         if blocked := box_block_reason(lane): return host(blocked)
         if not (tree and _run.git(tree[1], "rev-parse", "HEAD")): return host("other: no git tree")
         if heavy_host_hold(lane, task, tree):
-            _run.note(lane, task["id"], "held", "heavy brief waits for a box; a host run hits the job cap and reads as oom"); return "held", "-", "-"
+            down = ssh_down()   # another provider answers but is full: still say the server does not
+            _run.note(lane, task["id"], "held", "heavy brief waits for a box; a host run hits the job cap and reads as oom" + (f"; {down}" if down else "")); return "held", "-", "-"
         if time.time() < pools.paused.get("agent37", 0) and not (_run.sandbox_ssh.available() and _run.sandbox_ssh.slot_free() and not pools.box_limited(lane, "ssh")): return host("other: box pool held")
-        if not box_available(): return host("other: boxes unavailable")
+        if not box_available():
+            if down := ssh_down(): _run.note(lane, task["id"], "warning box skipped", down)
+            return host("other: boxes unavailable")
         if BOX_FAILS.get(task["id"], 0) >= 2: return host("box fallback")
         if task.get("opts", {}).get("where") == "host": return host("pinned where:host")
         why = "box only" if task.get("box_only") else offload_why(lane, task, tree)
