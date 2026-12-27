@@ -186,7 +186,7 @@ def _read_ids(p):
 
 def _write_ids(p, ids):
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")   # several processes write these: a shared name crashed the runner
     tmp.write_text("".join(i + "\n" for i in ids))
     os.replace(tmp, p)
 
@@ -225,6 +225,11 @@ def _ssh(did, argv, what, data=None, timeout=120):
         _probe.update(host=host(), at=time.time(), ok=False)
         raise RuntimeError("ssh box unreachable: " + (_clean_msg(r.stderr.decode(errors="replace")) or "ssh exit 255"))
     return r
+
+
+def _sh(script):
+    """A bash -c argv that survives ssh, which joins its arguments into one remote shell line."""
+    return ["bash", "-c", shlex.quote(script)]
 
 
 def _jobctl(*args, timeout=180):
@@ -278,7 +283,7 @@ def _diag(did, text):
     """df -h and free -m from the box, appended to a command that kept its markers and failed; the text alone when the box cannot answer."""
     before = dict(_probe)
     try:
-        r = _ssh(did, ["bash", "-c", "df -h; free -m"], "diagnostics", timeout=60)
+        r = _ssh(did, _sh("df -h; free -m"), "diagnostics", timeout=60)
         more = r.stdout.decode(errors="replace").rstrip()
     except Exception:
         _probe.update(before)
@@ -339,7 +344,7 @@ def _marked(out, code=0):
 def _bg_code(did, n):
     """The exit code the detached wrapper recorded for job n (124 while it never finished); 0 when unknown."""
     try:
-        r = _ssh(did, ["bash", "-c", f'c=""; [ -f {n}.code ] && c=$(cat {n}.code 2>/dev/null); [ -f {n}.done ] || c=124; echo "<<<${{c:-0}}>>>"'], "code", timeout=30)
+        r = _ssh(did, _sh(f'c=""; [ -f {n}.code ] && c=$(cat {n}.code 2>/dev/null); [ -f {n}.done ] || c=124; echo "<<<${{c:-0}}>>>"'), "code", timeout=30)
         out = r.stdout.decode(errors="replace")
     except Exception:
         return 0
@@ -354,7 +359,7 @@ def bg_wait(did, n, end):
     while (left := end - time.time()) > 0:
         w = max(1, int(min(60, left)))
         try:
-            r = _ssh(did, ["bash", "-c", f"for i in $(seq {w}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; break; }}; sleep 1; done"], "wait", timeout=w + 30)
+            r = _ssh(did, _sh(f"for i in $(seq {w}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; break; }}; sleep 1; done"), "wait", timeout=w + 30)
             out = r.stdout.decode(errors="replace")
             fails = 0
         except Exception:
@@ -362,14 +367,14 @@ def bg_wait(did, n, end):
             time.sleep(5)
             continue
         if (got := _done(out)) is not None: return _bg_code(did, n), got[1]
-    r = _ssh(did, ["bash", "-c", f"test -f {n}.done || {{ {_reap(did)}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'"], "end", timeout=90)
+    r = _ssh(did, _sh(f"test -f {n}.done || {{ {_reap(did)}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'"), "end", timeout=90)
     return _marked(r.stdout.decode(errors="replace"), _bg_code(did, n))
 
 
 def bg_state(did, n):
     """What the box knows of the detached job n: done, running, dead (its process is gone, no result) or none (never started here)."""
     pidf = _pidf(did)
-    r = _ssh(did, ["bash", "-c", f"if test -f {n}.done; then s=done; elif ! test -f {n}.sh; then s=none; elif kill -0 $(cat {pidf} 2>/dev/null) 2>/dev/null; then s=running; else s=dead; fi; echo \"<<<$s>>>\""], "state", timeout=60)
+    r = _ssh(did, _sh(f"if test -f {n}.done; then s=done; elif ! test -f {n}.sh; then s=none; elif kill -0 $(cat {pidf} 2>/dev/null) 2>/dev/null; then s=running; else s=dead; fi; echo \"<<<$s>>>\""), "state", timeout=60)
     m = re.findall(r"<<<(.*?)>>>", r.stdout.decode(errors="replace"), re.S)
     return (m[-1] if m else "").strip()
 
