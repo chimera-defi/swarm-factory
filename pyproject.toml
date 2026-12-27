@@ -4,8 +4,24 @@ version = "0.1.0"
 license = "MIT"
 license-files = ["LICENSE"]
 description = "Swarm queue CLI and runner"
+readme = "README.md"
+keywords = ["ai", "agents", "swarm", "cli", "automation", "git"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development",
+]
 requires-python = ">=3.12"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/chimera-defi/swarm-factory"
+Repository = "https://github.com/chimera-defi/swarm-factory"
+Issues = "https://github.com/chimera-defi/swarm-factory/issues"
 
 [project.scripts]
 swarm = "swarm.cli:main"

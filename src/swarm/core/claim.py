@@ -503,10 +503,11 @@ _REPO = {}   # (cwd, flags): (read at, path); a take() pass asks these for every
 unpinned = set()   # ids of queued briefs whose where: host pin take() dropped: they hold no host slot back and gain no age bonus
 
 def repo_path(cwd, *flags):
-    at, v = _REPO.get((str(cwd), flags), (0, None))
-    if not v or time.time() - at > 60:
+    key = str(cwd), flags
+    at, v = _REPO.get(key, (0, None))
+    if time.time() - at > 60:   # a None answer (not a repo) is cached too: 100 queued briefs in a non-repo cwd cost one git call, not one each
         v = _run.git(cwd, "rev-parse", *flags)
-        _REPO[str(cwd), flags] = (time.time(), v)
+        _REPO[key] = (time.time(), v)
     return v
 
 def public(cwd):

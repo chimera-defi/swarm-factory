@@ -55,6 +55,24 @@ The command table below covers the common ones. The full registry, with aliases 
 | `sql 'SELECT ...'` | Read-only query on the telemetry database. |
 | `research new QID QUESTION --objective TEXT` | Add one research question and its objective to the research ledger (options `--question`, `--metric`, `--direction max\|min`, `--baseline`). Other actions: `status`, `init`, `relay`, `arms`, `referee`, `score`, `backoff`, `artifacts`. |
 
+### You want to ...
+
+Things people used to do by hand. Each row names a command that already exists.
+
+| You want to ... | Run |
+|---|---|
+| see the job server's disk, load and how old its last reading is | `swarm status` (the `job server:` line; no ssh call). Its alarms also reach `site.coordinator`. |
+| land one finished branch through the merge train | `scripts/swarm-land REPO BRANCH --test CMD` (`--dry` retests and merges nothing) |
+| see what a ready branch would merge | `swarm land ID --dry` |
+| make main live after a merge | `swarm deploy` (undo with `swarm deploy --back`) |
+| check the public copy has no private values | `scripts/export.sh OUTDIR` (needs gitleaks; `SWARM_EXPORT_STRICT=1` requires the private config) |
+| apply batched config edits | `swarm restart` (drains first; `--now` kills running jobs) |
+| find which outside programs are missing | `swarm doctor` (`--install` installs them) |
+| tell owners their READY branches are waiting | `swarm nudge` |
+| find out why jobs failed | `swarm fails --submitter YOU` |
+| stop a queued brief that nobody needs | `swarm drop ID --why TEXT` |
+| queue a brief under a name you can follow | `swarm spawn NAME FILE` |
+
 ## Brief format
 
 A brief is a text file. The first two lines are `cwd:` then `lane:`. Optional header lines go directly under `lane:`. The rest is the task.

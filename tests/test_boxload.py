@@ -14,7 +14,7 @@ def run(st, runner, sent, age=None):
         now = time.time()
         if now - n.get(cause, 0) < 43200: return False
         n[cause] = now; sent.append(text); return True
-    env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=notify)
+    env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=notify, run=lambda *a, **k: (0, ""))
     core_state.boxload_alarm(st, env=env, runner=lambda a: runner)
     st.pop("boxload_at", None)
     return sent
@@ -78,3 +78,23 @@ def test_boxload_asks_the_configured_box_and_is_off_without_one(monkeypatch):
     site.update(box_host="ops@192.0.2.7", box_key="/k")
     core_state.boxload_alarm({}, env=env)
     assert "ops@192.0.2.7" in seen[0] and "/k" in seen[0]
+
+def test_boxload_alarm_also_messages_the_coordinator_session(monkeypatch):
+    calls, sent = [], []
+    env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=lambda s, c, t: sent.append(t) or True,
+                                run=lambda *a, **k: calls.append(a) or (0, ""))
+    monkeypatch.setattr(core_state._config, "site", lambda k: {"box_host": "ops@192.0.2.7", "box_key": ""}[k])
+    monkeypatch.setattr(core_state._config, "role", lambda k: "coord-1" if k == "coordinator" else "")
+    monkeypatch.setattr(core_state._settings, "session_cli", lambda: "/bin/crss-test")
+    core_state.boxload_alarm({}, env=env, runner=lambda a: fake(out=LOAD_OK.replace("50%", "96%")))
+    assert sent and calls == [("/bin/crss-test", "send", "coord-1", sent[0])]
+
+def test_boxload_line_shows_the_last_reading_without_ssh(monkeypatch):
+    monkeypatch.setattr(core_state._config, "site", lambda k: "ops@192.0.2.7")
+    st = {}
+    assert core_state.boxload_line(st) == "job server: no reading yet"
+    run(st, fake(), [])
+    line = core_state.boxload_line(st, now=st["boxload_seen"]["at"] + 600)
+    assert line == "job server: disk 50% free, load15 0.30 on 2 cores, mem 1024 MB free; reading 10 min old"
+    monkeypatch.setattr(core_state._config, "site", lambda k: "")
+    assert core_state.boxload_line({}) == ""

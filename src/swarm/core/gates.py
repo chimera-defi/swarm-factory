@@ -82,23 +82,68 @@ def review_unreadable(text, batched=False):
     return bool(UNREADABLE_REVIEW.search(text or ""))
 
 
-BLOCKED_LINE = re.compile(r"[\W_]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)[*_]*[ \t]*(?::|[-–—](?=\s|$)|$)", re.I)
+BLOCKED_LINE = re.compile(r"[ \t]*(BLOCKED|NO HOST DATA)\b(?!\W*(?:none|nothing|0)\b)[*_]*[ \t]*(?::|[-–—](?=\s|$)|$)", re.I)
+BLOCKED_VERDICT = re.compile(r"(?i)^[ \t]*blocked\s*:(?!\W*(?:none|nothing|0)\b)")
 MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|NO HOST DATA")
 
 
-def blocked_report(text, tree, head):
-    """Only an opening blocked verdict with no code changes permits a reset."""
+def _blocked_verdict_line(text):
+    for line in (text or "").splitlines():
+        if BLOCKED_VERDICT.match(line): return " ".join(line.split())
+    return ""
+
+
+def _report_blocked_verdict(tree, commits):
+    for f in commits:
+        if not f.endswith(".md"): continue
+        try: line = _blocked_verdict_line((pathlib.Path(tree[1]) / f).read_text(errors="replace"))
+        except OSError: continue
+        if line: return line
+    return ""
+
+
+def blocked_report(text, tree, head, box=False):
+    """Only a blocked verdict with report-only changes permits a reset; code changes are kept.
+    A box run that says a host path is missing, without the BLOCKED word, never half-passes either."""
     final = (text or "").rsplit("\x1b[0m", 1)[-1].strip()
     lines = final.splitlines()
-    if lines and BLOCKED_LINE.match(lines[0]):
-        # A rename into a report also deletes the source. A failed diff proves nothing.
-        names = _run.git(tree[1], "diff", "--name-only", "--no-renames", head)
-        kind = "all" if names is not None and all(f.endswith(".md") for f in names.splitlines()) else "part"
-        return kind, " ".join(lines[0].split())
+    opening = lines[0] if lines and BLOCKED_LINE.match(lines[0]) else ""
+    # A rename into a report also deletes the source. A failed diff proves nothing.
+    names = _run.git(tree[1], "diff", "--name-only", "--no-renames", head)
+    commits = [f for f in (names or "").splitlines() if f]
+    untracked = _run.git(tree[1], "ls-files", "--others", "--exclude-standard", "-z")
+    commits.extend(f for f in (untracked or "").split("\0") if f)
+    report_only = names is not None and untracked is not None and all(f.endswith(".md") for f in commits)
+    verdict = _blocked_verdict_line(final) or _report_blocked_verdict(tree, commits)
+    if opening or (verdict and report_only):
+        return ("all" if report_only else "part"), " ".join((opening or verdict).split())
     for line in lines[1:]:
         if BLOCKED_LINE.match(line) and MISSING.search(line) and re.search(r"(?<![\w.~/])/\w[\w./+-]+", line):
             return "part", " ".join(line.split())
+    if box:
+        why = _host_data_missing(lines, tree)
+        if why: return "part", why
     return "", ""
+
+
+_HOST_MISSING_WORD = re.compile(r"(?i)\b(?:no such file|not found|cannot find|could not find|couldn't find|unable to find|absent|missing|does not exist|no host data|could not (?:read|open|access)|cannot (?:read|open|access)|unreadable|not mounted)\b")
+_HOST_PATH = re.compile(r"(?<![\w.~/])((?:~/|/)[^\s'\"`)\]|,;:]{1,160}[\w./+-])")
+_SKIP_HOST_ROOTS = ("/tmp", "/dev", "/proc", "/sys", "/run", "/var/tmp")
+
+
+def _host_data_missing(lines, tree):
+    """A box run that says host data is missing, without the BLOCKED word: the path it could not read exists on this host outside the job's worktree."""
+    top = tree[1] if tree else None
+    for line in lines:
+        for m in _HOST_MISSING_WORD.finditer(line):
+            window = line[max(0, m.start() - 80):m.end() + 100]
+            for pm in _HOST_PATH.finditer(window):
+                try: p = pathlib.Path(os.path.expanduser(pm.group(1))).resolve()
+                except OSError: continue
+                if not p.exists() or any(p.is_relative_to(pathlib.Path(r)) for r in _SKIP_HOST_ROOTS): continue
+                if top and p.is_relative_to(pathlib.Path(top)): continue
+                return " ".join(line.split())[:200]
+    return ""
 
 
 READ_ONLY_REVIEW = re.compile(r"""(?is)\b(?:nothing was executed|commands? run:\s*none\b|no checkout\b|\b(?:has|have|with)\s+no (?:git|python3?|checkout)\b|\b(?:ran|run|runs) no tests?\b|\bno tests? (?:were |was )?(?:run|executed)\b|\bnothing (?:was )?(?:run|executed)\b)""")

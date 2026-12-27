@@ -693,13 +693,15 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         check = pf_gate.get("check") or "unknown"
         prompt = pf_gate.get("prompt") or ""
         state = f"fail preflight:{check}"; got = prompt or got
-        if not pf_gate.get("already"):
+        if pf_gate.get("already"):
             _execute.close_job(lane, task, state, got, log, start=start, duration=True, receipt_detail=got, task_detail=got)
-            release(); _drop_reviews(tid)
-            why = (prompt + "\n\n" if prompt else "") + f"{pf_gate.get('marker') or 'Pre-flight repair turn already used'} ({check})"
-            if _run.requeue_once(task, why): note(lane, tid, "requeued", "preflight repair turn", check)
-            else: note(lane, tid, "preflight repair not queued", check)
-            _run.move(file, done_dir); return
+            release(); _drop_reviews(tid); _run.move(file, done_dir); return
+        _execute.close_job(lane, task, state, got, log, start=start, duration=True, receipt_detail=got, task_detail=got)
+        release(); _drop_reviews(tid)
+        why = (prompt + "\n\n" if prompt else "") + f"{pf_gate.get('marker') or 'Pre-flight repair turn already used'} ({check})"
+        if _run.requeue_once(task, why): note(lane, tid, "requeued", "preflight repair turn", check)
+        else: note(lane, tid, "preflight repair not queued", check)
+        _run.move(file, done_dir); return
     box_job = task.get("box_only") or task.get("box_id") or task.get("ssh_only")
     shared_error = "" if box_job else _run.stray_shared_change(task, log)
     if shared_error:
@@ -711,7 +713,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         state = "ok"
     if state == "ok" and log != "-" and task.get("tree") and not base(tid).startswith(("rv", "split-")) and not task.get("box_refs") and not task.get("blocked_report"):
         head = task.get("start") or task["tree"][3]
-        blocked, line = _run.blocked_report(ltext, task["tree"], head)
+        blocked, line = _run.blocked_report(ltext, task["tree"], head, box=bool(box_job))
         if blocked:
             task["blocked_report"], task["check_tail"] = line[:200], line[:160]
             if blocked == "all":

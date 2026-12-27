@@ -130,6 +130,19 @@ def boxload_read(runner=None):
         return float(lines[0].split()[2]), int(lines[2]), float(lines[4].split()[4].rstrip("%")), int(lines[6])
     except (OSError, subprocess.SubprocessError, IndexError, ValueError): return None
 
+def _box_alarm(st, env, cause, text):
+    """A job-server alarm: site.notify_cmd (or the log), and the coordinator session too, once per notify gap."""
+    if not env.notify_once(st, cause, text): return
+    owner, crss = _config.role("coordinator"), _settings.session_cli()
+    if owner and crss: env.run(crss, "send", owner, text, timeout=60)
+
+def boxload_line(st, now=None):
+    """The job server's last hourly reading for swarm status (no ssh call); empty without a site.box_host."""
+    s = st.get("boxload_seen")
+    if not s: return "job server: no reading yet" if _config.site("box_host") else ""
+    age = int(((time.time() if now is None else now) - s["at"]) // 60)
+    return f"job server: disk {100 - s['disk_used']:.0f}% free, load15 {s['load15']:.2f} on {s['cores']} cores, mem {s['mem']} MB free; reading {age} min old"
+
 def boxload_alarm(st, *, env, runner=None):
     """Hourly health of the job server (site.box_host): one alarm per condition inside the notify gap, twice-running unreachable counts."""
     if env.DRY or not (runner or _config.site("box_host")): return   # no box configured: nothing to watch
@@ -139,14 +152,15 @@ def boxload_alarm(st, *, env, runner=None):
     got = boxload_read(runner)
     if got is None:
         n = st["boxload_unreach"] = st.get("boxload_unreach", 0) + 1
-        if n >= 2: env.notify_once(st, "boxload-unreach", f"job server unreachable {n} runs in a row")
+        if n >= 2: _box_alarm(st, env, "boxload-unreach", f"job server unreachable {n} runs in a row")
         return
     st["boxload_unreach"] = 0
     load15, cores, use, mem = got
+    st["boxload_seen"] = {"at": now, "load15": load15, "cores": cores, "disk_used": use, "mem": mem}
     if load15 > cores * 1.5:
-        env.notify_once(st, "boxload-load", f"job server: 15-min load {load15:.2f} over cores {cores} x1.5 (mem {mem} MB free)")
+        _box_alarm(st, env, "boxload-load", f"job server: 15-min load {load15:.2f} over cores {cores} x1.5 (mem {mem} MB free)")
     if use > 90:
-        env.notify_once(st, "boxload-disk", f"job server: disk {100 - use:.0f}% free (mem {mem} MB free)")
+        _box_alarm(st, env, "boxload-disk", f"job server: disk {100 - use:.0f}% free (mem {mem} MB free)")
 
 def quota_probe_tick(st, *, env):
     """Hourly: read plan-lane usage APIs into dated METERS.md lines; no-API lanes go to NO_API.md (Chrome URLs)."""

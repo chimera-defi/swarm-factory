@@ -328,8 +328,8 @@ def fix(reason):
     return ""
 
 DELIVERABLE_RE = re.compile(r"(?i)\b(commit\w*|report\w*|verdict|output|reports/|diff|patch)\b")
-DELIVERABLE_LINE = "Deliverable: commit your change on your branch, or write a named report file; end with its path."
-REPORT_DELIVERABLE_LINE = "Deliverable: give the answer in your final reply, or write a named report file; end with its path."
+DELIVERABLE_LINE = "Deliverable: commit your change on your branch, or write a named report file; end with its path. If you cannot do the task, make its verdict a line starting BLOCKED: <reason>."
+REPORT_DELIVERABLE_LINE = "Deliverable: give the answer in your final reply, or write a named report file; end with its path. If you cannot do the task, make its verdict a line starting BLOCKED: <reason>."
 def with_deliverable_line(text: str, review="build") -> str:
     """Append one default deliverable line to a non-review brief that names none; scan, plan and report-only text get a report line with no commit."""
     kind = "review" if review is True else ("build" if review is False else str(review))

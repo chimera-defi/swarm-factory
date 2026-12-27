@@ -6,10 +6,12 @@ import pathlib
 import stat
 import subprocess
 import tarfile
+import time
 import types
 
 import pytest
 
+from conftest import lane, mkrepo
 from swarm.boxes import outputs, providers
 from swarm.boxes.providers import docker
 
@@ -290,6 +292,98 @@ def test_provider_registry_contract_and_slot_cap(monkeypatch):
     assert docker.slot_free() is True and docker.take() is True
     docker.give(); docker.give()
     assert docker.SLOTS.held == 0
+
+
+def _fake_docker(**kw):
+    state = {"free": True}
+    p = types.SimpleNamespace(name="docker", OFFLOAD=True, PRIVATE=True, SURVIVES_RESTART=False,
+                              available=lambda: True, slot_free=lambda: state["free"], ready=lambda job: True,
+                              take=lambda: True, give=lambda: None, _state=state, backend=types.SimpleNamespace())
+    for k, v in kw.items(): setattr(p, k, v)
+    return p
+
+
+def _docker_only_stack(swarm_stack, monkeypatch, tmp_path, provider):
+    st = swarm_stack({"free": lane()}, sandbox={"provider": ["docker"]})
+    r = st.load("run")
+    off = st.load("swarm.boxes.offload")
+    monkeypatch.setattr(off.providers, "load", lambda *a, **k: ({"docker": provider}, {}))
+    monkeypatch.setattr(off.agent37, "key", lambda: None)
+    monkeypatch.setattr(off.agent37, "available", lambda: False)
+    monkeypatch.setattr(off.agent37, "opencode_cmd", lambda *a, **k: "cmd")
+    monkeypatch.setattr(r.sandbox_ssh, "host", lambda: "")
+    repo = mkrepo(tmp_path / "repo")
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return st, r, off, repo, (str(repo), str(repo), "lane/x-swarm", head)
+
+
+def test_docker_only_machine_reports_boxes_configured(swarm_stack, monkeypatch, tmp_path):
+    st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, _fake_docker())
+    assert off.boxes_configured() is True
+
+
+@pytest.mark.parametrize("case", ["down", "full", "private-ssh", "drain-expired", "public-only", "paused-full", "paused-alone"])
+def test_heavy_wait_requires_a_reachable_eligible_full_pool(swarm_stack, monkeypatch, tmp_path, case):
+    p = _fake_docker(available=lambda: case != "down", PRIVATE=case != "public-only")
+    p._state["free"] = case == "drain-expired"
+    st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, p)
+    monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda path: True)
+    task = {"id": "fix-wait", "cwd": str(repo), "opts": {}, "brief": "Run the whole test suite."}
+    if case.startswith("paused"):
+        monkeypatch.setitem(off.pools.R["sandbox"], "provider", ["agent37"] + (["docker"] if case == "paused-full" else []))
+        monkeypatch.setitem(off.pools.paused, "agent37", time.time() + 300)
+        monkeypatch.setattr(off.agent37, "key", lambda: True)
+        monkeypatch.setattr(off.agent37, "available", lambda: True)
+        monkeypatch.setattr(off.A37_SLOTS, "free", lambda: case == "paused-full")
+    if case in ("private-ssh", "public-only"):
+        task["opts"]["privacy"] = "private"
+    if case == "private-ssh":
+        monkeypatch.setitem(off.pools.R["sandbox"], "provider", ["ssh", "docker"])
+        monkeypatch.setattr(r.sandbox_ssh, "host", lambda: "box")
+        monkeypatch.setattr(r.sandbox_ssh, "available", lambda: True)
+        monkeypatch.setattr(r.sandbox_ssh, "slot_free", lambda: True)
+        monkeypatch.setattr(off.mirror, "lane_may", lambda lane: True)
+        assert off.ssh_first("free", task, tree)
+    if case == "drain-expired":
+        (st.root / "DRAIN").write_text("restart\n")
+        monkeypatch.setattr(r, "drain_bound_reached", lambda: True)
+        assert off.box_slot_free("free")
+    assert off.heavy_host_hold("free", task, tree) is (case in ("full", "paused-full"))
+
+
+def test_private_brief_offloads_to_docker_without_agent37(swarm_stack, monkeypatch, tmp_path):
+    provider = _fake_docker()
+    st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, provider)
+    task = {"id": "fix-1", "cwd": str(repo), "opts": {"privacy": "private"}, "brief": "Fix a.txt and run the whole test suite.\n"}
+    assert off.a37_only(task, tree) is True
+    assert off.offload_why("free", task, tree) == "big brief"
+    provider._state["free"] = False
+    assert off.heavy_host_hold("free", task, tree) is True, "a full Docker pool holds a heavy private brief"
+
+
+def test_offload_runs_on_docker_when_agent37_is_paused(swarm_stack, monkeypatch, tmp_path):
+    st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, _fake_docker())
+    monkeypatch.setitem(off.pools.paused, "agent37", time.time() + 300)
+    calls = []
+    def once(name, task, tree, log, fresh, **kw):
+        calls.append(fresh)
+        (repo / "a.txt").write_text("base\nbox change\n")
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "box change"], check=True)
+        log.write_text("sandbox docker box rc=0\n")
+        return "ok", "kept", log.name
+    monkeypatch.setattr(off, "sandbox_once", once)
+    brief = "Fix a.txt and run the whole test suite.\n"
+    task = {"id": "fix-2", "cwd": str(repo), "brief": brief, "opts": {}}
+    got = off.offload("free", task, tree, brief, 60)
+    assert got and got[0] == "ok" and calls == [False], "a paused Agent37 does not block a free Docker slot"
+
+
+def test_restart_drain_skips_providers_that_do_not_survive_restart(swarm_stack, monkeypatch, tmp_path):
+    st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, _fake_docker())
+    assert off.box_available() is True and off.box_slot_free("free") is True
+    (st.root / "DRAIN").write_text("restart\n")
+    assert off.box_available() is False
+    assert off.box_slot_free("free") is False
 
 
 if __name__ == "__main__":

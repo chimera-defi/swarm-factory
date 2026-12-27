@@ -668,7 +668,7 @@ def test_group_finish_logs_blocked_memory_and_reset_failures(tmp_path, monkeypat
         def git(self, *a): return ""
         def reset_tree(self, *a): raise RuntimeError("reset failed")
         def base(self, tid): return tid
-        def blocked_report(self, *a): return "all", "blocked reason"
+        def blocked_report(self, *a, **k): return "all", "blocked reason"
         def _finish(self, *a, **k): pass
 
     task = {"id": "two", "tree": ("box", tmp_path / "tree"), "start": 1.0}

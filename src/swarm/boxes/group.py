@@ -164,7 +164,7 @@ def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
             changed = bool(tree and _run.git(tree[1], "rev-parse", "HEAD") != task.get("start"))
             blocked, bline = ("", "")
             if rc == 0 and not _run.base(tid).startswith(("rv", "split-")) and not ((res.get("refs") or {}).get("moved")):
-                blocked, bline = _run.blocked_report(text, tree, task.get("start") or start)
+                blocked, bline = _run.blocked_report(text, tree, task.get("start") or start, box=True)
             if blocked:
                 try: _run.BOX_FAILS[tid] = 2
                 except Exception as exc:

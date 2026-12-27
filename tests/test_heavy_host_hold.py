@@ -86,3 +86,31 @@ def test_render_and_headless_browser_briefs_are_heavy():
                   "Do not run ffmpeg here; only update the notes.",
                   "Render proof missing; add a screenshot test."):
         assert offload.brief_heavy({"brief": brief}) == "", brief
+
+
+def test_an_untargeted_pytest_run_is_heavy_beside_a_test_filename(monkeypatch):
+    from swarm.boxes import offload
+    run = types.SimpleNamespace(HEAVY_BYTES=10_000_000, git=lambda *a, **k: "abc", status_rows=lambda *a, **k: [], zdr_guard=lambda L: None, note=lambda *a: None)
+    monkeypatch.setattr(offload, "_run", run)
+    monkeypatch.setattr(offload.pools, "R", {"lanes": {"free": {"tool": "opencode"}}, "tick": {}})
+    monkeypatch.setattr(offload.pools, "LANES", {"free": ("m", "g", True, 1)})
+    monkeypatch.setattr(offload, "box_slot_free", lambda *a: False)
+    monkeypatch.setattr(offload, "box_available", lambda: False)
+    monkeypatch.setattr(offload, "boxes_configured", lambda: True)
+    monkeypatch.setattr(offload, "box_block_reason", lambda lane: "")
+    monkeypatch.setattr(offload, "host_file_brief", lambda *a: False)
+    monkeypatch.setattr(offload, "same_path_brief", lambda *a: False)
+    monkeypatch.setattr(offload.mirror, "lane_may", lambda lane: True)
+    offload.BOX_FAILS.clear(); offload.BOX_WAIT.clear()
+    tree = ("r", "r", None, None)
+    held = ("Fix tests/test_a.py. Run uv run pytest -q",
+            "Run uv run pytest tests/test_a.py then run full pytest")
+    for brief in held:
+        task = {"id": "h-" + brief[4:8], "opts": {}, "brief": brief}
+        assert offload.offload("free", task, tree, brief, 60) == ("held", "-", "-"), brief
+    light = ("Run uv run pytest tests/test_a.py",
+             "Edit tests/test_a.py. Do not run full pytest.",
+             "Run pytest tests/test_a.py -q")
+    for brief in light:
+        task = {"id": "l-" + brief[4:8], "opts": {}, "brief": brief}
+        assert offload.heavy_host_hold("free", task, tree) is False, brief

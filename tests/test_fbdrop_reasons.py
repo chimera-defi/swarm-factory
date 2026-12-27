@@ -18,8 +18,9 @@ def _brief(root, place, tid, repo):
     (root / place / f"{tid}.md").write_text(f"cwd: {repo}\nlane: plain\nfix {tid}\n")
 
 
-def _drop(root, tid, why):
-    return subprocess.run([sys.executable, str(REPO / "swarm"), "drop", tid, "--why", why],
+def _drop(root, tid, why, *branches):
+    extra = [x for b in branches for x in ("--branch", b)]
+    return subprocess.run([sys.executable, str(REPO / "swarm"), "drop", tid, "--why", why, *extra],
                           capture_output=True, text=True, env=dict(os.environ))
 
 
@@ -67,3 +68,20 @@ def test_landed_sha_in_another_configured_repo_is_accepted_and_recorded(swarm_st
     _brief(root, "queue", "card-934", repo)
     r = _drop(root, "card-934", "landed:" + sha)
     assert r.returncode == 0, (r.stdout, r.stderr)
+
+
+def test_drop_records_any_branch_name_given_with_branch_for_queued_and_ended_jobs(swarm_stack, tmp_path):
+    root = _root(swarm_stack, tmp_path)
+    repo = mkrepo(tmp_path / "repo")
+    _brief(root, "queue", "bx1", repo)
+    r = _drop(root, "bx1", "void: no net change", "lane/bx1-train-6b3f36418663", "rb/odd-name-free")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    text = (root / "dropped.tsv").read_text()
+    assert "lane/bx1-train-6b3f36418663\tvoid: no net change" in text
+    assert "rb/odd-name-free\tvoid: no net change" in text
+    (root / "STATUS.tsv").write_text("2026-12-24T13:14Z\tplain\tbx2\tok\tcommits=1\t2026-12-24T13:14Z\n")
+    r = _drop(root, "bx2", "void: no net change", "lane/bx2-train-83f22871284d")
+    assert r.returncode == 0 and "closed bx2" in r.stdout, (r.stdout, r.stderr)
+    assert "lane/bx2-train-83f22871284d\tvoid: no net change" in (root / "dropped.tsv").read_text()
+    r = _drop(root, "bx2", "void: no net change", "has space")
+    assert r.returncode != 0 and "--branch takes a branch name" in r.stderr, r.stderr

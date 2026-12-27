@@ -41,4 +41,4 @@ Assume the worker sees only the brief and the committed repo: it may run in a re
 - A provider says 403 or 429: stop, do not switch lanes by hand; the queue backs off and moves the work.
 - Something about the swarm is wrong or annoying: `swarm feedback "what happened, job id"`. `swarm feedback` alone lists what is open.
 
-Setup: `docs/AGENT_SETUP.md`. Sandboxes and Hamster: `docs/SANDBOXES.md`. Details: `docs/REFERENCE.md` in the swarm repo.
+Setup: `docs/AGENT_SETUP.md`. Sandboxes and Hamster: `docs/SANDBOXES.md`. Details: `docs/REFERENCE.md` in the swarm repo; its "You want to ..." table names the command for things people used to do by hand (land a branch, deploy, check the job server, export check, restart).

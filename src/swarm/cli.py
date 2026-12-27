@@ -8,7 +8,7 @@ from swarm.addons.feedback import hamster_feed
 from swarm.app import FILL, OPS, routing, runner
 from swarm.boxes import agent37, hamster, offload, mirror
 from swarm.core import (allocator as _allocator, brief as _brief, campaign as _campaign, config as _config, derived as _derived, history as _history,
-                        mirror as _mirror, notify as recipient, privacy, queue as _queue, release as _release, reviews as _reviews, settings as _settings, telemetry as _telemetry, tools, quota as _quota)
+                        mirror as _mirror, notify as recipient, privacy, queue as _queue, release as _release, reviews as _reviews, settings as _settings, state as _ops_state, telemetry as _telemetry, tools, quota as _quota)
 from swarm.core.config import load
 from swarm.core.history import counts as status_counts, report_outcome as outcome, restart_ages, resumed_attempts, running
 from swarm.core.landing import archive as _archive, batch as _landing_batch, branch as _branch, proof as lp, ready as _ready, state as _landing_state, train as _train
@@ -960,6 +960,7 @@ def cmd_status(a):
     rows = list(status_rows(2, True)); run = running_by_lane(conf)
     print(f"queue {sum(q.values())} ({', '.join(f'{k} {v}' for k, v in q.most_common())})  load {open('/proc/loadavg').read().split()[0]}  up since {sh('systemctl', '--user', 'show', _settings.get('ops.service_unit'), '-p', 'ActiveEnterTimestamp', '--timestamp=utc').split('=', 1)[-1]}")
     print(sr.saved_work_disk(ROOT))
+    if line := _ops_state.boxload_line(_landing_state.json_read(ROOT / "ops_state.json", {})): print(line)
     try: print("\n".join(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith(("done but not landed", "-- weekly better?"))))   # pulse lines the status read needs
     except (OSError, StopIteration): pass
     for line in (held_why(), hold := host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT, hold)):
@@ -1150,10 +1151,12 @@ def cmd_cancel(a):
 def cmd_drop(a):
     tid = _id(a); why = re.sub(r"\bmoved-to:", "superseded-by:", re.sub(r"\s+", " ", a.why).strip())
     if re.fullmatch(r"[\w.-]+", tid) is None or not why: sys.exit("drop: need a valid ID and --why TEXT")
+    extra = [b.strip() for b in (getattr(a, "branch", None) or [])]
+    if any(not b or re.search(r"\s", b) for b in extra): sys.exit("drop: --branch takes a branch name with no spaces")
     _d, _p, text = brief_lookup(tid, "queue", "done", "queue-parked", "taken")
     _queue.drop(ROOT, tid, why, header=header(text)[0] if text else {}, place_of=brief_place,
                 db_path=lambda: _telemetry.db_path(ROOT), tidy_reap=lambda *a, **k: _ops().tidy_reap(*a, **k),
-                repos=_archive.configured_repos(ROOT) if "landed:" in why else ())
+                repos=_archive.configured_repos(ROOT) if "landed:" in why else (), extra=extra)
 
 def spawn_state(tid):
     """State of an existing job id ('queued' | 'running' | 'done' | 'dropped' | its last STATUS word), else None."""

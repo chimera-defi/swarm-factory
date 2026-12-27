@@ -258,6 +258,7 @@ def test_dropped_counts_ignores_retry_cont_and_b_variants():
             {"class": "LOST", "branch": "lane/fx-foo-1225-retry-swarm"},
             {"class": "LOST", "branch": "lane/fx-foo-1225-cont-swarm"},
             {"class": "LOST", "branch": "lane/fx-foo-1225b-swarm"},
+            {"class": "LOST", "branch": "lane/fx-foo-1225-b-swarm"},
             {"class": "LOST", "branch": "lane/fx-bar-1225-swarm"}]
     assert dropped.dropped_counts(rows)["LOST"] == 2
 

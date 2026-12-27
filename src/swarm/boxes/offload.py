@@ -89,10 +89,22 @@ _BIG_SUITE = re.compile(r"(?i)\b(?:whole|entire|full)\s+(?:test\s+)?suite\b|\bal
 _RUN_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:tests|test\s+suite)\b(?![/_-]|\.\w)")
 _BARE_PYTEST = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b")
 _HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing)?\s+(?:the\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
+_PYTEST_WITH_FILE = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b(?:\s+--?[\w-]+(?:\s*=\S+)?)*(?:\s+(?:on|in|for|with|of)\s+)?\s*((?:[\w.-]+/)*test_[\w.-]*\.py)")
+_FULL_PYTEST = re.compile(r"(?i)\b(?:full|whole|entire)\s+pytest\b")
+def _pytest_command(text, m):
+    """A pytest mention that asks to run pytest itself: a run verb before it, a uv/python -m prefix, or pytest opening a clause on a command tail."""
+    before = re.split(r"[.;\n!?]", text[:m.start()])[-1][-40:]
+    if re.search(r"(?i)\b(?:run|running|rerun|execute|invoke)\s+(?:[\w-]+\s+){0,3}$", before): return True
+    if m.group(0).lstrip().startswith(("uv", "python")): return True
+    if before.strip(): return False
+    after = text[m.end():].lstrip()
+    return not after or after[0] in "-.;,)!?>" or after.startswith(("\n",))
 def brief_heavy(task):
     text = without_retry_note((task or {}).get("brief") or "")
     files = {m.group(0).rsplit("/", 1)[-1] for m in _TEST_FILE.finditer(text) if not _negated(text, m.start())}
     if len(files) > 1 or any(not _negated(text, m.start()) for m in _BIG_SUITE.finditer(text)): return "big brief"
+    untargeted = [m for m in _BARE_PYTEST.finditer(text) if not _negated(text, m.start()) and not _PYTEST_WITH_FILE.match(text, m.start()) and _pytest_command(text, m)]
+    if any(not _negated(text, m.start()) for m in _FULL_PYTEST.finditer(text)) or untargeted: return "big brief"
     if not files and any(not _negated(text, m.start()) for rx in (_RUN_TESTS, _BARE_PYTEST) for m in rx.finditer(text)): return "big brief"
     if any(not _negated(text, m.start()) for m in _HEAVY_RENDER.finditer(text)): return "heavy render"
     return ""
@@ -108,7 +120,7 @@ def heavy(lane, task, tree):
     return ""
 def boxes_configured():
     """True when some box backend is configured, even if it is unreachable right now."""
-    return bool(_run.sandbox_ssh.host()) or bool(agent37.key())
+    return bool(_run.sandbox_ssh.host()) or bool(agent37.key()) or bool(_own_providers(available=False))
 def a37_only(task, tree):
     """A brief the SSH box may not run: only Agent37 (when configured and available) can take it."""
     if not task: return False
@@ -120,18 +132,27 @@ def ssh_down():
     """The unreachable-box reason for a status line, else ""."""
     down = getattr(getattr(_run, "sandbox_ssh", None), "down", None)
     return down() if down else ""
+def agent37_open():
+    return time.time() >= pools.paused.get("agent37", 0) and agent37.available()
 def no_box_answers():
     """True when a box backend is configured and none of them answers: waiting for one would only delay the job."""
     ssh = getattr(_run, "sandbox_ssh", None)
-    if not ((ssh and ssh.host()) or agent37.key()): return False
-    return not ((ssh and ssh.available()) or agent37.available() or _own_providers())
+    if not ((ssh and ssh.host()) or agent37.key() or _own_providers(available=False)): return False
+    return not ((ssh and ssh_open()) or agent37_open() or _own_providers())
 def heavy_host_hold(lane, task, tree):
     """True when a heavy brief can go to a configured box but no slot is free: starting it inside the host job's memory cap gets it SIGKILLed and reads as oom. The wait ends after sandbox.box_wait_s, so a box that stays full never holds a brief for good; boxes that do not answer are not waited for."""
     if task.get("opts", {}).get("where") == "host" or task.get("box_only") or task.get("box_id") or task.get("ssh_only"): return False
     if not tools.of(pools.R["lanes"].get(lane) or {}).checkout: return False   # one prompt to a remote API: no local agent, no cgroup cap to hit
     if BOX_FAILS.get(task["id"], 0) >= 2: return False   # two failed boxes fall back to the host, as documented
     only = a37_only(task, tree)
-    if (only and (not agent37.available() or A37_SLOTS.free())) or (not only and box_slot_free(lane)) or not boxes_configured(): BOX_WAIT.pop(task["id"], None); return False   # a slot is free, or there is no box backend to wait for
+    if only:
+        own = _own_providers(private=True)
+        a37 = agent37_open()
+        taken = not a37 and not own
+        free = not taken and ((a37 and A37_SLOTS.free()) or any(p.slot_free() for p in own)
+                              or (ssh_open() and ssh_first(lane, task, tree)))
+    else: taken, free = False, box_slot_free(lane)
+    if taken or free or not boxes_configured(): BOX_WAIT.pop(task["id"], None); return False   # a slot is free, or there is no box backend to wait for
     if box_block_reason(lane) or no_box_answers(): return False
     if host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree)): return False   # this brief can never run on a box
     return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < settings.get("sandbox.box_wait_s", pools.R)
@@ -140,13 +161,13 @@ def ssh_open():
     return _run.sandbox_ssh.available() and (_run.draining() != "restart" or _run.drain_bound_reached())
 def box_available():
     """Some box provider can take a job now."""
-    return ssh_open() or agent37.available() or bool(_own_providers())
+    return ssh_open() or agent37_open() or bool(_own_providers())
 def box_slot_free(lane=None):
     ssh_ok = ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
-    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37.available() and A37_SLOTS.free()) or any(p.slot_free() for p in _own_providers())
+    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37_open() and A37_SLOTS.free()) or any(p.slot_free() for p in _own_providers())
 def offload_why(lane, task=None, tree=None):
     if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
-    if task and a37_only(task, tree) and not agent37.available() and not ssh_first(lane, task, tree): return ""   # the SSH slot cannot take it: run on host, never starve waiting for Agent37
+    if task and a37_only(task, tree) and not (agent37_open() or _own_providers(private=True) or ssh_first(lane, task, tree)): return ""   # no private-capable box: run on host, never starve waiting for one
     if task and (host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree))): return ""
     if _run.draining() == "restart":
         if task and same_path_brief(task, tree): return ""
@@ -384,11 +405,13 @@ def provider_names(names=None):
     """The box providers to try, in order. Your own server costs nothing per job, so it goes before agent37 also when only that is named."""
     names = list(names or settings.get("sandbox.provider", pools.R))
     return names if "ssh" in names or "agent37" not in names else ["ssh", *names]
-def _own_providers():
-    """Configured providers besides the two built-in ones that take offloaded jobs and answer now."""
+def _own_providers(available=True, private=False):
+    """Configured providers besides the two built-in ones that take offloaded jobs; during a restart drain only ones a restarted runner can adopt, and for a private brief only ones that may hold private code."""
     names = [n for n in provider_names() if n not in ("ssh", "agent37", "devin")]
     found = providers.load()[0] if names else {}
-    return [p for n in names if (p := found.get(n)) and p.OFFLOAD and p.available()]
+    restart = bool(names and _run and getattr(_run, "draining", lambda: "")() == "restart" and not _run.drain_bound_reached())
+    return [p for n in names if (p := found.get(n)) and p.OFFLOAD
+            and (not available or p.available()) and (not restart or p.SURVIVES_RESTART) and (not private or p.PRIVATE)]
 def _provider_order(job, only, restart):
     found, broken = providers.load(); order, why = [], []
     for n in dict.fromkeys(provider_names(only)):
@@ -660,7 +683,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if heavy_host_hold(lane, task, tree):
             down = ssh_down()   # another provider answers but is full: still say the server does not
             _run.note(lane, task["id"], "held", "heavy brief waits for a box; a host run hits the job cap and reads as oom" + (f"; {down}" if down else "")); return "held", "-", "-"
-        if time.time() < pools.paused.get("agent37", 0) and not (_run.sandbox_ssh.available() and _run.sandbox_ssh.slot_free() and not pools.box_limited(lane, "ssh")): return host("other: box pool held")
+        own = _own_providers(private=a37_only(task, tree))
+        if time.time() < pools.paused.get("agent37", 0) and not ((_run.sandbox_ssh.available() and _run.sandbox_ssh.slot_free() and not pools.box_limited(lane, "ssh")) or any(p.slot_free() for p in own)): return host("other: box pool held")
         if not box_available():
             if down := ssh_down(): _run.note(lane, task["id"], "warning box skipped", down)
             return host("other: boxes unavailable")
@@ -815,7 +839,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if _run.base(task["id"]).startswith("rv") and _run.review_unreadable(box_text, task["id"].startswith("rvb-")):
             _run.reset_tree(tree[1], head)
             return failed("offload review could not read diff, fresh box retry", "offload review could not read diff, needs host", r[0], keep=False)
-        blocked, line = ("", "") if _run.base(task["id"]).startswith(("rv", "split-")) or t2.get("box_refs") else _run.blocked_report(box_text, tree, head)
+        blocked, line = ("", "") if _run.base(task["id"]).startswith(("rv", "split-")) or t2.get("box_refs") else _run.blocked_report(box_text, tree, head, box=True)
         if blocked:
             BOX_FAILS[task["id"]] = 2
             _run.note(lane, task["id"], "offload blocked, needs host", r[0], line[:200])

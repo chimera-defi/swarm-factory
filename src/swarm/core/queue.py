@@ -992,7 +992,7 @@ def _landed_equivalent(repo, sha):
     return bool(msha and (_proof.same_tree(repo, main, sha) or _proof.copied(repo, sha, msha)))
 
 
-def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=()):
+def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extra=()):
     """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed. `header` is the brief's parsed header, `place_of` says where an id's brief is now."""
     who = _history.current_session()
     def record():   # the status line, the branch trace and the task row; dropping one round (-r2, -cont) leaves its task open
@@ -1005,7 +1005,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=()):
             except sqlite3.Error as e: print(f"warning: task row of {tid} not closed ({e})")
     src, dst = root / "queue" / f"{tid}.md", root / "done" / f"{tid}.md"
     cwd = header.get("cwd", "")
-    ok, err, kind, target = _history.validate_why(why, cwd or ".", [f"lane/{tid}-swarm", header.get("branch", ""), header.get("commit", "")],
+    ok, err, kind, target = _history.validate_why(why, cwd or ".", [f"lane/{tid}-swarm", header.get("branch", ""), header.get("commit", ""), *extra],
                                                   repos=repos, equivalent=_landed_equivalent)
     if not ok: sys.exit("drop: " + err)
     if kind == "landed" and "@" in target: why = "landed:" + target
@@ -1018,7 +1018,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=()):
     stem = re.sub(r"-(train|rs|fix|land)$", "", tid)
     branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")),
                        *(f"lane/{p}{x}-swarm" for x in (tid, stem) for p in ("rv-", "rv2-")),
-                       *([header["branch"]] if header.get("branch") else [])})
+                       *([header["branch"]] if header.get("branch") else []), *extra})
     if not src.exists():
         place = place_of(tid)
         if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued")

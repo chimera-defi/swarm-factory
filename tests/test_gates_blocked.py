@@ -20,7 +20,7 @@ def _keep_the_runner():
 
 def _wired(git_names):
     import swarm.core.gates as gates
-    run = types.SimpleNamespace(git=lambda cwd, *a: git_names, routing=types.SimpleNamespace(RULINGS=None))
+    run = types.SimpleNamespace(git=lambda cwd, cmd, *a: git_names if cmd == "diff" else "", routing=types.SimpleNamespace(RULINGS=None))
     gates.configure(run)
     return gates
 
@@ -177,3 +177,30 @@ def test_a_check_that_fails_on_the_base_is_noted_not_blamed(swarm_stack, tmp_pat
     assert "failed on the base too" in out, out
     ref = pathlib.Path(__file__).resolve().parents[1] / "docs/REFERENCE.md"
     assert "check failed on the base too" in ref.read_text()
+def test_box_run_says_host_data_missing_without_blocked_word(tmp_path):
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    line = "the job needs /etc/hostname data: missing on this box, result cannot be read"
+    out = gates.blocked_report(line + "\nDone.\n", tree, "HEAD", box=True)
+    assert out[0] == "part" and "hostname" in out[1], out
+
+
+def test_box_run_missing_usual_place_is_blocked(tmp_path):
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    line = "could not read /etc/hostname: no such file on this box"
+    out = gates.blocked_report("VERDICT: land\n" + line + "\n", tree, "HEAD", box=True)
+    assert out[0] == "part" and "hostname" in out[1], out
+
+
+def test_box_run_success_naming_host_path_is_not_blocked(tmp_path):
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    assert gates.blocked_report("Checked /etc/hostname, wrote report.md, committed.\n", tree, "HEAD", box=True) == ("", "")
+
+
+def test_host_run_missing_host_path_stays_unchecked(tmp_path):
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    line = "the job needs /etc/hostname data: missing on this box"
+    assert gates.blocked_report(line + "\n", tree, "HEAD") == ("", "")
