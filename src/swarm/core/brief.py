@@ -546,3 +546,21 @@ def brief_text(root, stem, dirs=("done", "queue", "taken", "queue-parked"), limi
         except OSError: continue
         return t[:limit] if limit else t
     return ""
+
+_CHAIN_BASE = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
+
+def repeat_bounce(root, tid, reason):
+    """True when BRIEFS.tsv already holds a bounce of the same base id (queue.base folding) for the same reason."""
+    try:
+        lines = (pathlib.Path(root) / "BRIEFS.tsv").read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+    base_id = _CHAIN_BASE.sub("", tid or "")
+    rx = re.compile(r"bounced \(([^)]+)\)")
+    for line in lines:
+        f = line.split("\t")
+        if len(f) > 3 and f[1] == "bounced" and _CHAIN_BASE.sub("", f[2] or "") == base_id:
+            m = rx.search(f[3] or "")
+            if m and (m[1] or "").strip() == (reason or "").strip():
+                return True
+    return False

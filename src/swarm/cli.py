@@ -132,9 +132,11 @@ def bounce(tid, errs, text="", root=None, post=None):
         return summary
     summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
-        to = submitter_for(tid, text)   # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
+        # a repeat bounce of the same base id for the same reason goes to the audit mailbox, not the submitter again
+        to = _config.site("audit") if brief_reason.repeat_bounce(root, tid, reason) else submitter_for(tid, text)   # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
         me = _history.current_session() or os.environ.get("CRSS_SESSION_NAME", "").strip()
         if not me or recipient.mailbox_of(me) != recipient.mailbox_of(to): (post or post_bus)(summary, f"brief-{tid}", to=to, sender="swarm-intake")
+        brief_note("bounced", tid, summary, root=root)
         try:
             d = root / "queue-rejected"; d.mkdir(exist_ok=True)
             (d / f"{tid}.md").write_text(text or "\n".join(errs) + "\n")

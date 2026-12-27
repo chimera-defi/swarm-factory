@@ -56,7 +56,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/secrets.py | turn `env:` and `file:` references into keys; remove keys from text | `get(ref), scrub(text)` | core/paths |
 | swarm/__init__.py | package root: what `swarm.*` imports | - | - |
 | core/__init__.py | package root of core | - | - |
-| core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/config, core/paths, core/secrets, core/settings, core/task |
+| core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/config, core/paths, core/secrets, core/settings, core/task, core/brief |
 | core/state_store.py | additive single-source WAL SQLite event log and projections (job_job, landing, drops), untouched by existing callers | `open_store, ensure_schema, emit_event, query_events, snapshot, import_baseline` | core/history |
 | core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config |
 | core/preflight.py | in-worker pre-flight canary before a review is queued: worktree diff checks (noop, syntax, secrets, stray reports, declared paths), off/shadow/enforce modes, job-id hash arm and repair prompt | `PreflightFinding, PreflightResult, preflight_mode, preflight_enabled, preflight_share, preflight_repos, arm_for, repair_used, run_preflight, format_repair_prompt` | core/brief, core/config, core/privacy, core/prompt, core/settings, core/landing/leaks |

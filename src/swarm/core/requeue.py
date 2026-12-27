@@ -486,6 +486,27 @@ def known_ids(root):
     return _stems(pathlib.Path(root), ID_PLACES)
 
 
+def bounced_copy(root, job):
+    """The brief text that bounced at intake: its parked copy, else the rejected copy, renamed copies included."""
+    root = pathlib.Path(root)
+    for d in ("queue-parked", "queue-rejected"):
+        p = root / d / f"{job}.md"
+        try:
+            return p.read_text(errors="replace")
+        except OSError:
+            pass
+        try:
+            cands = sorted((root / d).glob(f"{job}.*.md"))
+        except OSError:
+            cands = []
+        for p in reversed(cands):
+            try:
+                return p.read_text(errors="replace")
+            except OSError:
+                continue
+    return None
+
+
 def default_add(root, file, tid):
     r = subprocess.run(
         [sys.executable, str(_HOOKS["tool"]("swarm", root)), "add", str(file), "--id", tid],
@@ -535,6 +556,11 @@ def requeue_needs(rows, root=None, conf=None, dry=True, add=None):
         if not rec:
             results.append((bid, "missing", "no brief file to requeue"))
             continue
+        if row.get("class") == "bounced":
+            copy = bounced_copy(root, row["job"])
+            if copy is not None and rec["text"].strip() == copy.strip():
+                results.append((bid, "unchanged", f"bounced brief {row['job']} text unchanged; not requeued"))
+                continue
         new_lane = (rec["header"].get("lane") or "any") if prev_lane in ("", "-") else _HOOKS["routing"].retry_lane(conf, prev_lane, ())
         if new_lane and (conf.get("lanes", {}).get(new_lane) or {}).get("cap") == 0:
             new_lane = "any"

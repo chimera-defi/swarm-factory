@@ -1,5 +1,5 @@
 """The ops loop duty bodies; every hook arrives in env."""
-from swarm.core import config as _config, settings as _settings, task as _task
+from swarm.core import brief as _brief, config as _config, settings as _settings, task as _task
 from swarm.core.paths import CHAIN
 import datetime, fcntl, hashlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 _DB = "telemetry" + ".db"   # named apart so this module never writes the owner's file name
@@ -813,7 +813,8 @@ def brief_bounces(st, *, env):
         missing = cause == "missing_output"
         if missing and latest is None: latest, pending = dp.latest_rows(), dp.pending_bases()
         handled = missing and (latest.get(bid, [])[3:4] == ["ok"] or dp.chain_alive(bid, latest, env.ROOT, dp._base, lambda: pending))
-        to = _config.site("audit") if handled else env.recipient.resolve(sub, dp.brief_text_of(bid) or head, sub or "unknown")
+        repeat = (not handled) and _brief.repeat_bounce(env.ROOT, bid, cause)
+        to = _config.site("audit") if (handled or repeat) else env.recipient.resolve(sub, dp.brief_text_of(bid) or head, sub or "unknown")
         if env.post(st, to, text, key=f"brief-{bid}"):
             done[bid] = ts; env.sw.brief_note("bounced", bid, text, root=env.ROOT); n += 1
     if len(done) > 500: st["bounced"] = dict(sorted(done.items(), key=lambda kv: kv[1] or "")[-500:])
