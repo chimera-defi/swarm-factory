@@ -233,6 +233,217 @@ def _skip_reason(root, rm, tid, cwd, body, commit=""):
         rm.ROOT, rm.QUEUE, rm.TAKEN, rm.DONE = old
 
 
+def _rbb_read(p):
+    t = _text(p)
+    if t is None:
+        return None
+    h, _ = _cbrief.parse_headers(t)
+    return t, h, _rbb_branches(t)
+
+
+def _rbb_scan(s):
+    root, q = s.root, s.q
+    in_batch, taken_b, owner_of, rbb_info = set(), set(), {}, []
+    for p in sorted(q.glob("rbb-*.md")):
+        got = _rbb_read(p)
+        if not got:
+            continue
+        text, h, brs = got
+        cwd = h.get("cwd", "")
+        for b, _m in brs:
+            in_batch.add((cwd, b))
+            owner_of.setdefault((cwd, b), p.stem)
+        if brs and h.get("lane", "any") == "any":
+            rbb_info.append((p, cwd, text, brs, _prio(p, s.rm), _mtime(p), _skip(p, s.now, s.sw, s.rm, s.touched)))
+    for p in sorted((root / "taken").glob("rbb-*.md")):
+        got = _rbb_read(p)
+        if got:
+            for b, _m in got[2]:
+                cwd = got[1].get("cwd", "")
+                taken_b.add((cwd, b))
+                owner_of[(cwd, b)] = p.stem
+    for p in sorted((root / "taken").glob("rb-*.md")):
+        if p.name.startswith("rbb-"):
+            continue
+        t = _text(p)
+        if t is None:
+            continue
+        h, _ = _cbrief.parse_headers(t)
+        m = RB_RE.search(t)
+        if m:
+            cwd = h.get("cwd", "")
+            taken_b.add((cwd, m[1]))
+            owner_of[(cwd, m[1])] = p.stem
+    return in_batch, taken_b, owner_of, rbb_info
+
+
+def _rbb_winners(rbb_info):
+    winner = {}
+    for p, cwd, _t, brs, pri, mt, _sk in rbb_info:
+        for b, _m in dict.fromkeys(brs):
+            cur = winner.get((cwd, b))
+            if cur is None or (-pri, mt, p.name) < (-cur[1], cur[2], cur[3]):
+                winner[(cwd, b)] = (p, pri, mt, p.name)
+    return winner
+
+
+def _rbb_prune(s, rbb_info, winner, dry):
+    for p, cwd, text, brs, _pri, _mt, skip in rbb_info:
+        keep = [(b, m) for b, m in dict.fromkeys(brs) if winner.get((cwd, b), (None,))[0] is p]
+        if len(keep) == len(brs) or skip:
+            continue
+        if not keep:
+            reasons = {b: f"dup-of:{w.stem}" for b, _m in brs if (w := winner.get((cwd, b), (None,))[0]) is not None}
+            if reasons:
+                s.drop_brief(p, f"dup-of:{sorted(w.rsplit('dup-of:', 1)[1] for w in reasons.values())[0]}", reasons=reasons)
+            continue
+        if not dry and not _rewrite(p, _rbb_replaced(text, keep)):
+            continue
+        if not dry:
+            s.touched.add(p.name)
+        s.row("rbb-prune", p.stem, f"{len(brs) - len(keep)} duplicate branches removed dup-of:rbb")
+
+
+def _rbb_collect_rb(s, in_batch, taken_b, owner_of):
+    by = {}
+    for p in sorted(s.q.glob("rb-*.md")):
+        if p.name.startswith("rbb-") or _skip(p, s.now, s.sw, s.rm, s.touched):
+            continue
+        t = _text(p)
+        if t is None:
+            continue
+        h, rest = _cbrief.parse_headers(t)
+        m = RB_RE.search(t)
+        if not h.get("cwd") or not m:
+            continue
+        if set(h) - (CARRY - {"tier", "paths", "parallel"}) or not all(RB_STOCK.fullmatch(l) for l in rest.splitlines() if l.strip()):
+            continue
+        b, main = m[1], m[2].rstrip(",.")
+        cwd = h["cwd"]
+        if (cwd, b) in in_batch or (cwd, b) in taken_b:
+            owner = owner_of.get((cwd, b)) or "rbb"
+            s.dup_move(p, owner, f"branch already in rbb/taken dup-of:{owner}")
+            continue
+        by.setdefault(cwd, []).append((p, b, main))
+    return by
+
+
+def _rbb_config(sw):
+    cfg = {}
+    try:
+        cfg = sw.load()
+        cfg = cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        pass
+    lanes = cfg.get("lanes", {}) if isinstance(cfg.get("lanes"), dict) else {}
+    try:
+        limit_s = float((cfg.get("schedule") or {}).get("limit_s", 3600))
+    except Exception:
+        limit_s = 3600.0
+    return limit_s, _min_briefmax(cfg, lanes)
+
+
+def _rbb_batches(s, by):
+    root, merged = s.root, s.merged
+    batches = []
+    for cwd, items in sorted(by.items()):
+        reps = {}
+        for it in sorted(items, key=lambda x: (-_prio(x[0], s.rm), _mtime(x[0]), x[0].name)):
+            if it[1] in reps:
+                owner = reps[it[1]][0].stem
+                s.dup_move(it[0], owner, f"duplicate rb branch dup-of:{owner}")
+            else:
+                reps[it[1]] = it
+        split = {}
+        for it in sorted(reps.values(), key=lambda x: x[1]):
+            split.setdefault((_prio(it[0], s.rm), _rb_owner(root, merged, it[0].stem, it[1])), []).append(it)
+        batches += [(cwd, pri, group) for (pri, _), group in sorted(split.items())]
+    return batches
+
+
+def _batch_review(items):
+    for f, _b, _m in items:
+        try:
+            h, _ = _cbrief.parse_headers(f.read_text(errors="replace"))
+        except OSError:
+            continue
+        if h.get("review", "").strip().lower() == "owner":
+            return "owner"
+    return "none"
+
+
+def _rbb_chunk_n(s, cwd, items, limit_s, min_bm):
+    n = max(2, int(s.conf.get("batch_n", 6) or 6))
+    med = _median_dur(s.root, [x[0].stem for x in items])
+    if med and med > 0:
+        while n >= 2 and med * n >= limit_s:
+            n -= 1
+    if n < 2:
+        return n, med
+    while n >= 2:
+        cs = chunks(items, n, bool(med))
+        if cs and all(
+            (not min_bm or len(rbb_text(cwd, [(b, m) for _, b, m in c], [f.stem for f, _, _ in c], _batch_review(c)).encode()) <= min_bm)
+            and not (med and med * len(c) >= limit_s)
+            for c in cs
+        ):
+            break
+        n -= 1
+    return n, med
+
+
+def _rbb_batch_id(cwd, brs):
+    repo = pathlib.Path(cwd).name
+    return f"rbb-{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}"
+
+
+def _rbb_process(s, cwd, pri, items, dry, limit_s, min_bm):
+    root, merged = s.root, s.merged
+    n, med = _rbb_chunk_n(s, cwd, items, limit_s, min_bm)
+    if n < 2:
+        return
+    for c in chunks(items, n, bool(med)):
+        if len(c) < 2:
+            continue
+        brs = [(b, m) for _, b, m in c]
+        bid = _rbb_batch_id(cwd, brs)
+        if dry:
+            s.rb_b += 1
+            s.rb_m += len(c)
+            s.made += 1
+            s.removed += len(c)
+            s.row("rb-batch", bid, f"{len(c)} branches from {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
+            continue
+        review = _batch_review(c)
+        moved = []
+        for f, b, m in c:
+            try:
+                f.rename(merged / f.name)
+                moved.append((f.stem, b, m))
+            except OSError:
+                pass
+        if len(moved) < 2:
+            _restore(root, [x for x, _, _ in moved], merged)
+            continue
+        brs = [(b, m) for _, b, m in moved]
+        bid = _rbb_batch_id(cwd, brs)
+        if s.has(bid, ("queue", "taken", "done")):
+            _restore(root, [x for x, _, _ in moved], merged)
+            continue
+        body = history.with_by(
+            rbb_text(cwd, brs, [x for x, _, _ in moved], review), f"consolidate:{_owner_value([_rb_owner(root, merged, x, b) for x, b, _ in moved])}"
+        )
+        body = body.replace("lane: any\n", f"lane: any\npri: {pri}\n", 1)
+        if not _publish(root, merged, bid, body, [x for x, _, _ in moved], s.sw):
+            continue
+        s.touched.add(bid + ".md")
+        s.rb_b += 1
+        s.rb_m += len(moved)
+        s.made += 1
+        s.removed += len(moved)
+        s.row("rb-batch", bid, f"{len(moved)} branches from {', '.join(x for x, _, _ in moved)} superseded-by:{bid}")
+
+
 class _Groom:
     def __init__(self, root, dry, conf, now, flag, sw, rm):
         self.root, self.dry, self.conf, self.now, self.flag, self.sw, self.rm = root, dry, conf, now, flag, sw, rm
@@ -435,178 +646,18 @@ class _Groom:
                 self.row("small-batch", bid, f"{len(moved)} briefs: {', '.join(ids)} superseded-by:{bid}")
 
     def rbb(self):
-        root, q, merged, dry, s = self.root, self.q, self.merged, self.dry, self
-        in_batch, taken_b, owner_of, rbb_info = set(), set(), {}, []
-
-        def read(p):
-            t = _text(p)
-            if t is None:
-                return None
-            h, _ = _cbrief.parse_headers(t)
-            return t, h, _rbb_branches(t)
-
-        for p in sorted(q.glob("rbb-*.md")):
-            if not (got := read(p)):
-                continue
-            text, h, brs = got
-            cwd = h.get("cwd", "")
-            for b, _m in brs:
-                in_batch.add((cwd, b))
-                owner_of.setdefault((cwd, b), p.stem)
-            if brs and h.get("lane", "any") == "any":
-                rbb_info.append((p, cwd, text, brs, _prio(p, s.rm), _mtime(p), _skip(p, s.now, s.sw, s.rm, s.touched)))
-        for p in sorted((root / "taken").glob("rbb-*.md")):
-            if got := read(p):
-                for b, _m in got[2]:
-                    cwd = got[1].get("cwd", "")
-                    taken_b.add((cwd, b))
-                    owner_of[(cwd, b)] = p.stem
-        for p in sorted((root / "taken").glob("rb-*.md")):
-            if p.name.startswith("rbb-"):
-                continue
-            t = _text(p)
-            if t is None:
-                continue
-            h, _ = _cbrief.parse_headers(t)
-            m = RB_RE.search(t)
-            if m:
-                cwd = h.get("cwd", "")
-                taken_b.add((cwd, m[1]))
-                owner_of[(cwd, m[1])] = p.stem
-        winner = {}
-        for p, cwd, _t, brs, pri, mt, _sk in rbb_info:
-            for b, _m in dict.fromkeys(brs):
-                cur = winner.get((cwd, b))
-                if cur is None or (-pri, mt, p.name) < (-cur[1], cur[2], cur[3]):
-                    winner[(cwd, b)] = (p, pri, mt, p.name)
-        for p, cwd, text, brs, _pri, _mt, skip in rbb_info:
-            keep = [(b, m) for b, m in dict.fromkeys(brs) if winner.get((cwd, b), (None,))[0] is p]
-            if len(keep) == len(brs) or skip:
-                continue
-            if not keep:
-                reasons = {b: f"dup-of:{w.stem}" for b, _m in brs if (w := winner.get((cwd, b), (None,))[0]) is not None}
-                if reasons:
-                    s.drop_brief(p, f"dup-of:{sorted(w.rsplit('dup-of:', 1)[1] for w in reasons.values())[0]}", reasons=reasons)
-                continue
-            if not dry and not _rewrite(p, _rbb_replaced(text, keep)):
-                continue
-            if not dry:
-                s.touched.add(p.name)
-            s.row("rbb-prune", p.stem, f"{len(brs) - len(keep)} duplicate branches removed dup-of:rbb")
+        s = self
+        in_batch, taken_b, owner_of, rbb_info = _rbb_scan(s)
+        winner = _rbb_winners(rbb_info)
+        _rbb_prune(s, rbb_info, winner, s.dry)
         in_batch = set(winner) | in_batch
-        by = {}
-        for p in sorted(q.glob("rb-*.md")):
-            if p.name.startswith("rbb-") or _skip(p, s.now, s.sw, s.rm, s.touched):
-                continue
-            t = _text(p)
-            if t is None:
-                continue
-            h, rest = _cbrief.parse_headers(t)
-            m = RB_RE.search(t)
-            if not h.get("cwd") or not m:
-                continue
-            if set(h) - (CARRY - {"tier", "paths", "parallel"}) or not all(RB_STOCK.fullmatch(l) for l in rest.splitlines() if l.strip()):
-                continue
-            b, main = m[1], m[2].rstrip(",.")
-            cwd = h["cwd"]
-            if (cwd, b) in in_batch or (cwd, b) in taken_b:
-                owner = owner_of.get((cwd, b)) or "rbb"
-                s.dup_move(p, owner, f"branch already in rbb/taken dup-of:{owner}")
-                continue
-            by.setdefault(cwd, []).append((p, b, main))
-        cfg = {}
-        try:
-            cfg = self.sw.load()
-            cfg = cfg if isinstance(cfg, dict) else {}
-        except Exception:
-            pass
-        lanes = cfg.get("lanes", {}) if isinstance(cfg.get("lanes"), dict) else {}
-        try:
-            limit_s = float((cfg.get("schedule") or {}).get("limit_s", 3600))
-        except Exception:
-            limit_s = 3600.0
-        min_bm = _min_briefmax(cfg, lanes)
-        batches = []
-        for cwd, items in sorted(by.items()):
-            reps = {}
-            for it in sorted(items, key=lambda x: (-_prio(x[0], s.rm), _mtime(x[0]), x[0].name)):
-                if it[1] in reps:
-                    owner = reps[it[1]][0].stem
-                    s.dup_move(it[0], owner, f"duplicate rb branch dup-of:{owner}")
-                else:
-                    reps[it[1]] = it
-            split = {}
-            for it in sorted(reps.values(), key=lambda x: x[1]):
-                split.setdefault((_prio(it[0], s.rm), _rb_owner(root, merged, it[0].stem, it[1])), []).append(it)
-            batches += [(cwd, pri, group) for (pri, _), group in sorted(split.items())]
-        def batch_review(items):
-            for f, _b, _m in items:
-                try: h, _ = _cbrief.parse_headers(f.read_text(errors="replace"))
-                except OSError: continue
-                if h.get("review", "").strip().lower() == "owner": return "owner"
-            return "none"
+        by = _rbb_collect_rb(s, in_batch, taken_b, owner_of)
+        limit_s, min_bm = _rbb_config(s.sw)
+        batches = _rbb_batches(s, by)
         for cwd, pri, items in batches:
             if len(items) < 2:
                 continue
-            n = max(2, int(s.conf.get("batch_n", 6) or 6))
-            med = _median_dur(root, [x[0].stem for x in items])
-            if med and med > 0:
-                while n >= 2 and med * n >= limit_s:
-                    n -= 1
-            if n < 2:
-                continue
-            while n >= 2:
-                cs = chunks(items, n, bool(med))
-                if cs and all(
-                    (not min_bm or len(rbb_text(cwd, [(b, m) for _, b, m in c], [f.stem for f, _, _ in c], batch_review(c)).encode()) <= min_bm)
-                    and not (med and med * len(c) >= limit_s)
-                    for c in cs
-                ):
-                    break
-                n -= 1
-            if n < 2:
-                continue
-            for c in chunks(items, n, bool(med)):
-                if len(c) < 2:
-                    continue
-                repo = pathlib.Path(cwd).name
-                brs = [(b, m) for _, b, m in c]
-                bid = f"rbb-{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}"
-                if dry:
-                    s.rb_b += 1
-                    s.rb_m += len(c)
-                    s.made += 1
-                    s.removed += len(c)
-                    s.row("rb-batch", bid, f"{len(c)} branches from {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
-                    continue
-                review = batch_review(c)
-                moved = []
-                for f, b, m in c:
-                    try:
-                        f.rename(merged / f.name)
-                        moved.append((f.stem, b, m))
-                    except OSError:
-                        pass
-                if len(moved) < 2:
-                    _restore(root, [x for x, _, _ in moved], merged)
-                    continue
-                brs = [(b, m) for _, b, m in moved]
-                bid = f"rbb-{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}"
-                if s.has(bid, ("queue", "taken", "done")):
-                    _restore(root, [x for x, _, _ in moved], merged)
-                    continue
-                body = history.with_by(
-                    rbb_text(cwd, brs, [x for x, _, _ in moved], review), f"consolidate:{_owner_value([_rb_owner(root, merged, x, b) for x, b, _ in moved])}"
-                )
-                body = body.replace("lane: any\n", f"lane: any\npri: {pri}\n", 1)
-                if not _publish(root, merged, bid, body, [x for x, _, _ in moved], s.sw):
-                    continue
-                s.touched.add(bid + ".md")
-                s.rb_b += 1
-                s.rb_m += len(moved)
-                s.made += 1
-                s.removed += len(moved)
-                s.row("rb-batch", bid, f"{len(moved)} branches from {', '.join(x for x, _, _ in moved)} superseded-by:{bid}")
+            _rbb_process(s, cwd, pri, items, s.dry, limit_s, min_bm)
 
     def merge_batch(self, tag, bid, paths, cap=12000):
         if self.has(bid):

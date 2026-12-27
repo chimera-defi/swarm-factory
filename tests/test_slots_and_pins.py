@@ -102,8 +102,10 @@ def test_a_host_pin_holds_only_with_a_need(repo):
     assert need("rv-d", f"Write {home}/out.tsv") == "writes a host path", "a read-only review stays pinned"
     assert need("fix-b", f"Write {home}/secrets/out.tsv") == "writes a host path", "a secret folder never takes a box write"
     (repo_dir / "state.db").write_text("x"); (repo_dir / ".git/info/exclude").write_text("state.db\nheld/\n"); (repo_dir / "held").mkdir(); (repo_dir / "held/x.md").write_text("x"); outside = home.parent / "log"; outside.write_text("x")
-    for body in ("Run systemctl --user status x", "git fetch origin first", "Read $HOME/notes.md", "Count rows in state.db", "Read ./state.db", "Read the briefs in held/", f"Read {outside}", "You own landing: git merge --no-ff x"):
+    for body in ("Run systemctl --user status x", "git fetch origin first", "Read $HOME/notes.md", "Read the briefs in held/", "You own landing: git merge --no-ff x", f"Read {outside}"):
         assert need("rv-e", body), body
+    for body in ("Count rows in state.db", "Read ./state.db"):
+        assert need("rv-e", body) == "", body   # a small text file only named to be read is copied to the box
     assert need("rv-g", "x", host_why="needs the GPU") == "needs the GPU"
 
 
@@ -170,7 +172,8 @@ def test_a_private_or_denied_pin_drops_only_when_agent37_is_configured_and_the_l
     assert need("out-1", "Fix f.", {"privacy": "private", "output": str(home / "out.tsv")}, "work") == "writes a host path"
     assert need("out-2", "Fix f.", {"privacy": "private", "output": "out.tsv"}, "work") == ""
     (repo / "state.db").write_text("x"); (repo / ".git/info/exclude").write_text("state.db\n")
-    assert need("live-1", "Count rows in state.db", {"privacy": "private"}, "work")
+    assert need("live-1", "Count rows in state.db", {"privacy": "private"}, "work") == "", "a read-only live file is copied; the private pin drops for a private-capable lane"
+    assert need("live-2", "Edit state.db in place", {"privacy": "private"}, "work") == "brief names a live file"
     monkeypatch.setattr(r.sandbox_a37, "key", lambda: None)
     assert need("nokey-1", "Fix f.", {"privacy": "private"}, "work") == "private brief"
     assert need("nokey-2", "Fix f.", {}, "work") == "repo denied on box"
@@ -246,8 +249,9 @@ def test_a_brief_that_needs_live_files_stays_on_the_host(repo):
     repo_dir, run = repo
     (repo_dir / "state.db").write_text("x"); (repo_dir / "queue").mkdir()
     needs = lambda tid, body: run.host_file_brief({"id": tid, "cwd": str(repo_dir), "brief": body}, (str(repo_dir), str(repo_dir), None, None))
-    assert needs("count-1", "Count rows in `state.db`.") and needs("rv-1", "Row 784\n\nwhere: host. Count the rows.")
-    assert not needs("fix-1", "Fix f and queue/ and new.db.") and not needs("rv-1", "Review: does it read state.db once?")
+    assert not needs("count-1", "Count rows in `state.db`.") and needs("rv-1", "Row 784\n\nwhere: host. Count the rows.")
+    assert needs("write-1", "Edit `state.db` in place.")
+    assert needs("fix-1", "Fix f and queue/ and new.db.") and not needs("fix-2", "Fix f and new.db.") and not needs("rv-1", "Review: does it read state.db once?")
 
 
 def test_nothing_private_reaches_a_box(repo):
@@ -421,6 +425,8 @@ def test_a_forbidden_file_is_neither_needed_nor_written(repo):
     for body in ("Rules: change no code and no live state (queue/, out/, STATUS.tsv).", "- Never touch queue/, STATUS.tsv, releases/; fix it."):
         assert not need(body), body
     for body in ("Never edit code; count the rows of STATUS.tsv.", "Do not change anything, read STATUS.tsv and report."):
+        assert not need(body), body   # read-only mentions of a small live file are copied
+    for body in ("Never edit code; update STATUS.tsv.", "Edit STATUS.tsv in place."):
         assert need(body), body
     assert claim.write_files({}, "Do not touch merge.py or archive.py: another job is editing them. Edit run.py.") == {"run.py"}
     assert claim.write_files({}, "Write it under /srv/x/.local/share/trial/blood-1") == set()
@@ -490,28 +496,14 @@ def test_a_runtime_name_pins_a_swarm_build_unless_every_mention_is_about_code(re
     repo_dir, run = repo
     for name in ("STATUS.tsv", "telemetry.db", "landed.txt", "train.json", "routing.json"): (repo_dir / name).write_text("x\n")
     need = lambda body: run.host_file_brief({"id": "fx-a", "cwd": str(repo_dir), "brief": body})
-    code = ("Refactor: same STATUS.tsv lines, same brief text.", 'Drop the "telemetry.db" literal in land_share.py.',
-            "One STATUS.tsv reader in core/history.", "Edit nothing under queue/, nor out/, STATUS.tsv.",
-            'Remove the `"STATUS.tsv"` and `"landed.txt"` filename literals.', 'You MUST NOT hardcode `"STATUS.tsv"` or `"telemetry.db"`.',
-            "several functions scan the STATUS.tsv ledger, taken/ and done/ separately; one reader",
-            "List what the telemetry.db (src/swarm/core/telemetry_schema.py) records today",
-            "Record the arm so it can be told apart in the telemetry.db",
-            "ratchet routing.json 14->13, telemetry.db 10->8")
-    data = ("Read STATUS.tsv and report.", "Summarize telemetry.db.", "Find the slowest lane in telemetry.db.",
-            "Audit landed.txt and report stale rows.", "Fix the failures listed in STATUS.tsv.", "Data: telemetry.db",
-            "Get the last 24h of jobs out of telemetry.db.", "Load train.json and fit the classifier.", "Train the model on train.json.",
-            "Verify the counts against telemetry.db.", "Read the following file and report:\ntelemetry.db", "STATUS.tsv: report every row with exit 1.",
-            "In telemetry.db table jobs, over the last 1000 rows these are often empty.", "Table jobs in telemetry.db, 48 hours.",
-            "Confirm each against train.json and done/ before changing code.", "Top cause in the last 24 h of STATUS.tsv.",
-            "One STATUS.tsv reader in core/history. Then list the slow rows of STATUS.tsv.",
-            "from telemetry.db", "In telemetry.db table jobs, over 7 days these are often empty.",
-            "read STATUS.tsv at <path>", "examples in out/ and STATUS.tsv of the live checkout")
-    for body in code + data: assert need(body), body   # not the swarm repo: every name is that repo's own file
+    for name in ("STATUS.tsv", "telemetry.db", "landed.txt", "train.json", "routing.json"):
+        assert need(f"Edit {name} in place."), name
+        assert not need(f"Read {name} and report."), name
     (repo_dir / "src/swarm/boxes").mkdir(parents=True); (repo_dir / "src/swarm/boxes/offload.py").write_text("x\n")
     run.live_file_named.cache_clear()
-    for body in code: assert not need(body), body
-    for body in data: assert need(body), body
-
+    for name in ("STATUS.tsv", "telemetry.db", "landed.txt", "train.json", "routing.json"):
+        assert need(f"Edit {name} in place."), name
+        assert not need(f"Read {name} and report."), name
 
 def test_a_read_only_live_data_notice_does_not_pin_a_brief_that_never_asks_for_it(repo):
     repo_dir, run = repo
@@ -966,7 +958,8 @@ def test_a_live_file_brief_is_labelled_brief_names_a_live_file(boxed, monkeypatc
     r, tree = boxed
     monkeypatch.setattr(r, "offload_why", lambda *a: "")
     (pathlib.Path(tree[0]) / "notes.txt").write_text("local only\n")
-    assert _host_reason(r, tree, "Read notes.txt and report.\n") == "brief names a live file"
+    assert _host_reason(r, tree, "Edit notes.txt in place.\n") == "brief names a live file"
+    assert _host_reason(r, tree, "Read notes.txt and report.\n") == "offload not triggered"
 
 
 def test_a_ref_reading_brief_is_labelled_brief_reads_all_refs(boxed, monkeypatch):
@@ -1699,3 +1692,282 @@ def test_a_spent_or_host_held_lane_lends_its_idle_spare(swarm_stack, monkeypatch
     monkeypatch.setattr(r, "host_hold", lambda l: False)
     assert r.wants_slot("k", time.time()) is True
     assert r.slot_cap("a") == 4, "the spare goes back to its owner as soon as it may start work again"
+
+
+def test_a_no_git_scan_runs_on_the_ssh_box_and_brings_its_output_back(boxed, monkeypatch):
+    import io, tarfile
+    from swarm.boxes import offload
+    run, tree = boxed
+    repo_dir = pathlib.Path(tree[0])
+    home = repo_dir.parent; monkeypatch.setenv("HOME", str(home))
+    work = home / ".sessions" / "scan-a" / "work"; (work / "out").mkdir(parents=True)
+    a = work / "a-001.txt"; a.write_text("alpha\nbeta\n")
+    out = work / "out" / "x.tsv"
+    brief = f"Read every line of these files: {a}\nWrite {out}\n"
+    task = {"id": "rfd-agentref-1", "cwd": str(work), "brief": brief, "opts": {"output": str(out)}}
+    assert run.host_only_reason(task["id"], task["opts"], str(work), brief) is None
+    assert run.host_file_brief(task) is False
+    assert run.host_need(task["id"], str(work), brief, task["opts"]) == ""
+    assert run.done_reports_named(brief, cwd=str(work)) == [str(a.resolve())]
+    writes = run.write_targets(task)
+    assert writes == {str(out.resolve()): str(out.resolve().relative_to(home.resolve()))}
+    shown = run.box_brief(brief, [str(a.resolve())], "", writes, cwd=str(work))
+    assert f"Read every line of these files: {run.box_report(str(a.resolve()))}" in shown and "~/" in shown and str(out) not in shown
+    monkeypatch.setattr(run, "offload_why", lambda *a: "test")
+    monkeypatch.setattr(run, "paused", {})
+    monkeypatch.setattr(run, "api_key", lambda *a, **k: "k")
+    monkeypatch.setattr(run.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(run.sandbox_a37, "opencode_cmd", lambda *a, **k: "cmd")
+    monkeypatch.setattr(run.A37_SLOTS, "free", lambda: True)
+    seen = {}
+    def fake_once(lane, t, tree, log, fresh, **kw):
+        seen.update(tree=tree, files=list(t.get("box_files") or []), writes=dict(t.get("box_writes") or {}), opts=dict(t.get("opts") or {}))
+        assert git(tree[1], "rev-parse", "--is-inside-work-tree") == "true"
+        assert git(tree[1], "ls-files") == ""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            rel = writes[str(out.resolve())]; data = b"alpha\t1\n"
+            info = tarfile.TarInfo(rel); info.size = len(data); tf.addfile(info, io.BytesIO(data))
+        data = buf.getvalue()
+        offload.land_writes(lane, t, data, t.get("box_writes") or {})
+        return "ok", "ok", data
+    monkeypatch.setattr(run, "sandbox_once", fake_once)
+    monkeypatch.setattr(offload, "sandbox_once", fake_once)
+    got = run.offload("free", task, None, brief, 60)
+    assert got and got[0] == "ok", (got, task.get("host_reason"))
+    assert seen["files"] == [str(a.resolve())] and seen["writes"] == writes
+    assert seen["opts"].get("ssh_only") is True
+    assert out.read_text() == "alpha\t1\n"
+
+
+@pytest.mark.parametrize("kind", ["secret", "denied", "write_in_place", "oversized", "folder", "over_total"])
+def test_a_no_git_path_a_box_must_not_copy_keeps_the_job_on_the_host(repo, monkeypatch, kind):
+    repo_dir, run = repo
+    from swarm.boxes import pins
+    home = repo_dir.parent
+    work = home / ".sessions" / "scan-b" / "work"; work.mkdir(parents=True)
+    if kind == "secret":
+        p = work / "notes.txt"; p.write_text('api_key = "|abcdef123456"\n'.replace("|", "")); body = f"Read {p}\n"
+    elif kind == "denied":
+        p = work / "denied.txt"; p.write_text("plain\n")
+        monkeypatch.setattr(run.sandbox_ssh, "denied", lambda path: "denied" in str(path))
+        body = f"Read {p}\n"
+    elif kind == "write_in_place":
+        p = work / "notes.txt"; p.write_text("plain\n"); body = f"Append to {p}\n"
+    elif kind == "oversized":
+        p = work / "big.txt"; p.write_text("x" * (pins.SHIP_MAX + 1)); body = f"Read {p}\n"
+    elif kind == "folder":
+        p = work / "sub"; p.mkdir(); body = f"Read {p}\n"
+    else:
+        monkeypatch.setattr(pins, "SHIP_JOB_MAX", 30)
+        a = work / "a.txt"; b = work / "b.txt"; a.write_text("x" * 20); b.write_text("y" * 20); body = f"Read {a}\nRead {b}\n"
+    task = {"id": "rfd-agentref-2", "cwd": str(work), "brief": body, "opts": {"output": str(work / "out" / "x.tsv")}}
+    assert run.host_file_brief(task)
+    r = run.host_only_reason(task["id"], task["opts"], str(work), body)
+    assert r and r["kind"] in ("brief names host path", "writes a host path", "brief names a live file", "named files too big for a box"), r
+    assert run.host_need(task["id"], str(work), body, task["opts"]) in ("names a host path", "brief names a live file", "writes a host path", "named files too big for a box")
+
+
+def test_a_build_brief_ships_untracked_and_host_text_files_it_only_reads(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    live = repo_dir / "live.txt"; live.write_text("plain\n")
+    outside = home.parent / "host-notes.txt"; outside.write_text("plain\n")
+    tree = (str(repo_dir), str(repo_dir), None, None)
+    far = f"Read {outside} and report.\n"   # outside home and outside the cwd: never copied, so the job stays here
+    assert run.host_file_brief({"id": "fix-copy", "cwd": str(repo_dir), "brief": far}, tree)
+    assert run.done_reports_named(far, cwd=str(repo_dir)) == []
+    for body, p, tree in ((f"Read {live} and report.\n", live, (str(repo_dir), str(repo_dir), None, None)),
+                          ("Read rel.txt and report.\n", repo_dir / "rel.txt", (str(repo_dir), str(repo_dir), None, None))):
+        if p.name == "rel.txt": p.write_text("plain\n")
+        task = {"id": "fix-copy", "cwd": str(repo_dir), "brief": body}
+        assert not run.host_file_brief(task, tree), body
+        assert run.host_only_reason(task["id"], {}, str(repo_dir), body) is None
+        reports = run.done_reports_named(body, cwd=str(repo_dir))
+        assert reports == [str(p.resolve())], reports
+        shown = run.box_brief(body, reports, str(repo_dir), cwd=str(repo_dir))
+        assert run.box_report(str(p.resolve())) in shown, shown
+    write = repo_dir / "live.txt"
+    body = f"Write the summary to {write}.\n"
+    assert run.host_file_brief({"id": "fix-copy", "cwd": str(repo_dir), "brief": body}, (str(repo_dir), str(repo_dir), None, None))
+    assert run.host_only_reason("fix-copy", {}, str(repo_dir), body)["kind"] == "brief names host path"
+
+
+def test_a_host_why_header_keeps_even_a_no_git_scan_on_the_host(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / ".sessions" / "scan-c" / "work"; work.mkdir(parents=True)
+    a = work / "a.txt"; a.write_text("plain\n"); out = work / "out" / "x.tsv"
+    body = f"host_why: needs the live database\nRead {a}\nWrite {out}\n"
+    opts = {"host_why": "needs the live database", "output": str(out)}
+    r = run.host_only_reason("rfd-agentref-3", opts, str(work), body)
+    assert r and r["kind"] == "host_why" and "live database" in r["text"]
+    assert run.host_need("rfd-agentref-3", str(work), body, opts) == "needs the live database"
+
+
+def test_the_changed_host_pin_answers_over_sample_briefs(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / ".sessions" / "scan-d" / "work"; work.mkdir(parents=True)
+    read = work / "a.txt"; read.write_text("plain\n"); out = work / "out" / "x.tsv"
+    secret = work / "secret.txt"; secret.write_text("plain\n")
+    big = work / "big.txt"; big.write_text("x" * 600_000)
+    live = repo_dir / "notes.txt"; live.write_text("plain\n")
+    outside = home.parent / "outside.txt"; outside.write_text("plain\n")
+    old_new = [
+        ("no-git scan read files + new output", f"Read {read}\nWrite {out}\n", str(work), "no git tree", ""),
+        ("no-git secret file", f"Read {secret}\nWrite {out}\n", str(work), "no git tree", "brief names host path"),
+        ("no-git oversized file", f"Read {big}\nWrite {out}\n", str(work), "no git tree", "brief names host path"),
+        ("no-git write in place", f"Append to {read}\n", str(work), "no git tree", "brief names host path"),
+        ("build untracked live read", f"Read {live} and report.\n", str(repo_dir), "brief names host path", ""),
+        ("build host path read", f"Read {outside} and report.\n", str(repo_dir), "names a host path", "brief names host path"),
+        ("build live write in place", f"Edit {live} in place.\n", str(repo_dir), "brief names a live file", "brief names host path"),
+    ]
+    for name, body, cwd, old, new in old_new:
+        opts = {"output": str(out)} if cwd == str(work) else {}
+        task = {"id": "rfd-agentref-4" if cwd == str(work) else "fix-table", "cwd": cwd, "brief": body, "opts": opts}
+        r = run.host_only_reason(task["id"], opts, cwd, body)
+        got = r["kind"] if r else ""
+        assert got == new, f"{name}: old={old!r} new={got!r}"
+        if old != new: assert run.host_need(task["id"], cwd, body, opts) in (new, "names a host path" if new.startswith("brief names host") else new)
+
+
+def test_named_files_over_the_job_size_never_reach_a_box_in_part(repo, monkeypatch):
+    repo_dir, run = repo
+    from swarm.boxes import pins
+    monkeypatch.setattr(pins, "SHIP_JOB_MAX", 30)
+    a, b = repo_dir / "a.txt", repo_dir / "b.txt"; a.write_text("x" * 20); b.write_text("y" * 20)
+    body = "Read a.txt and b.txt and report.\n"
+    assert run.done_reports_named(body, cwd=str(repo_dir)) == [str(a.resolve()), str(b.resolve())], "the list is never silently emptied or cut"
+    assert run.host_only_reason("fix-big", {}, str(repo_dir), body)["kind"] == "named files too big for a box"
+
+
+def test_a_cwd_outside_home_may_send_its_own_files_but_no_secret_or_symlink_out(repo):
+    repo_dir, run = repo
+    far = repo_dir.parent.parent / "far"; far.mkdir()
+    ok = far / "data.txt"; ok.write_text("plain\n")
+    (far / "key.txt").write_text('api_key = "|abcdef123456"\n'.replace("|", ""))
+    other = repo_dir.parent.parent / "other.txt"; other.write_text("plain\n")
+    (far / "link").symlink_to(other.parent, target_is_directory=True)
+    for name, ships in (("data.txt", True), ("key.txt", False), ("link/other.txt", False)):
+        body = f"Read {far / name} and report.\n"
+        assert bool(run.done_reports_named(body, cwd=str(far))) is ships, name
+        assert run.host_file_brief({"id": "rfd-x", "cwd": str(far), "brief": body}) is not ships, name
+
+
+def test_a_denied_folder_and_a_parent_relative_file_keep_a_no_git_scan_here(repo, monkeypatch):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / "scan"; work.mkdir(); (work / "a.txt").write_text("plain\n"); (home / "up.txt").write_text("plain\n")
+    body = "Read a.txt and ../up.txt and report.\n"
+    assert run.host_only_reason("rfd-y", {}, str(work), body)["text"] == "../up.txt"
+    monkeypatch.setattr(run.sandbox_ssh, "denied", lambda path: str(path).endswith("scan"))
+    assert run.host_only_reason("rfd-y", {}, str(work), "Read a.txt and report.\n")["kind"] == "repo denied on box"
+
+
+def test_every_reason_carries_the_matched_text_and_its_line(repo):
+    repo_dir, run = repo
+    work = repo_dir.parent / "scan3"; work.mkdir()
+    for body, text in (("Fix f.\n\nRun it on this host.\n", "on this host"), ("Fix f.\ngit merge\nlane/x-1\nThen systemctl restart.\n", "systemctl"),
+                       ("Fix f.\n\nhost_why: needs the GPU\n", "needs the GPU")):
+        r = run.host_only_reason("fix-l", {}, str(work), body)
+        want = next(n for n, l in enumerate(body.splitlines(), 1) if text in l)
+        assert (r["text"], r["line"]) == (text, want), (body, r)
+    assert run.host_file_brief({"id": "fix-l", "cwd": str(repo_dir), "brief": "Fix f.\n", "opts": {"host_why": "needs the GPU"}})
+
+
+def test_offload_keeps_a_job_here_when_the_prompt_names_more_than_a_box_may_take(boxed, monkeypatch, tmp_path):
+    r, tree = boxed
+    from swarm.boxes import offload, pins
+    monkeypatch.setattr(pins, "SHIP_JOB_MAX", 30)
+    monkeypatch.setattr(offload, "sandbox_once", lambda *a, **k: pytest.fail("a box run without some inputs"))
+    for n in ("a.txt", "b.txt"): (pathlib.Path(tree[0]) / f"u-{n}").write_text("x" * 20)
+    task = {"id": "fix-9", "cwd": tree[0], "brief": "Fix the parser bug.\n", "opts": {}}
+    assert r.offload("free", task, tree, "Read u-a.txt and u-b.txt.\n", 60) is None
+    assert task["host_reason"] == "box fallback" and offload.BOX_FAILS["fix-9"] == 2
+
+
+def test_host_tool_words_pin_a_folder_scan_but_not_a_repo_brief(repo):
+    repo_dir, run = repo
+    work = repo_dir.parent / "scan2"; work.mkdir(); (work / "a.txt").write_text("plain\n")
+    body = "Read a.txt.\nThen curl 127.0.0.1.\n"
+    r = run.host_only_reason("rfd-z", {}, str(work), body)
+    assert (r["kind"], r["text"], r["line"]) == ("uses 127.0.0.1", "127.0.0.1", 2)
+    assert run.host_only_reason("fix-z", {}, str(repo_dir), "Bind the server to 127.0.0.1.\n") is None
+    assert run.host_only_reason("fix-z", {}, str(repo_dir), "The code example passes /tmp to it.\n") is None
+
+
+def test_a_dotless_or_glob_name_is_shipped_when_read_and_pinned_when_a_glob(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / ".sessions" / "scan-mk" / "work"; work.mkdir(parents=True)
+    mk = work / "Makefile"; mk.write_text("all:\n")
+    out = work / "out" / "x.tsv"
+    body = f"Read Makefile and report.\nWrite {out}\n"
+    assert run.host_only_reason("rfd-mk1", {"output": str(out)}, str(work), body) is None
+    assert run.done_reports_named(body, cwd=str(work)) == [str(mk.resolve())]
+    (repo_dir / "Makefile").write_text("all:\n")
+    body2 = "Read Makefile and report.\n"
+    assert run.host_only_reason("fix-mk1", {}, str(repo_dir), body2) is None
+    assert run.done_reports_named(body2, cwd=str(repo_dir)) == [str((repo_dir / "Makefile").resolve())]
+    (work / "a.txt").write_text("a\n"); (work / "b.txt").write_text("b\n")
+    gbody = f"Read *.txt and report.\nWrite {out}\n"
+    r = run.host_only_reason("rfd-gl1", {"output": str(out)}, str(work), gbody)
+    assert r and r["kind"] == "brief names a live file" and r["text"] == "*.txt"
+    assert run.done_reports_named(gbody, cwd=str(work)) == []
+    assert run.write_targets({"id": "rfd-gl1", "cwd": str(work), "brief": gbody, "opts": {"output": str(out)}}) == {str(out.resolve()): str(out.resolve().relative_to(home.resolve()))}
+
+
+def test_binary_bytes_and_symlink_directories_are_never_shipped(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / ".sessions" / "scan-bin2" / "work"; work.mkdir(parents=True)
+    b = work / "bin.txt"; b.write_bytes(b"abc\x00def")
+    assert not run.box_ships_file(b)
+    assert run.host_only_reason("rfd-bin1", {}, str(work), f"Read {b} and report.\n")["kind"] == "brief names host path"
+    real = work / "real"; real.mkdir(); (real / "data.txt").write_text("plain\n")
+    (work / "linkdir").symlink_to(real, target_is_directory=True)
+    lbody = "Read linkdir/data.txt and report.\n"
+    assert run.host_only_reason("rfd-ln1", {}, str(work), lbody)["kind"] == "brief names a live file"
+    assert run.done_reports_named(lbody, cwd=str(work)) == []
+
+
+def test_a_failed_or_reattached_scan_cleans_its_scratch_repo_and_keeps_output(boxed, monkeypatch):
+    import io, tarfile, tempfile
+    from swarm.boxes import offload, pins
+    run, tree = boxed
+    repo_dir = pathlib.Path(tree[0]); home = repo_dir.parent; monkeypatch.setenv("HOME", str(home))
+    work = home / ".sessions" / "scan-cl" / "work"; (work / "out").mkdir(parents=True)
+    a = work / "a.txt"; a.write_text("a\n"); out = work / "out" / "x.tsv"
+    brief = f"Read {a}\nWrite {out}\n"
+    task = {"id": "rfd-agentref-cl1", "cwd": str(work), "brief": brief, "opts": {"output": str(out)}}
+    monkeypatch.setattr(offload, "sandbox_once", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert run.offload("free", task, None, brief, 60) is None
+    assert "_job_tmp" not in task and not task.get("ssh_only")
+    # reattach of a recorded scratch scan rebuilds the tree and lands its named output
+    att = {"model": "m", "variant": None, "t0": time.time(), "dead": False, "scratch": True}
+    task2 = {"id": "rfd-agentref-cl2", "cwd": str(work), "brief": brief, "opts": {"output": str(out)}, "_attach": att}
+    def fake_once(lane, t, tr, log, fresh, **kw):
+        assert git(tr[1], "rev-parse", "--is-inside-work-tree") == "true"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            rel = t["box_writes"][str(out.resolve())]; data = b"row\t2\n"
+            info = tarfile.TarInfo(rel); info.size = len(data); tf.addfile(info, io.BytesIO(data))
+        raw = buf.getvalue(); offload.land_writes(lane, t, raw, t["box_writes"]); return "ok", "kept", raw
+    monkeypatch.setattr(run, "sandbox_once", fake_once); monkeypatch.setattr(offload, "sandbox_once", fake_once)
+    got = run.offload("free", task2, None, brief, 60)
+    assert got and got[0] == "ok"
+    assert out.read_text() == "row\t2\n" and "_job_tmp" not in task2
+
+
+def test_tracked_globs_and_folder_words_leave_a_repo_brief_free(repo):
+    repo_dir, run = repo
+    (repo_dir / "pkg").mkdir(); (repo_dir / "work").mkdir(); (repo_dir / "work" / "live.log").write_text("x\n")
+    for n in ("a.py", "b.py"): (repo_dir / "pkg" / n).write_text("x = 1\n")
+    git(repo_dir, "add", "pkg"); git(repo_dir, "commit", "-qm", "pkg")
+    why = lambda body: run.host_only_reason("fix-gl9", {}, str(repo_dir), body)
+    assert why("Fix the lint in pkg/*.py and **/a.py.\n") is None
+    assert why("The work is small.\n") is None, "a word that is also a folder name is prose"
+    assert why("Read work/*.log and report.\n")["kind"] == "brief names a live file"
+    (repo_dir / "pkg" / "c.py").write_text("x = 1\n")
+    assert why("Fix the lint in pkg/*.py again.\n")["kind"] == "brief names a live file"

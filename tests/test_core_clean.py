@@ -288,6 +288,18 @@ def test_finished_train_worktrees_with_nothing_unlanded_go(env):
     assert git(repo, "rev-parse", "lane/land-picked-swarm").strip() == tip
 
 
+def test_tidy_candidates_include_a_merged_archived_lane(env):
+    root, repo, e = env
+    w = wt(root, repo, "arch", merged=True)
+    tip = git(w, "rev-parse", "HEAD").strip()
+    git(repo, "update-ref", "-d", "refs/heads/lane/arch-swarm")
+    git(repo, "update-ref", "refs/archive/lane/arch-swarm", tip)
+
+    got = clean._tidy_candidates(str(repo), "main", env=e)
+
+    assert got["lane/arch-swarm"] == tip
+
+
 def test_a_branch_proven_once_is_not_proven_again_until_it_moves(env):
     root, repo, e = env
     w = wt(root, repo, "job", merged=True)

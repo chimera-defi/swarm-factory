@@ -203,6 +203,13 @@ def _auto_brief_off(kind, *, env):
     return False
 
 
+def _selfcheck_tried(value, day):
+    if not value: return False
+    if value == "landed": return True
+    try: return (datetime.date.fromisoformat(day) - datetime.date.fromisoformat(str(value))).days < 7
+    except (TypeError, ValueError): return True
+
+
 def _self_improve(st, *, env):
     ROOT = env.ROOT
     if env._auto_brief_off("selfcheck"):
@@ -218,7 +225,8 @@ def _self_improve(st, *, env):
         st.setdefault("tried", {})[b.split("-")[1]] = "landed"
     ready = [r.split("\t")[1] for r in env.read(env.land_ready_file(ROOT)).splitlines() if "lane/selfcheck-" in r and "\tREADY" in r]; coord = config.role("coordinator")
     if ready and coord: env.post(st, coord, f"ops-loop: new check ready, review the one DUE.tsv line and merge: {', '.join(ready)}")
-    pick = next((r for r in sorted(recurred, key=lambda r: r[3] not in ("-", "")) if r[0] not in st.get("tried", {})), None)
+    tried = st.get("tried", {})
+    pick = next((r for r in sorted(recurred, key=lambda r: r[3] not in ("-", "")) if not _selfcheck_tried(tried.get(r[0]), day)), None)
     if ready or not pick or not coord or any(any((ROOT / d).glob("selfcheck-*.md")) for d in ("queue", "taken")):
         return out + (f"; waiting on merge of {ready[0]}" if ready else "; no new check queued") + ("" if coord else "; coordinator missing (site.coordinator)")
     name = f"selfcheck-{pick[0]}-{time.strftime('%m%d')}"

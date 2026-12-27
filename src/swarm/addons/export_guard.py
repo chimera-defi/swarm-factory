@@ -49,14 +49,14 @@ PIECE = re.compile(r"([+/,]?)\s*[rbfu]{0,2}(?:\"([^\"\n]*)\"|'([^'\n]*)')", re.I
 
 # Config values that describe a provider or a limit, not an installation. Every other value is compared.
 PUBLIC_KEYS = re.compile(r"^(?:kinds|limits|frames|schedule|prices|groom|quota|bounds|export|brief|fill|templates|tick\.offload_heavy_re|tidy\.tmp_globs|media\.(?:default_models|price_units)"
-                         r"|landing\.(?:hold\.until|requirements_file|scan_private_files|visual_proof)|ops\.(?:addons|due_\w+|units)|repos\.public|sandbox\.(?:provider|ssh\.pools)"
+                         r"|landing\.(?:hold\.until|requirements_file|scan_private_files|visual_proof)|ops\.(?:addons|due_\w+|units)|repos\.public|sandbox\.(?:provider|ssh\.pools)|verify\.preflight"
                          r"|site\.(?:automated_prefixes|noop_ok_prefixes|supply_words)"
                          r"|agent37\.box_types|lanes\.[^.]+\.(?:tool|cost|models?|light_model|fast_model|keep_pins|meter|gateway|privacy|billing|only|pool|reset|options|variant|effort|boost"
                          r"|tiers|trailer|trailer_by_model|windows|plan_period|provider|label|quota_windows|free_models|service_tier|spotlight))(?:\.|$)")
 COMMAND_KEYS = re.compile(r"_cmd$|_install$|^site\.passthrough|^landing\.tests|^review\.ask_cmd")
 NAME_KEYS = {"site.owners", "site.desks", "site.retired", "site.supply_only", "landing.tests"}   # objects whose keys are names too
 REPO_KEYS = {"repos.private", "repos.extra_private", "repos.unowned"}
-PLAIN_WORDS = {"host", "server", "localhost", "127.0.0.1", "agents", "user", "root", "swarm", "home", "true", "false", "none", "main", "master", "test", "tests", "secrets", "swarm-", "-swarm", "shadow", "enforce"}
+PLAIN_WORDS = {"host", "server", "localhost", "127.0.0.1", "agents", "user", "root", "swarm", "home", "true", "false", "none", "main", "master", "test", "tests", "secrets", "swarm-", "-swarm"}
 BIN_DIRS = (".local/bin", "/usr/bin", "/usr/local/bin", "/bin")   # where a tool stands says nothing; its name may
 PLAIN_TAILS = {".claude/CLAUDE.md", ".local/bin", ".local/state", "workspace", "secrets",
                "workspace/project"}   # the example repo of the docs, so a config copied from them names nothing

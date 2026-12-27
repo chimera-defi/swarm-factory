@@ -1,5 +1,5 @@
 """Which briefs may run off this host: what a brief names that only this host holds, the files and done reports a box may be sent, and why a pin stays. The runner module arrives through configure()."""
-import functools, os, pathlib, re, time
+import functools, glob, os, pathlib, re, time
 from swarm.core import settings
 from swarm.core.brief import allowed_text, without_retry_note
 from . import mirror
@@ -21,7 +21,7 @@ HOST_WORDS = re.compile(r"(?i)\b(?:on this host|on this server|this machine)\b")
 PRIVACY_HEADER = re.compile(r"(?im)^privacy:\s*private\b")
 def host_tool_hit(body):
     """First host-only tool in the brief: a branch merge a box can do itself is not one."""
-    return _host_tools().search(BRANCH_MERGE.sub("", body or ""))
+    return _host_tools().search(BRANCH_MERGE.sub(lambda m: "\n" * m.group(0).count("\n"), body or ""))
 SCAN_ID = re.compile(r"(?:hunt|sec)-.+-(?:[rt]\d+|\d{8})(?:-|$)")   # the scans the swarm queues itself
 def kind_prefix(tid, kind):
     """The id starts with a prefix the config gives this kind of work (brief.kind_prefixes)."""
@@ -31,7 +31,7 @@ def _secret_path():
     priv = "|".join(re.escape(n) for n in sorted(names))
     return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
-SHIP_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
+SHIP_MAX = 500_000; SHIP_JOB_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
 def _git_state(cwd):
     """(HEAD, ref, index, packed-refs) file stats: changes on commit, checkout or stage, without a subprocess."""
     try:
@@ -41,13 +41,24 @@ def _git_state(cwd):
         h = (g / "HEAD").read_text(errors="replace").strip(); p = [g / "HEAD"] + ([g / h.split(":", 1)[1].strip()] if h.startswith("ref:") else []) + [g / "index", g / "packed-refs"]
         return tuple((x.stat().st_mtime_ns, x.stat().st_size) if x.exists() else None for x in p)
     except (OSError, IndexError): return ()
+def _via_symlink(path):
+    """True when path or any directory on the way to it is a symlink."""
+    try:
+        q = pathlib.Path(os.path.abspath(str(path)))
+        while True:
+            if q.is_symlink(): return True
+            if q == q.parent: return False
+            q = q.parent
+    except (OSError, RuntimeError): return True
+
 def box_ships_file(p, orig=None):
     try:
-        if (orig or p).is_symlink() or not p.is_file(): return False
+        if _via_symlink(orig or p) or not p.is_file(): return False
         st = p.stat(); key = (str(p), st.st_mtime_ns, st.st_size)
         if key in _shippable: return _shippable[key]
         try: text = p.read_text(encoding="utf-8") if st.st_size <= SHIP_MAX and not _secret_path().search(str(p)) else None
-        except UnicodeDecodeError: text = None
+        except (UnicodeDecodeError, OSError): text = None
+        if text is not None and "\x00" in text: text = None
         ok = text is not None and _run.scrub(text) == text and not _run.routing.privacy_unsafe(text) and not SECRET_TEXT.search(text)
         if len(_shippable) > 5000: _shippable.clear()
         _shippable[key] = ok; return ok
@@ -61,39 +72,42 @@ def output_outside(cwd, opts):
     if not out or not os.path.isabs(out): return False
     try: return not pathlib.Path(out).resolve().is_relative_to(pathlib.Path(_run.git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve())
     except (OSError, ValueError): return True
+def _need_reason(r):
+    """The short host_need label for a host_pin reason."""
+    if not r: return ""
+    k = r.get("kind") or ""
+    if k == "brief names host path": return "names a host path"
+    return k
+
 def host_need(tid, cwd, body, opts, lane=None):
     body = without_retry_note(body or "")
     a37 = bool(getattr(_run, "sandbox_a37", None) and _run.sandbox_a37.key())
     key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), lane, a37), time.time()
     if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
     if len(_needs) > 2000: _needs.clear()
-    why = opts.get("host_why") or ""
+    hw = re.search(r"(?im)^host_why:\s*(.*)$", body or "")
+    why = opts.get("host_why") or (hw.group(1).strip() if hw else "")
     if not why:
         if opts.get("session"): why = "crss session"
         elif _run.base(str(tid or "")).startswith("landhost-"): why = "land job"
         elif HOST_WORDS.search(body or ""): why = "says this host"
-        elif not _run.git(cwd, "rev-parse", "--show-toplevel"): why = "no git tree"
         elif m := host_tool_hit(body): why = f"uses {m[1] or m[2]}"
-        elif live := live_file_named(cwd, body, True): why = live
-        elif host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}): why = "names a host path"
-        elif output_outside(cwd, opts): why = "writes a host path"
         else:
-            home = pathlib.Path.home().resolve(); top = pathlib.Path(_run.git(cwd, "rev-parse", "--show-toplevel") or cwd).resolve()
-            for orig, p in named_paths(allowed_text(pin_text(body))):
-                if p == top or top in p.parents: continue
-                if (p.is_relative_to(home) and not p.exists() and not write_ok(p, home, top, read_only_job(tid))) or (not p.is_relative_to(home) and p.exists() and p != pathlib.Path("/tmp") and p.parts[1:2] not in (("usr",), ("bin",), ("dev",))):
-                    why = "writes a host path" if p.is_relative_to(home) else "names a host path"; break
+            r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts})
+            if r: why = _need_reason(r)
+        has_tree = bool(_run.repo_path(cwd, "--show-toplevel")) if cwd else False
         if not why and (opts.get("privacy") == "private" or PRIVACY_HEADER.search(body or "") or _run.brief_private(body or "", opts, tid)): why = "private brief"
-        elif not why and not _run.sandbox_ssh.allowed(cwd): why = "repo denied on box"
+        elif not why and has_tree and not _run.sandbox_ssh.allowed(cwd): why = "repo denied on box"
         can_box = True
         bb = getattr(_run, "box_block_reason", None)
         if bb and lane:
             try: can_box = not bb(lane)
             except Exception: can_box = True
-        if lane and mirror.lane_may(lane) and can_box and (a37 or _run.sandbox_ssh.allowed(cwd)):
+        if lane and mirror.lane_may(lane) and can_box and (a37 or not has_tree or _run.sandbox_ssh.allowed(cwd)):
             if why == "private brief": why = ""
             elif why == "repo denied on box" and a37: why = ""
     _needs[key] = (why, now); return why
+
 LIVE_NOTICE = re.compile(r"(?im)^[^\n]*\bLive data is under\b[^\n]*\bread[- ]only\b[^\n]*$")
 def pin_text(body):
     """Brief text for pin checks: a read-only live-data notice does not pin a file the rest of the brief never asks for."""
@@ -110,6 +124,7 @@ def pin_text(body):
 def named_mentions(text):
     for raw in HOME_PATH.findall(text or ""):
         r = raw.rstrip(PATH_END)
+        if any(c in r for c in "*?[]"): continue
         orig = pathlib.Path(os.path.expanduser(r))
         try:
             if orig.is_absolute() and orig != pathlib.Path("/"): yield orig, orig.resolve(), r
@@ -118,7 +133,7 @@ def named_paths(text):
     for orig, p, _ in named_mentions(text): yield orig, p
 def box_ships_report(p, orig=None):
     try:
-        if (orig or p).is_symlink() or p.suffix != ".md" or not p.is_file(): return False
+        if _via_symlink(orig or p) or p.suffix != ".md" or not p.is_file(): return False
         top = _run.git(p.parent, "rev-parse", "--show-toplevel")
         return bool(top) and pathlib.Path(top).resolve() / "done" == p.parent
     except OSError: return False
@@ -150,18 +165,49 @@ def box_denied(p):
     """The box deny list against this file's path and, inside a git repo, its common dir and origin url."""
     try: return _run.sandbox_ssh.denied(p)
     except AttributeError: return True   # no ssh backend to ask: keep it on this host
-def ships_ref(p, orig, text, raw, home, read_only):
-    """One rule for what a box may be sent: a done report, or a clean home file every mention of which only reads it, and never a denied path."""
+def _system_path(p, home):
+    """An outside-home mention every box has or nobody needs: not a file to carry, not a pin."""
+    return not p.is_relative_to(home) and (p in (pathlib.Path("/"), pathlib.Path("/tmp")) or p.parts[1:2] in (("usr",), ("bin",), ("dev",)))
+def _in_bounds(p, home, cwd):
+    """A box may be sent only files under home or under the brief's own cwd (never a cwd that is / or holds home)."""
+    if p.is_relative_to(home): return True
+    if not cwd: return False
+    try: c = pathlib.Path(cwd).resolve()
+    except (OSError, RuntimeError): return False
+    return not home.is_relative_to(c) and p.is_relative_to(c)
+def ships_ref(p, orig, text, raw, home, read_only, cwd=""):
+    """One rule for what a box may be sent: a done report, or a clean small text file every mention of which only reads it, never a denied path."""
+    if not _in_bounds(p, home, cwd): return False
     if box_ships_report(p, orig): return not box_denied(p)
-    if not (p.is_relative_to(home) and box_ships_file(p, orig)): return False
+    if not box_ships_file(p, orig): return False
     if box_denied(p): return False
     return read_only or reads_only(text, raw, p)
-def done_reports_named(text, read_only=False):
-    out, seen, home = [], set(), pathlib.Path.home().resolve()
-    for orig, p, raw in named_mentions(text):
-        if p in seen or not ships_ref(p, orig, text, raw, home, read_only): continue
-        seen.add(p); out.append(str(p))
+def ship_over(paths):
+    """True when these files are too big, or unreadable, to all go with one job: it then stays on this host, never runs without some."""
+    total = 0
+    for hp in paths:
+        try: total += pathlib.Path(hp).stat().st_size
+        except OSError: return True
+    return total > SHIP_JOB_MAX
+def done_reports_named(text, read_only=False, cwd=None, home=None):
+    out, seen = [], set()
+    try: home = pathlib.Path(home or pathlib.Path.home()).expanduser().resolve()
+    except OSError: return []
+    def add(orig, p, raw):
+        if p in seen or not ships_ref(p, orig, text, raw, home, read_only, cwd): return False
+        seen.add(p); out.append(str(p)); return True
+    for orig, p, raw in named_mentions(text): add(orig, p, raw)
+    if cwd:
+        try: top = _run.repo_path(cwd, "--show-toplevel") or ""
+        except Exception: top = ""
+        for w in _live_words(cwd, text, True):
+            try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
+            except OSError: continue
+            if not p.is_file(): continue
+            if top and _run.git(cwd, "ls-files", "--", w): continue
+            add(orig, p, w)
     return out
+
 BOX_REPORTS = "/tmp/swarm-reports"
 def box_report(hp):
     return BOX_REPORTS + str(hp)
@@ -180,7 +226,7 @@ def write_ok(p, home, top, read_only):
     if re.search(r"(?i)(credential|cookie|wallet|token|auth\.json|\.(pem|key|env)$|\.env\.)", p.name): return False
     return not box_denied(p) and not _inside_repo(p, home)
 def write_targets(task, tree=None, home=None):
-    """{resolved path: home-relative path} for each named new home file this non-read-only brief writes; the box writes it under ~ and it comes back."""
+    """{resolved path: home-relative path} for each named new home output file this brief writes; the box writes it under ~ and it comes back."""
     body, cwd = task.get("brief") or "", task.get("cwd") or ""
     try: home = pathlib.Path(home or pathlib.Path.home()).expanduser().resolve()
     except OSError: return {}
@@ -188,42 +234,83 @@ def write_targets(task, tree=None, home=None):
     try: root = pathlib.Path(top).resolve() if top else None
     except OSError: root = None
     ro = read_only_job(task.get("id"))
+    ro_write = ro and bool(_run.repo_path(cwd, "--show-toplevel") if cwd else top)
     out = {}
     for _o, p, _r in named_mentions(allowed_text(pin_text(body))):
-        if p in out or not write_ok(p, home, root, ro): continue
+        if p in out or not write_ok(p, home, root, ro_write): continue
         out[p] = str(p.relative_to(home))
+    op = (task.get("opts") or {}).get("output")
+    if op:
+        raw = os.path.expanduser(str(op))
+        try: p = (pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(cwd) / raw).resolve()
+        except OSError: p = None
+        if p and p not in out and (not root or not p.is_relative_to(root)) and write_ok(p, home, root, ro_write):
+            out[p] = str(p.relative_to(home))
     return {str(p): rel for p, rel in out.items()}
-def box_brief(text, files, tree="", writes=None):
+def box_brief(text, files, tree="", writes=None, cwd=""):
     """The brief as a box job sees it: its own host worktree path becomes `.` (the box checkout), since that path can point into a nested folder there; shipped files get their box path; a new output file is named under ~."""
-    writes = writes or {}
-    if tree: text = re.sub(re.escape(str(tree)) + r"(?![\w-])", ".", text or "")
+    writes = writes or {}; files = list(files or []); fileset = set(files)
+    t = str(tree).rstrip("/") if tree else ""
     def sub(m):
-        raw = m[0].rstrip(PATH_END)
+        raw = m.group(0).rstrip(PATH_END); suffix = m.group(0)[len(raw):]
         try: p = str(pathlib.Path(os.path.expanduser(raw)).resolve())
-        except (OSError, RuntimeError): return m[0]
-        if p in writes: return "~/" + writes[p] + m[0][len(raw):]
-        return box_report(p) + m[0][len(raw):] if p in files else m[0]
-    return HOME_PATH.sub(sub, text or "") if files or writes else text
+        except (OSError, RuntimeError): return m.group(0)
+        if p in writes: return "~/" + writes[p] + suffix
+        if p in fileset: return box_report(p) + suffix
+        if t and (p == t or p.startswith(t + "/")): return "." + p[len(t):] + suffix
+        return m.group(0)
+    out = HOME_PATH.sub(sub, text or "") if files or writes or tree else text or ""
+    base = cwd or tree
+    if base and (files or writes):
+        for hp in [*files, *writes]:
+            try: rel = str(pathlib.Path(hp).relative_to(pathlib.Path(base).resolve()))
+            except (ValueError, OSError): continue
+            if not rel or rel.startswith(".."): continue
+            dst = "~/" + writes[hp] if hp in writes else box_report(str(pathlib.Path(hp).resolve()))
+            out = re.sub(r"(?<![\w/.-])" + re.escape(rel) + r"(?![\w/.-])", lambda _m, d=dst: d, out)
+    return out
+
 HOST_SAID = re.compile(r"(?im)(?:^|[.;:]\s+)where:\s*host\b")
 REF_READS = re.compile(r"(?i)(?<![\w/.-])(git (?:for-each-ref|show-ref|ls-remote)|git branch\b(?![ ](?:\w|--show-current\b))|git tag\b(?![ ]\w)|rev-list --all|git log --all|git stash list)\b")
 _REF_GLOB_CARRY = re.compile(r"refs/heads/[\w./-]*\*")
 _CODE_USE = r"""(?i)\bsame(?::[^\n]*?)? NAME (?:lines|text)\b|\bsame (?:state )?keys in NAME|\b(?:nor|never reach) (?:[\w ./-]+, )*NAME|\bdirect [`"]*NAME|NAME[`"]* (?:readers?|writers?|parsers?|parsing|literals?)\b|\bhardcode[sd]? (?:[`"]*[\w.]+[`"]*,? (?:or |and )?)*?[`"]*NAME|"NAME"(?=`?(?:,? (?:and |or )?`?"[\w.]+"`?)*,? (?:filename )?(?:literals?|strings)\b)|\b(?:functions?|readers?|writers?|scanners?)\s+(?:scan|read|write|parse)s?\s+(?:the\s+)?NAME\b|\bwhat\s+(?:the\s+)?NAME\s*(?:\([^)]*\)\s*)?(?:records?|holds|stores)\b|\b(?:tell|told|distinguish\w*)\s+apart\s+in\s+(?:the\s+)?NAME\b|\bratchet\s+(?:[\w./-]+\s+\d+\s*->\s*\d+\s*,\s*)*NAME\s+\d+\s*->\s*\d+\b"""   # plainly about code; any other wording needs the file
 @functools.lru_cache(maxsize=2048)
-def live_file_named(cwd, body, dirs=False):
+def _live_words(cwd, body, dirs=False):
     text = allowed_text(pin_text(body))
     marks = PATH_END.replace(".", "") + "`'\"()*"
     words = dict.fromkeys(x.lstrip(marks).rstrip(marks + ".").removeprefix("./") for x in text.split())
     def there(w):
         try: return getattr(pathlib.Path(cwd or "/nowhere") / w, "exists" if dirs else "is_file")()
         except OSError: return False
-    here = [w for w in words if ("." in w or "/" in w) and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", text)))]
+    plain = lambda w: "." in w or "/" in w or (pathlib.Path(cwd or "/nowhere") / w).is_file()   # "Makefile" is a file; "queue" or "work" is mostly prose
+    here = [w for w in words if w and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w) and plain(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", text)))]
+    return tuple(here)
+def _live_globs(cwd, body):
+    """(token, matching paths) for glob tokens in the brief that match at least one existing path in cwd or as an absolute path."""
+    text = allowed_text(pin_text(body))
+    marks = PATH_END.replace(".", "") + "`'\"()"
+    out = []
+    for x in text.split():
+        w = x.lstrip(marks).rstrip(marks + ".*").removeprefix("./")
+        if not w or len(w) >= 200 or w.startswith(("-", "~")) or not any(c in w for c in "*?["): continue
+        pat = os.path.expanduser(w) if os.path.isabs(w) else str(pathlib.Path(cwd or "/nowhere") / w)
+        try: hits = [h for h in glob.glob(pat) if os.path.exists(h)]   # ** is one level here: a whole tree is never walked
+        except OSError: continue
+        if hits: out.append((w, hits))
+    return out
+
+def live_file_named(cwd, body, dirs=False):
+    here = _live_words(cwd, body, dirs)
     if not here or not _run.repo_path(cwd, "--show-toplevel"): return ""
     return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
-live_file_named.cache_clear = lambda _c=live_file_named.cache_clear: (_HB.clear(), _c())
+
+live_file_named.cache_clear = lambda _w=_live_words.cache_clear: (_HB.clear(), _w())
 def _at(text, needle, m=None):
     if m is not None: s, pos = m.group(0), m.start()
     else:
-        s = str(needle or ""); pos = text.find(s)
+        s = str(needle or "")
+        whole = re.search(rf"(?<![\w/.-]){re.escape(s)}(?![\w/-])", text) if s else None
+        pos = whole.start() if whole else text.find(s)
         if pos < 0:
             stem = pathlib.Path(s).name.split(".")[0]
             mm = re.search(rf"(?i)(?<![\w]){re.escape(stem)}(?![\w])", text) if stem else None
@@ -251,7 +338,7 @@ def _paths(task, tree, home):
     for _o, p, _r in named_mentions(allowed_text(pin_text(body))):
         try: s = p.stat(); named.append((str(p), s.st_mtime_ns, s.st_size))
         except OSError: named.append((str(p), 0, 0))
-    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
+    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
     if key in _HB: return _HB[key]
     val = _paths_uncached(task, tree, home)
     if val[:2] == (False, True) and (not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) or _run.brief_private(body, task.get("opts"), task.get("id", ""))):
@@ -259,25 +346,112 @@ def _paths(task, tree, home):
         val = (True, False, _why(kind, body, tree[1] if tree and kind == "repo denied on box" else "privacy: private"))   # the one box with these paths may not run it: only this host can
     if len(_HB) > 2000: _HB.clear()
     _HB[key] = val; return val
+def _folder_pin(task, cwd, body, home, opts):
+    """No git tree: a brief naming only small read-only text files and new output files may go to a box; returns its pin reason or None."""
+    allowed = allowed_text(pin_text(body))
+    seen, count = set(), 0
+    if cwd and box_denied(pathlib.Path(cwd)): return _why("repo denied on box", body, cwd)
+    # a folder scan has only the files copied to it: one that asks for this host or its tools stays here
+    if str(task.get("id") or "").startswith("landhost-"): return _why("land job", body, "landhost")
+    if m := HOST_WORDS.search(body): return _why("says this host", body, "", m)
+    if m := host_tool_hit(body): return _why(f"uses {m[1] or m[2]}", m.string, "", m)   # offsets are in the text with branch merges cut; its line breaks are kept
+    def read_file(p, orig, raw, kind):
+        nonlocal count
+        count += 1
+        if p in seen: return None
+        seen.add(p)
+        return None if ships_ref(p, orig, body, raw, home, False, cwd) else _why(kind, body, raw)
+    for x in allowed.split():
+        w = x.strip("`'\"()*.,:;?!" if not x.startswith("..") else "`'\"()*,:;?!").rstrip(".")
+        if w.startswith("../") and cwd and (pathlib.Path(cwd) / w).exists(): return _why("brief names a live file", body, w)
+    for orig, p, raw in named_mentions(allowed):
+        if _system_path(p, home): continue
+        if p.exists():
+            r = read_file(p, orig, raw, "brief names host path")
+            if r: return r
+        elif p.is_relative_to(home):
+            count += 1
+            if not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
+    if g := _live_globs(cwd, body): return _why("brief names a live file", body, g[0][0])
+    for w in _live_words(cwd, body, True):
+        try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
+        except OSError: continue
+        if not p.is_file(): continue
+        r = read_file(p, orig, w, "brief names a live file")
+        if r: return r
+    for w in _live_words(cwd, body, True):
+        try: p = (pathlib.Path(cwd) / w).resolve()
+        except OSError: continue
+        if p.is_dir() and p not in seen:
+            return _why("brief names a live file", body, w)
+    op = (opts or {}).get("output")
+    if op:
+        raw = os.path.expanduser(str(op))
+        try: p = (pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(cwd) / raw).resolve()
+        except OSError: p = None
+        if p:
+            count += 1
+            if p.exists() or not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
+    return None if count else _why("no git tree", body, cwd)
 def _paths_uncached(task, tree, home):
     body = task.get("brief") or ""
+    opts = task.get("opts") or {}
+    said = re.search(r"(?im)^host_why:[ \t]*(\S.*)?$", body)
+    if opts.get("host_why") or (said and said.group(1)): return True, False, _why("host_why", body, str(opts.get("host_why") or ""), said)
     if (m := REF_READS.search(body)) and not _REF_GLOB_CARRY.search(body): return True, False, _why("brief reads all refs", body, "", m)
     if m := HOST_SAID.search(body): return True, False, _why("brief says where: host", body, "", m)
-    if not _run.base(str(task.get("id") or "")).startswith("rv") and (hit := live_file_named(task.get("cwd") or "", body)):
-        w = re.sub(r"^names (.*), which git does not hold$", r"\1", hit)
-        return True, False, _why("brief names a live file", body, w)
     read_only = read_only_job(task.get("id"))
     try: home = pathlib.Path(home or pathlib.Path.home()).expanduser().resolve()
     except OSError: return False, False, None
+    cwd = task.get("cwd") or ""
+    try: cwd_top = _run.repo_path(cwd, "--show-toplevel") if cwd else ""
+    except Exception: cwd_top = ""
+    carried = done_reports_named(body, read_only, cwd, home)
+    if ship_over(carried): return True, False, _why("named files too big for a box", body, carried[-1])
+    if not cwd_top:
+        r = _folder_pin(task, cwd, body, home, opts)
+        return (True, False, r) if r else (False, False, None)
     same = False
-    top = (tree[0] if tree else "") or (_run.repo_path(task.get("cwd") or "", "--show-toplevel") if task.get("cwd") else "")
+    top = (tree[0] if tree else "") or cwd_top
     try: root = pathlib.Path(top).resolve() if top else None
     except OSError: root = None
+    seen = set()
+    ro_write = read_only
+    for w in _live_words(cwd, body, True):
+        try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
+        except OSError: continue
+        if not p.is_file(): continue
+        if cwd_top and _run.git(cwd, "ls-files", "--", w): continue
+        if p not in seen and not ships_ref(p, orig, body, w, home, read_only, cwd): return True, False, _why("brief names a live file", body, w)
+        seen.add(p)
+    for w in _live_words(cwd, body, True):
+        try: p = (pathlib.Path(cwd) / w).resolve()
+        except OSError: continue
+        if p.is_dir() and not (cwd_top and _run.git(cwd, "ls-files", "--", w)):
+            return True, False, _why("brief names a live file", body, w)
+    for w, hits in _live_globs(cwd, body):
+        rels = [os.path.relpath(h, cwd) for h in hits]
+        if any(r.startswith("..") for r in rels): return True, False, _why("brief names a live file", body, w)
+        tracked = (_run.git(cwd, "ls-files", "-z", "--", *rels) or "").split("\0")
+        held = {"/".join(t.split("/")[:n]) for t in tracked for n in range(1, t.count("/") + 2)}   # a tracked file and every folder above it
+        if any(r not in held for r in rels): return True, False, _why("brief names a live file", body, w)
     for orig, p, raw in named_mentions(allowed_text(pin_text(body))):
-        if not p.is_relative_to(home) or not p.exists(): continue
-        if p.is_file() and top and _run.git(top, "ls-files", "--error-unmatch", "--", str(p)): continue
-        if ships_ref(p, orig, body, raw, home, read_only): continue
-        if orig == p and root and p == root and root != home and mirror.manifest(_run.sandbox_ssh): same = True; continue
-        if orig == p and mirror.holds(_run.sandbox_ssh, p, top, body, home): same = True; continue
-        return True, False, _why("brief names host path", body, raw)
+        if p in seen or _system_path(p, home): continue
+        if p.exists():
+            if p.is_file() and top and _run.git(top, "ls-files", "--error-unmatch", "--", str(p)):
+                continue
+            if p.is_file() and ships_ref(p, orig, body, raw, home, read_only, cwd):
+                seen.add(p); continue
+            if orig == p and root and p == root and root != home and mirror.manifest(_run.sandbox_ssh): same = True; continue
+            if orig == p and p.is_relative_to(home) and mirror.holds(_run.sandbox_ssh, p, top, body, home): same = True; continue
+            return True, False, _why("brief names host path", body, raw)
+        if p.is_relative_to(home) and not write_ok(p, home, root, ro_write):
+            return True, False, _why("writes a host path", body, raw)
+    op = opts.get("output")
+    if op and output_outside(cwd, opts):
+        raw = os.path.expanduser(str(op))
+        try: p = pathlib.Path(raw).resolve()
+        except OSError: p = None
+        if p and (p.exists() or not write_ok(p, home, root, ro_write)):
+            return True, False, _why("writes a host path", body, raw)
     return False, same, None

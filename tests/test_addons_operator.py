@@ -862,6 +862,38 @@ def test_sync_docs_rewrites_lane_lines_from_the_routing_file(tmp_path, monkeypat
     assert "STALE" not in body and "alpha(2)" in body and "beta(1)" in body
     assert st["routing"] == routing.stat().st_mtime
 
+def test_self_improve_retries_an_unlanded_check_after_seven_days(monkeypatch, tmp_path):
+    monkeypatch.setattr(op.config, "role", lambda key: "operator" if key == "coordinator" else "")
+    monkeypatch.setattr(op.config, "site_path", lambda key: None)
+    queued = {}
+    env = types.SimpleNamespace(
+        ROOT=tmp_path,
+        _auto_brief_off=lambda kind: False,
+        repeats=lambda: [("7", "the operator keeps repeating this rule", "RECURRED after its fix", "-")],
+        read=lambda p, default="": default,
+        landed_file=lambda root: tmp_path / "landed.txt",
+        land_ready_file=lambda root: tmp_path / "land_ready.tsv",
+        post=lambda *a: None,
+        add_brief=lambda name, text: queued.setdefault(name, text) or True,
+        QUALITY="QUALITY",
+    )
+    day = op.time.strftime("%F", op.time.gmtime())
+    old = (op.datetime.date.fromisoformat(day) - op.datetime.timedelta(days=8)).isoformat()
+    fresh = (op.datetime.date.fromisoformat(day) - op.datetime.timedelta(days=6)).isoformat()
+
+    st = {"tried": {"7": old}}
+    out = op._self_improve(st, env=env)
+    assert queued and "queued" in out, out
+
+    queued.clear(); st = {"tried": {"7": fresh}}
+    out = op._self_improve(st, env=env)
+    assert not queued and "no new check queued" in out, out
+
+    st = {"tried": {"7": "landed"}}
+    out = op._self_improve(st, env=env)
+    assert not queued and "no new check queued" in out, out
+
+
 def test_self_improve_queues_one_check_brief_for_a_recurred_rule(monkeypatch, tmp_path):
     monkeypatch.setattr(op.config, "role", lambda key: "operator" if key == "coordinator" else "")
     monkeypatch.setattr(op.config, "site_path", lambda key: None)

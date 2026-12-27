@@ -321,3 +321,13 @@ def test_rejected_by_asker_matches_only_its_own_drop_event():
     assert dropped._rejected_by_asker(dr, src, "rejected: bad", "a", event)
     assert not dropped._rejected_by_asker(dr, src, "rejected: bad", "a", {"a": ("rejected: bad\tby=ah_other", 1)})
     assert not dropped._rejected_by_asker(dr, None, "rejected: bad", "a", event)
+
+
+def test_one_dropped_job_with_fix_land_and_retry_rows_is_counted_once():
+    from swarm.core import dropped
+    rows = [{"class": "LOST", "branch": b} for b in (
+        "lane/fx-763-settings-1225-swarm", "lane/fx-763-settings-1225-fix",
+        "lane/fx-763-settings-1225-land", "lane/fx-763-settings-1225-rs",
+        "lane/fx-763-settings-1225-train", "lane/fx-763-settings-1225-again-swarm")]
+    rows.append({"class": "LOST", "branch": "lane/fx-763b-settings-1225-swarm"})
+    assert dropped.dropped_counts(rows)["LOST"] == 2

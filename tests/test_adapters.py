@@ -74,7 +74,8 @@ COMMANDS = [   # recorded from the code before the adapters existed
 
 @pytest.mark.parametrize("name,tid,opts,cmd,env", COMMANDS, ids=[f"{c[0]}-{c[1]}-{i}" for i, c in enumerate(COMMANDS)])
 def test_the_command_and_environment_of_each_tool(stack, monkeypatch, name, tid, opts, cmd, env):
-    run = stack.load("run"); monkeypatch.delenv("DEVIN_DELEGATE_TIMEOUT", raising=False)
+    run = stack.load("run")
+    for key in {*env, "DEVIN_DELEGATE_TIMEOUT"}: monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(run, "subq_diff", lambda *a, **k: "DIFFTEXT"); monkeypatch.setattr(run, "skip_reason", lambda *a, **k: "")
     monkeypatch.setattr(run, "public_brief", lambda cwd, body, o, tid: o.get("public", True))
     got, extra = built(stack, name, stack.repo, tid, **opts)

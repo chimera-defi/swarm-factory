@@ -24,6 +24,12 @@ def test_the_example_project_of_the_docs_is_plain():
     assert not found(cfg, '"auto": ["~/workspace/project"], cd ~/workspace/project, tmp / "home/workspace/project"')
 
 
+def test_a_preflight_mode_is_an_ordinary_word_but_its_repo_list_is_private():
+    cfg = {"verify": {"preflight": "shadow", "preflight_repos": ["acme-holdings"]}}
+    assert not found(cfg, 'mode = "shadow"')
+    assert found(cfg, "x = 'acme-holdings'") == {"private value (verify.preflight_repos)"}
+
+
 @pytest.mark.parametrize("path", ["~/workspace/project-x1", "~/workspace/billing_portal", "~/workspace/project/client_keys"])
 def test_a_real_project_path_is_still_private(path):
     assert found({"landing": {"auto": [path]}}, f"cd {path}") == {"private value (landing.auto)"}

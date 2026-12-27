@@ -64,6 +64,23 @@ def test_sweep_retires_an_empty_finished_branch(swarm_stack):
     assert items[0]["how"] == "empty, no code" and not items[0]["landing"]
 
 
+def test_a_selfcheck_due_row_is_not_archived_as_report_only(swarm_stack):
+    root = _swarm(swarm_stack)
+    git(root, "checkout", "-q", "-b", "lane/selfcheck-6-1223-swarm", "main")
+    (root / "DUE.tsv").write_text("*\toperator\trule-6\tshell check\n")
+    git(root, "add", "DUE.tsv")
+    git(root, "commit", "-qm", "rule-6 check")
+    git(root, "checkout", "-q", "main")
+    _status(root, "selfcheck-6-1223")
+
+    items, skips = A.plan(root, str(root))
+
+    assert items == [] and skips["unproven"] == 1, (items, dict(skips))
+    A.sweep(root, R={})
+    assert _ref(root, "lane/selfcheck-6-1223-swarm")
+    assert not _archived(root, "lane/selfcheck-6-1223-swarm")
+
+
 def test_a_git_diff_error_does_not_archive_an_unmerged_branch(swarm_stack, monkeypatch):
     root = _swarm(swarm_stack)
     _job(root, "giterr", merge=False)

@@ -207,7 +207,7 @@ def tidy_base(repo, env=None, cache=None):
 def tidy_merged(repo, base, env=None):
     """{branch: tip} inside base: raw candidates, never proof by itself."""
     if not base: return {}
-    return dict(x.split(" ", 1) for x in (env.gq(repo, "for-each-ref", f"--merged={base}", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads") or "").splitlines())
+    return dict(x.split(" ", 1) for x in (env.gq(repo, "for-each-ref", f"--merged={base}", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads", "refs/archive/lane") or "").splitlines())
 
 
 def _landed_proof(repo, branch, base=None, statuses=None, env=None):

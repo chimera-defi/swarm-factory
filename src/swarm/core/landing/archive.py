@@ -157,7 +157,7 @@ def _verdict_saved(root, job):
 
 
 def _report_only(root, job, files):
-    if set(settings.get("archive.ledger_files")) & set(files): return False   # a ledger edit has to land, not be archived
+    if "DUE.tsv" in files or set(settings.get("archive.ledger_files")) & set(files): return False   # a ledger edit has to land, not be archived
     if files: return all(_non_code(f) for f in files)
     return bool(_REPORT_ONLY(job, landing_state.brief_text(root, job, dirs=("done", "queue-merged", "queue", "taken", "queue-parked"))))
 
