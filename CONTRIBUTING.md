@@ -14,4 +14,4 @@
 - No private values in code, tests or docs: no address, host, person, session, account or private repo. In tests use `192.0.2.1`, `example.com` and `repo-a`.
 - No runtime dependencies.
 
-`SWARM_REQUIRE_EXPORT_GATE=1 uv run --frozen pytest -q tests/test_export_head.py` runs the check for private values on your last commit. CI runs it too.
+`SWARM_REQUIRE_EXPORT_GATE=1 uv run --frozen pytest -q tests/test_export_public.py::test_export_head_is_clean` runs the check for private values on your last commit. CI runs it too.
