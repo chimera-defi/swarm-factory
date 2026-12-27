@@ -1,17 +1,17 @@
 #!/bin/bash
 # Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
 # acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude] prints a free, wiped job user; release <user> <token> (a no-op unless the
-# token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (leases past their time).
+# token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (expired leases and idle desk users).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-JOB_USERS="" MIRROR=/srv/swarm-mirror STATE=/run/jobctl
+JOB_USERS="" DESK_USERS="" MIRROR=/srv/swarm-mirror STATE=/run/jobctl
 CONF=/etc/jobctl.conf   # root-owned, written by setup.sh
 [ -r "$CONF" ] || { echo "jobctl: $CONF missing" >&2; exit 2; }
 # shellcheck source=/dev/null
 . "$CONF"
 [ -n "$JOB_USERS" ] || { echo "jobctl: JOB_USERS is empty in $CONF" >&2; exit 2; }
 S=$STATE; mkdir -p "$S"; chmod 700 "$S"
-declare -A POOLS=([swarm]="$JOB_USERS")   # the swarm asks for the pool "swarm"; add pools here to share the server
+declare -A POOLS=([swarm]="$JOB_USERS" [desk]="$DESK_USERS")   # the swarm asks for the pool "swarm"; add pools here to share the server
 # mirror-grant: the optional repo mirror is closed; one lease may open it and every wipe closes it.
 # (The swarm looks for the string above in this file before it uses a mirror.)
 M=$MIRROR
@@ -134,10 +134,33 @@ case "${1:-}" in
     for f in "$S"/*.lease; do
       [ -e "$f" ] || continue
       u=$(basename "$f" .lease)
-      read -r until _ < "$f"; [ "$(date +%s)" -ge "$until" ] && wipe "$u" && rm -f "$f"
+      read -r until tok < "$f" || continue
+      now=$(date +%s)
+      issued=$(stat -c %Y "$f") || continue
+      if [ "$now" -lt "$until" ]; then
+        [[ " $DESK_USERS " == *" $u "* ]] || continue
+        # Only pgrep status 1 confirms no processes. Restart observation on errors too.
+        pgrep -U "$u" >/dev/null
+        if [ "$?" -ne 1 ]; then
+          rm -f "$S/$u.idle"
+          continue
+        fi
+        lease="$issued:$until:$tok"
+        if ! read -r seen since 2>/dev/null < "$S/$u.idle" || [ "$seen" != "$lease" ]; then
+          echo "$lease $now" > "$S/$u.idle"
+          continue
+        fi
+        (( now - since >= 600 )) || continue
+      fi
+      (( now - issued >= 600 )) || continue
+      wipe "$u" && rm -f "$f" "$S/$u.idle"
     done
     # a reboot drops the leases but not the disk: an unleased user must hold nothing
     # shellcheck disable=SC2048   # each pool is a space-separated list
-    for u in ${POOLS[*]}; do [ -e "$S/$u.lease" ] || clean "$u" || wipe "$u"; done ;;
+    for u in ${POOLS[*]}; do
+      [ -e "$S/$u.lease" ] && continue
+      rm -f "$S/$u.idle"
+      clean "$u" || wipe "$u"
+    done ;;
   *) echo "usage: jobctl acquire <pool> <ttl_s> <token> [mirror] | release <user> <token> | check <user> <token> | wipe <user> | reap" >&2; exit 2 ;;
 esac

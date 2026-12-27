@@ -8,6 +8,7 @@ cd "$(dirname "$0")"
 ADMIN_USER=${ADMIN_USER:-swarm}          # the login the swarm uses to lease job users
 ADMIN_PUBKEY=${ADMIN_PUBKEY:-}           # public key file; the same key logs in as admin and as job users
 JOB_COUNT=${JOB_COUNT:-4}                # job users job1..jobN, uid UID_BASE+n
+DESK_USERS=${DESK_USERS:-}               # job users in the long-lived desk pool
 UID_BASE=${UID_BASE:-2000}
 JOB_MEM=${JOB_MEM:-12G}                  # per job user
 JOB_CPU=${JOB_CPU:-400%}
@@ -179,7 +180,7 @@ OnUnitActiveSec=1min
 [Install]
 WantedBy=timers.target
 EOF
-printf 'JOB_USERS="%s"\nMIRROR="%s"\nJOBRUN_STRICT=0\nADMIN_USER="%s"\n' "$JOBS" "$MIRROR" "$ADMIN_USER" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
+printf 'JOB_USERS="%s"\nDESK_USERS="%s"\nMIRROR="%s"\nJOBRUN_STRICT=0\nADMIN_USER="%s"\n' "$JOBS" "$DESK_USERS" "$MIRROR" "$ADMIN_USER" > /etc/jobctl.conf; chmod 644 /etc/jobctl.conf
 systemctl daemon-reload
 [ -z "$relogind" ] || systemctl restart systemd-logind
 systemctl enable --now jobegress.service jobctl-reap.timer

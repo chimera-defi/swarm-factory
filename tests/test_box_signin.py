@@ -80,6 +80,7 @@ def test_release_refreshes_once_and_wipes_before_reuse(box, tmp_path):
     other.symlink_to(tmp_path / "jobctl.conf")
     box("reap")
     assert (tmp_path / "home" / "swarm" / ".local/share/devin/credentials.toml").read_text() == "fixture"
+    box("wipe", "job1")
     box("acquire", "swarm", "60", "dd")
     assert not list(home.iterdir())
     assert set((tmp_path / "users").read_text().split()) == {"swarm", "job1", "job2"}   # the configured admin, no fixed login
