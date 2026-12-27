@@ -574,6 +574,176 @@ def gen_stats(ms):
     u = [m for m in ms if m["out"] and m["gen"] >= MIN_GEN_S]
     return sum(m["out"] for m in u), sum(m["gen"] for m in u), "msg_net" if u and all(m["net"] for m in u) else "msg_incl_tool" if u else None
 
+CODEX_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
+
+def _codex_homes():
+    """Codex homes to scan: ~/.codex*, plus box job homes under /jobs/*/home/.codex*."""
+    bases = [pathlib.Path(HOME)] if HOME != _DEFAULT_HOME else [pathlib.Path.home()]
+    out = []
+    for b in bases:
+        out.append(b)
+        try: out += sorted(p for p in b.glob(".codex*") if p.is_dir())
+        except OSError: pass
+    try:
+        for p in pathlib.Path("/jobs").glob("*/home/.codex*"):
+            if p.is_dir(): out.append(p)
+    except OSError: pass
+    seen, homes = set(), []
+    for p in out:
+        r = str(p.resolve()) if p.exists() else str(p)
+        if r not in seen: seen.add(r); homes.append(p)
+    return homes
+
+def codex_rollout_files(home=None):
+    """rollout-*.jsonl under every codex home's sessions/ (YYYY/MM/DD day dirs, rglob as fallback)."""
+    roots = [pathlib.Path(home)] if home else _codex_homes()
+    files = []
+    for root in roots:
+        s = root / "sessions"
+        if not s.is_dir(): continue
+        try:
+            hit = sorted(s.glob("*/*/*/rollout-*.jsonl"))
+            files += hit or sorted(s.rglob("rollout-*.jsonl"))
+        except OSError: pass
+    return files
+
+def _codex_json_lines(path):
+    try: text = pathlib.Path(path).read_text(errors="replace")
+    except OSError: return []
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("{"): continue
+        try: d = json.loads(s)
+        except ValueError: continue
+        if isinstance(d, dict): out.append(d)
+    return out
+
+def codex_session_meta(path):
+    """The session_meta payload of a rollout: {id, timestamp, cwd, git:{commit_hash,...}} or None."""
+    for d in _codex_json_lines(path):
+        if d.get("type") == "session_meta" and isinstance(d.get("payload"), dict):
+            p = d["payload"]; git = p.get("git") if isinstance(p.get("git"), dict) else {}
+            return dict(id=p.get("id"), timestamp=p.get("timestamp"), cwd=p.get("cwd"),
+                        git=dict(commit_hash=git.get("commit_hash"), branch=git.get("branch")))
+        payload = d.get("payload")
+        if isinstance(payload, dict) and payload.get("type") == "session_meta":
+            return dict(id=payload.get("id"), timestamp=payload.get("timestamp"), cwd=payload.get("cwd"),
+                        git=dict(commit_hash=(payload.get("git") or {}).get("commit_hash") if isinstance(payload.get("git"), dict) else None))
+    return None
+
+def _codex_token_usage(d):
+    """TokenUsage fields of one dict (serde names), else None."""
+    if not isinstance(d, dict) or not any(k in d for k in CODEX_TOKEN_KEYS): return None
+    get = lambda k: d.get(k)
+    if get("input_tokens") is None and get("total_tokens") is None: return None
+    return dict(input_tokens=get("input_tokens"), cached_input_tokens=get("cached_input_tokens"),
+                cache_write_input_tokens=get("cache_write_input_tokens"), output_tokens=get("output_tokens"),
+                reasoning_output_tokens=get("reasoning_output_tokens"), total_tokens=get("total_tokens"))
+
+def _codex_walk(d, found):
+    """Collect every TokenUsage dict reachable in parsed rollout line, tagged by its container key."""
+    if isinstance(d, dict):
+        for k, v in d.items():
+            if k in ("total_token_usage", "last_token_usage", "usage", "turn_token_usage", "thread_token_usage", "token_usage"):
+                u = _codex_token_usage(v) if isinstance(v, dict) else None
+                if u: found.append((k, u))
+            _codex_walk(v, found)
+    elif isinstance(d, list):
+        for v in d: _codex_walk(v, found)
+
+def codex_rollout_usage(path):
+    """(thread_total, records_sum, n_records) token usage of one rollout: the last token_count info.total_token_usage,
+    else the sum of token_usage_record usage fields; None when the rollout carries no token usage."""
+    lines = _codex_json_lines(path)
+    totals, records = [], []
+    for d in lines:
+        found = []
+        _codex_walk(d, found)
+        for k, u in found:
+            if k == "total_token_usage": totals.append(u)
+            elif k == "usage": records.append(u)
+    if not totals and not records: return None
+    def pick(u):
+        return dict(input_tokens=u.get("input_tokens"), cached_input_tokens=u.get("cached_input_tokens"),
+                    cache_write_input_tokens=u.get("cache_write_input_tokens"), output_tokens=u.get("output_tokens"),
+                    reasoning_output_tokens=u.get("reasoning_output_tokens"), total_tokens=u.get("total_tokens"))
+    if totals:
+        best = totals[-1]
+        return pick(best), None, len(records)
+    s = dict(input_tokens=None, cached_input_tokens=None, cache_write_input_tokens=None, output_tokens=None, reasoning_output_tokens=None, total_tokens=None)
+    for u in records:
+        for kk in CODEX_TOKEN_KEYS:
+            v = u.get(kk)
+            if v is None: continue
+            s[kk] = (s[kk] or 0) + v
+    return pick(s) if any(v is not None for v in s.values()) else None, None, len(records)
+
+def codex_usage_vals(u):
+    """jobs columns from one codex rollout token usage; fresh = input minus cache reads and cache writes."""
+    if not u: return {}
+    fresh = None
+    if u.get("input_tokens") is not None:
+        fresh = max(0, u["input_tokens"] - (u.get("cached_input_tokens") or 0) - (u.get("cache_write_input_tokens") or 0))
+    out = {}
+    if fresh is not None: out.update(tok_in_fresh=fresh, tokens_in=u["input_tokens"])
+    if u.get("cached_input_tokens") is not None: out["tok_cache_read"] = u["cached_input_tokens"]
+    if u.get("cache_write_input_tokens") is not None: out["tok_cache_write"] = u["cache_write_input_tokens"]
+    if u.get("output_tokens") is not None:
+        out.update(tok_output=u["output_tokens"], tokens_out=u["output_tokens"])
+    if u.get("reasoning_output_tokens") is not None: out["tok_reasoning"] = u["reasoning_output_tokens"]
+    return out or None
+
+def _codex_ts(v):
+    try: t = dt.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+    except ValueError: return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
+    """The one rollout that certainly belongs to this job: session created inside the job window and, when both are
+    known, matching both cwd and the job's head sha as the session's git commit. None when not certain."""
+    files = codex_rollout_files(home=homes)
+    if st is None: return None, "none"
+    lo = (st.timestamp() if hasattr(st, "timestamp") else float(st)) - 900
+    hi = ((en.timestamp() if hasattr(en, "timestamp") else float(en)) + 900) if en else lo + 86400 * 2
+    cands = []
+    for f in files:
+        meta = codex_session_meta(f)
+        if not meta: continue
+        ts = _codex_ts(meta.get("timestamp"))
+        if ts is None: continue
+        t = ts.timestamp()
+        if not (lo <= t <= hi): continue
+        cands.append((f, meta, t))
+    if not cands: return None, "none"
+    keep = cands
+    def same(p):
+        try: return str(pathlib.Path(str(p)).resolve()) == str(pathlib.Path(str(cwd)).resolve())
+        except OSError: return str(p).rstrip("/") == str(cwd).rstrip("/")
+    if head and cwd:
+        keep = [c for c in cands if c[1]["git"].get("commit_hash") == head and same(c[1].get("cwd"))]
+    elif head:
+        keep = [c for c in cands if c[1]["git"].get("commit_hash") == head]
+    elif cwd:
+        keep = [c for c in cands if same(c[1].get("cwd"))]
+    if len(keep) == 1: return keep[0][0], "ok"
+    return None, "ambiguous" if len(keep) > 1 else "none"
+
+def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None):
+    """jobs columns from the codex rollout matched to this job, with a usage_note when nothing could be recorded."""
+    path, status = codex_match_rollout(job, lane, st, en, cwd=cwd, head=head, homes=homes)
+    if path is None:
+        note = ("several rollouts match this codex job; none taken" if status == "ambiguous"
+                else "no rollout file matched this codex job")
+        return {"usage_note": note}
+    u = codex_rollout_usage(path)
+    if not u or not u[0]:
+        return {"usage_note": "no-data: codex rollout exposes no token usage"}
+    vals = codex_usage_vals(u[0]) or {}
+    if not vals:
+        return {"usage_note": "no-data: codex rollout exposes no token usage"}
+    return vals
+
 def usage_note(tool, lane=None, found=None):
     """Explicit unsupported/no-data marker for what a tool's log does not expose, and the estimated marker for brief/answer-byte token estimates; None when nothing is known missing."""
     adapter = tools.of(tool)

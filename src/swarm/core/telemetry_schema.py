@@ -137,7 +137,7 @@ class _Median:   # SQLite has no median(); the settings_summary view and `swarm 
         v = sorted(self.v); n = len(v)
         return (v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2) if n else None
 
-NO_USAGE_TOOLS = ("devin", "claude", "subq", "hamster", "grok", "codex")
+NO_USAGE_TOOLS = ("devin", "claude", "subq", "hamster", "grok")
 
 # ---- views: plain SQL (window-function medians), so sqlite3 alone can read them
 _AGO = "strftime('%Y-%m-%dT%H:%MZ','now','-{}')"
