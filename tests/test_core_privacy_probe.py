@@ -274,6 +274,19 @@ def test_fw_meter_parse_handle_and_main(tmp_path):
     assert len((tmp_path / "POOL_USAGE.tsv").read_text().splitlines()) == 2 and "mine monthly=10" in (tmp_path / "METERS.md").read_text()
 
 
+def test_fw_meter_skips_when_no_browser_is_connected(tmp_path):
+    for err in ("Chrome extension not connected: list_connected_browsers returned no browsers",
+                "no Chrome browser connected: nothing to drive",
+                "no connected browsers", "no browsers are connected"):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = PR.handle_reply(json.dumps({"error": err}), root=tmp_path)
+        assert rc == 0 and buf.getvalue() == f"fw_meter skip: {err}\n", (rc, buf.getvalue())
+    for reply in ('{"error":"login required"}', '{"error":"parse failed: no planUsage"}', "no json here"):
+        assert PR.handle_reply(reply, root=tmp_path) == 1, reply
+    assert not (tmp_path / "POOL_USAGE.tsv").exists()
+
+
 def test_redact_removes_a_whole_pem_block_even_when_truncated():
     begin = "-----%s RSA PRIVATE KEY-----" % "BEGIN"
     end = "-----%s RSA PRIVATE KEY-----" % "END"

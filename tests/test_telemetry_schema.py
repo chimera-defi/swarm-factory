@@ -20,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 27
+EXPECTED_VERSION = 28
 EXPECTED_MASTER_ROWS = 71
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "a804d15625f08bf77c42929c0b5f324ecb2cbcd984ada3f0a2520744986fae1b"
+EXPECTED_MASTER_SHA256 = "2cf27a1939c4081ba637edc8cecad7c8d6504ba45d501958b7e200f422ddd7a2"
 
 
 def master_snapshot(db):
@@ -156,3 +156,29 @@ def test_box_group_view_amortises_one_setup_over_the_group(isolated_root):
     assert got["grouped"][1:] == ("grouped", 2, 45.0, 450.0, 66.7)
     assert got["ungrouped"][1:] == ("ungrouped", 1, 30.0, 75.0, 33.3)
     con.close()
+
+
+def test_v27_upgrade_rebuilds_v_landed_cost_day_for_duplicate_lands(isolated_root):
+    db = isolated_root / "telemetry.db"
+    con = T.connect()
+    con.execute("DROP VIEW v_landed_cost_day")
+    con.execute(
+        "CREATE VIEW v_landed_cost_day AS SELECT day, provider_key, count(*) landed_jobs, round(sum(cost_usd), 6) cost_usd, "
+        "round(sum(list_usd), 6) list_usd, sum(tokens) tokens, round(sum(cost_usd) / nullif(count(*), 0), 6) cost_per_landed "
+        "FROM v_landed_cost GROUP BY day, provider_key")
+    con.execute("PRAGMA user_version=27")
+    con.executemany(
+        "INSERT INTO jobs (id,job,lane,provider_key,brief_id,ended,cost_usd,tok_in_fresh) VALUES (?,?,'fw','fireworks',?,'2026-12-21T10:00Z',?,10)",
+        [("j1", "j1", "b1", 2.0), ("j2", "j2", "b2", 8.0)])
+    con.executemany(
+        "INSERT INTO lands (brief_id,job_row_id,outcome,ts) VALUES (?,?,?,?)",
+        [("b1", "j1", None, "2026-12-21T10:01Z"), ("b2", "j2", "duplicate", "2026-12-21T10:02Z")])
+    con.commit()
+    assert con.execute("SELECT landed_jobs, cost_usd, cost_per_landed FROM v_landed_cost_day").fetchone() == (2, 10.0, 5.0)
+    con.close()
+    con = T.connect()
+    try:
+        assert con.execute("PRAGMA user_version").fetchone() == (28,)
+        assert con.execute("SELECT landed_jobs, cost_usd, cost_per_landed FROM v_landed_cost_day").fetchone() == (1, 2.0, 2.0)
+    finally:
+        con.close()

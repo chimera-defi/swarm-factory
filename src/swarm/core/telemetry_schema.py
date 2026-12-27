@@ -433,7 +433,15 @@ def _m27(con, T=None):
     """Rebuild v_coverage now that codex reports usage; existing databases keep the old view until this migration."""
     con.execute("DROP VIEW IF EXISTS v_coverage"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_coverage ")))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27]
+def _m28(con, T=None):
+    """Rebuild v_landed_cost_day so duplicate and no-change lands rows do not count as landed cost on upgraded databases."""
+    con.execute("DROP VIEW IF EXISTS v_landed_cost_day")
+    con.execute("""CREATE VIEW v_landed_cost_day AS SELECT day, provider_key, count(*) landed_jobs, round(sum(cost_usd), 6) cost_usd,
+        round(sum(list_usd), 6) list_usd, sum(tokens) tokens, round(sum(cost_usd) / nullif(count(*), 0), 6) cost_per_landed
+      FROM v_landed_cost WHERE job_row_id IN (SELECT job_row_id FROM lands WHERE job_row_id IS NOT NULL AND outcome IS NULL)
+      GROUP BY day, provider_key""")
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

@@ -261,6 +261,10 @@ def ingest_meter_readings(con, root, lanes, now=None):
         try: con.execute(ins, (ts, lane, win, frac, rem, spend))
         except sqlite3.Error: pass
     gw_of = {((L or {}).get("gateway") or k): k for k, L in lanes.items()}
+    def iso_of(raw, default=None):
+        t = float(raw) if isinstance(raw, (int, float)) and raw else _quota._ts(raw, nts) if raw is not None else default
+        t = default if t is None else t
+        return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t)) if t is not None else None
     try: mtext = (root / "METERS.md").read_text(errors="replace")
     except OSError: mtext = ""
     for line in mtext.splitlines():
@@ -279,7 +283,7 @@ def ingest_meter_readings(con, root, lanes, now=None):
     except (OSError, ValueError): d = {}
     for lane, rec in (d or {}).items():
         if lane not in lanes or not isinstance(rec, dict) or rec.get("source") not in ("operator", "reset"): continue
-        raw = rec.get("at", rec.get("ts")); at = raw if isinstance(raw, str) else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(raw or nts))
+        at = iso_of(rec.get("at", rec.get("ts")), nts)
         wins = rec.get("windows"); items = []
         if isinstance(wins, dict) and wins: items = list(wins.items())
         elif isinstance(wins, list) and wins: items = [((v.get("kind") if isinstance(v, dict) else None), v) for v in wins if isinstance(v, dict)]
@@ -302,10 +306,11 @@ def ingest_meter_readings(con, root, lanes, now=None):
         if not lane: continue
         try: v = float(val)
         except ValueError: continue
-        if not ts.endswith("Z"): ts += "Z"
-        if metric.endswith("_used_pct"): row(ts, lane, metric[3:-9] if metric.startswith("go_") else metric[:-9], round(v / 100.0, 6))
-        elif "resets_at" in metric or not any(s in metric.lower() for s in ("usd", "balance", "spend", "credit")): row(ts, lane, metric, round(v / 100.0, 6) if v <= 100 else None)
-        else: row(ts, lane, metric, None, None, round(v, 6))
+        t = _quota._ts(ts, nts)
+        if t is None: continue
+        ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+        if metric.endswith("_used_pct"): row(ts, lane, metric[3:-9] if metric.startswith("go_") else metric[:-9], round(v / 100.0, 6), round(max(0.0, 1 - v / 100.0), 6) if v <= 100 else None)
+        elif any(s in metric.lower() for s in ("usd", "balance", "spend", "credit")): row(ts, lane, metric, None, None, round(v, 6))
 
 def finish_open_owner(root, name, job):
     """Job-finish open branch with its owner: the task row read and write core/landing asks for, here because only this module opens telemetry.db."""

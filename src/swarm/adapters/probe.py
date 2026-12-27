@@ -662,9 +662,13 @@ def refresh_fw_meters(root, d, now=None, lane="fireworks"):
     _quota.write_meter_line(root, lane, vals, resets, now, replace=True)
 
 
+NO_BROWSER = re.compile(r"(?i)\bextension (?:is )?not connected\b|\bno (?:chrome )?(?:browsers?|extension)(?: is| are)? connected\b|\bno connected (?:chrome )?browsers?\b|\breturned no browsers\b")
+
+
 def handle_reply(stdout, root=None, now=None, lane="fireworks", gateway="fireworks"):
     """Parse one child reply; append exactly one POOL_USAGE row on success, nothing on error."""
     d = parse_reply(stdout)
+    if NO_BROWSER.search(str(d.get("error") or "")): print(f"fw_meter skip: {d['error']}".replace("\n", " ")); return 0
     if "error" in d: print("fw_meter: signed out" if d["error"] == "signed out" else f"fw_meter: {d}"); return 1
     append_row(pathlib.Path(root or _paths.ROOT), d, now, gateway)
     refresh_fw_meters(pathlib.Path(root or _paths.ROOT), d, now, lane)
