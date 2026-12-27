@@ -53,9 +53,12 @@ def pin(kind, rel, at):
     refs = dict(l.split(" ", 1)[::-1] for l in g("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines())
     head, branch = g("rev-parse", "refs/mirror/head"), run("git", "-C", str(p), "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
     info = {"head": head, "branch": branch if refs.get(branch) == head else "", "refs": refs}
-    if g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head"): return "has an octopus merge, whose own changes cannot be scanned", None
     # merges show no diff by default: remerge shows what a merge itself added (a secret typed into a conflict resolution)
-    return leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head"), info
+    why = leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head")
+    # remerge shows nothing for an octopus, so those are diffed against every parent instead
+    if not why and g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head"):
+        why = leaks("-s", str(at), "--log-opts=--min-parents=3 --diff-merges=separate --branches refs/mirror/head")
+    return why, info
 
 
 def admin(script, **k):

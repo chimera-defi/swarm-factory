@@ -841,7 +841,7 @@ def worker(lane):
         _run.BOXED.pop(task["id"], None); _finish(lane, task, state, got, log, start)
 RATE = re.compile(r"rate.?limit|too many requests", re.I)
 OUTAGE = re.compile(r"model_unavailable|model not found|(?:http|status(?:[ _]?code)?|error)\W{0,8}5\d\d\b|(?<![\w=])5\d\d\b|overloaded|Service Unavailable", re.I)
-CREDITS = re.compile(r"CREDIT_DEPLETED|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance (is )?(empty|exhausted)|credit balance is too low|out of credits|quota exceeded|Free usage limit reached", re.I)
+CREDITS = re.compile(r"CREDIT_DEPLETED|(?:HTTP|status(?:[ _]?code)?|error)\W{0,8}402\b|payment required|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance (is )?(empty|exhausted)|credit balance is too low|out of credits|quota exceeded|Free usage limit reached", re.I)
 PROVIDER_ERR = re.compile(r"(?:http|status(?:[ _]?code)?|error)\W{0,8}(429|5\d\d)\b|(?<![\w=])(429|5\d\d)\b|overloaded|timeout|connection reset|Endpoint is unavailable|model_call_unavailable|model_reply_empty|Unexpected server error|Upstream request failed|Internal Server Error|\bunavailable\b", re.I)
 RESET = re.compile(r"\b(?:reset )?in (?=\d)(?:(\d+) hours?)?\s*(?:(\d+) min(?:ute)?s?)?\s*(?:(\d+) sec(?:ond)?s?)?", re.I)
 RESET_AT = re.compile(r"resets?(?: at)?\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", re.I)

@@ -136,6 +136,24 @@ def test_a_secret_typed_into_a_merge_is_found(sync, tmp_path, monkeypatch):
     assert sync.pin("repo", "sib", tmp_path / "pin")[0]
 
 
+@pytest.mark.skipif(not shutil.which("gitleaks"), reason="no gitleaks")
+@pytest.mark.parametrize("typed", [True, False])
+def test_an_octopus_merge_is_scanned_not_refused(sync, tmp_path, monkeypatch, typed):
+    repo = mkrepo(tmp_path / "home" / "sib")
+    monkeypatch.setattr(sync, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
+    for b in ("one", "two"):
+        git(repo, "checkout", "-qb", b, "main"); (repo / b).write_text(b); git(repo, "add", b); git(repo, "commit", "-qm", b)
+    git(repo, "checkout", "-q", "main"); git(repo, "merge", "-q", "--no-ff", "--no-commit", "one", "two")
+    if typed:
+        fake = "ghp_" + "Zq7Lm2Xv9Rt4Kp8Wn3Bc6Yd1Hs5Fg0JaQe2U"[:36]
+        (repo / "c.py").write_text(f"token = '{fake}'\n"); git(repo, "add", "c.py")
+    git(repo, "commit", "-qm", "octopus")
+    assert len(git(repo, "log", "-1", "--format=%P").split()) == 3
+    if typed: git(repo, "rm", "-q", "c.py"); git(repo, "commit", "-qm", "gone")
+    assert bool(sync.pin("repo", "sib", tmp_path / "pin")[0]) == typed
+
+
 def test_the_sync_keeps_its_state_on_this_host_and_forgets_it_when_a_send_fails(sync, tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "gitleaks_bin", lambda: "gitleaks")
     monkeypatch.setattr(sync, "pin", lambda *a: ("", "x"))

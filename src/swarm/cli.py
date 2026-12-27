@@ -1639,7 +1639,8 @@ def cmd_edit(a):
         try: r = subprocess.run([*shlex.split(editor), str(tmp)])   # EDITOR may carry arguments ("code --wait")
         except (OSError, ValueError, IndexError) as e: sys.exit(f"edit: cannot run EDITOR {editor!r}: {getattr(e, 'strerror', None) or e}")
         if r.returncode != 0: sys.exit(f"edit: editor exited {r.returncode}")
-        text = tmp.read_text(errors="replace")
+        try: text = tmp.read_text(errors="replace")
+        except OSError: sys.exit("edit: editor left no brief copy; nothing changed")
         err = problems(text, tid)
         if err: sys.exit("edit: re-lint failed:\n  " + "\n  ".join(err))
         try:

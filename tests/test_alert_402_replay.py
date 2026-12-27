@@ -4,6 +4,8 @@ Hermetic: the alert scan gets injected rows; the runner gets a fake opencode bin
 model, Telegram or live-state calls.
 """
 import time
+
+import pytest
 import types
 
 from conftest import healthy_host, lane, mkrepo
@@ -92,4 +94,17 @@ def test_replayed_402_rows_do_not_pause_provider_or_lane_but_a_real_402_holds(sw
     assert "quota" in states(run, "real-402"), rows_for(run, "real-402")
     assert run.pools.hold_active("payg", time.time()), (run.pools.paused, run.pools.hold_causes)
     assert run.pools.hold_causes.get("payg") == "balance-lane"
+    assert run.pools.paused["payg"] > time.time() + 4 * 3600
+
+
+@pytest.mark.parametrize("line", ["Error: HTTP 402 insufficient credit", "Error: statusCode=402 payment required"])
+def test_a_paid_lane_402_holds_as_balance_for_five_hours_whatever_the_wording(swarm_stack, fake_bin, tmp_path, monkeypatch, line):
+    stack = swarm_stack({"payg": lane(tool="opencode", model="test/model", gateway="zen", cap=1, billing="payg")})
+    root, run = boot(stack, fake_bin)
+    healthy_host(monkeypatch, run, stack.load("swarm.boxes.offload"))
+    repo = mkrepo(tmp_path / "repo")
+    fake_opencode(fake_bin, f'echo "{line}"\nexit 1\n')
+    put_brief(root / "queue", "real-402", repo, "Report the regression input.\n")
+    worker_once(run, root, "payg")
+    assert run.pools.hold_causes.get("payg") == "balance-lane", (run.pools.paused, run.pools.hold_causes)
     assert run.pools.paused["payg"] > time.time() + 4 * 3600

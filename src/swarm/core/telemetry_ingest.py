@@ -223,18 +223,21 @@ def ingest_failures(now=None, lanes=None, hours=72):
         text = btext_at(root, job) or (btext_at(root, b) if b != job else "")
         logp = root / "out" / f"{job}.{lane}.log"
         lg = _tp.oc2_plain(R.tail_bytes(logp, 6000))
+        try:
+            with logp.open("rb") as fh: head = fh.read(200).decode("utf-8", "replace")
+        except OSError: head = ""
         cwd = re.match(r"cwd:\s*(\S+)", text); lm = re.search(r"^lane:\s*(\S+)", text, re.M)
         ltext = _ruling_log(root, job, lane, b, lg)   # the rulings may sit far above the log's end
         if e in ("noop", "no_work") and _noop_ok(b, text, ltext, expect_noop=(e == "noop")): continue   # its answer, not a lane no-op
         ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext)
         if not _failed(e, det, job) and not ok_noop: continue
         model, nbytes = _model_of(det, lanes.get(lane)), len(text.encode())
-        bhead = text[:400] if text and not _tp.KEY_RE.search(text) else ""
+        bhead = _tp.scrub(text)[:400] if text and not _tp.KEY_RE.search(text) else ""
         detail = _tp.ANSI_RE.sub("", det or e)[:200] if e in ("bad brief", "stopped", "oom") else _tp.last_error(lg, det)
         dur_m = re.fullmatch(r"\s*(\d+)s?\s*", _dur or "")
         no_sha_advance = det.startswith("no-change") or bool(re.search(r"\bcommits=0\b", det)) or bool(sha_m and prior_sha == sha_m[1])
         sigterm_self = e == "fail rc=-15" and bool(dur_m) and int(dur_m[1]) <= 600 and no_sha_advance
-        cause, blame = ("noop", "lane") if ok_noop else _tp.classify(e, det, lg, job, nbytes, sigterm_self=sigterm_self)
+        cause, blame = ("noop", "lane") if ok_noop else _tp.classify(e, det, head + "\n" + lg, job, nbytes, sigterm_self=sigterm_self)
         if (cause, blame) == ("cancelled", "self"): continue   # our own cancel, not one the provider made. Not a failure: every reader of this table would count it, up to drafting a fix brief
         if blame == "restart": carry.add(b)
         if cause == "crash":   # the provider's refusal can sit far above the tail; only opencode's own error line counts
@@ -243,7 +246,7 @@ def ingest_failures(now=None, lanes=None, hours=72):
             if line := _tp.concurrent_error(_tp.ANSI_RE.sub("", _tp.oc2_plain(full)), model):
                 cause, blame, detail = "rate_limit_429", "provider", _tp.scrub(line)[:200]
         if cause == "job_timeout": detail = _tp.timeout_detail(lg, det)
-        sub_c, log_tail = (_tp.noop_subcause(e, det, lg, text), _tp.ANSI_RE.sub("", lg or "")[-120:]) if cause == "noop" else (None, "")
+        sub_c, log_tail = (_tp.noop_subcause(e, det, lg, text), _tp.scrub(_tp.ANSI_RE.sub("", lg or ""))[-120:]) if cause == "noop" else (None, "")
         pm = re.search(r"-(cont|retry|rq)$", job or ""); att_n = att.get(b, 1)
         recs[(job, lane, att_n)] = [job, lane, model, _tp.iso(t), cause, _tp.scrub(detail), b, submitter(job, text),
             _tp.scrub(pathlib.Path(cwd[1]).name) if cwd else "", nbytes, _T["brief_type"](job, text), "rv" if job.startswith("rv") else "work",

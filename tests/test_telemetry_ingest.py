@@ -413,3 +413,23 @@ def test_repair_undated_keeps_a_row_whose_log_was_pruned(tmp_path, monkeypatch):
         assert con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone() == (1,)
     finally:
         con.close()
+
+
+def test_box_failure_header_at_log_head_classifies_sandbox_error(tmp_path, monkeypatch):
+    root = tmp_path
+    for n in ("done", "out", "taken", "queue", "work"):
+        (root / n).mkdir()
+    (root / "routing.json").write_text(json.dumps({"lanes": LANES}))
+    (root / "done" / "boxlong.md").write_text("cwd: /w\nlane: fw\nfix the thing\n")
+    (root / "out" / "boxlong.fw.log").write_text("sandbox devin dev-9 rc=1\n" + "output line\n" * 1000)
+    (root / "STATUS.tsv").write_text(
+        "2026-12-20T11:30Z\tfw\tboxlong\tstart\n"
+        "2026-12-20T11:35Z\tfw\tboxlong\tfail rc=1\tcommits=0\t300s\tboxlong.fw.log\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    assert T.ingest_failures(NOW, LANES) == 1
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        assert con.execute("SELECT cause, blame FROM failures WHERE job='boxlong'").fetchone() == ("sandbox_error", "swarm")
+    finally:
+        con.close()

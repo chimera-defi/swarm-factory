@@ -475,7 +475,7 @@ _LATE_RULES = (
 _SANDBOX_LOG_RULES = (
     (r"(?m)^hamster: (?:sandbox )?ask \S+ ended input_required:", "input_required", "swarm"),
     (r"(?m)^hamster: sandbox ", "sandbox_error", "swarm"),
-    (r"(?m)^sandbox (?:agent37|ssh) \S+ rc=[1-9]\d*\s*$", "sandbox_error", "swarm"),
+    (r"(?m)^sandbox \S+ \S+ rc=[1-9]\d*\s*$", "sandbox_error", "swarm"),
 )
 
 def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
