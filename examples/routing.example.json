@@ -3,6 +3,7 @@
   "local": {
    "tool": "opencode",
    "model": "provider/model-name",
+   "effort": "low",
    "gateway": "provider",
    "privacy": "any",
    "cap": 1,

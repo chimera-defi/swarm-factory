@@ -11,6 +11,7 @@ TEMPLATE = """Brief format (copy, save as <id>.md, check with `swarm lint-brief 
 cwd: /absolute/path/to/repo
 lane: any
 One change in this repo, under about 20 minutes: what to do, the one narrow test to run, and what to leave behind (a commit on your branch, or the named report file).
+Name the source that defines the behaviour, every affected field or surface, and what must stay unchanged. The check command must exercise every named case, plus the repo's own required commands (leak check, dry run, smoke).
 
 Lines 1 and 2 are always cwd: then lane: (any, or a lane name). Optional lines go directly under lane:
 tier: 0|1|2, priority: INT (default 5, higher first), by: NAME (who asked), where: host (only when a box cannot do it: a box gets the repo and every branch the brief names; say why in host_why:, else the pin may be dropped)|sandbox|sandbox-or-local, run:, collect:, paths:, model:, parallel: yes, frame: none|NAME, campaign: ID

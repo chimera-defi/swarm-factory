@@ -8,9 +8,10 @@ from swarm import cli
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
 
 
-def test_help_snapshot(monkeypatch, capsys):
+@pytest.mark.parametrize("flag", ["--help", "help"])
+def test_help_snapshot(monkeypatch, capsys, flag):
     monkeypatch.setenv("COLUMNS", "80")
-    monkeypatch.setattr("sys.argv", ["swarm", "--help"])
+    monkeypatch.setattr("sys.argv", ["swarm", flag])
     with pytest.raises(SystemExit) as e:
         cli.main()
     assert e.value.code == 0
@@ -28,3 +29,24 @@ def test_alias_snapshot():
                 lines.append(f"sub\t{names.split()[0]}\t{sn}")
     lines.sort()
     assert "\n".join(lines) + "\n" == (FIXTURES / "cli_aliases.txt").read_text()
+
+
+def test_typo_suggests_command(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["swarm", "statuus"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert isinstance(e.value.code, str) and "did you mean 'swarm status'?" in e.value.code
+
+
+def test_status_bounced_brief(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    (tmp_path / "queue").mkdir()
+    cli.brief_note("bounced", "bad", "bounced (old reason)")
+    cli.brief_note("bounced", "bad", "bounced (missing cwd)")
+    cli.brief_note("bounced", "bad2", "bounced (other)")
+    monkeypatch.setattr("sys.argv", ["swarm", "status", "bad", "unknown"])
+    cli.main()
+    assert capsys.readouterr().out.splitlines() == ["bad: bounced (missing cwd)", "unknown: no STATUS row"]
+    monkeypatch.setattr(cli, "queue_eta", lambda tid: "queued")
+    cli.main()
+    assert "bad: queued" in capsys.readouterr().out

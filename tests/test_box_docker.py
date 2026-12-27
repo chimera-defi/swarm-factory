@@ -322,10 +322,10 @@ def test_docker_only_machine_reports_boxes_configured(swarm_stack, monkeypatch, 
     assert off.boxes_configured() is True
 
 
-@pytest.mark.parametrize("case", ["down", "full", "private-ssh", "drain-expired", "public-only", "paused-full", "paused-alone"])
+@pytest.mark.parametrize("case", ["down", "full", "private-ssh", "public-only", "paused-full", "paused-alone"])
 def test_heavy_wait_requires_a_reachable_eligible_full_pool(swarm_stack, monkeypatch, tmp_path, case):
     p = _fake_docker(available=lambda: case != "down", PRIVATE=case != "public-only")
-    p._state["free"] = case == "drain-expired"
+    p._state["free"] = False
     st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, p)
     monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda path: True)
     task = {"id": "fix-wait", "cwd": str(repo), "opts": {}, "brief": "Run the whole test suite."}
@@ -344,10 +344,6 @@ def test_heavy_wait_requires_a_reachable_eligible_full_pool(swarm_stack, monkeyp
         monkeypatch.setattr(r.sandbox_ssh, "slot_free", lambda: True)
         monkeypatch.setattr(off.mirror, "lane_may", lambda lane: True)
         assert off.ssh_first("free", task, tree)
-    if case == "drain-expired":
-        (st.root / "DRAIN").write_text("restart\n")
-        monkeypatch.setattr(r, "drain_bound_reached", lambda: True)
-        assert off.box_slot_free("free")
     assert off.heavy_host_hold("free", task, tree) is (case in ("full", "paused-full"))
 
 
@@ -381,7 +377,7 @@ def test_offload_runs_on_docker_when_agent37_is_paused(swarm_stack, monkeypatch,
 def test_restart_drain_skips_providers_that_do_not_survive_restart(swarm_stack, monkeypatch, tmp_path):
     st, r, off, repo, tree = _docker_only_stack(swarm_stack, monkeypatch, tmp_path, _fake_docker())
     assert off.box_available() is True and off.box_slot_free("free") is True
-    (st.root / "DRAIN").write_text("restart\n")
+    drain = st.root / "DRAIN"; drain.write_text("restart\n"); os.utime(drain, (time.time() - 7200,) * 2)   # however long the restart has waited
     assert off.box_available() is False
     assert off.box_slot_free("free") is False
 

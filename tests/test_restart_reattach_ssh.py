@@ -2,6 +2,7 @@
 import pathlib
 import re
 import subprocess
+import sys
 import threading
 import time
 
@@ -34,7 +35,7 @@ class Rig:
                          slot_free=lambda: True, take_slot=lambda: True, release_slot=lambda: None, signed_in=lambda t: True,
                          release_leftovers=lambda *a, **k: (0, []), BOOTS=[], kinds=lambda c: [], manifest_boot=lambda w: "true",
                          create=self.create, cleanup=self.cleanup, delete=self.delete, put=self.put, get=lambda did, p: pathlib.Path(p).read_bytes(),
-                         drs=self.drs, bg_wait=self.bg_wait, bg_state=self.bg_state, _pidf=lambda did: str(self.box / "job.pid")).items():
+                         drs=self.drs, bg_wait=self.bg_wait, bg_state=self.bg_state).items():
             mp.setattr(s, k, v, raising=False)
         mp.setattr(self.run.sandbox_a37, "opencode_cmd", lambda *a, **k: self.job())
         for k, v in dict(offload_why=lambda *a, **k: "load", api_key=lambda *a, **k: "testkey", only_installed=lambda *a: None, job_slice=lambda: None, a37_sweeper=lambda: None,
@@ -137,6 +138,8 @@ def test_a_restart_takes_over_the_ssh_box_job_that_still_runs(rig):
     rec = __import__("json").loads((rig.root / "live" / "work.box.json").read_text())
     assert rec.get("prov") == "ssh" and "testkey" not in (rig.root / "live" / "work.box.json").read_text()
     assert not rig.released, "the lease of the job that still runs is not given back"
+    def broken(*a, **k): raise FileNotFoundError("ssh_dids.tmp")
+    rig.mp.setattr(rig.ssh, "release_leftovers", broken)   # 27 Dec: this stopped the runner seven seconds after a restart
     rig.start()
     assert not (rig.root / "queue" / "work.md").exists(), "the brief of a running box job is not queued again"
     assert rig.run.pools.active["free"] == 1 and not rig.run.A37_SLOTS.held
@@ -147,3 +150,48 @@ def test_a_restart_takes_over_the_ssh_box_job_that_still_runs(rig):
     assert git(rig.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
     assert wait_for(lambda: rig.run.pools.active["free"] == 0) and not rig.run.running
     assert rig.released and not list((rig.root / "live").glob("*.box.json"))
+
+
+def test_a_box_that_does_not_answer_at_the_restart_keeps_its_job(rig):
+    rig.start_job(); rig.stop(); looks = []
+    def stalled(did, n):
+        looks.append(1)
+        if len(looks) < 6: raise RuntimeError("ssh box unreachable: TimeoutExpired")
+        return rig.bg_state(did, n)
+    rig.mp.setattr(rig.ssh, "bg_state", stalled); rig.mp.setattr(rig.run._offload, "PROBE_WAIT_S", 0)
+    rig.start(); rig.go.touch()
+    assert wait_for(lambda: rig.rows("ok")), rows_for(rig.run, "work")
+    assert rig.ran.read_text() == "x\n" and not rig.rows("stopped"), "the job ran once"
+
+
+def test_a_job_cancelled_while_its_box_does_not_answer_is_not_queued_again(rig):
+    rig.start_job(); rig.stop()
+    def silent(*a, **k): raise RuntimeError("ssh box unreachable: TimeoutExpired")
+    rig.mp.setattr(rig.ssh, "bg_state", silent); rig.mp.setattr(rig.ssh, "bg_wait", silent); rig.mp.setattr(rig.run._offload, "PROBE_WAIT_S", 0)
+    (rig.root / "live" / "work.cancel").write_text("wrong brief\n")
+    rig.start()
+    assert wait_for((rig.root / "done" / "work.md").exists), rows_for(rig.run, "work")
+    assert not (rig.root / "queue" / "work.md").exists() and [c[4] for c in rig.rows("stopped")] == ["cancelled: wrong brief"]
+
+
+def test_a_finished_ssh_box_job_leaves_no_record_for_the_next_start(rig):
+    rig.start_job(); rig.go.touch()
+    assert wait_for(lambda: rig.rows("ok")), rows_for(rig.run, "work")
+    assert not list((rig.root / "live").glob("*.box.json"))
+    rig.run.pools.STOPPING[0] = True; rig.old.join(15)
+
+
+def test_two_processes_share_the_file_of_leased_ids(tmp_path, monkeypatch):
+    """The runner and another swarm process write live/ssh_dids at once: no id is lost and neither fails."""
+    from swarm.boxes import ssh
+    code = ("import pathlib, sys; from swarm.boxes import ssh; ssh.set_live(lambda: pathlib.Path(sys.argv[1]))\n"
+            "for i in range(150): ssh._record(f'job{i}.{sys.argv[2]}.x'); i % 2 and ssh._unrecord(f'job{i}.{sys.argv[2]}.x')")
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path), n]) for n in "ab"]
+    assert [p.wait(60) for p in procs] == [0, 0]
+    left = (tmp_path / "ssh_dids").read_text().split()
+    assert sorted(left) == sorted(f"job{i}.{n}.x" for n in "ab" for i in range(0, 150, 2))
+    monkeypatch.setattr(ssh, "host", lambda: "box.test"); monkeypatch.setattr(ssh, "reachable", lambda: True)
+    monkeypatch.setattr(ssh, "_LIVE", lambda: tmp_path)
+    monkeypatch.setattr(ssh, "_jobctl", lambda *a: ssh._record("job7.cc.new"))
+    assert ssh.release_leftovers(tmp_path, keep={left[0]}) == (len(left) - 1, [])
+    assert (tmp_path / "ssh_dids").read_text().split() == [left[0], "job7.cc.new"], "a lease taken during the cleanup stays on file"

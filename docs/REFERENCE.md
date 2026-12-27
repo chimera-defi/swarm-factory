@@ -419,6 +419,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `groom.park_pri` | `8` | A brief of this priority or more urgent is never parked. |
 | `groom.park_depth` | `3` | Only a brief that was continued this many times, or is in STUCK.md, is parked. |
 | `repos.extra_private` | `[]` | Paths of private repos outside the workspace. |
+| `research.id_prefix` | `"resq-"` | Prefix for research brief IDs and their relay, arm and referee templates. |
 | `frames.enabled` | `true` | Wrap a brief in the frame of its type. |
 | `frames.ab` | `1` | Share of the jobs that get a frame, 0 to 1. Below 1 is a trial that compares the two groups. |
 | `frames.off_lanes` | `[]` | Lanes that never get a frame. |

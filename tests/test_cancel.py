@@ -490,3 +490,26 @@ def test_cli_caps_model_and_doctor_use_temp_routing(swarm_stack, capsys, monkeyp
     monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(stdout="", stderr="provider offline\n", returncode=0))
     with pytest.raises(SystemExit): sw.cmd_doctor(argparse.Namespace(lanes=["haiku"]))
     assert "FAIL" in (out := capsys.readouterr().out) and "provider offline" in out
+
+
+@pytest.mark.parametrize("work", ["empty", "commit", "dirty"])
+def test_cancel_removes_only_empty_worktree(work):
+    r = new_root(); repo = git_repo(r); set_root(r)
+    f = r / "taken" / "cancel-tree.md"
+    f.write_text(f"cwd: {repo}\nlane: free\nDo the thing.\n")
+    task = {"id": f.stem, "cwd": str(repo), "file": f, "opts": {}, "brief": "Do the thing."}
+    _, task["tree"] = run.worktree(task)
+    _, path, branch, base = task["tree"]
+    if work == "commit":
+        subprocess.run(["git", "-C", path, "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "--allow-empty", "-qm", "progress"], check=True)
+    if work == "dirty":
+        (path / "draft").write_text("unfinished")
+    head = run.git(path, "rev-parse", "HEAD")
+    (r / "live" / "cancel-tree.cancel").write_text("stop")
+    run.stop_job("free", task, task["tree"])
+    assert (r / "done" / f.name).exists()
+    assert path.exists() == (work != "empty")
+    assert run.git(repo, "rev-parse", "--verify", "refs/heads/" + branch) == (None if work == "empty" else head)
+    if work == "dirty":
+        assert (path / "draft").read_text() == "unfinished"

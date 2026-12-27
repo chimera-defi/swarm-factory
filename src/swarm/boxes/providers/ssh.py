@@ -5,6 +5,7 @@ from swarm.boxes import mirror, ssh as backend
 from swarm.core import pools
 
 PRIVATE = True   # ready() refuses what may not go there
+SURVIVES_RESTART = True   # open() records the lease, so the next runner takes the job over
 
 
 def available(): return backend.available()
@@ -37,5 +38,7 @@ def open(job):
     else:
         left = host._left_running(tid)
     finally:
-        if not left: backend.cleanup(did)   # per-job dirs are always removed from the shared box
+        if not left:
+            backend.cleanup(did)   # per-job dirs are always removed from the shared box
+            host._box_file(tid).unlink(missing_ok=True)   # a kept record would be taken over again at the next start
     job.left = left

@@ -159,8 +159,8 @@ def heavy_host_hold(lane, task, tree):
     if host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree)): return False   # this brief can never run on a box
     return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < settings.get("sandbox.box_wait_s", pools.R)
 def ssh_open():
-    """The SSH box may take a new job. Not while a fresh restart waits (only Agent37 jobs are adopted); once the drain passes its limit, SSH starts resume."""
-    return _run.sandbox_ssh.available() and (_run.draining() != "restart" or _run.drain_bound_reached())
+    """The SSH box may take a new job, also while a restart waits: the next runner adopts it."""
+    return _run.sandbox_ssh.available()
 def box_available():
     """Some box provider can take a job now."""
     return ssh_open() or agent37_open() or bool(_own_providers())
@@ -174,8 +174,8 @@ def offload_why(lane, task=None, tree=None):
     if _run.draining() == "restart":
         if task and same_path_brief(task, tree): return ""
         if task and (task.get("opts") or {}).get("ssh_only"):
-            return "ssh slot free" if _run.drain_bound_reached() and ssh_first(lane, task, tree) else ""
-        return "restart drain"   # no new host, SSH-box or grouped starts
+            return "ssh slot free" if ssh_first(lane, task, tree) else ""
+        return "restart drain"   # no new host or grouped starts: the restart would have to wait for them
     if pools.R["lanes"].get(lane, {}).get("boxes_only"): return "boxes-only lane"
     limit = settings.get("tick.offload_load", pools.R)
     if limit < 0: limit = (os.cpu_count() or 1) * float(settings.get("tick.offload_load_frac", pools.R))
@@ -317,7 +317,7 @@ def ship_done_reports(did, task, brief=None, backend=None):
             drs_ok(f"! mountpoint -q {shlex.quote(str(pathlib.Path.home()))} && mkdir -p {shlex.quote(os.path.dirname(hp))} 2>&1 && cp {q} {shlex.quote(hp)} && echo '<<<ok>>>' || echo '<<<no>>>'", "run: names a path this box cannot hold", bn)
 def _put_key(did, backend=agent37):
     if not backend.put(did, agent37.KEY_FILE, _run.api_key().encode()): raise RuntimeError("the model key did not reach the box")
-PROBE_WAIT_S = 20   # between the looks at a box whose job outlived its runner
+PROBE_WAIT_S, PROBE_TRIES = 20, 10   # looks at a box whose job outlived its runner: a busy box may not answer for minutes, and giving up runs the job twice
 def _box_file(tid): return _run.ROOT / "live" / f"{tid}.box.json"
 def _save_box(lane, task, did, t0, st, prov="agent37"):
     """Record the detached box job the moment before it starts, so the next runner finds it; no key and no command goes in."""
@@ -347,7 +347,9 @@ def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
     records = _box_records()
     keep = {r["did"] for r in records.values() if r.get("prov", "agent37") == "ssh"}   # their leases still run a job: the takeover needs them
-    _, left = _run.sandbox_ssh.release_leftovers(pathlib.Path(_run.ROOT) / "live", keep=keep); left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
+    try: _, left = _run.sandbox_ssh.release_leftovers(pathlib.Path(_run.ROOT) / "live", keep=keep)
+    except Exception as e: left = [f"{type(e).__name__}: {e}"]   # cleanup of old leases must not stop the runner's start
+    left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
     for tid, rec in records.items():
         f, lane = _run.TAKEN / f"{tid}.md", rec["lane"]
         if not f.exists(): _free_box(tid, rec["did"], rec.get("prov")); continue   # cancelled, finished or queued again meanwhile
@@ -377,11 +379,12 @@ def _reattach(lane, task, rec):
         if rec.pop("slot", None): _free_box(tid, did, prov); A37_SLOTS.release()
         elif prov == "ssh": _free_box(tid, did, prov)
         BOXED.pop(tid, None)
-    for i in range(3):
+    for i in range(PROBE_TRIES):
         if pools.STOPPING[0]: return
         try: state = (agent37 if prov == "agent37" else _run.sandbox_ssh).bg_state(did, rec["bg"]); break
         except Exception as e:
-            if i == 2: _run.note(lane, tid, "reattach failed", _run.scrub(str(e))[:120])
+            if _run.cancel_requested(tid): state = "running"; break   # its watcher ends it like any cancelled job
+            if i == PROBE_TRIES - 1: _run.note(lane, tid, "reattach failed", _run.scrub(str(e))[:120])
             else: time.sleep(PROBE_WAIT_S)
     if pools.STOPPING[0]: return
     if state not in ("running", "done", "dead"):
@@ -408,7 +411,7 @@ def _job_keys(lane, opts):
 def ssh_may(lane, task, tree):
     """Your server may take this job: reachable, the repo not denied, the lane not limited there, and private work only from a lane that may read it."""
     opts = task.get("opts") or {}
-    return bool((_run.sandbox_ssh.available() if opts.get("ssh_only") else ssh_open()) and _run.sandbox_ssh.allowed(tree[1]) and not pools.box_limited(lane, "ssh") and box_private_ok(lane, task))
+    return bool(ssh_open() and _run.sandbox_ssh.allowed(tree[1]) and not pools.box_limited(lane, "ssh") and box_private_ok(lane, task))
 def provider_names(names=None):
     """The box providers to try, in order. Your own server costs nothing per job, so it goes before agent37 also when only that is named."""
     names = list(names or settings.get("sandbox.provider", pools.R))
@@ -417,7 +420,7 @@ def _own_providers(available=True, private=False):
     """Configured providers besides the two built-in ones that take offloaded jobs; during a restart drain only ones a restarted runner can adopt, and for a private brief only ones that may hold private code."""
     names = [n for n in provider_names() if n not in ("ssh", "agent37", "devin")]
     found = providers.load()[0] if names else {}
-    restart = bool(names and _run and getattr(_run, "draining", lambda: "")() == "restart" and not _run.drain_bound_reached())
+    restart = bool(names and _run and getattr(_run, "draining", lambda: "")() == "restart")
     return [p for n in names if (p := found.get(n)) and p.OFFLOAD
             and (not available or p.available()) and (not restart or p.SURVIVES_RESTART) and (not private or p.PRIVATE)]
 def _provider_order(job, only, restart):
@@ -447,18 +450,17 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     writes = task.get("box_writes") or {}; wrels = list(writes.values())
     collect = (o.get("collect", "") + (f' -C "$HOME" {" ".join(shlex.quote(r) for r in wrels)}' if wrels else ""))
     ssh_only = login or o.get("ssh_only")   # never spills onto a billed or cloud box
-    restart = _run.draining() == "restart" and not _run.drain_bound_reached()
+    restart = _run.draining() == "restart"
     box = BoxRun(lane, task, tree, fresh, login, att)
     if att: order = [found[att.get("prov") or "agent37"]]
     elif ssh_only:
-        if restart: raise SshBusy("no sandbox provider: restart drain")   # no new SSH-box starts: the next runner cannot adopt it
         if not ssh_may(lane, task, tree):
             why = ("brief is private" if _run.brief_private(task.get("brief", ""), o, task.get("id", ""))
                    else "repo denied on box" if not _run.sandbox_ssh.allowed(tree[1])
                    else "ssh box limited" if pools.box_limited(lane, "ssh")
                    else "ssh box unavailable")
             raise SshBusy(f"no sandbox provider: {why}")
-        order = [found["ssh"]]   # the restart waits for it (unrecorded); it must not spill to a billed box
+        order = [found["ssh"]]   # it must not spill to a billed box
     else: order = _provider_order(box, only, restart)
     task.pop("box_refs", None); task.pop("box_moves", None); routing_cfg = box_routing(lane)
     got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
@@ -879,7 +881,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
             release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
-        if _run.draining() == "restart" and not _run.drain_bound_reached(): _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
+        if _run.draining() == "restart": _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
         if _run.host_busy():
             task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "back to queue: " + _scrub_box_error(task, e)[:110])
             return "held", "-", log.name

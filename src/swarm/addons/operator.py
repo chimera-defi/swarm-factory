@@ -13,6 +13,7 @@ from swarm.addons import bench
 from swarm.boxes import hamster
 from swarm.core.config import default_branch
 from swarm.core import config, secrets, settings, telemetry, telemetry_parse as _tp
+from swarm.core.brief import parse_headers
 
 def _conf(env):
     """The loaded config; {} when it is unreadable, which leaves every optional duty off."""
@@ -692,7 +693,7 @@ def review_fixes(st, now=None, *, env):
         for part in (env.ROOT / "done" / f"rv-{tid}.md", env.ROOT / "queue" / f"rv-{tid}.md"):
             try: parts.append(part.read_text(errors="replace"))
             except OSError: pass
-        pins = [dict(re.findall(r"(?m)^(lane|model):\s*(\S+)", t)) for t in parts]
+        pins = [parse_headers(t)[0] for t in parts]
         lane_line = next((p["lane"] for p in pins if p.get("lane") not in (None, "", "any")), "any")
         model_line = f"model: {next((p['model'] for p in pins if p.get('model')), '')}\n" if any(p.get("model") for p in pins) else ""
         repo = next((top for d in (head.get("repo"), head.get("cwd")) if d and pathlib.Path(d).is_dir()

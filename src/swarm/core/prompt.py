@@ -200,7 +200,9 @@ def _eligible(entry, lane, kind, task_id, text=""):
     if entry.get("lanes") and lane not in entry["lanes"]: return False
     if entry.get("kinds") and kind not in entry["kinds"]: return False
     base = CHAIN.sub("", str(task_id or ""))
-    if entry.get("ids") and not base.startswith(tuple(entry["ids"])): return False
+    if ids := entry.get("ids"):
+        prefixes = tuple(settings.get("research.id_prefix") if p == "$research.id_prefix" else p for p in ids)
+        if not base.startswith(prefixes): return False
     if req := entry.get("requires"):
         if " ".join(str(req).split()) not in " ".join(str(text or "").split()): return False
     return True

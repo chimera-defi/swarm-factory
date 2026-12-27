@@ -200,7 +200,7 @@ def test_an_unpinned_private_where_host_brief_takes_the_ssh_box_and_falls_back_t
     assert r.offload_why("work", t, tree) == "", "with no box available the brief runs on the host, not held for a box"
 
 
-def test_a_restart_drain_keeps_agent37_starts_and_a_manual_drain_stops_all(swarm_stack, tmp_path, monkeypatch):
+def test_a_restart_drain_keeps_box_starts_and_a_manual_drain_stops_all(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)})
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
@@ -218,11 +218,39 @@ def test_a_restart_drain_keeps_agent37_starts_and_a_manual_drain_stops_all(swarm
     drain.write_text("restart\n")
     old = st.root / "taken" / "old-1.md"; old.write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
     assert r.take("free") is None and r.queued_block(f) == "hold", "no host start while a restart waits"
-    assert r.ssh_open() is False and r.group_claim("free", {"id": "x", "cwd": str(repo), "brief": "b", "opts": {}}, most=4) == [], "SSH and grouped jobs are not adopted, so none start"
+    assert r.ssh_open() is True and r.group_claim("free", {"id": "x", "cwd": str(repo), "brief": "b", "opts": {}}, most=4) == [], "an SSH-box job is adopted, a grouped one is not"
     t = claim()
     assert t and t["id"] == "fix-drain" and t["box_only"] and not t["ssh_only"], "the box job starts though load is low and host slots are free"
     old.unlink(); f.write_text(f"cwd: {repo}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(f, (time.time() - 60,) * 2)
     assert claim() is None, "once the jobs from before the drain are done nothing new starts, or one is always setting up and the restart never comes"
+
+
+@pytest.mark.parametrize("waited_s", [0, 7200])
+def test_a_steady_supply_of_briefs_cannot_starve_a_waiting_restart(swarm_stack, tmp_path, monkeypatch, waited_s):
+    """27 Dec: SSH-box starts resumed after 10 minutes, the restart had to wait for each of them, and it was put off for 70 minutes."""
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=9)})
+    r = st.load("run"); cli = st.load("swarm.cli")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: False)
+    monkeypatch.setattr(r.sandbox_ssh, "available", lambda: True); monkeypatch.setattr(r.sandbox_ssh, "slot_free", lambda: True); monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda p: True)
+    old = st.root / "taken" / "old.md"; old.write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
+    drain = st.root / "DRAIN"; drain.write_text("restart\n"); since = time.time() - waited_s; os.utime(drain, (since,) * 2)
+    live = st.root / "live"; live.mkdir(exist_ok=True); (live / "old.start").write_text(f"{since - 60}\n")
+    def claim(n):   # there is always one more brief waiting
+        f = st.root / "queue" / f"new-{n}.md"; f.write_text(f"cwd: {mkrepo(tmp_path / f'repo{n}')}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(f, (time.time() - 60,) * 2)
+        r.look_after.clear(); r.start_due.clear(); r.cooling.clear()
+        if t := r._claim("free", "g"):
+            assert t["box_only"], "a host start would hold the restart until it ends"
+            r._launch("free", t)
+        return t
+    def record(t): r._save_box("free", t, "job1.ab.x", time.time(), {"bg": "/tmp/bg", "end": time.time() + 60, "run": {"installed": ""}}, "ssh")
+    first = claim(1); record(first)
+    second = claim(2)
+    assert second, "the box keeps working while an old job holds the restart"
+    old.unlink()
+    assert claim(3) is None and cli.restart_waits() == [second["id"]], "nothing new starts, so only the job still setting up is waited for"
+    record(second)
+    assert claim(4) is None and cli.restart_waits() == [], "the restart goes through"
 
 
 def test_a_restart_drain_starts_the_child_a_running_job_waits_for(swarm_stack, tmp_path, monkeypatch):

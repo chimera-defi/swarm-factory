@@ -1,7 +1,7 @@
 """Jobs are told what to leave behind, and review prompts require a final VERDICT: land|fix|drop line."""
 import json
 
-from conftest import REPO, lane
+from conftest import REPO, git, lane, mkrepo, point_root
 from swarm.core import brief as B, claim, gates, history as H, notify, telemetry, worker
 from swarm.core.landing import state as landing_state
 from swarm import cli
@@ -29,6 +29,24 @@ def test_review_prompts_require_final_land_fix_drop_line():
     assert "run its new tests on the base code" in H.RV_ASK
     assert "Name any address, host, user or key file name" in H.RV_ASK
     assert "End with exactly: VERDICT: land | fix | drop" in claim.REVIEW
+
+
+def test_a_review_brief_says_to_run_the_behaviour_or_write_untested(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()})
+    from swarm.app import runner
+    run = runner()
+    point_root(st.root, run)
+    from swarm.core import reviews
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(reviews, "sensitive_diff", lambda *a, **k: False)
+    monkeypatch.setattr(reviews, "tiny_review", lambda *a, **k: False)
+    monkeypatch.setattr(reviews, "review_exists", lambda *a, **k: False)
+    assert reviews.queue_review("job", str(repo), "HEAD", base)
+    text = (st.root / "queue" / "rv-job.md").read_text()
+    sentence = 'Run the changed behaviour on the broken case and name the command and its result; if nothing could be run, write "untested".'
+    assert sentence in text and sentence in H.RV_ASK
+    assert text.splitlines()[0] == f"cwd: {repo}"
 
 
 def test_a_reviewer_that_commits_code_runs_the_whole_suite_before_land():

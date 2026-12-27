@@ -90,15 +90,24 @@ def test_a_day_with_missing_sources_says_so(tmp_path):
     assert [d["day"] for d in days] == ["2026-12-25", "2026-12-26"]
     line = _day_line(days[-1])
     assert "MISSING git, lands, jobs" in line and "commits -" in line and "landed own repo -" in line
+    assert "-- day 2026-12-26 (part day) --" in line and "(part day)" not in _day_line(days[0])
 
 
 def test_plain_words_when_code_rises_and_landings_do_not(tmp_path):
     from swarm.addons.daily import _rising_line
-    def d(commits, code, landed): return dict(commits=commits, code=code, landed=landed)
-    prev = [d(1, 10, 2)] * 3; last = [d(3, 50, 1)] * 3
-    assert "landed jobs did not (6->3)" in _rising_line(prev + last)
-    assert _rising_line(prev + [d(3, 50, 4)] * 3) is None
-    assert _rising_line(prev + [d(3, 50, 1)] * 3) is not None
+    def d(commits, code, own, other=0): return dict(commits=commits, code=code, own=own, other=other)
+    prev = [d(1, 10, 2, 1)] * 3; last = [d(3, 50, 1, 3)] * 3; today = [d(0, 0, 0, 5)]
+    line = _rising_line(prev + last + today)
+    assert "own-repo landed jobs did not (6->3)" in line and "other repos 3->9" in line
+    assert _rising_line(prev + [d(3, 50, 4)] * 3 + today) is None
+    assert _rising_line(prev + [d(3, 50, 1)] * 3 + today) is not None
+
+
+def test_part_day_few_landings_does_not_raise_the_line():
+    from swarm.addons.daily import _rising_line
+    def d(commits, code, own, other=0): return dict(commits=commits, code=code, own=own, other=other)
+    prev = [d(1, 10, 2, 20)] * 3; last = [d(3, 50, 4, 0)] * 3; today = [d(0, 0, 0, 0)]
+    assert _rising_line(prev + last + today) is None
 
 
 def test_weekly_line_shows_this_week_when_the_previous_week_has_no_data(tmp_path):

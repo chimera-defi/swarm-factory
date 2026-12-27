@@ -10,6 +10,7 @@ import pathlib
 import re
 import sys
 import subprocess
+from swarm.boxes import providers
 from swarm.core import history as sr
 from swarm.core import release, settings
 from swarm.core.landing.restack import _active_holds, _branch_aliases
@@ -202,7 +203,7 @@ def offload_stats(con, root, cfg, now, cores=None):
     return dict(share=share, box=box, target=float(settings.get("tick.offload_target_pct", cfg)), reasons=reasons, busy=busy, alive=alive, age_min=(now - newest).total_seconds() / 60 if newest else None,
                 offload_load=cores * float(tk.get("offload_load_frac", 0.5)) if ld is None else ld, offload_jobs=tk.get("offload_jobs", 5), host_jobs=int(S.get("host_jobs", max(1, cores // 2))))
 def box_table(con, cfg, now, hours=24):
-    """Per box provider (agent37, ssh, hamster) over the window: ok, landed, wall, cpu/mem where known, tps, setup failures, cost per job.
+    """Per box provider and the hamster tool over the window: ok, landed, wall, cpu/mem where known, tps, setup failures, cost per job.
     A figure with no recorded source is None (shown as unknown), never zero."""
     since = iso(now - dt.timedelta(hours=hours)); lanes = cfg.get("lanes", {})
     tools = {k: v.get("tool") for k, v in lanes.items() if isinstance(v, dict) and v.get("tool")}
@@ -220,7 +221,10 @@ def box_table(con, cfg, now, hours=24):
         for job, lane in con.execute("SELECT job, lane FROM failures WHERE ts>=? AND (cause='sandbox_error' OR lower(coalesce(detail,'')) LIKE '%setup failed%' OR lower(coalesce(detail,'')) LIKE '%snapshot setup%' OR lower(coalesce(detail,'')) LIKE '%box setup%')", (since,)):
             setup.add((job, lane))
     except Exception: pass
-    out = {p: dict(provider=p, jobs=0, ok=0, landed=0, wall_min=None, cpu_s=None, mem_mb=None, tps=None, tool_calls=None, setup_fail=0, cost_per_job=None) for p in ("agent37", "ssh", "hamster")}
+    loaded, _ = providers.load(settings.path("sandbox.provider_dir", cfg))
+    names = sorted(set(loaded).union(settings.get("sandbox.provider", cfg)))
+    names.append("hamster")  # Also count tool runs without a box_provider.
+    out = {p: dict(provider=p, jobs=0, ok=0, landed=0, wall_min=None, cpu_s=None, mem_mb=None, tps=None, tool_calls=None, setup_fail=0, cost_per_job=None) for p in names}
     grp = {p: [] for p in out}
     for r in rs:
         job, lane, bp, wr, ok, landed, dur, mem, cpu, bmem, bcpu, tps, cost, fc, calls, note = r

@@ -90,6 +90,19 @@ systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory
 
 This timer is transient too. For a permanent timer, use a `swarm-train.service` unit with `ExecStart=<this checkout>/current/swarm train` and a `swarm-train.timer` unit with `OnCalendar=*:0/15`, then `systemctl --user enable --now swarm-train.timer`.
 
+From the same checkout, schedule maintenance and status updates every 30 minutes and lane cap tuning hourly. These example schedules use the same transient unit pattern as the landing pass.
+
+```sh
+systemd-run --user --unit=swarm-tick --on-calendar='*:0/30' --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" tick
+systemd-run --user --unit=swarm-tune --on-calendar='hourly' --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" tune
+```
+
+**Optional public sync.** If you want to publish changes from `main`, set up [the public copy](REFERENCE.md#public-copy) and its `export.remote` first. This example checks for changes daily.
+
+```sh
+systemd-run --user --unit=swarm-public-sync --on-calendar='daily' --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" sync-public
+```
+
 ## 6. Prove it with one job
 
 Pick a small, real change in a repo your user named. Save it as `first.md`, with the full path in `cwd`:
@@ -135,7 +148,11 @@ Say what is running, which repos it may merge into, which plans it uses, and how
 ```sh
 current/swarm drain                       # finish running jobs, start no more for 4 hours or until `resume`
 systemctl --user stop swarm               # stop the runner; unfinished work is saved
-systemctl --user stop swarm-train.timer swarm-train.service   # stop the landing timer if you started one
+# Stop the timers you started
+systemctl --user stop swarm-train.timer swarm-train.service
+systemctl --user stop swarm-tick.timer swarm-tick.service
+systemctl --user stop swarm-tune.timer swarm-tune.service
+systemctl --user stop swarm-public-sync.timer swarm-public-sync.service
 ```
 
 ## Run the tests

@@ -23,7 +23,7 @@ OPTIONAL = {
     "OFFLOAD": True,           # takes jobs moved off this host; False: only briefs that say where: sandbox
     "PRIVATE": False,          # may hold private code
     "ENV": True,               # drs takes env
-    "SURVIVES_RESTART": False, # a restarted runner finds its jobs again (needs the box records only agent37 has)
+    "SURVIVES_RESTART": False, # a restarted runner finds its jobs again (needs a box record: agent37 and ssh)
     "slots": None,             # slots() -> int: concurrent job capacity, when the provider reports one
     "metadata": None,          # metadata() -> dict: plain provider description for status output
 }

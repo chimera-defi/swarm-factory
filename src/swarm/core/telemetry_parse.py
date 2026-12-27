@@ -655,6 +655,19 @@ def _codex_walk(d, found):
     elif isinstance(d, list):
         for v in d: _codex_walk(v, found)
 
+def codex_rollout_calls(path):
+    """Tool call count of one rollout: response items that are tool calls (custom_tool_call, function_call);
+    None when the rollout carries no response item, so an empty rollout never reads as zero calls."""
+    lines = _codex_json_lines(path)
+    items = calls = 0
+    for d in lines:
+        if d.get("type") != "response_item": continue
+        pl = d.get("payload") or {}
+        items += 1
+        if pl.get("type") in ("custom_tool_call", "function_call"): calls += 1
+    return calls if items else None
+
+
 def codex_rollout_usage(path):
     """(thread_total, records_sum, n_records) token usage of one rollout: the last token_count info.total_token_usage,
     else the sum of token_usage_record usage fields; None when the rollout carries no token usage."""
@@ -755,12 +768,20 @@ def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None)
         note = ("several rollouts match this codex job; none taken" if status == "ambiguous"
                 else "no rollout file matched this codex job")
         return {"usage_note": note}
+    calls = codex_rollout_calls(path)
     u = codex_rollout_usage(path)
     if not u or not u[0]:
-        return {"usage_note": "no-data: codex rollout exposes no token usage"}
+        vals = {}
+        if calls is not None: vals["tool_calls"] = calls
+        vals["usage_note"] = "no-data: codex rollout exposes no token usage"
+        return vals
     vals = codex_usage_vals(u[0]) or {}
     if not vals:
-        return {"usage_note": "no-data: codex rollout exposes no token usage"}
+        vals = {}
+        if calls is not None: vals["tool_calls"] = calls
+        vals["usage_note"] = "no-data: codex rollout exposes no token usage"
+        return vals
+    if calls is not None: vals["tool_calls"] = calls
     return vals
 
 def usage_note(tool, lane=None, found=None):

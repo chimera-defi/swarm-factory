@@ -241,7 +241,8 @@ def receipt(task, tree, lane=None, state="ok"):
     if not tree: return "no branch, applied live" + (f" patch={pp}" if pp.exists() else "")
     top, path, branch, base = tree; o = task.get("opts", {})
     raw = _run.git(path, "rev-list", "--count", f"{base}..HEAD"); ahead = int(raw) if raw and raw.isdigit() else 0; n = str(ahead) if raw and raw.isdigit() else "?"
-    dirty = len((_run.git(path, "status", "--porcelain") or "").splitlines()); refs = task.get("box_refs")
+    status = _run.git(path, "status", "--porcelain")
+    dirty = len((status or "").splitlines()); refs = task.get("box_refs")
     brought = f"branches={len(refs)} {','.join(refs)}" if refs else ""
     moved = ahead > 0
     try:
@@ -249,7 +250,7 @@ def receipt(task, tree, lane=None, state="ok"):
         if pf is not None: task["preflight"] = pf
     except Exception:
         pass
-    if n == "0" and not dirty:
+    if n == "0" and status == "":
         if _run.owns_worktree(path) and not task.get("kept") and not task.get("_preflight_gate") and (not ok or not (o.get("output") or o.get("check"))):
             _run.git(top, "worktree", "remove", str(path)); _run.git(top, "branch", "-d", branch)
         return brought or "no-change"
@@ -356,7 +357,7 @@ def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, r
     if state == "cancelled":
         if receipt and start is not None: _run._emit_receipt(lane, task, "cancelled", _run.scrub(str(detail)), start, end, log)
         if task_state is not False: _run._task_end(lane, task, "cancelled", detail, t0, end)
-        _run.end_cancelled(lane, task["file"]); _record_states(task); return None, "cancelled"
+        _run.end_cancelled(lane, task); _record_states(task); return None, "cancelled"
     why = gate() if gate else None; result = why or state   # before the row: a job whose gate fails is never stored as ok
     if why: detail = " ".join(x for x in (str(detail), (task.get("check_tail") or "")[:160]) if x)
     elif task.get("check_base_failed"):

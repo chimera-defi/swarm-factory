@@ -1,5 +1,5 @@
 """The swarm command: `swarm status` is the hourly read; `swarm add` validates and queues a brief. Settings live in the routing config."""
-import argparse, collections, contextlib, importlib, io, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time, types
+import argparse, collections, contextlib, difflib, importlib, io, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time, types
 
 from swarm.adapters import probe
 from swarm.adapters.probe import offpeak_backlog, quota_pulse_lines  # noqa: F401  (queue.py reads offpeak_backlog through env.sw)
@@ -456,7 +456,7 @@ def drain_limit():
     return _claim.drain_limit()
 
 def restart_waits(since=None):
-    """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 only). A job started during the drain holds it too until its record exists, and a box job with no record (other provider, group, or still setting up) is never skipped."""
+    """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 or SSH). A job started during the drain holds it too until its record exists, and a box job with no record (other provider, group, or still setting up) is never skipped."""
     def cut(tid):
         return not runner().box_record(tid)
     return [f.stem for f in (ROOT / "taken").glob("*.md") if cut(f.stem)]
@@ -941,11 +941,17 @@ def cmd_status(a):
         print(json.dumps(snap, indent=1)); return
     if ids:
         lr = _ready; lr.ROOT = ROOT; rows = latest_rows_all(); out = []
+        bounces = None
         for tid in ids:
             c = rows.get(tid)
             queued = (ROOT / "queue" / f"{tid}.md").exists()
             why = held_why(tid) if queued else ""
-            if not c: out.append({"id": tid, "note": queue_eta(tid) or "no STATUS row"}); continue
+            if not c:
+                eta = queue_eta(tid)
+                if not eta and bounces is None:
+                    bounces = _brief.brief_bounces(ROOT, set(ids))
+                out.append({"id": tid, "note": eta or bounces.get(tid) or "no STATUS row"})
+                continue
             show = [x if i != 3 or x != "no_work" else "NOWORK" for i, x in enumerate(c[:7])]
             rec = dict(zip(("time", "lane", "id", "status", "detail", "run", "log"), show + ["-"] * (7 - len(show))))
             if not re.fullmatch(r"\d+s", rec["run"]): rec["run"] = "-"
@@ -1812,8 +1818,11 @@ def _own_command(word, args):
     if need := _unmet(word):
         only_installed(f"swarm {word}")
         sys.exit(f"swarm {word}: needs {need} in {_config.active_path()}")
-    if word and not word.startswith("-") and word != "hamster" and word not in {n for row in COMMANDS for n in row[0].split()}:
-        sys.exit(f"swarm: no command {word!r}; swarm --help lists them, site.passthrough in {_config.active_path()} adds your own")
+    names = {n for row in COMMANDS for n in row[0].split()} | {"hamster", "help"}
+    if word and not word.startswith("-") and word not in names:
+        matches = difflib.get_close_matches(word, names, n=1)
+        hint = f" did you mean 'swarm {matches[0]}'?" if matches else ""
+        sys.exit(f"swarm: no command {word!r};{hint} swarm --help lists them, site.passthrough in {_config.active_path()} adds your own")
 
 def main():
     _own_command(*(sys.argv[1:2] or [""]), sys.argv[2:])
@@ -1866,7 +1875,7 @@ def _main():
                 for sn, sargs in sub:
                     sp = ns.add_parser(sn); sp.set_defaults(f=f)
                     for spec in sargs: _arg(sp, spec)
-    a = p.parse_args()
+    a = p.parse_args(["--help"] if sys.argv[1:] == ["help"] else None)
     if acts(a): only_installed(f"swarm {a.cmd}")
     if a.cmd in READS_TELEMETRY: _telemetry.ready()
     a.f(a)

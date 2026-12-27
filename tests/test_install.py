@@ -28,10 +28,10 @@ def steps():
     return {int(n): re.findall(r"```\w+\n(.*?)```", body, re.S) for n, body in re.findall(r"(?ms)^## (\d+)\. (.*?)(?=^## |\Z)", page)}
 
 
-def test_both_setup_systemd_commands_forward_swarm_routing():
+def test_the_setup_systemd_commands_forward_swarm_routing():
     page = (CODE / "docs/AGENT_SETUP.md").read_text()
     cmds = [line for line in page.splitlines() if line.startswith("systemd-run --user --unit=swarm")]
-    assert len(cmds) == 2 and all('--setenv=SWARM_ROUTING="$SWARM_ROUTING"' in c for c in cmds), cmds
+    assert len(cmds) >= 2 and all('--setenv=SWARM_ROUTING="$SWARM_ROUTING"' in c for c in cmds), cmds
 
 
 @pytest.mark.skipif(not (shutil.which("uv") and (CODE / ".git").exists()), reason="needs uv and a git checkout")

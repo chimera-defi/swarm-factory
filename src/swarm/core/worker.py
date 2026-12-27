@@ -993,7 +993,10 @@ def cancel_requested(tid):
 def cancel_why(tid):
     try: return (ROOT / "live" / f"{tid}.cancel").read_text(errors="replace").strip()
     except OSError: return ""
-def end_cancelled(lane, f):
+def end_cancelled(lane, task):
+    f = task["file"]
+    if (tree := task.get("tree")) and git(tree[1], "branch", "--show-current") == tree[2]:
+        _execute.receipt(task, tree, state="cancelled")
     note(lane, f.stem, "stopped", "cancelled: " + (cancel_why(f.stem) or "by hand"))
     if f.exists(): _run.move(f, DONE)
     (ROOT / "live" / f"{f.stem}.cancel").unlink(missing_ok=True)

@@ -67,7 +67,7 @@ def daily_rows(con, root, now, days=7):
         share = None if b in (None, 0) or n is None else n / b
         tpl = None if tok is None or not n else tok / n
         miss = [k for k, v in (("git", merged), ("lands", landed), ("jobs", jobs)) if v is None]
-        out.append(dict(day=day, commits=m and m[0], code=m and m[1], test=m and m[2], builds=b, landed=n, own=lo, other=lx, share=share, tok_per_land=tpl, missing=miss))
+        out.append(dict(day=day, part=(day == now.strftime("%Y-%m-%d")), commits=m and m[0], code=m and m[1], test=m and m[2], builds=b, landed=n, own=lo, other=lx, share=share, tok_per_land=tpl, missing=miss))
     return out
 
 
@@ -76,18 +76,20 @@ def _day_line(d):
     k = lambda v: "-" if v is None else f"{v / 1000:.0f}k"
     share = "-" if d["share"] is None else f"{100 * d['share']:.0f}% ({d['landed']}/{d['builds']})"
     miss = f" | MISSING {', '.join(d['missing'])}: no data for this figure" if d["missing"] else ""
-    return (f"-- day {d['day']} -- commits {f(d['commits'])} net code {f(d['code'], '{:+d}')} test {f(d['test'], '{:+d}')} lines | builds run {f(d['builds'])} | "
+    return (f"-- day {d['day']}{' (part day)' if d.get('part') else ''} -- commits {f(d['commits'])} net code {f(d['code'], '{:+d}')} test {f(d['test'], '{:+d}')} lines | builds run {f(d['builds'])} | "
             f"share landed {share} | landed own repo {f(d['own'])} vs other {f(d['other'])} | tok per landed {k(d['tok_per_land'])}{miss}")
 
 
 def _rising_line(days):
-    """Plain words when code and commits rose over the last 3 days against the 3 before and landed jobs did not. Information only."""
-    last, prev = days[-3:], days[-6:-3]
-    if any(d[k] is None for d in days for k in ("commits", "code", "landed")): return None
-    s = lambda rows, k: sum(r[k] for r in rows)
-    if not (s(last, "commits") > s(prev, "commits") and s(last, "code") > s(prev, "code")) or s(last, "landed") > s(prev, "landed"): return None
-    return (f"-- plain words -- code and commits rose over the last 3 days (commits {s(prev, 'commits')}->{s(last, 'commits')}, net code lines {s(prev, 'code'):+d}->{s(last, 'code'):+d}), "
-            f"but landed jobs did not ({s(prev, 'landed')}->{s(last, 'landed')}). Information only: nothing is held, refused or queued.")
+    """Plain words when code and commits rose over the last 3 complete days against the 3 before and own-repo landed jobs did not. Information only."""
+    complete = days[:-1]
+    if len(complete) < 6: return None
+    last, prev = complete[-3:], complete[-6:-3]
+    if any(d[k] is None for d in complete for k in ("commits", "code", "own")): return None
+    s = lambda rows, k: sum(r.get(k) or 0 for r in rows)
+    if not (s(last, "commits") > s(prev, "commits") and s(last, "code") > s(prev, "code")) or s(last, "own") > s(prev, "own"): return None
+    return (f"-- plain words -- code and commits rose over the last 3 complete days (commits {s(prev, 'commits')}->{s(last, 'commits')}, net code lines {s(prev, 'code'):+d}->{s(last, 'code'):+d}), "
+            f"but own-repo landed jobs did not ({s(prev, 'own')}->{s(last, 'own')}); landed in other repos {s(prev, 'other')}->{s(last, 'other')}. Information only: nothing is held, refused or queued.")
 
 
 def daily_lines(days):

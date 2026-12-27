@@ -409,7 +409,7 @@ def test_a_provider_file_from_the_configured_folder_runs_a_job(swarm_stack, tmp_
 
 
 def test_an_ssh_only_brief_never_reaches_agent37_during_a_restart_drain(swarm_stack, tmp_path, monkeypatch):
-    """ssh_only means it never spills onto a billed box, and a restart drain starts no SSH-box job either: it waits in the queue."""
+    """ssh_only means it never spills onto a billed box: with the SSH box away it waits in the queue."""
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37", "ssh"], "run_timeout_s": 60})
     from swarm.app import runner
@@ -432,15 +432,15 @@ def test_an_ssh_only_brief_never_reaches_agent37_during_a_restart_drain(swarm_st
         )
 
 
-def test_an_ssh_only_brief_starts_on_the_ssh_box_once_the_restart_drain_passes_its_limit(swarm_stack, tmp_path, monkeypatch):
-    """A restart drain that was deferred and retried past drain_limit no longer idles the SSH box; the job starts there."""
+def test_an_ssh_only_brief_starts_on_the_ssh_box_while_a_restart_waits(swarm_stack, tmp_path, monkeypatch):
+    """The next runner takes an SSH-box job over, so a waiting restart does not idle that box."""
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
     from swarm.app import runner
     run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
-    drain = st.root / "DRAIN"; drain.write_text("restart\n"); old = time.time() - 3600; os.utime(drain, (old, old))
+    (st.root / "DRAIN").write_text("restart\n")
     did = "job1.0123456789abcdef.job"
     monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
     monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
@@ -456,7 +456,7 @@ def test_an_ssh_only_brief_starts_on_the_ssh_box_once_the_restart_drain_passes_i
         ran.append(backend); (kw.get("before_run") or (lambda: None))(); return 0, "ok\n", b"", b""
     monkeypatch.setattr(offload.job, "run_job", fake_run)
     monkeypatch.setattr(agent37, "available", lambda: True)
-    monkeypatch.setattr(agent37, "create", lambda *a, **k: pytest.fail("an ssh_only brief reached Agent37 after the restart drain was bounded"))
+    monkeypatch.setattr(agent37, "create", lambda *a, **k: pytest.fail("an ssh_only brief reached Agent37"))
     assert run.ssh_open() is True
     state, _, _ = offload.sandbox_once(
         "plain", {"id": "sp-old-drain-1", "cwd": str(wt), "brief": "x\n", "opts": {"ssh_only": True, "run": "true"}},

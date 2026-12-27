@@ -214,3 +214,16 @@ def test_referee_uses_saved_thresholds_unless_overridden(tmp_path):
     assert "patience=7, min_delta=0.25" in ref
     override = R.referee_brief(tmp_path, "q1", cwd=str(tmp_path), patience=3, min_delta=0)
     assert "patience=3, min_delta=0.0" in override
+
+
+def test_configured_research_prefix(tmp_path, monkeypatch):
+    cfg = tmp_path / "routing.json"
+    cfg.write_text(json.dumps({"research": {"id_prefix": "study-"}}))
+    monkeypatch.setattr(R.settings.config, "active_path", lambda: cfg)
+    R.new_question(tmp_path, "q1", "Q?", "maximize score")
+    assert "study-q1-" in R.map_doc(R.load_ledger(tmp_path))
+    templates = json.loads((REPO / "src/swarm/core/frames.json").read_text())["templates"]
+    for role in ("relay", "arm", "referee"):
+        entry = templates["research_" + role]
+        assert P._eligible(entry, "free", "build", "study-q1-r1-" + role, entry["requires"])
+        assert not P._eligible(entry, "free", "build", "resq-q1-r1-" + role, entry["requires"])

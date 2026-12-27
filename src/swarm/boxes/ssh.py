@@ -2,7 +2,7 @@
 runs there over ssh with a private /tmp, and the user is wiped on release.
 Config: the sandbox.ssh block of the routing config (host, admin, port, key, slots, lease_s); off while host is unset.
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
-import base64, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
+import base64, contextlib, fcntl, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 from swarm.boxes import agent37 as sandbox_a37
 from swarm.core import settings, tools
 
@@ -158,7 +158,6 @@ def release_slot():
 
 
 _LIVE = None          # () -> the runner's live dir: a leased box id is recorded under live/ssh_dids until its release
-_LOCK = threading.Lock()
 DIDS_FILE = "ssh_dids"
 
 
@@ -184,29 +183,30 @@ def _read_ids(p):
     except OSError: return []
 
 
-def _write_ids(p, ids):
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")   # several processes write these: a shared name crashed the runner
-    tmp.write_text("".join(i + "\n" for i in ids))
-    os.replace(tmp, p)
+@contextlib.contextmanager
+def _edit_ids(p):
+    """The recorded ids, to change in place: read, changed and written back under one file lock, since other swarm processes write the same file."""
+    with open(p.with_name(p.name + ".lock"), "a") as lock:   # closing it lets go
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ids = _read_ids(p); before = list(ids)
+        yield ids
+        if ids == before: return
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text("".join(i + "\n" for i in ids)); os.replace(tmp, p)
 
 
 def _record(did):
     p = _dids_path()
     if p is None or not p.parent.is_dir(): return
-    with _LOCK:
-        ids = _read_ids(p)
-        if did in ids: return
-        ids.append(did); _write_ids(p, ids)
+    with _edit_ids(p) as ids:
+        if did not in ids: ids.append(did)
 
 
 def _unrecord(did):
     p = _dids_path()
     if p is None or not p.parent.is_dir(): return
-    with _LOCK:
-        ids = _read_ids(p)
-        if did not in ids: return
-        ids.remove(did); _write_ids(p, ids)
+    with _edit_ids(p) as ids:
+        if did in ids: ids.remove(did)
 
 
 def _ssh(did, argv, what, data=None, timeout=120):
@@ -302,7 +302,7 @@ def drs(did, cmd, timeout=300, env=None, bg=None):
     if bg:
         n = bg
         script = exports + cmd
-        launch = (f"umask 077; echo {base64.b64encode(script.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; c=$?; echo $c > {n}.code; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {_pidf(did)}; "
+        launch = (f"umask 077; echo {base64.b64encode(script.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; c=$?; echo $c > {n}.code; touch {n}.done' > /dev/null 2>&1 < /dev/null & "
                   f"for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
         r = _ssh(did, ["bash", "-s"], "launch", data=launch.encode(), timeout=LAUNCH_WAIT + 30)
         out = r.stdout.decode(errors="replace")
@@ -322,14 +322,14 @@ def drs(did, cmd, timeout=300, env=None, bg=None):
 LAUNCH_WAIT = 40
 
 
-def _pidf(did):
-    """The detached job's pidfile, per job user: /tmp is shared by every job user on the box."""
-    return f"/tmp/swarm-job-{_user(did)}.pid"
+def _pid(n):
+    """Shell words that print the detached job's processes. Found by its script name: a file with the pid was shared by the
+    whole box user, so a job that ran the swarm's own tests overwrote it and looked dead."""
+    return f"pgrep -u $(id -u) -f '^bash {n}[.]sh'"
 
 
-def _reap(did):
-    return (f'p=$(cat {_pidf(did)} 2>/dev/null); if [ -n "$p" ] && {{ [ ! -e /proc/$p ] || grep -q /tmp/bg /proc/$p/cmdline; }}; '
-            f'then pkill -9 -s $p; fi; rm -f {_pidf(did)}; ')
+def _reap(n):
+    return f"p=$({_pid(n)} | head -1); s=$(ps -o sid= -p ${{p:-0}} | tr -d ' '); [ -z \"$s\" ] || pkill -9 -s $s; "
 
 
 def _done(out):
@@ -353,28 +353,32 @@ def _bg_code(did, n):
     except ValueError: return 0
 
 
+LOST_S = 900   # a box silent this long is lost, and its job is run again
+
+
 def bg_wait(did, n, end):
     """Wait for the detached job n until it ends or the clock passes end (then it is killed, result 124); its marked output."""
-    fails = 0
+    heard = time.time()
     while (left := end - time.time()) > 0:
+        if did in _LET_GO: raise RuntimeError("ssh box lease given back")
         w = max(1, int(min(60, left)))
         try:
             r = _ssh(did, _sh(f"for i in $(seq {w}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; break; }}; sleep 1; done"), "wait", timeout=w + 30)
+            if r.returncode: raise RuntimeError("ssh box refused the wait")   # a lease that is gone, not an answer
             out = r.stdout.decode(errors="replace")
-            fails = 0
+            heard = time.time()
         except Exception:
-            if (fails := fails + 1) >= 3: raise
+            if time.time() - heard > LOST_S: raise   # the job is detached and runs on: a busy box may not answer for minutes
             time.sleep(5)
             continue
         if (got := _done(out)) is not None: return _bg_code(did, n), got[1]
-    r = _ssh(did, _sh(f"test -f {n}.done || {{ {_reap(did)}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'"), "end", timeout=90)
+    r = _ssh(did, _sh(f"test -f {n}.done || {{ {_reap(n)}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'"), "end", timeout=90)
     return _marked(r.stdout.decode(errors="replace"), _bg_code(did, n))
 
 
 def bg_state(did, n):
     """What the box knows of the detached job n: done, running, dead (its process is gone, no result) or none (never started here)."""
-    pidf = _pidf(did)
-    r = _ssh(did, _sh(f"if test -f {n}.done; then s=done; elif ! test -f {n}.sh; then s=none; elif kill -0 $(cat {pidf} 2>/dev/null) 2>/dev/null; then s=running; else s=dead; fi; echo \"<<<$s>>>\""), "state", timeout=60)
+    r = _ssh(did, _sh(f"if test -f {n}.done; then s=done; elif ! test -f {n}.sh; then s=none; elif {_pid(n)} >/dev/null; then s=running; else s=dead; fi; echo \"<<<$s>>>\""), "state", timeout=60)
     m = re.findall(r"<<<(.*?)>>>", r.stdout.decode(errors="replace"), re.S)
     return (m[-1] if m else "").strip()
 
@@ -395,12 +399,14 @@ def get(did, path):
 
 
 _CLEANED = set()
+_LET_GO = set()   # jobs this process is done with, also when the box did not confirm it
 
 
 def cleanup(did):
     """Kill everything the job left and wipe its user's home and temp dirs; the box's reaper covers a lost call."""
     m = re.match(r"(job[0-9]+)\.([0-9a-f]+)\.", str(did))
     if not m: return
+    _LET_GO.add(did)
     if did in _CLEANED: _unrecord(did); return   # delete() already released it in this process
     user, token = m.groups()
     for _ in range(2):
@@ -422,17 +428,15 @@ def release_leftovers(live_dir=None, keep=()):
     p = pathlib.Path(live_dir) / DIDS_FILE if live_dir else _dids_path()
     if p is None or not p.exists(): return 0, []
     ids = [i for i in _read_ids(p) if i not in keep]
-    kept, released, failed = list(keep), [], []
+    released, failed = [], []
     for did in ids:
         m = re.match(r"(job[0-9]+)\.([0-9a-f]+)\.", str(did))
-        if not m:
-            kept.append(did); continue
+        if not m: continue
         try:
             _jobctl("release", m.group(1), m.group(2)); released.append(did)
         except Exception:
-            failed.append(did); kept.append(did)
-    with _LOCK:
-        _write_ids(p, kept)
+            failed.append(did)
+    with _edit_ids(p) as now: now[:] = [i for i in now if i not in released]   # a lease recorded meanwhile stays
     return len(released), failed
 
 

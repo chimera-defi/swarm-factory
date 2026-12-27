@@ -15,12 +15,11 @@ import pathlib
 import re
 from typing import Any, Iterable
 
-from swarm.core import paths
+from swarm.core import paths, settings
 from swarm.core import prompt as _prompt
 
 VERSION = 1
 DIRNAME = "research"
-BRIEF_PREFIX = "resq-"
 QID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 DEFAULT_PATIENCE = 2
 DEFAULT_MIN_DELTA = 0.0
@@ -209,7 +208,7 @@ def relay_brief(root, qid: str, round_no: int = 1, *, cwd: str, lane: str = "any
     """
     q = _question(load_ledger(root), qid)
     obj = objective if objective is not None else q["objective"]
-    tid = task_id or f"{BRIEF_PREFIX}{qid}-r{int(round_no)}-relay"
+    tid = task_id or f"{settings.get('research.id_prefix')}{qid}-r{int(round_no)}-relay"
     extra = [("by", by), ("campaign", f"research-{qid}"), ("pri", "6")]
     if check:
         extra.append(("check", check))
@@ -241,7 +240,7 @@ def arm_brief(root, qid: str, round_no: int = 1, *, arm: str, cwd: str, lane: st
     if not arm:
         raise ValueError("arm name is required")
     obj = objective if objective is not None else q["objective"]
-    tid = f"{BRIEF_PREFIX}{qid}-r{int(round_no)}-arm-{arm}"
+    tid = f"{settings.get('research.id_prefix')}{qid}-r{int(round_no)}-arm-{arm}"
     extra = [("by", by), ("campaign", f"research-{qid}"), ("pri", "6")]
     if check:
         extra.append(("check", check))
@@ -291,7 +290,7 @@ def referee_brief(root, qid: str, round_no: int = 1, *, cwd: str, lane: str = "a
     q = _question(load_ledger(root), qid)
     patience, min_delta = _thresholds(q, patience, min_delta)
     obj = objective if objective is not None else q["objective"]
-    tid = f"{BRIEF_PREFIX}{qid}-r{int(round_no)}-referee"
+    tid = f"{settings.get('research.id_prefix')}{qid}-r{int(round_no)}-referee"
     extra = [("by", by), ("campaign", f"research-{qid}"), ("pri", "6")]
     if check:
         extra.append(("check", check))
@@ -399,7 +398,7 @@ def map_doc(ledger: dict) -> str:
     for qid, q in sorted((ledger.get("questions") or {}).items()):
         lines += [f"## {qid}: {q.get('question')}", f"- Objective: {q.get('objective')}",
                   f"- State: {q.get('status')} ({len(q.get('rounds') or [])} round(s))",
-                  f"- Relay prefix: {BRIEF_PREFIX}{qid}- (solution-only clean reset)",
+                  f"- Relay prefix: {settings.get('research.id_prefix')}{qid}- (solution-only clean reset)",
                   "- Inputs: issue/repo, AFnF idea basin arms, prior best solution artifact only", ""]
     return "\n".join(lines).rstrip() + "\n"
 
@@ -510,7 +509,7 @@ def cli(a, root=None) -> str:
                                frame_name=getattr(a, "frame", None) or "build")
             written = []
             for arm, text in texts.items():
-                p = out_dir / f"{BRIEF_PREFIX}{qid}-r{rnd}-arm-{arm}.md"
+                p = out_dir / f"{settings.get('research.id_prefix')}{qid}-r{rnd}-arm-{arm}.md"
                 p.write_text(text)
                 written.append(str(p))
             return "\n".join(written)

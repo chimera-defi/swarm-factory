@@ -99,6 +99,10 @@ def test_pulse_box_table_compares_providers_and_keeps_unknown(tmp_path, monkeypa
         lines = "\n".join(P.box_table_lines(bt, 24))
         assert "tokens not reported by hamster" in lines and "about 1000 in, 200 out" in lines
         assert "box table" in lines and "hamster" in lines and "unknown" in lines
+        con.execute("UPDATE jobs SET box_provider='custom' WHERE id='s1'")
+        con.execute("UPDATE jobs SET box_provider='docker' WHERE id='a1'")
+        bt = P.box_table(con, {"sandbox": {"provider": ["custom"]}}, NOW)
+        assert bt["custom"]["jobs"] == bt["docker"]["jobs"] == 1
     finally:
         con.close()
 

@@ -564,3 +564,16 @@ def repeat_bounce(root, tid, reason):
             if m and (m[1] or "").strip() == (reason or "").strip():
                 return True
     return False
+
+
+def brief_bounces(root, ids):
+    """Last recorded rejection for each requested brief."""
+    notes = {}
+    try:
+        with (root / "BRIEFS.tsv").open(errors="replace") as rows:
+            for row in rows:
+                fields = row.rstrip("\n").split("\t", 3)
+                if len(fields) == 4 and fields[1] == "bounced" and fields[2] in ids:
+                    notes[fields[2]] = fields[3]
+    except OSError: pass
+    return notes
