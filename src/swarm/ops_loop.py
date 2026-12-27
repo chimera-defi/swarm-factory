@@ -198,12 +198,18 @@ def runway_flags(st, text):
 _flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, _operator, fb, ctx=_ENV)
 
 _guard = guard_duty
+SLOW_DUTY_S = 60
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     wall, cpu = time.monotonic(), sum(os.times()[:4])
     try: return _guard(st, duty, day)
     finally:
-        if not DRY: tele().log_step(duty.__name__, time.monotonic() - wall, sum(os.times()[:4]) - cpu)
+        took = time.monotonic() - wall
+        if not DRY:
+            tele().log_step(duty.__name__, took, sum(os.times()[:4]) - cpu)
+            if took > SLOW_DUTY_S:
+                try: log_line(duty.__name__, f"took {took:.1f}s")
+                except OSError: pass
 
 _queued = []
 OWNER = recipient.OWNER

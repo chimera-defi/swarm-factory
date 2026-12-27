@@ -607,21 +607,24 @@ def codex_rollout_files(home=None):
         except OSError: pass
     return files
 
+def _codex_json_iter(path):
+    """Dict lines of a rollout, read lazily so a caller that stops early never parses the rest."""
+    try: fh = open(path, errors="replace")
+    except OSError: return
+    with fh:
+        for line in fh:
+            s = line.strip()
+            if not s.startswith("{"): continue
+            try: d = json.loads(s)
+            except ValueError: continue
+            if isinstance(d, dict): yield d
+
 def _codex_json_lines(path):
-    try: text = pathlib.Path(path).read_text(errors="replace")
-    except OSError: return []
-    out = []
-    for line in text.splitlines():
-        s = line.strip()
-        if not s.startswith("{"): continue
-        try: d = json.loads(s)
-        except ValueError: continue
-        if isinstance(d, dict): out.append(d)
-    return out
+    return list(_codex_json_iter(path))
 
 def codex_session_meta(path):
     """The session_meta payload of a rollout: {id, timestamp, cwd, git:{commit_hash,...}} or None."""
-    for d in _codex_json_lines(path):
+    for d in _codex_json_iter(path):
         if d.get("type") == "session_meta" and isinstance(d.get("payload"), dict):
             p = d["payload"]; git = p.get("git") if isinstance(p.get("git"), dict) else {}
             return dict(id=p.get("id"), timestamp=p.get("timestamp"), cwd=p.get("cwd"),

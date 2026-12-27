@@ -94,3 +94,15 @@ def test_codex_rerun_same_repo_does_not_take_other_session(tmp_path, monkeypatch
     b = TP.codex_job_vals("j2", "codex", st, en, cwd="/repo", head="bbb222")
     assert b["tokens_in"] == 200 and b["tokens_out"] == 20, b
     assert TP.codex_job_vals("j3", "codex", st, en, cwd="/repo", head="ccc333")["usage_note"].startswith("no rollout")
+
+
+def test_session_meta_stops_at_the_meta_line(tmp_path, monkeypatch):
+    """Matching a job reads each rollout's meta for every candidate; a long rollout must not be parsed past its first line."""
+    meta = {"type": "session_meta", "payload": {"id": "s1", "timestamp": "2026-12-27T09:00:00Z", "cwd": "/w", "git": {"commit_hash": "abc"}}}
+    usage = [{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": i}}}} for i in range(5000)]
+    p = _rollout(tmp_path, "2026/12/27", "rollout-long.jsonl", meta, usage)
+    parsed = []
+    real = TP.json.loads
+    monkeypatch.setattr(TP.json, "loads", lambda s, *a, **k: (parsed.append(1), real(s, *a, **k))[1])
+    assert TP.codex_session_meta(p)["id"] == "s1"
+    assert len(parsed) == 1, len(parsed)
