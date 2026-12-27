@@ -50,3 +50,30 @@ def test_limited_free_lane_skips_ssh_order(swarm_stack, tmp_path, monkeypatch):
     assert run_once("lim-other-1", "other") == ["ssh"], "another lane keeps using ssh"
     pools.paused.pop(pools.box_key("free", "ssh"))
     assert run_once("lim-free-2", "free") == ["ssh"], "expiry restores ssh for the lane"
+
+
+def test_prose_quoting_the_free_limit_does_not_limit_ssh(swarm_stack, tmp_path, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"free": lane(tool="opencode", model="f/m", gateway="g")},
+                     agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
+    run = st.load("run")
+    from swarm.boxes import agent37, offload
+    pools = st.load("swarm.core.pools")
+    repo, wt = _repo_with_worktree(tmp_path)
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda tree: True)
+    monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "take_slot", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "release_slot", lambda: None)
+    monkeypatch.setattr(run.sandbox_ssh, "create", lambda *a, **k: "ssh-1")
+    monkeypatch.setattr(run.sandbox_ssh, "cleanup", lambda did: None)
+    monkeypatch.setattr(agent37, "available", lambda: True)
+    monkeypatch.setattr(agent37, "create", lambda *a, **k: "a37-1")
+    monkeypatch.setattr(agent37, "release", lambda did: None)
+    monkeypatch.setattr(agent37, "delete", lambda did: None)
+    monkeypatch.setattr(run.sandbox_a37, "watch", lambda *a, **k: None)
+    monkeypatch.setattr(offload.job, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
+    monkeypatch.setattr(offload.job, "run_job", lambda *a, **k: (1, "pytest: FAILED - a review quotes Free usage limit reached\n", "", b""))
+    task = {"id": "prose-1", "cwd": str(wt), "brief": "x\n", "opts": {"run": "true"}, "model_eff": "f/m"}
+    state, _, _ = offload.sandbox_once("free", task, (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "prose-1.log", False, timeout=60, branches=())
+    assert state != "requeued" and not pools.box_limited("free", "ssh"), "prose is not a provider limit"

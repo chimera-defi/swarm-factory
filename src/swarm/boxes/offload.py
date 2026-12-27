@@ -562,12 +562,13 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         kept = [entry for entry in kept if entry.startswith("lane/")]
         if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
         if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
-        free_ssh = p == "ssh" and rc != 0 and "free usage limit reached" in (text or "").lower()
+        model = task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")
+        free_ssh = p == "ssh" and rc != 0 and any("free usage limit reached" in ln.lower() for ln in _run.provider_error_lines(text or "", lane, model))   # a provider error line, not prose quoting it
         if free_ssh: pools.limit_box(lane, "ssh")
         if rc != 0 and _run.model_tool_run(task, lane):
             if free_ssh and not (task.get("ssh_only") or o.get("ssh_only")) and agent37.available() and time.time() >= pools.paused.get("agent37", 0) and A37_SLOTS.free():
                 state = "requeued"; task.pop("quota_line", None)
-            elif _run.quota_check(task, lane, text, rc, task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")): state = "quota"
+            elif _run.quota_check(task, lane, text, rc, model): state = "quota"
         if task.get("keep") and (state != "ok" or (_run.git(tree[1], "rev-parse", "HEAD") == task.get("start") and not _run.git(tree[1], "status", "--porcelain"))):
             return state, "kept", log.name
         return state, _run.receipt(task, tree, lane, state), log.name
@@ -831,8 +832,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         spent = r[0] == "fail rc=124" and (bool(att and att.get("dead")) or time.time() - t_box >= limit)   # the whole time limit is gone
         if (r[0] in ("ok", "quota") or spent) and t2.get("box_id"): task["box_id"] = t2["box_id"]
         if r[0] != "ok":
-            if r[0] == "requeued" and "free usage limit reached" in (box_text or "").lower():
-                return quota_return(None, "requeued", r[2])
+            if r[0] == "requeued": return quota_return(None, "requeued", r[2])
             if r[0] == "quota" or (qline := box_quota_line()):
                 if (fb := tier_fallback()) is not no_fb: return fb
                 if r[0] == "quota":

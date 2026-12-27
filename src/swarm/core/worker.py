@@ -866,7 +866,7 @@ _retries_root = None
 live, SESSIONS = [], {}
 holds, cooling = {}, {}
 idle_why, skip_by, skip_yields, refuse_why, privacy_told = {}, {}, {}, {}, {}
-skip_counts = {"starved_peers": 0, "tried": 0, "cooling": 0, "priv_marker": 0, "non_public": 0, "repo_cap": 0, "overlap": 0}
+skip_counts = {"starved_peers": 0, "tried": 0, "cooling": 0, "priv_marker": 0, "non_public": 0, "repo_cap": 0, "overlap": 0, "model_family": 0}
 REFUSE_ORDER = ("privacy", "quota", "pinned", "host_only", "after", "repo_cap", "overlap", "kind", "tried", "cooling", "yield", "defer")
 skip_line = {"content": None, "at": 0.0}
 def reset_s(t):

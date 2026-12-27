@@ -684,7 +684,11 @@ def review_fixes(st, now=None, *, env):
         brief = next((env.ROOT / "done" / n for n in (f"{log.name.split('.')[0]}.md", f"{tid}.md") if (env.ROOT / "done" / n).exists()), None)
         if not brief: continue
         head = dict(re.findall(r"(?m)^(cwd|repo):\s*(\S+)", brief.read_text(errors="replace")))
-        parts = [brief.read_text(errors="replace")]
+        parts = []
+        for d in ("done", "taken", "queue", "queue-merged"):
+            try: parts.append((env.ROOT / d / f"{tid}.md").read_text(errors="replace"))
+            except OSError: pass
+        parts.append(brief.read_text(errors="replace"))
         for part in (env.ROOT / "done" / f"rv-{tid}.md", env.ROOT / "queue" / f"rv-{tid}.md"):
             try: parts.append(part.read_text(errors="replace"))
             except OSError: pass
