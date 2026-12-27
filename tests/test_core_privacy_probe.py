@@ -56,6 +56,11 @@ def test_the_configs_own_markers_mark_a_brief_private(monkeypatch):
     assert P.privacy_scan("| lane | jobs |\n| 3 | 12 |\n", {}) == []
 
 
+def test_an_agents_private_path_is_private_by_default():
+    hits = P.privacy_scan("cwd: /tmp\nsee ~/lane/agents/lane-x/private/note.md\n", {})
+    assert (2, "secret-path") in hits
+
+
 def test_private_repo_paths_resolve_under_workspace_and_absolute():
     cfg = {"repos": {"workspace": "/w/", "private": ["privrepo"], "extra_private": ["~/srv/secret-repo", "/abs/other"]}}
     assert P.private_repo_paths(cfg) == {"/w/privrepo", os.path.expanduser("~/srv/secret-repo"), "/abs/other"}

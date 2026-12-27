@@ -38,13 +38,22 @@ def test_missing_path_this_host_has_is_part(tmp_path):
     assert out == ("part", line), out
 
 
-def test_missing_path_absent_even_on_host_keeps_code(tmp_path):
+def test_missing_path_absent_even_on_host_is_all(tmp_path):
     gone = tmp_path / "gone"; assert not gone.exists()
     gates = _wired("code.py\n")
     tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
     line = f"BLOCKED: {gone} does not exist"
     out = gates.blocked_report(line + "\n", tree, "HEAD")
-    assert out[0] == "part" and gone.name in out[1], out
+    assert out[0] == "all" and gone.name in out[1], out
+
+
+def test_mid_report_missing_path_absent_resets_and_present_is_part(tmp_path):
+    gone = tmp_path / "gone"; assert not gone.exists()
+    have = tmp_path / "have"; have.write_text("x")
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    assert gates.blocked_report(f"Done.\nBLOCKED: missing {gone} does not exist\n", tree, "HEAD")[0] == "all"
+    assert gates.blocked_report(f"Done.\nBLOCKED: missing {have} not mounted\n", tree, "HEAD")[0] == "part"
 
 
 def test_md_only_blocked_final_is_all(tmp_path):

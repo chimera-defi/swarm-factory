@@ -87,17 +87,37 @@ MISSING = re.compile(r"(?i)no such file|not found|absent|missing|does not exist|
 
 
 def blocked_report(text, tree, head):
-    """Only an opening blocked verdict with no code changes permits a reset."""
+    """("all", line) or ("part", line) when a box run reports a blocked/missing path it committed nothing about, else ("", "").
+    A blocked run whose missing data is absent even on this host never half-passes: undone, the host reruns it fresh."""
     final = (text or "").rsplit("\x1b[0m", 1)[-1].strip()
     lines = final.splitlines()
-    if lines and BLOCKED_LINE.match(lines[0]):
-        # A rename into a report also deletes the source. A failed diff proves nothing.
-        names = _run.git(tree[1], "diff", "--name-only", "--no-renames", head)
-        kind = "all" if names is not None and all(f.endswith(".md") for f in names.splitlines()) else "part"
-        return kind, " ".join(lines[0].split())
-    for line in lines[1:]:
-        if BLOCKED_LINE.match(line) and MISSING.search(line) and re.search(r"(?<![\w.~/])/\w[\w./+-]+", line):
-            return "part", " ".join(line.split())
+    if not lines:
+        return "", ""
+    opening = bool(BLOCKED_LINE.match(lines[0]))
+    # A rename into a report also deletes the source. A failed diff proves nothing.
+    names = _run.git(tree[1], "diff", "--name-only", "--no-renames", head)
+    commits = [f for f in names.splitlines() if f] if names is not None else None
+    if opening and commits is not None and all(f.endswith(".md") for f in commits):
+        return "all", " ".join(lines[0].split())
+    if opening and commits is None:
+        return "part", " ".join(lines[0].split())
+    absent, part_line = [], ""
+    for i, line in enumerate(lines):
+        if not BLOCKED_LINE.match(line) or not MISSING.search(line):
+            continue
+        paths = [p.rstrip(".") for p in re.findall(r"(?<![\w.~/])/\w[\w./+-]+", line)]
+        if not paths and i:
+            continue
+        if paths and any(os.path.exists(p) for p in paths):
+            part_line = part_line or line
+        elif paths or re.search(r"(?i)\bNO HOST DATA\b", line):
+            absent.append(line)
+    if absent:
+        return "all", " ".join(absent[0].split())
+    if part_line:
+        return "part", " ".join(part_line.split())
+    if opening:
+        return "part", " ".join(lines[0].split())
     return "", ""
 
 
