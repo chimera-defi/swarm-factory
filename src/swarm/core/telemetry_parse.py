@@ -1,5 +1,5 @@
 """Text and log parsing for telemetry: Claude session transcripts, box logs and failure classification; never opens the database."""
-import datetime as dt, json, pathlib, re, sqlite3, time
+import datetime as dt, functools, json, os, pathlib, re, sqlite3, time
 
 from swarm.core import causes, settings, tools
 from swarm.core import paths as _paths
@@ -699,6 +699,16 @@ def _codex_ts(v):
     except ValueError: return None
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
+@functools.lru_cache(maxsize=8192)
+def _codex_meta_at(path, _mtime_ns, _size, _ctime_ns, _ino):
+    return codex_session_meta(path)
+
+def _codex_meta_cached(path):
+    """codex_session_meta memoised on (path, mtime, size, ctime, inode): a backfill matches every job against the same rollout files."""
+    try: st = os.stat(path)
+    except OSError: return None
+    return _codex_meta_at(str(path), st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
+
 def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
     """The one rollout that certainly belongs to this job: session created inside the job window and, when both are
     known, matching both cwd and the job's base commit as the session's git commit (the commit checked out when the
@@ -709,7 +719,7 @@ def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
     hi = ((en.timestamp() if hasattr(en, "timestamp") else float(en)) + 900) if en else lo + 86400 * 2
     cands = []
     for f in files:
-        meta = codex_session_meta(f)
+        meta = _codex_meta_cached(f)
         if not meta: continue
         ts = _codex_ts(meta.get("timestamp"))
         if ts is None: continue

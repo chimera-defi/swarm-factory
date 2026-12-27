@@ -65,6 +65,17 @@ def test_codex_rollout_tokens_ingest_and_matching(tmp_path, monkeypatch):
     assert nodata == {"usage_note": "no-data: codex rollout exposes no token usage"}, nodata
 
 
+def test_codex_rollout_meta_parsed_once_per_file(tmp_path, monkeypatch):
+    home = tmp_path / "h" / ".codex"
+    _rollout(tmp_path / "h", "2026/12/27", "rollout-a.jsonl", _meta("/x/work/j1", "sha1"), [])
+    real, calls = TP.codex_session_meta, []
+    monkeypatch.setattr(TP, "codex_session_meta", lambda p: (calls.append(p), real(p))[1])
+    st, en = NOW, NOW + dt.timedelta(minutes=10)
+    for job in ("j1", "j2"):
+        assert TP.codex_match_rollout(job, "codex", st, en, homes=home)[1] == "ok"
+    assert len(calls) == 1
+
+
 def test_codex_is_out_of_no_usage_tools():
     assert "codex" not in NO_USAGE_TOOLS
     assert TP.codex_rollout_usage  # the parser exists
