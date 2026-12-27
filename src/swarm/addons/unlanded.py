@@ -75,15 +75,9 @@ def _verdict(root, job):
     return best[1]
 
 
-@functools.lru_cache(maxsize=256)
-def _main_identities(repo, main_sha):
-    rc, out = landing_state.git_output(repo, "log", "--format=%at %s", main_sha, timeout=60, errors="replace")
-    return None if rc else {tuple(l.split(" ", 1)) for l in out.splitlines() if " " in l}
-
-
 def _same_subject_and_author_every_commit(repo, main_sha, tip):
     """True when every commit of main..tip has a main commit with the same subject and author time."""
-    ids = _main_identities(repo, main_sha)
+    ids = landing_state.main_identities(repo, main_sha)
     if not ids: return False
     rc, out = landing_state.git_output(repo, "log", "--format=%at %s", f"{main_sha}..{tip}", timeout=60, errors="replace")
     if rc: return False
@@ -174,7 +168,7 @@ def _rv_commits(repo, f, br, build):
     def git(*a): return landing_state.git_output(repo, *a)[:2]
     rc, out = git("log", "--cherry-pick", "--right-only", "--no-merges", "--format=%H%x09%at %s", f"{f['main']}...{br}", *(["^" + built] if built else []))
     if rc: return []
-    ids = _main_identities(repo, f["main"]) or ()
+    ids = landing_state.main_identities(repo, f["main"]) or ()
     own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
     return [c for c in own if any(not core_state.NOT_CODE.search(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
 

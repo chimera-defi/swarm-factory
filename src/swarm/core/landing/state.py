@@ -1,5 +1,6 @@
 """Landing state: one git/state access layer, the undo blocklist, branch family names and non-destructive archival."""
 
+import functools
 import fcntl
 import json
 import os
@@ -118,6 +119,13 @@ def report_only_branch(repo, branch, main, report_file=None, requested=()):
     files = _changed_files(repo, branch, main)
     req = {_rel(p) for p in requested}
     return bool(files) and all((report_file or REPORT_FILE).search(f) for f in files) and not any(f in req for f in files)
+
+
+@functools.lru_cache(maxsize=256)
+def main_identities(repo, main_sha):
+    """(author time, subject) of every commit on main: a port keeps both while its patch may differ."""
+    rc, out = git_output(repo, "log", "--format=%at %s", main_sha, timeout=60, errors="replace")
+    return None if rc else {tuple(l.split(" ", 1)) for l in out.splitlines() if " " in l}
 
 
 def report_only_or_empty(repo, branch, main, report_file=None, requested=()):

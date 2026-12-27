@@ -26,9 +26,19 @@ def success_of(kind, btype, ok, detail="", text="", log="", report=False, expect
     """Build success = a real change (commit, moved branch, applied live, report present); review/scan = written VERDICT, or a scan's named report; no-change counts only when the report is there or no change was the expected answer."""
     if not ok: return False
     detail = detail or ""
-    if kind == "rv" or btype in ("review", "scan"): return _verdict(detail, log) or (kind != "rv" and btype == "scan" and report)
+    if kind == "rv": return _verdict(detail, log)
+    if btype in ("review", "scan"): return _verdict(detail, log) or (btype == "scan" and report) or _changed(detail) or (kind != "rv" and detail.startswith("no-change") and expected)
     if detail.startswith("no-change"): return report or expected
     return (_changed(detail) or report or not detail) if btype == "build" else True   # legacy ok rows with no detail stand
+
+def miss_cause(kind, btype, detail="", log=""):
+    """Cause of an ok row with success=0: wrong_model, missing_verdict, missing_report or no_change; None when it was a success."""
+    detail, low = detail or "", (log or "").lower()
+    if re.search(r"\bwrong model\b", low): return "wrong_model"
+    if kind == "rv" or btype == "review": return "missing_verdict"
+    if btype in ("scan", "plan"): return "missing_report"
+    if detail.startswith("no-change") or re.match(r"\s*commits=\?", detail): return "no_change"
+    return "no_change"
 
 def _noop_ok(job, text="", ltext="", expect_noop=True):
     """True when a no-change/noop outcome is expected for this job (maintenance kind, report-only brief, completed rulings, or work already present)."""
@@ -95,7 +105,7 @@ def status_success(row, root=None):
     btype = _T["brief_type"](job, text) if text else ("review" if kind == "rv" else "build")
     if kind != "rv" and btype not in ("build", "review", "scan"): return True
     rep = bool(_T["report_name"](text) and report_present(root, job, text))
-    return success_of(kind, btype, True, det, text, log, rep, btype == "build" and (nochange_accepted(root, job, lane) or _noop_ok(job, text, log)))
+    return success_of(kind, btype, True, det, text, log, rep, (nochange_accepted(root, job, lane) or _noop_ok(job, text, log)) if btype == "build" or (kind != "rv" and btype in ("review", "scan") and det.startswith("no-change")) else False)
 
 def nochange_accepted(root, job, lane):
     """True when the runner itself took this run's no-change as the answer (worker._finish stamps the run's settings file)."""
@@ -372,11 +382,15 @@ def outcome(job, lane, e, det, t, st, seen):
     accepted = e == "ok" and (det or "").startswith("no-change") and nochange_accepted(root, job, lane)
     ok_noop = ok and (det or "").startswith("no-change") and not accepted and ok_noop_row(job, text, cwd_s, ltext)
     if ok_noop: ok = 0
-    fail_cause = None if expected_noop else ("noop" if ok_noop else (None if ok else cause(e, det, seen, tail)))
     kind = "rv" if job.startswith("rv") else "work"
     log_text = _log_text(root, job, lane) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
     rep = bool(_T["report_name"](text) and report_present(root, job, text, cwd_s))
-    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, btype == "build" and (accepted or _noop_ok(base, text, ltext))) or e == "reviewed")
+    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, (accepted or _noop_ok(base, text, ltext)) if btype == "build" or (kind != "rv" and btype in ("review", "scan")) else False) or e == "reviewed")
+    if expected_noop: fail_cause = None
+    elif ok_noop: fail_cause = "noop"
+    elif not ok: fail_cause = cause(e, det, seen, tail)
+    elif not success: fail_cause = miss_cause(kind, btype, det or "", log_text or lg)
+    else: fail_cause = None
     return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text))
 
 def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
@@ -408,13 +422,13 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
             ts = _tp.iso(t)
             L0 = lanes.get(lane)
-            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
+            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls, ok, success, fail_cause FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
             row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
-                if any(v is None for v in row[1:]):
+                if any(v is None for v in row[1:-3]):
                     sv, d, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
-                    if row[-1] is None and row[1]:   # rows already claiming their sessions still get their tool count
+                    if row[-4] is None and row[1]:   # rows already claiming their sessions still get their tool count
                         tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
                         if tc is not None: sv["tool_calls"] = tc
                     oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
@@ -425,6 +439,9 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
                         con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
+                elif row[-3] == 1 and row[-2] == 0:   # an ok row that was not a success: re-check and label on the next tick
+                    o = outcome(job, lane, e, det, t, st, sn)
+                    con.execute("UPDATE jobs SET success=?, fail_cause=? WHERE id=?", (o["success"], o["fail_cause"], row[0]))
                 con.commit(); return
             sid = f"{job}|{lane}|{ts}"; used.add(sid)
             o = outcome(job, lane, e, det, t, st, sn)

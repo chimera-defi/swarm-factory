@@ -91,3 +91,15 @@ def test_rv_land_candidates_skip_a_branch_whose_reviewed_branch_still_lands(swar
     repo = mkrepo(tmp_path / "repo")
     _orphan_rv(root, repo, "aa", "aa.txt", parent_merged=False, edit="aa\nfix\n")
     assert _candidates(root, repo) == []
+
+
+def test_rv_land_candidates_skip_a_fix_already_ported_to_main(swarm_stack, tmp_path):
+    """The port resolved differently (other patch), but kept author time and subject."""
+    root = swarm_stack({}).root
+    repo = mkrepo(tmp_path / "repo")
+    _orphan_rv(root, repo, "aa", "fix.txt")
+    git(repo, "cherry-pick", "-n", "lane/rv-aa-swarm")
+    (repo / "fix.txt").write_text("fix, adapted\n")
+    git(repo, "add", "fix.txt")
+    git(repo, "commit", "-qC", "lane/rv-aa-swarm")
+    assert _candidates(root, repo) == []

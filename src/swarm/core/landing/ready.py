@@ -5,6 +5,7 @@ from swarm.core.landing import proof as lp, restack, review as landing_review, s
 from swarm.core.paths import CODE, ROOT, job_of   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
+_CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) -> queues the one rebase brief; set by swarm.app, ready may not import the train modules
 
 
 RX = re.compile(r"VERDICT\s*:", re.I)
@@ -456,6 +457,17 @@ def _rows(repos=(), skip_no_code=True):
                 elif "land" not in cur["rv2"]: ready, warn = "", ADVERSARIAL_WAIT
                 elif "land" not in cur["rv"]: ready, warn = "", "waits for its review"
         if ready and newest_verdict(vtid, ROOT, out_names) == "drop": ready, warn = "", NEWEST_DROP   # an older land does not outrank a newer drop or fix
+        if ready and skip_no_code:  # LAND_READY refresh. The train handles its own conflicts, including dry runs.
+            rc, _ = landing_state.merge_tree(repo, base, br, messages=False)
+            if rc == 1:
+                ready, warn = "CONFLICT", f"conflicts with {base}"
+                bid = f"rb-{pathlib.Path(repo).name}-{restack.tid(br)}"
+                if not rebase_spent(ROOT, br) and _CONFLICT_REBASE is not None:
+                    owner = history.brief_owner(tid, landing_state.brief_text(ROOT, tid))
+                    fork = git(repo, "merge-base", base, br)
+                    _CONFLICT_REBASE(ROOT, repo, br, base, tid, bid, warn, fork, owner)
+            elif rc:
+                ready, warn = "", f"merge-tree failed ({rc})"
         out.append((pathlib.Path(repo).name, br, ahead, v1, v2, ready, warn, repo, tid))
     out.extend(rv_land_candidates(ROOT, repos, out_names) if not skip_no_code else ())
     return out
@@ -508,9 +520,12 @@ def rv_land_candidates(root, repos, out_names):
             if not gone:
                 ptip = landing_state.git_output(rp, "rev-parse", parent)[1]
                 if ptip: excl.append("^" + ptip)
-            rc, out = landing_state.git_output(rp, "log", "--no-merges", "--cherry-pick", "--right-only", "--format=%H", br, *excl)
+            if landing_state.report_only_branch(rp, br, base): continue
+            rc, out = landing_state.git_output(rp, "log", "--no-merges", "--cherry-pick", "--right-only", "--format=%H%x09%at %s", br, *excl, errors="replace")
             if rc: continue
-            code = [c for c in out.split() if any(not core_state.NOT_CODE.search(p) for p in
+            ids = landing_state.main_identities(rp, landing_state.git_output(rp, "rev-parse", base)[1]) or ()
+            own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
+            code = [c for c in own if any(not core_state.NOT_CODE.search(p) for p in
                      landing_state.git_output(rp, "diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
             if not code: continue
             ahead = landing_state.git_output(rp, "rev-list", "--count", f"{base}..{br}")[1] or "?"

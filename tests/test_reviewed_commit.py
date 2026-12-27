@@ -31,6 +31,20 @@ def repo(tmp_path, monkeypatch):
     return type("R", (), dict(g=staticmethod(g), commit=staticmethod(commit), review=staticmethod(review), ready=staticmethod(ready), root=root, path=r))
 
 
+def test_ready_rechecks_main_and_queues_one_rebase(repo):
+    assert repo.ready()[0] == "READY"
+    repo.commit("g", "main moved\n", "main")
+    assert repo.ready()[0] == "CONFLICT"
+    job, = (repo.root / "queue").glob("*.md")
+    assert job.name == "rb-repo-a-1.md" and "lane/a-1-swarm" in job.read_text()
+    job.rename(repo.root / "done" / job.name)
+    assert repo.ready()[0] == "CONFLICT"
+    assert not list((repo.root / "queue").iterdir())
+    repo.g("checkout", "-q", "main")
+    repo.g("revert", "--no-edit", "HEAD")
+    assert repo.ready()[0] == "READY"
+
+
 def test_only_the_reviewed_content_is_ready(repo):
     assert repo.ready() == ("READY", "")
     late = repo.commit("h", "not reviewed\n")

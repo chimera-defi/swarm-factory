@@ -55,6 +55,11 @@ def wire():
     train._ARCHIVE = lambda root, only: archive.hook(root, trains=False, only=only)
     train._DB_PATH = lambda *a: telemetry.db_path(*a)
     ready._TIDY_REAP = train._TIDY_REAP = archive._TIDY_REAP = late(OPS, "tidy_reap")
+    def _conflict_rebase(root, repo, br, base, tid, bid, warn, fork, owner):
+        if resolve._dropped_landed(root, bid): return
+        review = "owner" if branch._review_owner(root, tid) else "none"
+        resolve._enqueue(root, bid, resolve._rebase_fresh_brief(repo, br, base, warn, fork, owner, review))
+    ready._CONFLICT_REBASE = _conflict_rebase
     archive._REPORT_ONLY = lambda *a: config.report_only(*a)
     archive._APPEND_LANDED = lambda *a, **k: branch._append_landed(*a, **k)
     archive._TIDY_CHANGES, archive._TIDY_GATHER = late(OPS, "tidy_changes"), late(OPS, "gather")
