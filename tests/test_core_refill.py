@@ -57,6 +57,14 @@ def env_for(tmp_path, added, queued=0):
     )
 
 
+def test_row_report_reference_passes_intake(tmp_path):
+    from swarm.core import brief
+    env = SimpleNamespace(LEDGER=tmp_path)
+    text = refill.brief(env, "7", f"Check `{brief.PRIV_REPORT.name}/old.md`", "owner-a", "1227")
+    assert brief.problems(text) == []
+    assert f"Write {refill.reports()}/7.md," in text
+
+
 def test_run_queues_only_free_rows_once(tmp_path):
     added = []
     env = env_for(tmp_path, added)

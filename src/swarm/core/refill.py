@@ -4,6 +4,7 @@ Unlike queue.backfill this waits on no model loop. A duty of the ops tick, run b
 An item is never queued while it has a live job, a row never after a job that passed, and refill.json caps the tries."""
 import calendar, json, pathlib, re, time
 
+from swarm.core.brief import PRIV_REPORT_REL
 from swarm.core import config as _config, queue as _queue, settings
 
 HELD_MIN = 10   # queued briefs from which a load hold means "not empty"
@@ -67,8 +68,11 @@ def reports():
 
 def brief(env, rid, words, by, stamp):
     out = f"{reports()}/{rid}.md"
+    # Intake scans even quoted text. The worker can read the full row in ASKS.
+    excerpt = f" ({words[:300]})"
+    if PRIV_REPORT_REL.search(excerpt): excerpt = ""
     return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
-            f"Move ask {rid} forward ({words[:300]}). Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
+            f"Move ask {rid} forward{excerpt}. Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"
             f"Write {out}, at most 20 lines: line 1 is \"CLOSE <receipt token sha:|merge:|bus:>\", \"NEXT <one concrete step, owner>\" or "

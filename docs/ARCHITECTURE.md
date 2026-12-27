@@ -74,7 +74,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/privacy.py | what a brief may be shown to | `scan(brief), allowed(brief, lane)` | core/config, core/settings, core/secrets, core/state, core/brief |
 | core/derived.py | the job a brief derives from, for privacy inheritance | `source_ids, mark_derived, private_reason` | core/brief, core/privacy |
 | core/queue.py | every change to a brief's place, plus the repo/privacy key used for compatible box groups | `add, take, complete, requeue, drop, list, cancel, id_holder, review_id_collision` | core/brief, core/paths, core/config, core/settings, core/state, core/privacy, core/history, core/task, core/landing/proof, core/landing/state |
-| core/refill.py | read-only check briefs from the open rows of site.asks_file, and requeue of dropped jobs, when the queue is low or slots idle; a load-held queue is not empty | `run` | core/queue, core/config, core/settings |
+| core/refill.py | read-only check briefs from the open rows of site.asks_file, and requeue of dropped jobs, when the queue is low or slots idle; a load-held queue is not empty | `run` | core/queue, core/brief, core/config, core/settings |
 | core/supply.py | module passes queued while a paid plan is under half its month | `supply, supply_repo, supply_lanes, vendored, marked` | core/config, core/settings, core/queue |
 | core/campaign.py | jobs grouped by `campaign:`: report, landing plan, reconcile | `report, plan, reconcile` | core/paths, core/queue |
 | core/notify.py | one filter and one digest for every outgoing message | `completion_push, post_bus` | core/paths, core/config, core/settings, core/state, core/task, core/history, core/brief, core/notify_batch, core/landing/state |
