@@ -183,9 +183,9 @@ def architecture():
         group("Plug-in box providers", [
             card("cloud", "boxes/", "providers: docker, ssh, agent37, devin, your own; also hamster", tags=("paths",))]),
         '<div style="height:12px"></div>',
-        group("src/swarm/addons/ (off by default)", [
-            card("review", "reports.py", "read-only SQLite views", tags=db),
-            card("you", "operator duties and media")]),
+        group("src/swarm/addons/", [
+            card("review", "reports.py, views.py", "read-only SQLite views and read verbs", tags=db),
+            card("you", "operator and feedback duties, media", "optional")]),
         '<div class="note">A tag such as <i class="tag" style="font-style:normal">task DB</i> marks what a module uses.</div>',
     ])
 

@@ -600,3 +600,23 @@ def test_quota_pulse_shows_a_hand_entered_reading_for_a_lane_with_no_meter(tmp_p
     assert "daily 55%" in line and "(operator)" in line, line
     later = probe.quota_pulse_lines(conf, tmp_path, now=__import__("time").time() + 3 * 86400)
     assert "no reading" in next(l for l in later if l.startswith("local"))
+
+
+def test_daily_scorecard_reads_claude_spend_from_claude_usage_table(tmp_path):
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE jobs(id TEXT, job TEXT, lane TEXT, brief_id TEXT, brief_type TEXT, started TEXT, ended TEXT,"
+                      " ok INTEGER, success INTEGER, fail_cause TEXT, landed INTEGER);"
+                      "CREATE TABLE lands(brief_id TEXT, ts TEXT, job_row_id TEXT);"
+                      "CREATE TABLE claude_usage(day TEXT, model TEXT, messages INTEGER, cost_usd REAL);"
+                      "INSERT INTO claude_usage VALUES('2026-12-19','claude-sonnet',10,2.5);"
+                      "INSERT INTO claude_usage VALUES('2026-12-20','claude-sonnet',20,1621.0);")
+    con.execute("INSERT INTO jobs(id, job, lane, brief_id, brief_type, started, ended, ok, success, fail_cause, landed) "
+                "VALUES('1','j1','fw','b1','build','2026-12-20T09:00Z','2026-12-20T10:00Z',1,1,NULL,0)")
+    con.commit(); con.close()
+    tele = types.SimpleNamespace(ROOT=tmp_path, db_path=lambda root: pathlib.Path(root) / "telemetry.db",
+                                 open_ro=lambda path=None: sqlite3.connect(path))
+    now = dt.datetime(2026, 12, 20, 18, 0, tzinfo=dt.timezone.utc)
+    rows = {r["day"]: r for r in R.daily_rows(tmp_path, now=now, days=2, tz="UTC", tele=tele)}
+    assert rows["2026-12-19"]["jobs"] == 0 and rows["2026-12-19"]["claude_api_usd"] == 2.5
+    assert rows["2026-12-20"]["claude_api_usd"] == 1621.0

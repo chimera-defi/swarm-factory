@@ -8,6 +8,7 @@ PRIVATE = SURVIVES_RESTART = True
 
 
 def available(): return backend.available()
+def delete(did): return backend.delete(did)
 
 
 def ready(job): return backend.available() and time.time() >= pools.paused.get("agent37", 0)

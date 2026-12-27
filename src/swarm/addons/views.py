@@ -279,6 +279,19 @@ def _receipt_record(text):
     return rec if isinstance(rec, dict) and "task" in rec else None
 
 
+def _job_receipts(out_dir, cutoff):
+    def _receipt(p):
+        try:
+            if cutoff is not None and p.stat().st_mtime < cutoff - 6 * 3600: return None   # a receipt is never written before its job ended (0 of 4,115 on 26 Dec); 6 h of slack
+            return _receipt_record(p.read_text())
+        except (OSError, ValueError): return None
+    paths = sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:   # out/ holds tens of thousands of files: read them together
+        for rec in ex.map(_receipt, paths):
+            if rec is not None:
+                yield rec
+
+
 def hooks_stats(telemetry, window="24h", lane=None):
     """Per-check and per-template-version sections read from job receipts (out/<job>.json) joined to telemetry jobs."""
     from swarm.hooks import load_checks
@@ -293,25 +306,16 @@ def hooks_stats(telemetry, window="24h", lane=None):
     ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
     cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
     lane_want = lane if lane not in (None, "any", "all", "*") else None
-    def _receipt(p):
-        try:
-            if cutoff is not None and p.stat().st_mtime < cutoff - 6 * 3600: return None   # a receipt is never written before its job ended (0 of 4,115 on 26 Dec); 6 h of slack
-            return _receipt_record(p.read_text())
-        except (OSError, ValueError): return None
-    paths = sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []
     entries = []
-    with concurrent.futures.ThreadPoolExecutor(8) as ex:   # out/ holds tens of thousands of files: read them together
-        recs = ex.map(_receipt, paths)
-        for rec in recs:
-            if rec is None: continue
-            job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
-            if lane_want and ln != lane_want: continue
-            row = by_job.get((job, ln)) or {}
-            ended = _iso_epoch(row.get("ended") or rec.get("end"))
-            if cutoff is not None and (ended is None or ended < cutoff): continue
-            entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)), fresh=row.get("fresh", 0), hooks=rec.get("hooks") or {},
-                                unnamed_test_deletions=rec.get("unnamed_test_deletions", (rec.get("tests") or {}).get("deleted") if isinstance(rec.get("tests"), dict) else None),
-                                frame=rec.get("frame") or "", templates=rec.get("templates") or {}))
+    for rec in _job_receipts(out_dir, cutoff):
+        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
+        if lane_want and ln != lane_want: continue
+        row = by_job.get((job, ln)) or {}
+        ended = _iso_epoch(row.get("ended") or rec.get("end"))
+        if cutoff is not None and (ended is None or ended < cutoff): continue
+        entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)), fresh=row.get("fresh", 0), hooks=rec.get("hooks") or {},
+                            unnamed_test_deletions=rec.get("unnamed_test_deletions", (rec.get("tests") or {}).get("deleted") if isinstance(rec.get("tests"), dict) else None),
+                            frame=rec.get("frame") or "", templates=rec.get("templates") or {}))
     now, cache = time.time(), {}
     checks_meta, checks = load_checks(), []
     for meta in checks_meta:
@@ -370,27 +374,19 @@ def preflight_stats(telemetry, window="24h", lane=None):
     ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
     cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
     lane_want = lane if lane not in (None, "any", "all", "*") else None
-    def _receipt(p):
-        try:
-            if cutoff is not None and p.stat().st_mtime < cutoff - 6 * 3600: return None
-            return _receipt_record(p.read_text())
-        except (OSError, ValueError): return None
-    paths = sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []
     entries = []
-    with concurrent.futures.ThreadPoolExecutor(8) as ex:
-        for rec in ex.map(_receipt, paths):
-            if rec is None: continue
-            pf = rec.get("preflight") or {}
-            arm = pf.get("arm") if isinstance(pf, dict) else None
-            if arm not in ("on", "control"): continue
-            job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
-            if lane_want and ln != lane_want: continue
-            row = by_job.get((job, ln)) or {}
-            ended = _iso_epoch(row.get("ended") or rec.get("end"))
-            if cutoff is not None and (ended is None or ended < cutoff): continue
-            tok = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
-            entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)),
-                                fresh=row.get("fresh", (tok.get("fresh") or 0) + (tok.get("output") or 0)), pf=pf, arm=arm))
+    for rec in _job_receipts(out_dir, cutoff):
+        pf = rec.get("preflight") or {}
+        arm = pf.get("arm") if isinstance(pf, dict) else None
+        if arm not in ("on", "control"): continue
+        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
+        if lane_want and ln != lane_want: continue
+        row = by_job.get((job, ln)) or {}
+        ended = _iso_epoch(row.get("ended") or rec.get("end"))
+        if cutoff is not None and (ended is None or ended < cutoff): continue
+        tok = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
+        entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)),
+                            fresh=row.get("fresh", (tok.get("fresh") or 0) + (tok.get("output") or 0)), pf=pf, arm=arm))
     base_arm = {}
     for e in entries:
         base = _preflight_base(e["job"])

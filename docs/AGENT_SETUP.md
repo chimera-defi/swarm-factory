@@ -15,14 +15,15 @@ Never print or commit an API key.
 ```sh
 uname -s                                  # Linux
 systemctl --user is-system-running        # running or degraded
+loginctl show-user "$USER" -p Linger      # wanted or yes; needed for the service and timers
 git --version; uv --version; python3 --version    # Python 3.12 or newer
 free -m                                   # at least 4 GB available for host jobs
 command -v opencode claude devin          # at least one, already signed in
 ```
 
-After cloning (step 2), `./swarm doctor` lists every outside program as found or missing, with the install command and what is off without it. `./swarm doctor --install` installs the missing needed ones and the tools of the lanes in your config (ask your user first; `--dry-run` shows the commands).
+The swarm needs git, [uv](https://docs.astral.sh/uv/), Python 3.12 or newer, and a working systemd user session (`systemd-run --user`). Linger lets jobs and timers keep running when you log out; without a systemd user session jobs get no memory cap or timer, and `swarm deploy` is refused. After cloning (step 2), `./swarm doctor` lists every outside program as found or missing, with the install command and what is off without it. `./swarm doctor --install` installs the missing needed ones and the tools of the lanes in your config (ask your user first; `--dry-run` shows the commands).
 
-[uv](https://docs.astral.sh/uv/) is the only extra tool the swarm needs to run; [publishing a public copy](REFERENCE.md#public-copy) (`scripts/export.sh`, `swarm sync-public`) also needs [gitleaks](https://github.com/gitleaks/gitleaks). The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). The first `./swarm` command needs the network: `uv` downloads the build backend (hatchling) from PyPI, and Python 3.12 if you do not have it. Nothing is downloaded later.
+[Publishing a public copy](REFERENCE.md#public-copy) (`scripts/export.sh`, `swarm sync-public`) also needs [gitleaks](https://github.com/gitleaks/gitleaks). The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). The first `./swarm` command needs the network: `uv` downloads the build backend (hatchling) from PyPI, and Python 3.12 if you do not have it. Nothing is downloaded later.
 
 ## 2. Install
 
@@ -58,6 +59,8 @@ Edit `~/.config/swarm/routing.json`:
 
 `tests` is your project's own test command: install its test tool first (for a Python project, `uv add --dev pytest` and use `uv run pytest -q`). A missing tool fails the merge as `test-failed`.
 
+Optional: `verify.preflight` runs fast checks on a job's diff before its review is queued (syntax, secrets, stray reports, declared paths). It is off by default; `"shadow"` records only, `"enforce"` allows one repair turn, then holds the review. See [the reference](REFERENCE.md#config).
+
 The `site` block is for names and paths of your user's own installation: other agent sessions, a message bus, private folders. A first run needs none of it. This file is the only place for private values; never write one into the code. Every key is in [the reference](REFERENCE.md#config). Check the file with `./swarm config --check`.
 
 ## 4. Deploy
@@ -77,13 +80,15 @@ It must keep running after your session ends, so give it to systemd:
 systemd-run --user --unit=swarm --property=Restart=on-failure --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" run
 ```
 
-Check: `systemctl --user is-active swarm` says `active`. This lasts until the machine restarts. For a permanent service, write a normal unit file with the absolute path this command expands to.
+Check: `systemctl --user is-active swarm` says `active`. This is a transient unit: it lasts until the machine restarts. For a service that starts at login, write a unit file such as `~/.config/systemd/user/swarm.service` with `WorkingDirectory=` (this checkout), `Environment=PATH=...`, optional `Environment=SWARM_ROUTING=...`, `ExecStart=<this checkout>/current/swarm run` and `Restart=on-failure`, then run `systemctl --user enable --now swarm.service`.
 
 If your user wants merges without anyone asking, add a landing pass every 15 minutes:
 
 ```sh
 systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" train
 ```
+
+This timer is transient too. For a permanent timer, use a `swarm-train.service` unit with `ExecStart=<this checkout>/current/swarm train` and a `swarm-train.timer` unit with `OnCalendar=*:0/15`, then `systemctl --user enable --now swarm-train.timer`.
 
 ## 6. Prove it with one job
 
@@ -129,7 +134,8 @@ Say what is running, which repos it may merge into, which plans it uses, and how
 
 ```sh
 current/swarm drain                       # finish running jobs, start no more for 4 hours or until `resume`
-systemctl --user stop swarm        # stop; unfinished work is saved
+systemctl --user stop swarm               # stop the runner; unfinished work is saved
+systemctl --user stop swarm-train.timer swarm-train.service   # stop the landing timer if you started one
 ```
 
 ## Run the tests

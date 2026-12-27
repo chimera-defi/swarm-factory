@@ -93,7 +93,7 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
         did = sandbox_ssh.create("j1")
         assert did.startswith("job1.") and did.endswith(".j1")
         tok = did.split(".")[1]
-        assert JOBCTL.read_text().splitlines()[-1] == f"swarm@example.test acquire swarm 7200 {tok}"
+        assert JOBCTL.read_text().splitlines()[-1] == f"swarm@example.test acquire swarm 10800 {tok}"
         assert sandbox_ssh.drs(did, "echo '<<<hello>>>'") == (0, "hello")
         KEY = "sk-FAKE-SSH-LANE-KEY-12345"
         assert sandbox_ssh.drs(did, 'printf %s "$OPENCODE_POOL_KEY"', env={"OPENCODE_POOL_KEY": KEY}) == (0, KEY)

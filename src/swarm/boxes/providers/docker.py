@@ -2,9 +2,9 @@
 
 Each job gets its own detached container from sandbox.docker.image, started with --rm,
 a PID limit, a memory limit and a CPU limit. The container is force-removed when the
-job's context ends and when a command times out. Secrets in the job environment reach
-the runtime only through a temporary 0600 --env-file that is deleted immediately after
-the call, never on argv.
+job's context ends, when a command times out and when a job is cancelled. Secrets in the
+job environment reach the runtime only through a temporary 0600 --env-file that is
+deleted immediately after the call, never on argv; no host folder is mounted.
 
 Module functions follow the boxes/provider contract: available, open, drs, put, get.
 """
@@ -196,6 +196,15 @@ def _force_rm(rt, name):
     except Exception:
         pass
     return True
+
+
+def delete(did):
+    """Force-remove a container now, e.g. when its job is cancelled."""
+    try:
+        rt = _require_runtime()
+    except RuntimeError:
+        return False
+    return _force_rm(rt, did)
 
 
 def _marker_text(stdout, stderr=b""):

@@ -668,6 +668,12 @@ def test_a_job_every_lane_already_tried_says_so(swarm_stack, capsys):
     for out in _three_views(sw, capsys):
         assert "held: every lane already tried it" in out and "ETA" not in out, out
 
+def test_a_check_failed_retry_is_not_held_as_every_lane_tried(swarm_stack, capsys):
+    st, sw = _held_stack(swarm_stack, {"free": lane()})
+    (st.root / "STATUS.tsv").write_text("12:00Z\tfree\tt-fail\tfail check_failed\t-\t90s\t-\n")
+    for out in _three_views(sw, capsys):
+        assert "held: every lane already tried it" not in out, out
+
 
 def test_model_sets_any_known_lane(swarm_stack, capsys):
     import argparse, json
@@ -729,6 +735,42 @@ def test_edit_takes_an_editor_with_arguments_and_names_a_missing_one(tmp_path, m
     except SystemExit as e:
         out = str(e.code)
     assert says in out, out
+
+def test_edit_lint_failure_leaves_the_queued_brief_unchanged(tmp_path, monkeypatch):
+    import argparse, os, stat
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    queued = tmp_path / "queue" / "j-ed.md"
+    queued.write_text("cwd: /tmp\nlane: any\nFix.\n")
+    editor = tmp_path / "bad-editor.sh"
+    editor.write_text('#!/bin/sh\necho broken > "$1"\n')
+    editor.chmod(editor.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(sw, "problems", lambda text, tid=None: ["bad body"] if "broken" in text else [])
+    monkeypatch.setenv("EDITOR", str(editor))
+    with pytest.raises(SystemExit):
+        sw.cmd_edit(argparse.Namespace(id="j-ed"))
+    assert queued.read_text() == "cwd: /tmp\nlane: any\nFix.\n"
+
+def test_edit_does_not_requeue_a_brief_taken_while_the_editor_was_open(tmp_path, monkeypatch):
+    import argparse
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    queued = tmp_path / "queue" / "j-ed.md"
+    queued.write_text("cwd: /tmp\nlane: any\nFix.\n")
+    monkeypatch.setattr(sw, "problems", lambda text, tid=None: [])
+    monkeypatch.setenv("EDITOR", f"sh -c 'rm {queued}'")
+    with pytest.raises(SystemExit, match="left the queue"):
+        sw.cmd_edit(argparse.Namespace(id="j-ed"))
+    assert not queued.exists()
+
+def test_status_id_json_reports_only_a_real_run_duration(tmp_path, monkeypatch, capsys):
+    import argparse, json
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    (tmp_path / "STATUS.tsv").write_text(
+        "2026-12-27T00:00Z\tfree\tj-1\tok\t-\t42s\tj-1.free.log\t2026-12-27T00:01Z\n"
+        "2026-12-27T00:00Z\tfree\tj-2\tstopped\trequeued\tsaved: commits=1 age=700s\t2026-12-27T00:01Z\n")
+    sw.cmd_status(argparse.Namespace(ids=["j-1", "j-2"], json=True, all=False))
+    rows = {r["id"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["j-1"]["run"] == "42s" and rows["j-1"]["log"] == "j-1.free.log"
+    assert rows["j-2"]["run"] == "-"
 
 
 def test_add_names_a_file_it_cannot_read(tmp_path, monkeypatch):

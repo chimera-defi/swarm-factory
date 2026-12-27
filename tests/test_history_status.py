@@ -51,6 +51,9 @@ def test_report_outcome(state, want):
 def test_report_outcome_short_row_is_empty():
     assert H.report_outcome(["t", "free", "job"]) == ""
 
+def test_a_cancelled_stop_is_not_a_requeue():
+    assert H.report_outcome(["t", "free", "job", "stopped", "cancelled: operator"]) == ""
+
 
 def test_report_outcome_accepts_row_dataclass():
     assert H.report_outcome(H.Row(status="ok", cells=["t", "free", "job", "ok"])) == "ok"

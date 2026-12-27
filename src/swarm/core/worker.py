@@ -572,6 +572,11 @@ def _emit_receipt(lane, task, result, detail, start, end, log, out_dir=None):
             base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result, preflight=dict(task.get("preflight") or {}))
         _receipt_mod.write_receipt(_receipt_mod.receipt_path(out_dir or OUT, job), rec)
     except Exception: pass
+def all_lanes_tried(tid, lanes=None):
+    """Every lane that can take this job (all lanes when none named) has already tried it."""
+    b = base(tid); t = {*tried.get(b, ()), *fast_tried.get(b, ())}
+    lanes = set(lanes if lanes is not None else pools.LANES)
+    return bool(lanes) and lanes <= t
 def _mark_tried(task, lane):
     lanes = tried.setdefault(base(task["id"]), set()); lanes.add(lane); return lanes
 def _next_lane(lane, task):
@@ -663,8 +668,7 @@ def _observe(lane, task):
                 done.add(did)
                 try:
                     if did.startswith("devin-"): _run.sandbox.devin.drs(did, f"pkill -f '[/]tmp/job-{t['id']}-'", 30)
-                    elif _run.ssh_did(did): _run.sandbox_ssh.delete(did)
-                    else: _run.sandbox_a37.delete(did)
+                    else: _run.stop_box(did)
                 except Exception: pass
     threading.Thread(target=watch, daemon=True).start()
     try: return run(lane, task)
@@ -702,7 +706,10 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         note(lane, tid, "fail shared-checkout", shared_error)
         if state == "ok":
             state = "fail shared-checkout"; _drop_reviews(_paths.job_of(ROOT, tid))
-    if state == "ok" and log != "-" and task.get("tree") and not base(tid).startswith(("rv", "split-")) and not task.get("box_refs"):
+    if state == "fail blocked":
+        task.setdefault("blocked_report", got or "blocked")
+        state = "ok"
+    if state == "ok" and log != "-" and task.get("tree") and not base(tid).startswith(("rv", "split-")) and not task.get("box_refs") and not task.get("blocked_report"):
         head = task.get("start") or task["tree"][3]
         blocked, line = _run.blocked_report(ltext, task["tree"], head)
         if blocked:
@@ -808,7 +815,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         elif state != "ok": _run.tried.setdefault(_run.base(task["id"]), set()).add(lane)
         retry = False
         if state == "ok" and tid.startswith("split-"): _run.split_done(task, lane, state, log)
-        elif state != "ok" and (task.get("no_retry") or len(_run.tried[base(tid)]) >= _run.MAX_ATTEMPTS or _run.tried[base(tid)] >= set(pools.LANES)):   # every lane failed it
+        elif state != "ok" and (task.get("no_retry") or len(_run.tried.get(base(tid), ())) >= _run.MAX_ATTEMPTS or all_lanes_tried(tid)):   # every lane failed it
             if cont: cont_f.unlink(missing_ok=True)
             stuck(task, lane, state, log)
         elif state != "ok" and not cont:

@@ -10,9 +10,11 @@ A lane names the program that does its jobs: `"tool": "claude"`. That program ne
 4. Add a lane with `"tool": "NAME"` and `"cap": 1`.
 5. Check it: `swarm config --check` reports a file that does not load, and `swarm doctor LANE` asks the tool one real question.
 6. Restart the runner (`swarm restart`). It reads adapter files once, when it starts.
-7. Queue one small brief with `lane: LANE` and read `out/ID.LANE.log`. A pinned lane is only a preference, so give the test lane `"keep_pins": "always"`: then no other free lane takes the brief.
+7. Queue one small brief with `lane: LANE` and read `out/<ID>.<LANE>.log`. A pinned lane is only a preference, so give the test lane `"keep_pins": "always"`: then no other free lane takes the brief.
 
 A file in your folder wins over a built-in one with the same name. An adapter is code that runs with your rights: read one before you copy it from somebody else.
+
+An adapter is a model tool (a lane's `tool`). A box provider is a different thing: it is a Python file in `src/swarm/boxes/providers/` or `sandbox.provider_dir` that runs a job in a container or on another machine (`sandbox.provider`, ssh, docker, agent37, devin). See [SANDBOXES.md](SANDBOXES.md). A tool with `delivers = True` (Hamster) has its own sandbox and does not use a box provider.
 
 ## Example: aider
 
@@ -57,6 +59,8 @@ A free lane takes `lane: any` jobs and reviews by itself; [`kinds`](REFERENCE.md
 ## What you can set
 
 Only `command()` is required. Everything else has a neutral default in `src/swarm/core/tools.py`, where each line says what it means.
+
+The interface has a few fixed rules that `tests/test_adapters.py` checks for every adapter. Set only names that exist on `Tool`, with the same kind of value (a bool stays a bool, a method stays a method). `command()` and `ask()` return a list of non-empty strings that includes the prompt. `job.env` values are strings. A method you leave alone must return its neutral value: `{}`, `None`, `""`, `False` or `[]`. An adapter with no checkout (`checkout = False`) gets `job.diff()`, `job.public()` and the other helpers listed below; its `command()` may raise `Done`.
 
 Facts about the tool, as class attributes:
 
@@ -105,9 +109,10 @@ Methods:
 What `job` holds:
 
 - `bin`: the program, from the lane's `bin` or the name of the tool. `lane`: the lane's config, for your own keys too.
-- `id`, `cwd`, `prompt` (the full text to send), `brief` (the text as queued), `opts` (its headers), `review`, `limit` in seconds.
-- `env`: a dict; add variables to it. `model`: set it when you choose another one.
-- For a tool without a checkout: `diff()` (text, or `None`), `diff_over()`, `no_diff()`, `skip()`, `framed(text)`, `review_rules`, `build` (the job is to change code, not to answer), `public()`. `subq.py` is a short example.
+- `id`, `cwd`, `prompt` (the full text to send), `brief` (the text as queued), `opts` (its headers), `review` (a review job), `build` (the job is to change code, not to answer), `limit` in seconds.
+- `env`: a dict; add variables to it. `model`: set it when you choose another one. `variant`, `on_box`, `json_log` (the log is JSON for a token cap).
+- `batch`: when a batch run is on, `{"bin": ..., "prompt": ...}` for the batch command. `swarm`: the path of the swarm command, for adapters that call it (no checkout, `swarm ask` and `doctor`).
+- For a tool without a checkout: `diff()` (text, or `None`), `diff_over()`, `no_diff()`, `skip()`, `framed(text)`, `review_rules`, `review_flag`, `public()`. `subq.py` is a short example.
 
 To end a job without a run, raise `Done(state, detail)`, for example `Done("ok", "no-change")`.
 
@@ -122,3 +127,5 @@ A tool that knows returns it from `quota()`. For a provider with an address that
 ## Share it
 
 Put the same file in `src/swarm/adapters/` and add one row for it to the table in [ARCHITECTURE.md](ARCHITECTURE.md). `tests/test_adapters.py` finds it by itself and checks the interface; there, add a lane for it to `LANES` and its command line to `COMMANDS`. Run `uv run --frozen pytest -q tests/test_adapters.py tests/test_architecture.py`, then open a pull request. Leave out names of your lanes, accounts, servers and paths: those belong in the config.
+
+A built-in adapter that brings its own helper command (as Hamster does with `swarm hamster`) adds that command to the list in `src/swarm/commands/__init__.py`; `swarm doctor` lists the programs adapters declare.

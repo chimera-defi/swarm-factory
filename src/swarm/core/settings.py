@@ -283,7 +283,7 @@ SETTINGS = {
     "sandbox.ssh.port": (22, "Its SSH port."),
     "sandbox.ssh.key": ("~/.ssh/id_ed25519", "Private key that logs in there."),
     "sandbox.ssh.slots": (1, "Jobs at a time on it."),
-    "sandbox.ssh.lease_s": (7200, "Seconds after which the server takes a job user back."),
+    "sandbox.ssh.lease_s": (10800, "Seconds after which the server takes a job user back. Keep it above the longest job: a job that timed out twice runs with twice its lane's time_limit_s."),
     "sandbox.ssh.deny": (["secrets"], "Words in a repo's path or origin address that keep it off the server. Your list replaces the default; [] denies nothing."),
     "sandbox.ssh.admin": ("swarm", "Admin user on your job server."),
     "sandbox.ssh.pools": (["swarm"], "Lease pools on it: jobs use the first, the checks look at all."),

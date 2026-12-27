@@ -242,6 +242,35 @@ def hungry_patch(patch):
     return b"diff --git" in patch
 
 
+def test_delete_force_removes_container(monkeypatch):
+    monkeypatch.setattr(docker.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    fake = FakeRuntime(lambda c: types.SimpleNamespace(returncode=0, stdout=b"", stderr=b""))
+    monkeypatch.setattr(docker.subprocess, "run", fake)
+    assert docker.delete("swarm-job-1-abcd") is True
+    assert fake.by_sub("docker", "rm", "-f", "swarm-job-1-abcd")
+    from swarm.boxes import providers as registry
+    docker_provider = registry.load()[0]["docker"]
+    assert docker_provider.delete and docker_provider.delete("swarm-job-2") is True
+
+
+def test_docker_argv_never_has_a_key_value_or_a_host_mount(monkeypatch):
+    monkeypatch.setattr(docker.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    fake = FakeRuntime(lambda c: types.SimpleNamespace(returncode=0, stdout=b"ok\n<<<done>>>\n", stderr=b""))
+    monkeypatch.setattr(docker.subprocess, "run", fake)
+    job = types.SimpleNamespace(task={"id": "sec/1"}, env={"API_KEY": "top-secret-value", "OTHER": "another-secret"})
+    with docker.open(job) as did:
+        docker.drs(did, "echo hi", timeout=10, env={"API_KEY": "top-secret-value"})
+        docker.put(did, "/workspace/x", b"data")
+        docker.get(did, "/workspace/x")
+    assert fake.calls
+    mount_flags = {"-v", "--volume", "--mount", "--bind", "--device", "--privileged"}
+    for call in fake.calls:
+        argv = call["argv"]
+        assert all("top-secret-value" not in a and "another-secret" not in a for a in argv), argv
+        assert not (mount_flags & set(argv)), argv
+        assert not any(a.startswith(("type=bind", "source=")) or ":/" in a for a in argv), argv
+
+
 def test_provider_registry_contract_and_slot_cap(monkeypatch):
     monkeypatch.setattr(docker.shutil, "which", lambda name: None)
     found, broken = providers.load()

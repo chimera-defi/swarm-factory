@@ -1,5 +1,5 @@
 """blocked_report: a box run blocked on host data never half-passes when the data is absent."""
-import pathlib, sys, types
+import pathlib, sys, time, types
 
 import pytest
 
@@ -117,6 +117,22 @@ def test_title_case_blocked_report_only_job_is_not_ok(swarm_stack, tmp_path, fak
     assert "fail blocked" in states(run, "blind"), states(run, "blind")
     assert sr.report_outcome(rows_for(run, "blind")[-1]) == "fail"
     assert not list((root / "queue").glob("blind*")), "the retry must stop, never keep looping"
+
+
+def test_a_blocked_box_result_gets_one_retry_not_a_lane_loop(swarm_stack, tmp_path, fake_bin):
+    stack = swarm_stack({"laneA": lane(tool="opencode", model="test/a", gateway="test", cap=1, privacy="any")})
+    root, run = boot(stack, fake_bin)
+    from swarm.core import worker
+    repo = mkrepo(tmp_path / "repo")
+    f = put_brief(root / "queue", "boxblind", repo, "Sweep the branches and write REPORT.md.\n", extra="output: report.md\nreview: none\n")
+    task = {"id": "boxblind", "cwd": str(repo), "brief": "Sweep.", "file": f, "opts": {"output": "report.md", "review": "none"}, "t_start": time.time() - 10}
+    run.pools.active["laneA"] = 1
+    worker._finish("laneA", task, "fail blocked", "BLOCKED: NO HOST DATA", "-", time.time() - 5)
+    assert "fail blocked" in states(run, "boxblind"), states(run, "boxblind")
+    retry = root / "queue" / "boxblind-retry.md"
+    assert retry.exists() and "Previous attempt ended ok but blocked" in retry.read_text(), "a blocked box result gets the same one retry as a host blocked run"
+    run.load_tried()
+    assert not run.tried.get(run.base("boxblind")), "a blocked gate failure spends no lane attempt"
 
 
 def test_review_ask_asks_whether_the_asked_thing_was_done_first():

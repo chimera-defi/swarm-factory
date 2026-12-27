@@ -2,9 +2,9 @@
 How the swarm is built, module by module. Updated in the same merge as the code. `tests/test_architecture.py` reads the tables below: a module without a row or an import a row does not allow fails the test.
 
 ## In one minute
-A **brief** (a text file with a short header) enters the **queue**. The **allocator** decides how many jobs each lane may run. The **runner** gives a brief to a lane, and the worker runs it with one provider, on this host or in a box. The result is a branch, a structured JSON receipt, and a row in the unified SQLite database (`telemetry.db` WAL, mirrored to `STATUS.tsv`). **Landing** tests, requests an async review, re-tests if a reviewer committed, merges `--no-ff`, and archives the branch and its copies. **Reports** only read `telemetry.db` (`mode=ro`). The **scheduler** builds the 15-minute sweep line and insights for ops_loop. `app.py` is the composition root that wires boxes and add-ons into core.
+A **brief** (a text file with a short header) enters the **queue**. The **allocator** decides how many jobs each lane may run. The **runner** gives a brief to a lane, and the worker runs it with one provider, on this host or in a box. The result is a branch, a structured JSON receipt, and a row in the unified SQLite database (`telemetry.db` WAL, mirrored to `STATUS.tsv`). **Landing** tests, requests an async review, re-tests if a reviewer committed, merges `--no-ff`, and archives the branch and its copies. **Reports** only read `telemetry.db` (`mode=ro`). The **scheduler** builds the 15-minute sweep line and insights for ops_loop. `app.py` wires boxes, landing and add-ons into core, and `commands/context.py` sets the hooks the CLI owns; `cli.py` is the command entry point.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="images/architecture-dark.png"><img alt="Architecture: app.py wires three groups together: the core modules (paths, config, brief and history, the task database, slot allocation, landing, notices and scheduling), the plug-in box providers, and the add-ons for reports and operator duties, which are off by default." src="images/architecture-light.png" width="440"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="images/architecture-dark.png"><img alt="Architecture: app.py wires three groups together: the core modules (paths, config, brief and history, the task database, slot allocation, landing, notices and scheduling), the plug-in box providers, and the add-ons for reports, read verbs and operator duties; reports and read verbs are active, while operator and feedback duties are opt-in." src="images/architecture-light.png" width="440"></picture>
 
 ## Rules
 1. The CLI imports add-ons, core and `adapters/probe.py`. Core imports neither adapters nor add-ons: `app.py` tells `core/tools.py` which folders hold tool adapters, and core asks `tools.of(lane)` for what a tool can do. An adapter imports only core tools, settings, config, secrets and paths, and the client of its own service in `boxes/`.
@@ -28,6 +28,17 @@ A **brief** (a text file with a short header) enters the **queue**. The **alloca
 | telemetry.db | core/telemetry.py | `record` to write, `query` to read |
 | messages to sessions, the bus and the operator | core/notify.py | `notify.send` |
 | releases/, current | core/release.py | `swarm deploy` |
+
+## What the tests enforce
+`tests/test_architecture.py` reads the table below. Every package module needs one row, an import must be in that row's allowed list, no import cycle is allowed, and `core/` never imports `adapters/` or `addons/`. It also checks the single state owner table above: only the named owner touches that state.
+
+## Adding to it
+- **A CLI verb.** Add a row to `_SPECS` in `commands/__init__.py` with its names, help text, handler name and arguments, and write the handler in `cli.py`. Shared argument helpers and the brief template live in `commands/options.py`. Run `swarm --help` and `swarm <command> --help` after the change. `tests/test_docs_parity.py` checks that commands named in the docs exist in the registry.
+- **A context or hook between layers.** Put the shared wiring in `commands/context.py` `wire(api)` when the CLI owns it, or in `app.py` `wire()` and `runner()` when the queue runner needs it. Lower modules call the hook; they do not import the higher module. Add the new imports to that module's row in the table below.
+- **A pre-flight check.** Add it to `core/preflight.py` `run_preflight`, return a `PreflightFinding` under a short check name, and keep it deterministic and free of secret values. `core/execute.py` calls it before a review is queued; `verify.preflight`, `verify.preflight_share` and `verify.preflight_repos` control the mode and eligibility, and a brief can set `preflight:`.
+- **A read view or report.** Read verbs and their text output live in `addons/views.py`; reports live in `addons/reports.py` and its callers. They read `telemetry.db` through its read-only views. Register any new CLI verb as above.
+- **A box provider.** Follow the contract in `boxes/providers/__init__.py`: `available()`, `open(job)`, `drs()`, `put()` and `get()`, with optional `ready`, `take`, `give`, `backend`, `OFFLOAD`, `PRIVATE`, `ENV`, `SURVIVES_RESTART`, `slots` and `metadata`. Put the file in `boxes/providers/` or in `sandbox.provider_dir`, list its name in `sandbox.provider`, and add its module row here.
+- **A tool adapter.** Make one Python file as described in [ADAPTERS.md](ADAPTERS.md), using `core/tools.Tool`. Put it in `site.adapters_dir` or `adapters/` and add a module row here.
 
 ## Target package
 Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that call `swarm.cli`; a built wheel ships the package with its data files).
@@ -123,7 +134,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | boxes/providers/devin.py | a Devin cloud sandbox as a box provider | `available, ready, open` | boxes/devin, core/pools, core/settings, core/tools |
 | adapters/devin.py | Devin | `core/tools.Tool` | core/tools, core/settings, core/config, core/secrets, core/paths |
 | adapters/hamster.py | Hamster: one prompt, or a build in its own remote sandbox | `core/tools.Tool` | core/tools, core/settings, core/config, core/secrets, core/paths, boxes/hamster |
-| adapters/probe.py | quota readings, the Fireworks dashboard meter and the FlyRouter spend guard | `read(lane), fw_meter, flyrouter_guard` | core/tools, core/settings, core/config, core/secrets, core/paths |
+| adapters/probe.py | quota readings for lanes, the Fireworks dashboard meter and the FlyRouter spend guard | `read(lane), fw_meter, flyrouter_guard` | core/tools, core/settings, core/config, core/secrets, core/paths |
 | adapters/claude.py | Claude Code | `core/tools.Tool` | core/tools, core/settings, core/config, core/secrets, core/paths |
 | adapters/codex.py | Codex CLI | `core/tools.Tool` | core/tools, core/settings, core/config, core/secrets, core/paths |
 | adapters/grok.py | Grok CLI | `core/tools.Tool` | core/tools, core/settings, core/config, core/secrets, core/paths |

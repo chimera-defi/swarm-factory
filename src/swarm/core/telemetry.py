@@ -463,7 +463,7 @@ def brief_type(job, text):
 
 VERDICT_LINE = re.compile(r"(?im)^\s*(?:\*\*|__)?VERDICT(?:\*\*|__)?\s*:")
 COMMITS_RE = re.compile(r"\bcommits=(\d+)\b")
-REPORT_LINE = re.compile(r"(?im)^(?![ \t]{2,}).*?\b(?:output|outputs|artifact|report):\s*[`'\"]?([\w./-]+\.[A-Za-z0-9]+)")
+REPORT_LINE = re.compile(r"(?im)^(?![ \t]{2,}).*?(?<![\w/-])(?:output|outputs|artifact|report):\s*[`'\"]?([\w./-]+\.[A-Za-z0-9]+)")
 
 def has_verdict(text):
     """True when the answer carries a VERDICT line (the review success definition), in any form the landing parser accepts."""

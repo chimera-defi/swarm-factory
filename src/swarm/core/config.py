@@ -667,9 +667,10 @@ def fast_nowork_row(c):
     return len(c) > 5 and c[3] == "no_work" and re.match(r"^(\d+)s$", c[5] or "") and int(c[5][:-1]) < FAST_NOWORK_S
 
 def failed_attempt(c):
-    """Restart kills and fast no_work do not spend a lane attempt."""
+    """Restart kills, fast no_work and gate failures (which get one check retry) do not spend a lane attempt."""
     if fast_nowork_row(c): return False
-    return len(c) > 3 and (c[3].startswith("fail") or c[3] in ("noop", "no_work")) and not re.search(r"rc=-(9|15)\b", c[3])
+    return len(c) > 3 and (c[3].startswith("fail") or c[3] in ("noop", "no_work")) and not re.search(r"rc=-(9|15)\b", c[3]) \
+        and not re.match(r"fail (?:missing_output|stale_output|check_failed|blocked)\b", c[3])
 
 
 def retry_lane(conf, lane, tried=()):

@@ -108,9 +108,12 @@ Then list the provider:
 
 `runtime` is `auto` (docker, else podman), `docker` or `podman`. Each job gets its own container, started
 with `--rm`, a PID limit, a memory limit, a CPU limit, dropped capabilities and no new privileges, and it is
-force-removed when the job ends or a command times out. Job environment variables reach the runtime only
-through a temporary 0600 `--env-file` deleted immediately. The container shares the host kernel; it is not a
-virtual machine. Its network is the runtime's default container network.
+force-removed when the job ends, a command times out, or `swarm cancel` stops the job (the container is killed
+and removed within seconds, so the cancel ends the job and its row says cancelled). A solo box job's time limit
+is the brief's `timeout:` header, else the lane's `time_limit_s` (for a `where: sandbox` command,
+`sandbox.run_timeout_s`). Job environment variables reach the runtime only through a temporary 0600 `--env-file` deleted immediately, never
+on the command line, and no host folder is mounted into the container. The container shares the host kernel;
+it is not a virtual machine. Its network is the runtime's default container network.
 
 ### Your own server (SSH)
 
@@ -128,13 +131,13 @@ Its `setup.sh` needs root on that server.
           "port": 22,
           "key": "~/.ssh/example_key",
           "slots": 4,
-          "lease_s": 7200,
+          "lease_s": 10800,
           "deny": ["secrets", "my-private-repo"]
         }
       }
     }
 
-Defaults: `admin` "swarm", `port` 22, `key` `~/.ssh/id_ed25519`, `slots` 1, `lease_s` 7200. The box is off
+Defaults: `admin` "swarm", `port` 22, `key` `~/.ssh/id_ed25519`, `slots` 1, `lease_s` 10800. The box is off
 while `host` is empty. Keep `slots` no higher than the server's job users. A lease that outlives `lease_s` is
 wiped by the server, so keep it above your longest job. The server's host key is trusted on first use.
 

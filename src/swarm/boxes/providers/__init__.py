@@ -18,6 +18,7 @@ OPTIONAL = {
     "slot_free": lambda: True, # room for one more job
     "take": lambda: True,      # take a slot without waiting; False: the next provider is tried
     "give": lambda: None,      # give that slot back
+    "delete": None,            # delete(did): stop and remove a box at once (cancel)
     "backend": None,           # the object with drs, put and get; default: the file itself
     "OFFLOAD": True,           # takes jobs moved off this host; False: only briefs that say where: sandbox
     "PRIVATE": False,          # may hold private code

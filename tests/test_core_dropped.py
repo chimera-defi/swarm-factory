@@ -252,6 +252,22 @@ def test_one_dropped_job_is_counted_once():
     rows = [{"class": "LOST", "branch": "lane/a-swarm", "brief": "a"}, {"class": "LOST", "branch": "lane/a-swarm"}, {"class": "LOST", "branch": "lane/b-swarm"}]
     assert dropped.dropped_counts(rows)["LOST"] == 2
 
+def test_dropped_counts_ignores_retry_cont_and_b_variants():
+    from swarm.core import dropped
+    rows = [{"class": "LOST", "branch": "lane/fx-foo-1225-swarm"},
+            {"class": "LOST", "branch": "lane/fx-foo-1225-retry-swarm"},
+            {"class": "LOST", "branch": "lane/fx-foo-1225-cont-swarm"},
+            {"class": "LOST", "branch": "lane/fx-foo-1225b-swarm"},
+            {"class": "LOST", "branch": "lane/fx-bar-1225-swarm"}]
+    assert dropped.dropped_counts(rows)["LOST"] == 2
+
+
+def test_dropped_counts_keeps_a_review_as_its_own_job():
+    from swarm.core import dropped
+    rows = [{"class": "LOST", "branch": "lane/fx-foo-1225-swarm"},
+            {"class": "LOST", "branch": "lane/rv-fx-foo-1225-swarm"}]
+    assert dropped.dropped_counts(rows)["LOST"] == 2
+
 
 def test_read_dropped_keeps_newest_swarm_row_and_indexes_briefs(tmp_path):
     from swarm.core import dropped

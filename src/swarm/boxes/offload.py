@@ -8,6 +8,7 @@ from .outputs import _tar_has_secret
 from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, _live_words, _negated, allowed_text, box_brief, box_report, box_ships_report, done_reports_named, host_file_brief, host_need, host_pin, kind_prefix, live_file_named, named_mentions, pin_text, read_only_job, same_path_brief, ship_over, write_ok, write_targets
 _run = None
 HOST, BOX_LEFT, BOXED, BOX_FAILS = set(), {}, {}, {}
+BOX_DELETE = {}   # open box id -> its provider's delete(did), for a cancel
 BOX_WAIT = {}   # job id -> when its hold for a box began; after sandbox.box_wait_s it runs on the host
 SSH_DIDS = set()
 OWN = ("snapshot", "upload size", "bad paths", "uv bootstrap", "Expecting value", "pathspec", "JSONDecode")
@@ -15,9 +16,18 @@ def configure(run_module=None):
     global _run, A37_SLOTS
     if run_module is None: return
     _run = run_module
-    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); SSH_DIDS.clear()
+    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); SSH_DIDS.clear(); BOX_DELETE.clear()
     A37_SLOTS = _A37Slots()
 def ssh_did(did): return did in SSH_DIDS
+def stop_box(did):
+    """Stop and remove a box now on cancel: the open provider's delete when it has one, else the built-in by id kind."""
+    fn = BOX_DELETE.get(did)
+    if fn: return fn(did)
+    if str(did).startswith("swarm-"):
+        found = providers.load()[0]
+        if "docker" in found and found["docker"].delete: return found["docker"].delete(did)
+    if ssh_did(did): return _run.sandbox_ssh.delete(did)
+    return _run.sandbox_a37.delete(did)
 def _scrub_box_error(task, err): return outputs.scrub_box_error(task, err, _run.scrub)
 def _sched(key): return settings.get(f"schedule.{key}", {"schedule": _run.S})
 def host_reserved():
@@ -398,6 +408,7 @@ class BoxRun:
         self.on_start = self.after = None; self.left = False
 def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches=(), login=None):
     o = task["opts"]; att = task.pop("_attach", None); found = providers.load()[0]
+    timeout = timeout or (int(o["timeout"]) if str(o.get("timeout", "")).isdigit() else settings.get("sandbox.run_timeout_s", pools.R))
     delivered = task.setdefault("_delivered", set())   # grouped members whose result already landed
     if not task.pop("_tier_resume", False) and not att: _run.reset_tree(tree[1], task.get("start") or tree[3])
     paths = o.get("paths", "")
@@ -463,11 +474,15 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
             with prov.open(box) as did:
                 BOXED[task["id"]] = task["box_id"] = did
-                if att: kw = {"attach": att}
-                else:
-                    if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
-                    kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {})}
-                rc, text, patch, files = run_box(backend, did, timeout or settings.get("sandbox.run_timeout_s", pools.R), routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
+                if prov.delete: BOX_DELETE[did] = prov.delete
+                try:
+                    if att: kw = {"attach": att}
+                    else:
+                        if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
+                        kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {})}
+                    rc, text, patch, files = run_box(backend, did, timeout, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
+                finally:
+                    BOX_DELETE.pop(did, None)
             if box.left: return "stopped", "-", log.name
             ran = True
             break
@@ -556,7 +571,7 @@ def sandbox_run(lane, task, tree, cwd):
     if where == "sandbox-or-local": _run.note(lane, task["id"], "sandbox failed, running local (sandbox-or-local)", err); task["host_reason"] = "box fallback"; return None
     if any(k in err for k in OWN) and not task["id"].endswith("-retry"):
         hint = "own-code error: patch boxes/job.py or this brief (paths:/run:) before this retry runs"
-        keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "worktree", "branch", "campaign", "campaign_from", "session", "privacy", "media") if o.get(k))
+        keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "worktree", "branch", "campaign", "campaign_from", "session", "privacy", "media", "timeout") if o.get(k))
         extra = "".join(f"{k}: {o[k]}\n" for k in ("paths", "collect") if o.get(k))
         _run.queue_brief(_run.QUEUE / f"{task['id']}-retry.md", f"cwd: {task['cwd']}\nlane: {lane}\n{_run.spawn_by_line(task)}{keep}where: sandbox\nrun: {o['run']}\n{extra}{task['brief']}\nPrevious attempt failed: {err}\nFix hint: {hint}\n", hold_running=False)
         _run.note(lane, task["id"], "sandbox own-code error: requeued as -retry", err)

@@ -465,9 +465,11 @@ def best(results):
     return results[0] if results else ("LOST", "missing")
 
 
+_VARIANT_B = re.compile(r"(?<=\d)b$")
+
 def dropped_counts(rows):
-    # One job can leave several rows (its branch, its brief, each fix/land/retry line with its own suffix): count the job once per class.
-    return {k: len({_redo_base(r.get("brief") or r.get("branch", "")) for r in rows if r["class"] == k}) for k in CLASSES}
+    # One job can leave several rows (its branch, its brief, each fix/land/retry line with its own suffix, a "b" rerun): count the job once per class.
+    return {k: len({_VARIANT_B.sub("", _redo_base(r.get("brief") or r.get("branch", ""))) for r in rows if r["class"] == k}) for k in CLASSES}
 
 
 def render_dropped(rows, all_rows=False, actions=None):

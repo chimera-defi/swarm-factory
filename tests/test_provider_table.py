@@ -113,3 +113,11 @@ def test_json_has_same_provider_rows(swarm_stack, capsys):
     snap = json.loads(capsys.readouterr().out)
     assert snap["providers"] == cli.provider_entries(cli.load(), cli.running_by_lane(cli.load()))
     assert [r["free"] for r in snap["providers"]] == ["free", "plan", "credit", "pay per use"]
+
+def test_providers_flag_with_json_still_prints_json(swarm_stack, capsys):
+    st = swarm_stack(_lanes())
+    cli = st.load("swarm.cli")
+    cli.ROOT = st.root
+    cli.cmd_status(argparse.Namespace(ids=None, json=True, all=False, providers=True))
+    snap = json.loads(capsys.readouterr().out)
+    assert snap["providers"] == cli.provider_entries(cli.load(), cli.running_by_lane(cli.load()))

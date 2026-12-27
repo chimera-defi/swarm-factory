@@ -669,10 +669,13 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         jobs = dict_rows(con, "SELECT * FROM jobs WHERE ended IS NOT NULL AND ended>=?", (cutoff,))
         lcols = "l.repo, l.merge_sha" if {"repo", "merge_sha"} <= columns(con, "lands") else "'' repo, '' merge_sha"
         lrows = rows(con, f"SELECT l.brief_id, l.ts, l.job_row_id, {lcols} FROM lands l LEFT JOIN jobs j ON j.id=l.job_row_id", default=[])
+        claude_rows = rows(con, "SELECT day, sum(coalesce(cost_usd,0)) FROM claude_usage GROUP BY day", default=[]) if columns(con, "claude_usage") else []
     by_id = {r.get("id"): r for r in jobs}; by_b = {}
     for r in jobs:
         if r.get("brief_id"): by_b.setdefault(r["brief_id"], []).append(r)
     A = {d: dict(day=d, jobs=0, base=0, ok=0, fresh=None, out=None, cr=None, tok_jobs=0, review=0, claude=0.0, landed=set(), shas=[], ended=set(), kind={"work": None, "review": None, "rebase": None}) for d in keep}
+    for day, cost in claude_rows:
+        if str(day)[:10] in A: A[str(day)[:10]]["claude"] += cost or 0.0
     D = lambda v: (t.astimezone(zone).date().isoformat() if (t := parse_ts(v)) else None)
     K = lambda r: ("review" if r.get("brief_type") == "review" or r.get("kind") == "rv" or str(r.get("job") or "").startswith("rv") else
                    "rebase" if str(r.get("job") or "").startswith(("rb-", "rbb-", "res-", "resb-", "land-", "prep-land-", "bundle-")) else "work")
@@ -727,7 +730,7 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
     landed_all = {b for a in A.values() for b in a["landed"]}; cache, out = {}, []
     for d in keep:
         a = A[d]
-        if not (a["jobs"] or a["landed"]): continue
+        if not (a["jobs"] or a["landed"] or a["claude"]): continue
         r, reps = sh(a), collections.defaultdict(list)
         for repo, sha in a["shas"]:
             if os.path.isdir(repo) and sha: reps[repo].append(sha)

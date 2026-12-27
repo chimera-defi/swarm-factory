@@ -59,6 +59,7 @@ def test_indented_example_log_report_line_is_not_a_brief_contract(swarm_stack, t
     task = {"id": "rep-example-1", "cwd": str(repo), "brief": brief, "opts": {}, "t_start": time.time() - 10}
     assert run.output_gate(task, "ok") is None
     assert run.telemetry.report_name("Write the reconciliation.\nREPORT: notes/out.md\n") == "notes/out.md"
+    assert run.telemetry.report_name("Read `git show lane/x-report:reports/X.md` first.") is None   # a git ref:path, not a report line
 
 
 def test_a_boxed_scan_output_lands_at_its_named_path_and_satisfies_output_gate(swarm_stack, tmp_path, monkeypatch):

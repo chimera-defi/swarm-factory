@@ -324,9 +324,9 @@ def held_why(tid=None):
     if drain: return "held: drain on (swarm resume)" if drain == "manual" else "held: a restart is waiting; only box jobs start until then"
     if not tid: return ""
     try:
-        R = runner(); R.load_tried(); b = R.base(tid)
+        R = runner(); R.load_tried()
         lanes = {k for k, v in load()["lanes"].items() if not _claim.wrong_type(v, tid)}
-        if lanes and lanes <= {*R.tried.get(b, ()), *R.fast_tried.get(b, ())}: return "held: every lane already tried it"
+        if R.all_lanes_tried(tid, lanes): return "held: every lane already tried it"
     except Exception: pass   # a status line must print even when the runner cannot be read
     return ""
 
@@ -929,7 +929,7 @@ def free_pool_line(conf, run=None, rows=None):
 
 def cmd_status(a):
     conf = load(); R = conf["lanes"]; ids = getattr(a, "ids", None)
-    if getattr(a, "providers", False) and not ids:
+    if getattr(a, "providers", False) and not ids and not getattr(a, "json", False):
         print("\n".join(provider_table(conf, running_by_lane(conf)))); return
     try: out = _history.status_extra(ROOT, conf, a)
     except ValueError as e: _fail(str(e))
@@ -945,7 +945,9 @@ def cmd_status(a):
             why = held_why(tid) if queued else ""
             if not c: out.append({"id": tid, "note": queue_eta(tid) or "no STATUS row"}); continue
             show = [x if i != 3 or x != "no_work" else "NOWORK" for i, x in enumerate(c[:7])]
-            out.append({**dict(zip(("time", "lane", "id", "status", "detail", "run", "log"), show)), "rv": lr.verdict('rv', tid) or '-', "rv2": lr.verdict('rv2', tid) or '-', **({"held": why} if why else {})})
+            rec = dict(zip(("time", "lane", "id", "status", "detail", "run", "log"), show + ["-"] * (7 - len(show))))
+            if not re.fullmatch(r"\d+s", rec["run"]): rec["run"] = "-"
+            out.append({**rec, "rv": lr.verdict('rv', tid) or '-', "rv2": lr.verdict('rv2', tid) or '-', **({"held": why} if why else {})})
         if getattr(a, "json", False): print(json.dumps(out, indent=1)); return
         for r in out:
             if "note" in r: print(f"{r['id']}: {r['note']}"); continue
@@ -1626,11 +1628,17 @@ def cmd_edit(a):
         place = brief_place(tid)
         sys.exit(f"edit: {tid} is {place or 'not queued'} (queued briefs only)")
     editor = os.environ.get("EDITOR") or "vi"
-    try: r = subprocess.run([*shlex.split(editor), str(p)])   # EDITOR may carry arguments ("code --wait")
-    except (OSError, ValueError, IndexError) as e: sys.exit(f"edit: cannot run EDITOR {editor!r}: {getattr(e, 'strerror', None) or e}")
-    if r.returncode != 0: sys.exit(f"edit: editor exited {r.returncode}")
-    err = problems(p.read_text(errors="replace"), tid)
-    if err: sys.exit("edit: re-lint failed:\n  " + "\n  ".join(err))
+    with tempfile.TemporaryDirectory(prefix="swarm-edit-") as td:
+        tmp = pathlib.Path(td) / p.name; shutil.copy2(p, tmp)
+        try: r = subprocess.run([*shlex.split(editor), str(tmp)])   # EDITOR may carry arguments ("code --wait")
+        except (OSError, ValueError, IndexError) as e: sys.exit(f"edit: cannot run EDITOR {editor!r}: {getattr(e, 'strerror', None) or e}")
+        if r.returncode != 0: sys.exit(f"edit: editor exited {r.returncode}")
+        text = tmp.read_text(errors="replace")
+        err = problems(text, tid)
+        if err: sys.exit("edit: re-lint failed:\n  " + "\n  ".join(err))
+        try:
+            with p.open("r+") as f: f.write(text); f.truncate()   # r+ never creates: a brief taken while the editor was open must not be queued again
+        except FileNotFoundError: sys.exit(f"edit: {tid} left the queue while the editor was open ({brief_place(tid) or 'gone'}); not changed")
     print(f"edited {tid} in place, lint ok")
 
 def cmd_bump(a):

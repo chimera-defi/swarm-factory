@@ -14,6 +14,7 @@ def give(): backend.release_slot()
 
 
 def ready(job): return job.host.ssh_may(job.lane, job.task, job.tree)
+def delete(did): return backend.delete(did)
 
 
 @contextlib.contextmanager

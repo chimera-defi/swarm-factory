@@ -4,6 +4,8 @@ What a daily user needs: commands, the brief format and the config file. To inst
 
 Run commands as `current/swarm <command>` from the swarm checkout. `current` points at the deployed release. Commands that change state refuse to run from an undeployed copy. `current/swarm <command> --help` prints every option.
 
+The command table below covers the common ones. The full registry, with aliases and arguments, is `src/swarm/commands/__init__.py`; `swarm --help` lists the command names. `swarm hamster ...` is a separate hamster command handled by `boxes/hamster.py`.
+
 ## Commands
 
 ### Run the queue
@@ -13,7 +15,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | `run` | The queue runner, in the foreground. Ctrl-C saves unfinished work and requeues it. |
 | `drain` | Start no new jobs. Running jobs finish. It ends with `resume`, or by itself after 4 hours. |
 | `resume` | Allow starts again. |
-| `doctor [LANE...]` | One real model call per lane, with the exact error if it fails. This spends model usage. |
+| `doctor [LANE...]` | Without a lane, list every outside program as found or missing with its install command. With lanes, make one real model call per lane and quote the exact error if it fails. `--install` installs missing needed programs and lane tools (`--dry-run` shows them, `--all` takes every one). |
 | `caps [LANE=N...]` | Show or set how many jobs each lane runs at once. |
 
 ### Queue and follow work
@@ -71,17 +73,38 @@ One change in this repo, under about 20 minutes: what to do, the one narrow test
 
 | Header | Meaning |
 |---|---|
+| `cwd: DIR` | Repo or directory to work in. Line 1; must be an absolute existing directory. |
+| `lane: any\|NAME` | Lane choice. Line 2. |
+| `where: host\|sandbox\|sandbox-or-local` | Where to run. `sandbox` needs `run: CMD` or `lane: devin`, and a sandbox set up by you. |
+| `host_why: TEXT` | Why a `where: host` job must stay on this machine. A pin without a reason may be dropped. |
+| `by: NAME` | Who asked. Default: the session that queued it. |
+| `run: CMD` | Command to run for a `where: sandbox` job. |
+| `collect: PATHS` | Files or paths a sandbox command should collect back. |
+| `paths: LIST` | Files the job declares it writes (space or comma separated). Also counts as a declared output and scopes pre-flight. |
+| `model: MODEL` | Ask for a specific model, when the lane lists it in `models`. |
+| `tier: 0\|1\|2` | Queue tier. 0 first, then 1, then 2. |
 | `priority: N` | Higher runs first. Default 5. |
-| `model:` | Ask for a specific model. |
+| `pri: N` | Short form of `priority:`. |
+| `session: NAME` | Run the brief as an interactive session with that name. The name must match `[a-z0-9][a-z0-9-]*` and not already exist. |
+| `keep: yes` | Keep the session up after the job; applies to `session:` jobs. |
+| `variant: NAME` | Model variant for this job, when the lane or tool supports one. |
+| `speed: NAME` | Use the lane's `<speed>_model` and `<speed>_variant`, or `fast`. |
+| `parallel: yes\|no` | `no` runs alone in its repo even if the repo is in `repos.parallel`; `yes` asks for a parallel worktree. |
+| `frame: none\|NAME` | `none` turns off the prompt frame; `NAME` picks a frame by name or kind. |
+| `consumes: PATH` | Throwaway input a job uses. `swarm tidy` removes it after the consumer is ok. |
+| `scratch: PATH` | Throwaway path a job produces. `swarm tidy` removes it after the producer is committed or merged. |
 | `check: CMD` | Must exit 0 before the job counts as ok. A check that already fails on the base commit is not blamed on the job: the result row and `swarm show` say plainly that the check failed on the base too. |
 | `output: PATH` | An ok job must leave this file. |
-| `after: ID[,ID]` | Start only once those jobs ended ok. |
-| `review: none` | Queue no automatic review. The branch then counts as approved for landing. |
-| `timeout: SECONDS` | Time limit for this job. |
-| `parallel: no` | Run alone in its repo, even if the repo is in `repos.parallel`. |
+| `review: none\|owner` | `none`: queue no automatic review; the branch counts as approved for landing. `owner`: keep the branch for its owner instead of landing it. |
 | `worktree: NAME`, `branch: NAME` | Choose the worktree or branch name. |
 | `campaign: ID` | Group related briefs. |
-| `where: host\|sandbox\|sandbox-or-local` | Where to run. `sandbox` needs `run: CMD` or `lane: devin`, and a sandbox set up by you. |
+| `campaign_from: text` | Written by `swarm add` when it fills `campaign:` from the brief text; not set by hand. A resolver's brief is never auto-filled. |
+| `timeout: SECONDS` | Time limit for this job. |
+| `after: ID[,ID]` | Start only once those jobs ended ok. |
+| `repo: DIR`, `commit: SHA` | For `rv-*` briefs only: review that commit in that repo when the worktree is gone. |
+| `privacy: private` | Keep the brief off public and safe lanes and off boxes. |
+| `media: music\|video PROMPT` | Make a media file as part of the job; `media.*` settings set the budget and prices. |
+| `preflight: off\|shadow\|enforce` | Override `verify.preflight` for this brief. |
 
 ## Files
 
@@ -177,6 +200,7 @@ The example config has no `landing` block. Without one, swarm merges only into i
 | `per_tick` | Most branches handled per repo in one pass. |
 | `pass_budget_s` | Time budget for one pass. |
 | `hold` | List of `{repo, owner, until, why}` entries that pause landing. |
+| `one_resolver_per_repo` | `true` (default): at most one conflict resolver job at a time per repo; other conflicts wait. `false`: queue one for each conflicting branch. |
 
 ### limits and tuning
 
@@ -441,7 +465,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `sandbox.ssh.port` | `22` | Its SSH port. |
 | `sandbox.ssh.key` | `"~/.ssh/id_ed25519"` | Private key that logs in there. |
 | `sandbox.ssh.slots` | `1` | Jobs at a time on it. |
-| `sandbox.ssh.lease_s` | `7200` | Seconds after which the server takes a job user back. |
+| `sandbox.ssh.lease_s` | `10800` | Seconds after which the server takes a job user back. Keep it above the longest job: a job that timed out twice runs with twice its lane's time_limit_s. |
 | `sandbox.ssh.deny` | `["secrets"]` | Words in a repo's path or origin address that keep it off the server. Your list replaces the default; [] denies nothing. |
 | `sandbox.ssh.admin` | `"swarm"` | Admin user on your job server. |
 | `sandbox.ssh.pools` | `["swarm"]` | Lease pools on it: jobs use the first, the checks look at all. |

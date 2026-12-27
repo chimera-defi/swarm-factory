@@ -356,6 +356,17 @@ def test_box_job_cancel():
         sandbox_a37.available, sandbox_a37.opencode_cmd, sandbox_a37.delete, run.sandbox_once, run.offload_why, run.A37_SLOTS.free, run.api_key = keep
 
 
+def test_stop_box_uses_the_open_providers_delete():
+    from swarm.boxes import offload
+    called = []
+    offload.BOX_DELETE["swarm-cancel-1"] = lambda did: called.append(did) or True
+    try:
+        assert offload.stop_box("swarm-cancel-1") is True
+    finally:
+        offload.BOX_DELETE.pop("swarm-cancel-1", None)
+    assert called == ["swarm-cancel-1"]
+
+
 def test_add_never_queues_a_literal_key_and_keeps_a_rejected_brief(capsys, monkeypatch):
     monkeypatch.delenv("TMUX", raising=False)
     r = new_root(); repo = r / "repo"; repo.mkdir(); sw = set_root(r); posts = []

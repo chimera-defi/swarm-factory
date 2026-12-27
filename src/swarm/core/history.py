@@ -227,6 +227,7 @@ def report_outcome(row) -> str:
     cells = row.cells if isinstance(row, Row) else row
     if len(cells) < 4: return ""
     state = cells[3]
+    if state == "stopped" and len(cells) > 4 and str(cells[4]).startswith("cancelled:"): return ""
     if state in ("stopped", "requeued", "oom") or state.startswith("sandbox own-code error: requeued") or (state.startswith("fail") and REQUEUE_KILL.search(state)):
         return "requeue"
     if state in ("quota", "outage") or state.startswith("rate"): return "stop"
@@ -822,7 +823,7 @@ CHAIN_RE = re.compile(r"(-cont|-retry|-rq\d*)+$")
 def latest_rows_all(root, tail=6000):
     """{job id: last status row}; tail=0 searches the whole ledger."""
     found = rows(status_file(root))
-    return {r.job_id: r.raw.split("\t") for r in (found[-tail:] if tail else found) if r.job_id != "-"}
+    return {r.job_id: r.cells for r in (found[-tail:] if tail else found) if r.job_id != "-"}
 
 
 def final_row(root, tid):

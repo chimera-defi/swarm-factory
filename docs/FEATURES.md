@@ -2,7 +2,7 @@
 
 Everything Swarm Factory does, by area. "On" means it works with no extra setup. "Optional" means you add a header, run a command or set a config key.
 
-Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swarm ...`) from your copy. Config keys are in `~/.config/swarm/routing.json`. Headers are `name: value` lines at the top of a brief. `swarm <command> --help` lists every flag.
+Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swarm ...`) from your copy. Config keys are in `~/.config/swarm/routing.json`. Headers are `name: value` lines at the top of a brief. Command names, aliases and flags are defined in `src/swarm/commands/__init__.py`; `swarm <command> --help` lists every flag.
 
 ## Queue and briefs
 
@@ -52,8 +52,12 @@ A lane is one tool plus one model plus one plan.
 |---|---|---|---|
 | Own worktree per job | Each job works on its own git branch `lane/<id>-swarm`. | header `cwd:` points at your repo | on |
 | Several builds per repo | Builds in one repo run at the same time. Jobs that write the same files wait. | `repos.parallel`, `repos.parallel_max` (4); header `parallel: no` opts out | optional |
+| Local container sandbox | Runs jobs in a container on Docker or rootless Podman, with its own filesystem and limits. | `sandbox.provider: ["docker"]`, built `sandbox.docker.image` ([SANDBOXES.md](SANDBOXES.md)) | optional |
 | SSH sandbox | Runs jobs on a second machine. | `sandbox.ssh` (`host`, `slots`, `port`, `key`, `deny`) | optional |
-| Cloud box sandbox | Runs jobs in rented Agent37 boxes. Needs a key and a balance. | `agent37` section | optional |
+| Agent37 sandbox | Runs jobs in rented Agent37 boxes. Needs a key and a balance. | `sandbox.provider` with `"agent37"`, `agent37` section | optional |
+| Devin cloud sandbox | Runs jobs in a Devin sandbox through the signed-in `devin` CLI. | `sandbox.provider` with `"devin"`, `sandbox.host_repo` | optional |
+| Hamster lane | Runs a model lane and builds in Hamster's delivery sandbox when the lane sets `sandbox: true`. | lane `"tool": "hamster"`; [SANDBOXES.md](SANDBOXES.md) | optional |
+| Your own box provider | Runs jobs through one Python file you write. | `sandbox.provider_dir` and its file name in `sandbox.provider` | optional |
 | Force sandbox or host | Chooses where one job runs. | header `where: sandbox` or `where: host` | optional |
 | Plain command in a sandbox | Runs a command and collects files. | headers `where: sandbox`, `run: CMD`, `collect:`, `paths:` | optional |
 | Offload when busy | Sends jobs to a configured sandbox when the host is loaded or the job is heavy. | `tick.offload_load`, `tick.offload_load_frac` (0.5), `tick.offload_jobs` (5) | on once a sandbox is set |
@@ -64,7 +68,7 @@ A lane is one tool plus one model plus one plan.
 | Feature | What it does | How to use it | Default |
 |---|---|---|---|
 | Automatic review | A finished build with commits gets a `rv-<id>` review job. | automatic | on |
-| Review verdict | A review ends with land, fix or drop. Fix counts as drop. | automatic | on |
+| Review verdict | A review ends with land, fix or drop. Only land can merge; fix asks for changes and never lands. | automatic | on |
 | Review fixes | Commits made by a reviewer that says land are taken into the branch, if they only touch files the build touched. | automatic | on |
 | Stale verdicts | If the branch changed after a review, only reviews of the new content count. | header `commit: SHA` on review briefs | on |
 | Skip review | The branch is treated as approved. | header `review: none` | optional |
@@ -198,7 +202,7 @@ The branch is tested and reported ready. Swarm does not push or open the pull re
 
 ### Run jobs in sandboxes instead of on the host
 
-Configure `sandbox.ssh` or `agent37`, then use `where: sandbox` on a brief. To send all of one lane's jobs away, set `lanes.<name>.boxes_only: true`. To offload sooner, lower `tick.offload_jobs` or `tick.offload_load_frac`. To keep one job local, use `where: host`.
+Configure a box (`sandbox.ssh.host` for SSH; `sandbox.provider` for `docker`, `agent37`, `devin` or your own provider file), or a Hamster lane with `"sandbox": true`, then use `where: sandbox` on a brief. To send all of one lane's jobs away, set `lanes.<name>.boxes_only: true`. To offload sooner, lower `tick.offload_jobs` or `tick.offload_load_frac`. To keep one job local, use `where: host`. [SANDBOXES.md](SANDBOXES.md) sets up each one.
 
 ### Several build jobs per repo
 

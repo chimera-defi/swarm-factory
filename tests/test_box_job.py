@@ -301,9 +301,10 @@ def test_sandbox_once_forwards_branches(swarm_stack, tmp_path, monkeypatch):
         return {"snap": type("S", (), {"cleanup": lambda self: None})()}
 
     def fake_run_job(did, jid, tree_dir, cmd, collect="", timeout=60, paths="", backend=None, branches=(), **kw):
-        seen["run_job"], seen["routing_cfg"] = list(branches), kw.get("routing_cfg")
+        seen["run_job"], seen["routing_cfg"] = list(branches), kw.get("routing_cfg"); limits.append(timeout)
         return 0, "", "", b""
 
+    limits = []
     monkeypatch.setattr(offload.job, "prepare", fake_prepare)
     monkeypatch.setattr(offload.job, "run_job", fake_run_job)
     want = ["main", "lane/target-swarm"]
@@ -313,6 +314,10 @@ def test_sandbox_once_forwards_branches(swarm_stack, tmp_path, monkeypatch):
         timeout=60, only=["agent37"], branches=want,
     )
     assert state == "ok" and seen == {"prepare": want, "run_job": want, "routing_cfg": offload.box_routing("plain")}
+    for opts in ({}, {"timeout": "9000"}):   # a where: sandbox command: the brief's timeout: replaces sandbox.run_timeout_s
+        offload.sandbox_once("plain", {"id": "rv-lim", "cwd": str(wt), "brief": "x\n", "opts": {"run": "true", **opts}},
+                             (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "lim.log", False, only=["agent37"])
+    assert limits == [60, 60, 9000]
 
 
 def test_sandbox_once_does_not_use_a_paused_agent37_pool(swarm_stack, tmp_path, monkeypatch):
