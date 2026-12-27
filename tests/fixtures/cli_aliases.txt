@@ -60,6 +60,7 @@ cmd	tidy	cmd_tidy
 cmd	tokens	cmd_tokens
 cmd	train	cmd_train
 cmd	tune	cmd_tune
+cmd	ui	cmd_ui
 cmd	unlanded	cmd_unlanded
 cmd	unlanded-rv	cmd_unlanded_rv
 cmd	wait	cmd_wait

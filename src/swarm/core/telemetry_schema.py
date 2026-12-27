@@ -69,9 +69,10 @@ CREATE VIEW IF NOT EXISTS swarm_study_lane AS SELECT day, lane, coalesce(sum(tok
 LANDED_VIEWS = """
 CREATE VIEW IF NOT EXISTS v_landed_cost AS
   SELECT l.brief_id, l.job_row_id, j.lane, coalesce(j.model_key, j.model_res, j.model) model, j.provider_key, j.billing,
-    j.cost_source, coalesce(j.cost_usd, 0) cost_usd, j.list_usd,
+    j.cost_source, coalesce(j.cost_usd, 0) cost_usd, j.list_usd, substr(coalesce(j.ended, l.ts), 1, 10) day,
     coalesce(j.tok_in_fresh, 0) + coalesce(j.tok_cache_read, 0) + coalesce(j.tok_cache_write, 0) + coalesce(j.tok_output, 0) tokens
   FROM lands l JOIN jobs j ON j.id = l.job_row_id;
+CREATE VIEW IF NOT EXISTS v_landed_cost_day AS SELECT day, provider_key, count(*) landed_jobs, round(sum(cost_usd), 6) cost_usd, round(sum(list_usd), 6) list_usd, sum(tokens) tokens, round(sum(cost_usd) / nullif(count(*), 0), 6) cost_per_landed FROM v_landed_cost GROUP BY day, provider_key;
 CREATE VIEW IF NOT EXISTS v_landed_model AS
   SELECT model, count(*) landed_jobs, round(sum(cost_usd), 6) cost_usd, round(sum(list_usd), 6) list_usd, sum(tokens) tokens,
     round(sum(cost_usd) / max(1, count(*)), 6) cost_per_landed, round(sum(cost_usd) / nullif(sum(tokens), 0), 9) usd_per_token
@@ -190,6 +191,8 @@ def _views():
         "group_concat(DISTINCT json_extract(prov,'$.cost_usd')) estimate_bound", "sum(list_usd) list_usd",
         "round(100.0*sum(cost_usd IS NULL)/count(*),1) pct_cost_null", "count(tokens_out) n_tokens",
         f"round(1.0*{toks}/nullif(sum(sx),0)) tokens_per_success", f"round(1.0*{toks}/nullif(sum(landed),0)) tokens_per_land"))
+    yield """CREATE VIEW v_cost_day AS SELECT substr(j.ended,1,10) day, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan, count(*) attempts, sum(CASE WHEN coalesce(j.success,j.ok)=1 THEN 1 ELSE 0 END) ok_jobs, sum(coalesce(j.cost_usd,0)) cost_usd, round(sum(coalesce(j.cost_usd,0))/nullif(count(*),0),4) cost_per_job, sum(coalesce(j.landed,0)) landed_jobs, sum(CASE WHEN coalesce(j.landed,0)=1 THEN coalesce(j.cost_usd,0) ELSE 0 END) landed_cost_usd, round(sum(CASE WHEN coalesce(j.landed,0)=1 THEN coalesce(j.cost_usd,0) ELSE 0 END)/nullif(sum(CASE WHEN coalesce(j.landed,0)=1 THEN 1 ELSE 0 END),0),4) cost_per_landed FROM jobs j WHERE j.ended IS NOT NULL AND j.ended<>'' GROUP BY day, provider, plan"""
+    yield """CREATE VIEW v_plan_cost_day AS SELECT substr(h.ts,1,10) day, h.provider_key provider, h.lane, h.plan_usd, h.plan_period, round(h.plan_usd/CASE h.plan_period WHEN 'day' THEN 1 WHEN 'week' THEN 7 WHEN 'month' THEN 30 WHEN 'year' THEN 365 ELSE 30 END,6) plan_usd_per_day FROM lane_hist h WHERE h.plan_usd>0"""
     mine = "j.provider_key=p.provider_key AND j.plan_name=p.plan"
     lanes = "(SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan')"
     used = lambda ws: f"(SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN {lanes} AND m.window IN ({ws}) ORDER BY m.ts DESC LIMIT 1)"
@@ -418,7 +421,15 @@ def _m25(con, T=None):
     """Add lands.outcome: NULL is landed (every row before 2026-12-27, never rewritten); 'no change' or 'duplicate' rows do not count as landed."""
     _add_cols(con, "lands", dict(outcome="TEXT"))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25]
+def _m26(con, T=None):
+    """Daily cost per job and per landed job per provider: v_cost_day, v_landed_cost_day, v_plan_cost_day (derived from jobs, lands and lane_hist; no rows copied)."""
+    _drop_views(con); _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS, LANDED_VIEWS))
+    con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW)
+    con.execute("DROP VIEW IF EXISTS v_step")
+    con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
+                f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

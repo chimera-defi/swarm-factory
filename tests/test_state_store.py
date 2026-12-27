@@ -15,7 +15,7 @@ def test_open_sets_wal_full_sync_and_schema(tmp_path):
     con = _open(tmp_path)
     try:
         assert con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
-        assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert con.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
         assert con.execute("PRAGMA synchronous").fetchone()[0] == 2
         tables = {r[0] for r in con.execute(
             "SELECT name FROM sqlite_master WHERE type='table'")}

@@ -42,7 +42,7 @@ def test_the_setup_page_leads_a_stranger_to_a_merged_job(tmp_path):
     for name, body in {"opencode": OPENCODE, "systemd-run": SYSTEMD_RUN, "systemctl": "exit 0", "crss": "exit 1"}.items():
         (bins / name).write_text(f"#!/bin/sh\n{body}\n")
         (bins / name).chmod(0o755)
-    env = {"HOME": str(home), "PATH": f"{bins}:/usr/bin:/bin", "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+    env = {"HOME": str(home), "TMPDIR": str(tmp_path), "PATH": f"{bins}:/usr/bin:/bin", "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
            **({} if os.environ.get("CI") else {"SWARM_UV_RUN": "1", "UV_OFFLINE": "1", "UV_PYTHON_DOWNLOADS": "never"})}
 
     def sh(text, cwd):
@@ -88,7 +88,7 @@ def test_a_fresh_clone_installs_and_runs_one_job(tmp_path):
     for name, body in {"opencode": OPENCODE, "systemd-run": SYSTEMD_RUN, "systemctl": "exit 0", **dict.fromkeys(("ssh", "scp", "rsync", "curl"), f'echo "$0 $*" >> {hosts}; exit 1')}.items():
         (bins / name).write_text(f"#!/bin/sh\n{body}\n")
         (bins / name).chmod(0o755)
-    env = {"HOME": str(home), "PATH": f"{bins}:/usr/bin:/bin", "SWARM_UV_RUN": "1", "UV_OFFLINE": "1",
+    env = {"HOME": str(home), "TMPDIR": str(tmp_path), "PATH": f"{bins}:/usr/bin:/bin", "SWARM_UV_RUN": "1", "UV_OFFLINE": "1",
            "UV_PYTHON_DOWNLOADS": "never", "UV_CACHE_DIR": str(tmp_path / "uv-cache")}
 
     def sh(*cmd, cwd):

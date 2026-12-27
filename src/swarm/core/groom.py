@@ -591,7 +591,7 @@ class _Groom:
         self.removed = self.dup
 
     def small(self):
-        small, allowed = {}, {"cwd", "lane", "by", "pri", "priority", "tier", "paths", "review"}
+        small, allowed = {}, {"cwd", "lane", "by", "pri", "priority", "tier", "paths", "review", "model"}
         operational = ("rb-", "rbb-", "res-", "resb-", "rv", "merged-sw-", "split-", "probe-", "prep-land", "bundle-")
         for p in sorted(self.q.glob("*.md")):
             if p.name in self.touched or self.now - _mtime(p) < 5 or p.stem.startswith(operational):
@@ -613,7 +613,7 @@ class _Groom:
             if _branch_tip(h.get("cwd", ""), f"lane/{p.stem}-swarm"):
                 continue
             small.setdefault(
-                (os.path.realpath(h.get("cwd", "") or "."), h.get("tier", "1"), h.get("review", ""), _owner_full(p.stem, text, body), _prio(p, self.rm)), []
+                (os.path.realpath(h.get("cwd", "") or "."), h.get("tier", "1"), h.get("review", ""), _owner_full(p.stem, text, body), _prio(p, self.rm), h.get("model", "")), []
             ).append((p, text, h, body))
         for _key, items in sorted(small.items()):
             items.sort(key=lambda x: (-_prio(x[0], self.rm), _mtime(x[0]), x[0].name))

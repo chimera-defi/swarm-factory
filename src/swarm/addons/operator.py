@@ -684,6 +684,13 @@ def review_fixes(st, now=None, *, env):
         brief = next((env.ROOT / "done" / n for n in (f"{log.name.split('.')[0]}.md", f"{tid}.md") if (env.ROOT / "done" / n).exists()), None)
         if not brief: continue
         head = dict(re.findall(r"(?m)^(cwd|repo):\s*(\S+)", brief.read_text(errors="replace")))
+        parts = [brief.read_text(errors="replace")]
+        for part in (env.ROOT / "done" / f"rv-{tid}.md", env.ROOT / "queue" / f"rv-{tid}.md"):
+            try: parts.append(part.read_text(errors="replace"))
+            except OSError: pass
+        pins = [dict(re.findall(r"(?m)^(lane|model):\s*(\S+)", t)) for t in parts]
+        lane_line = next((p["lane"] for p in pins if p.get("lane") not in (None, "", "any")), "any")
+        model_line = f"model: {next((p['model'] for p in pins if p.get('model')), '')}\n" if any(p.get("model") for p in pins) else ""
         repo = next((top for d in (head.get("repo"), head.get("cwd")) if d and pathlib.Path(d).is_dir()
                      and (top := env.land_ready.git(d, "rev-parse", "--git-common-dir"))), "")
         if not repo: continue
@@ -695,7 +702,7 @@ def review_fixes(st, now=None, *, env):
         also = f" and `git merge {rv}` (the reviewer may have fixed some findings there)" if env.land_ready.git(repo, "rev-parse", "--verify", "-q", rv) else ""
         tail = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", text).rstrip().splitlines()[-30:])[-3500:]
         if env.DRY: out.append(f"dry: would queue fx-{tid}"); continue
-        if env.add_brief(f"fx-{tid}", f"cwd: {repo}\nlane: any\npri: 7\nby: review-fix\n"
+        if env.add_brief(f"fx-{tid}", f"cwd: {repo}\nlane: {lane_line}\n{model_line}pri: 7\nby: review-fix\n"
                      f"A review said fix first for {branch}. In your worktree `git merge {branch}`{also}, merge {base} and resolve conflicts, "
                      f"then fix the findings that still hold, each with the smallest change and its test. Run the touched tests. Commit.\n"
                      f"Review output (end of {log.name}):\n{tail}\n"):

@@ -115,6 +115,7 @@ A lane is one tool plus one model plus one plan.
 | Statistics | Success by lane and time window. | `swarm stats`, `sql`, `study` | optional |
 | Compare settings | Compares lanes with and without a lever such as frames. | `swarm ab LANE LEVER` | optional |
 | Token use | Tokens per day and per job. | `swarm tokens` | optional |
+| Web page | Queue, lanes and jobs live on a local, read-only page. | `swarm ui` | optional |
 | Export | Backfill or export the data. | `swarm telemetry backfill\|export` | optional |
 | Feedback | Records what was good or bad about a result. | `swarm feedback` | optional |
 | Periodic housekeeping | One pass of all routine work: ready list, stuck jobs, landing step, standing jobs, grooming, clean up. | `swarm tick`; needs a release | optional |

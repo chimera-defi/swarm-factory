@@ -164,14 +164,27 @@ def _cooling_reason(tid, base_too=False):
     now = time.time()
     return "cooling" if now < _run.cooling.get(tid, 0) or (base_too and now < _run.cooling.get(_run.base(tid), 0)) else ""
 
+def _model_family_ok(lane, model):
+    """True when the lane's models sit in the brief pin's model family: the exact id, or the family name inside one of its ids."""
+    if not model: return True
+    L = pools.R["lanes"].get(lane) or {}
+    try: pms = [str(x) for x in pools.pool_models(L) if x]
+    except Exception: pms = [str(L.get("model") or "")]
+    m = str(model).strip()
+    if m in pms: return True
+    low = m.lower()
+    return low == str(lane).lower() or any(low in x.lower() for x in pms)
+
+
 def wrong_type(L, tid):
     """The lane's `only` (rv or build) rules this brief out."""
     return bool(only := settings.lane(L, "only")) and tid.startswith("rv") != (only == "rv")
 
-def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief):
+def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts=None):
     if kept_pin(want, lane): return "pinned", ""
     if want == "free" and not _run.routing.is_free_lane(pools.R["lanes"].get(lane, {}), lane): return "pinned", ""
     if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return "tried", "tried"
+    if (opts or {}).get("model") and not _model_family_ok(lane, opts.get("model")): return "model family", "model_family"
     if (own and not mine) or (not own and (not pools.LANES[lane][0] or (pinned_only and want != lane))):
         return ("pinned" if pinned_only else "kind"), ""
     if not own and not box_may_take(want, lane, sbxbrief): return "pinned", ""
@@ -463,7 +476,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 if not tool.builds and diff is None and rvf and want == lane and (over := _run.subq_diff_over(cwd, body, diff_limit(tool))):
                     _run.note(lane, f.stem, "requeued", f"diff {over} B over the limit of {diff_limit(tool)}; {lane} -> any"); _run.to_any(f); continue
                 sbxbrief = opts.get("where") in ("sandbox", "sandbox-or-local") and bool(opts.get("run"))
-                why, sk = _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief)
+                why, sk = _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts)
                 if why: refused(f, why, sk); continue
                 if rvf and _run.same_model(f.stem, lane, age): refused(f, "same model"); continue
                 rv = rvf
@@ -596,6 +609,7 @@ def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
 def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False):
     if k not in pools.LANES: return "unknown lane"
     M = pools.R["lanes"].get(k, {}); Lk = pools.LANES[k]; tool = tools.of(M); now = time.time()
+    if (opts or {}).get("model") and not _model_family_ok(k, opts.get("model")): return "model family"
     if k in _run.tried.get(_run.base(tid), ()) or k in _run.fast_tried.get(_run.base(tid), ()): return "already tried"
     if rv and _run.same_model(tid, k, age): return "same model"
     if kept_pin(want, k): return f"pinned to {want}"

@@ -88,6 +88,7 @@ _TEST_FILE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*test_[\w.-]+\.py\b")
 _BIG_SUITE = re.compile(r"(?i)\b(?:whole|entire|full)\s+(?:test\s+)?suite\b|\ball\s+(?:the\s+)?tests\b|\bevery\s+test\b")
 _RUN_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:tests|test\s+suite)\b(?![/_-]|\.\w)")
 _BARE_PYTEST = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b")
+_HOST_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:repo(?:'s|s)?|project(?:'s|s)?|codebase(?:'s|s)?|suite(?:'s)?|whole\s+(?:repo|project|codebase)(?:'s)?)\s+(?:unit\s+|regression\s+|integration\s+|whole\s+|full\s+)?tests?\b(?![/_-]|\.\w)")
 _HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing)?\s+(?:the\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
 _PYTEST_WITH_FILE = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b(?:\s+--?[\w-]+(?:\s*=\S+)?)*(?:\s+(?:on|in|for|with|of)\s+)?\s*((?:[\w.-]+/)*test_[\w.-]*\.py)")
 _FULL_PYTEST = re.compile(r"(?i)\b(?:full|whole|entire)\s+pytest\b")
@@ -106,6 +107,7 @@ def brief_heavy(task):
     untargeted = [m for m in _BARE_PYTEST.finditer(text) if not _negated(text, m.start()) and not _PYTEST_WITH_FILE.match(text, m.start()) and _pytest_command(text, m)]
     if any(not _negated(text, m.start()) for m in _FULL_PYTEST.finditer(text)) or untargeted: return "big brief"
     if not files and any(not _negated(text, m.start()) for rx in (_RUN_TESTS, _BARE_PYTEST) for m in rx.finditer(text)): return "big brief"
+    if any(not _negated(text, m.start()) for m in _HOST_TESTS.finditer(text)): return "host tests"
     if any(not _negated(text, m.start()) for m in _HEAVY_RENDER.finditer(text)): return "heavy render"
     return ""
 def heavy(lane, task, tree):

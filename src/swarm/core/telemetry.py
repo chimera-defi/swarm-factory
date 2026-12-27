@@ -251,6 +251,62 @@ def open_ro(root=None, path=None):
     """Read-only connection to the unified telemetry db: never migrates, never writes (the reports' one opener)."""
     return connect(ro=True, path=path or db_path(root))
 
+def ingest_meter_readings(con, root, lanes, now=None):
+    """Store every quota/spend reading the swarm keeps outside telemetry.db into meter: METERS.md dated lines,
+    meters.json operator/reset rows and provider_costs.tsv balance/spend rows (POOL_USAGE and the QUOTA_CHROME report
+    are stored by their own writers). Idempotent; a lane outside the config is skipped."""
+    root = pathlib.Path(root); now = now or dt.datetime.now(dt.timezone.utc); nts = now.timestamp()
+    ins = "INSERT OR IGNORE INTO meter (ts, lane, window, used_frac, remaining, spend) VALUES (?,?,?,?,?,?)"
+    def row(ts, lane, win, frac=None, rem=None, spend=None):
+        try: con.execute(ins, (ts, lane, win, frac, rem, spend))
+        except sqlite3.Error: pass
+    gw_of = {((L or {}).get("gateway") or k): k for k, L in lanes.items()}
+    try: mtext = (root / "METERS.md").read_text(errors="replace")
+    except OSError: mtext = ""
+    for line in mtext.splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#"): continue
+        head = parts[0]; lane = head if head in lanes else gw_of.get(head)
+        if not lane: continue
+        m = _quota.go_meter(None, now=nts, text=line) if head == "go" else _quota.meter_line(line, nts)
+        if not m or not m.get("dated") or m.get("at") is None: continue
+        at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(m["at"]))
+        for k, v in (m.get("used") or {}).items():
+            try: f = float(v)
+            except (TypeError, ValueError): continue
+            row(at, lane, k, round(f / 100.0, 6), round(max(0.0, 1 - f / 100.0), 6) if f <= 100 else None)
+    try: d = json.loads((root / "meters.json").read_text())
+    except (OSError, ValueError): d = {}
+    for lane, rec in (d or {}).items():
+        if lane not in lanes or not isinstance(rec, dict) or rec.get("source") not in ("operator", "reset"): continue
+        raw = rec.get("at", rec.get("ts")); at = raw if isinstance(raw, str) else time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(raw or nts))
+        wins = rec.get("windows"); items = []
+        if isinstance(wins, dict) and wins: items = list(wins.items())
+        elif isinstance(wins, list) and wins: items = [((v.get("kind") if isinstance(v, dict) else None), v) for v in wins if isinstance(v, dict)]
+        if not items and rec.get("used_pct", rec.get("pct")) is not None:
+            kind = next((w.get("kind") for w in ((lanes.get(lane) or {}).get("windows") or [])), None) or "monthly"
+            items = [(kind, rec)]
+        for k, v in items:
+            vv = v if isinstance(v, dict) else {}
+            pct = vv.get("used_pct", vv.get("pct")) if vv else rec.get("used_pct", rec.get("pct"))
+            try: f = float(pct)
+            except (TypeError, ValueError): continue
+            row(at, lane, k or "monthly", round(f / 100.0, 6), round(max(0.0, 1 - f / 100.0), 6) if f <= 100 else None)
+    try: ptext = (root / "provider_costs.tsv").read_text(errors="replace")
+    except OSError: ptext = ""
+    for l in ptext.splitlines():
+        p = l.split("\t")
+        if len(p) != 5: continue
+        ts, prov, metric, val, _src = p
+        lane = prov if prov in lanes else next((k for k, L in lanes.items() if ((L or {}).get("gateway") or "") == prov or provider_of(k, L) == prov or (prov == "opencode" and str((L or {}).get("gateway") or "").lower() == "go")), None)
+        if not lane: continue
+        try: v = float(val)
+        except ValueError: continue
+        if not ts.endswith("Z"): ts += "Z"
+        if metric.endswith("_used_pct"): row(ts, lane, metric[3:-9] if metric.startswith("go_") else metric[:-9], round(v / 100.0, 6))
+        elif "resets_at" in metric or not any(s in metric.lower() for s in ("usd", "balance", "spend", "credit")): row(ts, lane, metric, round(v / 100.0, 6) if v <= 100 else None)
+        else: row(ts, lane, metric, None, None, round(v, 6))
+
 def finish_open_owner(root, name, job):
     """Job-finish open branch with its owner: the task row read and write core/landing asks for, here because only this module opens telemetry.db."""
     try:

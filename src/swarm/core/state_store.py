@@ -75,20 +75,20 @@ def ensure_schema(con: sqlite3.Connection) -> None:
 def open_store(path, readonly: bool = False) -> sqlite3.Connection:
     """Open the store in WAL mode (writable) or read-only URI mode.
 
-    A writable open creates the schema and sets busy_timeout=5000 and
+    A writable open creates the schema and sets busy_timeout=30000 and
     synchronous=FULL. A read-only open enforces `query_only=ON` so writes fail.
     """
     p = pathlib.Path(path)
     if readonly:
         uri = f"file:{quote(str(p))}?mode=ro"
-        con = sqlite3.connect(uri, uri=True, timeout=5.0)
-        con.execute("PRAGMA busy_timeout=5000")
+        con = sqlite3.connect(uri, uri=True, timeout=30.0)
+        con.execute("PRAGMA busy_timeout=30000")
         con.execute("PRAGMA query_only=ON")
         return con
     p.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(p), timeout=5.0, isolation_level=None)
+    con = sqlite3.connect(str(p), timeout=30.0, isolation_level=None)
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=5000")
+    con.execute("PRAGMA busy_timeout=30000")
     con.execute("PRAGMA synchronous=FULL")
     ensure_schema(con)
     return con

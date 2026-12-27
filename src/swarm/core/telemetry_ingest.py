@@ -525,6 +525,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                 if w == "pass": con.execute("INSERT OR IGNORE INTO account_flag (ts, lane, flag, value) VALUES (?,?,?,?)", (t0, ln, "pass_remaining", f"{1 - fv:.4f}"))
                 con.execute("INSERT OR IGNORE INTO meter (ts, lane, window, used_frac, remaining, spend) VALUES (?,?,?,?,?,NULL)", (t0, ln, w, fv, 1 - fv))
         con.commit()
+        _T["ingest_meter_readings"](con, _T["ROOT"], lanes, now)
         for line in _T["_lines"]("POOL_TUNE.tsv")[1:]:
             p = line.split("\t")
             if len(p) >= 5: con.execute("INSERT OR IGNORE INTO tune (ts, lane, old, new, reason) VALUES (?,?,?,?,?)", p[:5])

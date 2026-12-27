@@ -65,6 +65,7 @@ Things people used to do by hand. Each row names a command that already exists.
 | land one finished branch through the merge train | `scripts/swarm-land REPO BRANCH --test CMD` (`--dry` retests and merges nothing) |
 | see what a ready branch would merge | `swarm land ID --dry` |
 | make main live after a merge | `swarm deploy` (undo with `swarm deploy --back`) |
+| test a clean install on another machine, from clone to a merged job | `ssh HOST bash -s < scripts/clean-install.sh` (a script plays the model; it removes what it made) |
 | check the public copy has no private values | `scripts/export.sh OUTDIR` (needs gitleaks; `SWARM_EXPORT_STRICT=1` requires the private config) |
 | apply batched config edits | `swarm restart` (drains first; `--now` kills running jobs) |
 | find which outside programs are missing | `swarm doctor` (`--install` installs them) |

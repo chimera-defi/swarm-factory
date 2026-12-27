@@ -179,6 +179,10 @@ def stats_build(root=None, cfg=None, now=None):
         wide = query_rows(con, f"SELECT lane, job, coalesce({T.success_sql()},0), landed, cost_usd, tps, tokens_in, tokens_out, ended, fail_cause FROM jobs WHERE ended>=? AND ended<=?", (iso_minute(now - dt.timedelta(days=31)), iso_minute(now)))
         rows = [r for r in wide if r[8] >= since]
         first = dict(query_rows(con, "SELECT lane, min(ended) FROM jobs GROUP BY lane"))
+        daycosts = {}
+        for ln, d, n, usd, ld, lusd in con.execute("SELECT lane, substr(ended,1,10), count(*), sum(coalesce(cost_usd,0)), sum(coalesce(landed,0)), sum(CASE WHEN coalesce(landed,0)=1 THEN coalesce(cost_usd,0) ELSE 0 END) FROM jobs WHERE ended>=? AND ended<=? GROUP BY 1,2", (since, iso_minute(now))):
+            daycosts.setdefault(ln, {})[d] = dict(jobs=n, cost_usd=rnd(usd, 4), cost_per_job=rnd(usd / n, 4) if n else None,
+                                                  landed=ld, landed_cost_usd=rnd(lusd, 4), cost_per_landed=rnd(lusd / ld, 4) if ld else None)
     dup = collections.Counter((r[0], r[6], r[7], r[5]) for r in rows if r[2] and r[9] != "restart" and r[5] is not None and r[7])
     costs, providers = parse_costs(root), []
     timed = lambda rs: [r[5] for r in rs if r[2] and r[9] != "restart" and r[5] is not None and dup[(r[0], r[6], r[7], r[5])] < 2]
@@ -202,7 +206,7 @@ def stats_build(root=None, cfg=None, now=None):
         c, why_c = cost(lane, L, paid, span, m, costs.get((lane, "spend_7d_usd"), (None, None))[1], parse_ts(first.get(lane)), now, root)
         quota = None if not m or m.get("used_pct") is None else dict(used_pct={w["kind"]: w["used_pct"] for w in m["windows"] if w["used_pct"] is not None}, reading_age_h=rnd(m["age_s"] / 3600) if m.get("age_s") is not None else None, source=m.get("source"))
         row = dict(provider=lane, cap=L.get("cap"), privacy=L.get("privacy"), jobs=len(rs), finished=len(real), successful=ok, success_pct=rnd(100 * ok / len(real)) if real else None,
-                   landed=sum(p[1] for p in paid), tok_s=sp, jobs_per_hour=rate(ends(rs)), quota=quota, cost=c)
+                   landed=sum(p[1] for p in paid), tok_s=sp, jobs_per_hour=rate(ends(rs)), quota=quota, cost=c, cost_day=daycosts.get(lane, {}))
         none = "no jobs in the window" if not rs else None
         missing = dict(privacy=None if L.get("privacy") else "not in the routing config", cap=None if "cap" in L else "not in the routing config", success_pct=None if real else none or "only restarts",
                        tok_s=None if sp["n"] else none or "no successful job recorded a speed", jobs_per_hour=none, quota=None if quota else "no quota reading" if lane in LC else "not in the routing config", cost=why_c)

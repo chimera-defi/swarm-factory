@@ -1,12 +1,12 @@
 usage: swarm [-h]
-             {run,status,costbench,pulse,now,quota-pulse,digest,tokens,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+             {run,status,costbench,pulse,now,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
              ...
 
 The swarm command: `swarm status` is the hourly read; `swarm add` validates
 and queues a brief. Settings live in the routing config.
 
 positional arguments:
-  {run,status,costbench,pulse,now,quota-pulse,digest,tokens,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+  {run,status,costbench,pulse,now,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
     run                 the queue runner in the foreground (what the service
                         unit starts)
     status              the hourly read: queue, lanes vs caps, ok/fail 2 h,
@@ -28,6 +28,9 @@ positional arguments:
     tokens              write the token and quota report (timer duty): swarm
                         tokens --out FILE [--today D] [--days N] [--no-
                         transcripts] [--db F]
+    ui                  read-only web page of the queue, lanes and jobs on
+                        this machine: swarm ui [--port 8765]
+                        (http://127.0.0.1:8765)
     meter               operator meter update: swarm meter LANE reset |
                         used=NN
     add                 validate and queue a brief

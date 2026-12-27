@@ -114,3 +114,17 @@ def test_an_untargeted_pytest_run_is_heavy_beside_a_test_filename(monkeypatch):
     for brief in light:
         task = {"id": "l-" + brief[4:8], "opts": {}, "brief": brief}
         assert offload.heavy_host_hold("free", task, tree) is False, brief
+
+
+def test_repo_wide_test_run_briefs_are_heavy():
+    from swarm.boxes import offload
+    for brief in ("rebase the branch onto main and run the repo's tests",
+                  "Run exactly: run repo tests before merging",
+                  "execute the codebase's unit tests on this branch",
+                  "run whole repo tests, then commit"):
+        assert offload.brief_heavy({"brief": brief}) == "host tests", brief
+    for brief in ("Fix the parser bug and commit.",
+                  "Do not run the repo's tests here; only update the notes.",
+                  "Run pytest tests/test_a.py -q",
+                  "run the failing test once and report"):
+        assert offload.brief_heavy({"brief": brief}) == "", brief

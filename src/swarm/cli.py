@@ -3,7 +3,7 @@ import argparse, collections, contextlib, importlib, io, json, os, pathlib, re, 
 
 from swarm.adapters import probe
 from swarm.adapters.probe import offpeak_backlog, quota_pulse_lines  # noqa: F401  (queue.py reads offpeak_backlog through env.sw)
-from swarm.addons import bench as _bench, feed, feedback as _feedback, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, unlanded, views
+from swarm.addons import bench as _bench, feed, feedback as _feedback, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, ui as _ui, unlanded, views
 from swarm.addons.feedback import hamster_feed
 from swarm.app import FILL, OPS, routing, runner
 from swarm.boxes import agent37, hamster, offload, mirror
@@ -1487,6 +1487,9 @@ def cmd_pulse(a):
     if getattr(a, "lane", None): args += ["--lane", a.lane]
     if getattr(a, "hours", None): args += ["--hours", str(a.hours)]
     pulse.main(args)
+
+def cmd_ui(a):
+    return _ui.main([x for k in ("root", "host", "port") if getattr(a, k) is not None for x in (f"--{k}", str(getattr(a, k)))])
 
 def cmd_tokens(a):
     args = ["--no-transcripts"] if a.no_transcripts else []

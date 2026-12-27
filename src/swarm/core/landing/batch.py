@@ -291,7 +291,11 @@ def _merged_text(cwd, items, rm):
     tier = next((h["tier"] for _p, _text, h, _b in items if h.get("tier")), "")
     review = next((h["review"] for _p, _text, h, _b in items if h.get("review")), "")
     paths = sorted({x for _p, _text, h, _b in items for x in re.split(r"[,\s]+", h.get("paths", "").strip()) if x})
-    hdr = f"cwd: {cwd}\nlane: any\n" + (f"tier: {tier}\n" if tier else "") + (f"review: {review}\n" if review else "")
+    lanes = {h.get("lane", "any") for _p, _text, h, _b in items}
+    pinned = sorted(x for x in lanes if x != "any")
+    models = [h.get("model") for _p, _text, h, _b in items if h.get("model")]
+    hdr = f"cwd: {cwd}\nlane: {pinned[0] if len(pinned) == 1 else 'any'}\n" + (f"model: {models[0]}\n" if len(set(models)) == 1 and models else "")
+    hdr += (f"tier: {tier}\n" if tier else "") + (f"review: {review}\n" if review else "")
     hdr += f"pri: {pri}\nby: groom:{_owner_value(owners)}\n" + (f"paths: {' '.join(paths)}\n" if paths else "")
     sections = "\n".join(f"\n## {i}. {p.stem}\n{body.strip()}\n" for i, (p, _text, _h, body) in enumerate(items, 1))
     return (

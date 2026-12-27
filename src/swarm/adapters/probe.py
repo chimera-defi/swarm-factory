@@ -154,6 +154,29 @@ def _report_rows(root, lanes, now):
     return f, out
 
 
+def store_quota_chrome(root, lanes, now=None):
+    """Store the newest browser report's quota readings into the telemetry meter table (idempotent)."""
+    root = pathlib.Path(root); now = _now(now)
+    f, rows = _report_rows(root, lanes, now) if lanes else (None, [])
+    if not rows: return 0
+    try:
+        with contextlib.closing(sqlite3.connect(root / _db)) as con:
+            for lane, row in rows:
+                rd = row.get("read_at")
+                if rd is None:
+                    try: rd = f.stat().st_mtime
+                    except OSError: rd = now
+                ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(rd))
+                wins = dict(row.get("windows") or {})
+                if not wins and row.get("bare_pct") is not None: wins = {"monthly": {"pct": row["bare_pct"]}}
+                for kind, w in wins.items():
+                    try: pct = float(w["pct"])
+                    except (KeyError, TypeError, ValueError): continue
+                    con.execute("INSERT OR IGNORE INTO meter (ts,lane,window,used_frac,remaining,spend) VALUES (?,?,?,?,?,NULL)", (ts, lane, kind, round(pct / 100, 6), round(max(0.0, 1 - pct / 100), 6)))
+            con.commit()
+    except sqlite3.Error: pass
+    return 0
+
 def quota_chrome_readings(root, R, now=None):
     """Fallback meter readings from the newest reports/QUOTA_CHROME_*.md: {lane: {vals, resets, at, source, url, read, raw}}."""
     root = pathlib.Path(root); now = _now(now)
@@ -552,6 +575,7 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
         except Exception as e: done.append(f"{lane}:{type(e).__name__}"); continue
         if vals or extra: _quota.write_meter_line(root, lane, vals, resets, now, extra, held); done.append(lane)
         sleep(PROBE_SLEEP)
+    store_quota_chrome(root, cfg.get("lanes") or {}, now)
     write_no_api(root, cfg)
     return ", ".join(done) + (f"; stopped on {', '.join(stopped.values())}" if stopped else "") or "up to date"
 def probe_run(root=None, cfg=None, now=None, dry=False): return "dry: would probe quota" if dry else probe_all(root, cfg, now)

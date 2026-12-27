@@ -8,6 +8,7 @@
   {"name": "RV_ASK", "version": 1, "sha256": "439083f38956ba51ece90631552c6ea23c5c29570d3d5710e408e77e01ba7375", "evidence": "grandfathered"},
   {"name": "rebuild_move", "version": 1, "sha256": "439083f38956ba51ece90631552c6ea23c5c29570d3d5710e408e77e01ba7375", "evidence": "grandfathered"},
   {"name": "rebuild_move", "version": 2, "sha256": "37a6afa350a141086c8dd377483693bf733188b31965d2c106cee9d1ea645d32", "evidence": "trial: frame-version, 0.5"},
+  {"name": "job_tail", "version": 2, "sha256": "392f8a02854c115566a8c44331d8f83264d073005c1e1a591f625edbb3d16a43", "evidence": "trial: settle-1227, 0.5"},
   {"name": "research_relay", "version": 1, "sha256": "a00342c8ca62c563a6f764042607d9db839204ea5c62aa17f8e14b8c521fe7b3", "evidence": "grandfathered"},
   {"name": "research_arm", "version": 1, "sha256": "f93e614b3fa9223e194f3157672841898c0fc0f15f4b7d80f6dd842470b7d9e1", "evidence": "grandfathered"},
   {"name": "research_referee", "version": 1, "sha256": "e6163c61371034a90b19c60644fe7af7a2ffd1c38a9021d13a89c40855a387df", "evidence": "grandfathered"}

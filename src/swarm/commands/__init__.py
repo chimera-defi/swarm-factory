@@ -32,6 +32,8 @@ _SPECS = [
      (("--print", {"dest": "print_out", "action": "store_true"}),)),
     ("tokens", "write the token and quota report (timer duty): swarm tokens --out FILE [--today D] [--days N] [--no-transcripts] [--db F]", "cmd_tokens",
      ("--db", "--out", "--today", "--days", "--no-transcripts!")),
+    ("ui", "read-only web page of the queue, lanes and jobs on this machine: swarm ui [--port 8765] (http://127.0.0.1:8765)", "cmd_ui",
+     ("--root", "--host", ("--port", INT(8765)))),
     ("meter", "operator meter update: swarm meter LANE reset | used=NN", "cmd_meter", ("lane", "action")),
     ("add", "validate and queue a brief", "cmd_add",
      ("file?", "--repo", "--task", "--lane", "--where", "--run", "--model", "--id", "--by",
