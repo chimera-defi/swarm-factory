@@ -429,7 +429,11 @@ def _m26(con, T=None):
     con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
                 f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26]
+def _m27(con, T=None):
+    """Rebuild v_coverage now that codex reports usage; existing databases keep the old view until this migration."""
+    con.execute("DROP VIEW IF EXISTS v_coverage"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_coverage ")))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

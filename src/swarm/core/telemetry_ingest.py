@@ -519,14 +519,16 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
                 if any(v is None for v in row[1:-3]):
-                    sv, d, _, bv, _, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                    sv, d, _, bv, srec, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
                     if row[-4] is None and row[1]:   # rows already claiming their sessions still get their tool count
                         tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
                         if tc is not None: sv["tool_calls"] = tc
                     oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
                     if oc:
                         bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
-                    tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t, head=row[8])
+                    tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t,
+                                    cwd=(srec or {}).get("cwd") or job_cwd.get(job),
+                                    head=row[7] or (srec or {}).get("base_sha"))
                     if vals := _merge_vals(sv, bv, rv, tv): enrich(con, row[0], vals, "late ingest")
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
@@ -550,7 +552,10 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
             ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
             reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else (oc["cost"] or None if oc else None))
-            tv = _tool_vals(con, job, lane, L.get("tool"), L0, st, t, cwd=cwd)
+            # read every source before the first write so the write lock is never held for I/O
+            sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+            tv = _tool_vals(con, job, lane, L.get("tool"), L0, st, t, cwd=(rec or {}).get("cwd") or cwd,
+                            head=(rec or {}).get("base_sha"))
             ti, to, tv_tps, tvr = _apply_tool_vals({}, tv, ti, to, None)
             tv_note = tvr.pop("usage_note", None)
             if tvr.get("tokens_est") is not None and (ti is not None or to is not None):
@@ -571,8 +576,6 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                 if type(charge) in (int, float) and math.isfinite(charge) and charge > 0:
                     before = cost or 0.0; cost = round(before + float(charge), 8)
                     if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
-            # read every source before the first write so the write lock is never held for I/O
-            sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
             sq_gen = bool(sq and sq[2] and sq[3])
             if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
             sub = submitter(job, text, lambda b: _known_submitter(con, b))
@@ -794,22 +797,22 @@ def _backfill(con, lanes, now, ocdb):
     try: sess = _T["read_sessions"](ocdb, 0)
     except (sqlite3.Error, OSError): sess = {}; counts["opencode_db_unreadable"] = 1
     claimed, matches = _claimed(con), collections.Counter()
-    rows = con.execute("""SELECT id, job, lane, started, ended, session_ids, head_sha,
+    rows = con.execute("""SELECT id, job, lane, started, ended, session_ids, base_sha,
         (tokens_in IS NULL OR tokens_out IS NULL OR tok_in_fresh IS NULL OR tok_output IS NULL OR tok_cache_read IS NULL OR tok_cache_write IS NULL OR model_res IS NULL OR cost_usd IS NULL OR cost_source IS NULL OR usage_note IS NULL)
         FROM jobs WHERE started IS NOT NULL AND ended IS NOT NULL ORDER BY started, rowid""").fetchall()
-    need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, _head, miss in rows if miss and _tp.claude_lane(lanes.get(lane))}
+    need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, _base, miss in rows if miss and _tp.claude_lane(lanes.get(lane))}
     cl_rows = {}
     if need_claude:
         keys = sorted({k for job, _lane, _st, _en in need_claude.values() for k in (job.lower(), _tp._base(job).lower()) if k})
         oldest = min(_epoch(ended).timestamp() for _job, _lane, _started, ended in need_claude.values())
         recs = _tp._claude_records(max_age_d=max(_tp.CLAUDE_MAX_AGE_D, (_time.time() - oldest) / 86400 + 1), keys=keys)
         cl_rows = {rid: cl for rid, (job, lane, started, ended) in need_claude.items() if (cl := _tp.claude_job_records(recs, job, _epoch(started), _epoch(ended)))}
-    for rid, job, lane, started, ended, sids, head, _miss in rows:
+    for rid, job, lane, started, ended, sids, base, _miss in rows:
         st, en = _epoch(started), _epoch(ended)
         mm = _match_sessions(sess, job, lane, st, en, nxt=nxts.get((job, lane, ended)))
         matches.update(s[0] for s in mm)
         mm = [s for s in mm if s[0] not in claimed] if not sids else []   # a row that already has session ids still misses other columns: never skip it
-        sv, d, _tps, bv, _rec, rv = _collect_sources(job, lane, st, en, mm, ocdb, 0, claimed, require_line=True)
+        sv, d, _tps, bv, srec, rv = _collect_sources(job, lane, st, en, mm, ocdb, 0, claimed, require_line=True)
         oc = _tp.oc2_log(job, lane, root=_T["ROOT"]) if not mm and not d else None
         if oc: bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
         if mm: sv.update(tokens_in=sum(s[2] for s in mm) or None, tokens_out=sum(s[3] for s in mm) or None)
@@ -817,7 +820,8 @@ def _backfill(con, lanes, now, ocdb):
         cv = _tp.claude_job_vals(cl_rows[rid], lanes.get(lane) or {}) if cl_rows.get(rid) else {}
         brief = _T["brief_text_at"](_T["ROOT"], job) or ""
         cm = re.match(r"cwd:\s*(\S+)", brief)
-        tv = _tool_vals(con, job, lane, (lanes.get(lane) or {}).get("tool"), lanes.get(lane), st, en, cwd=cm[1] if cm else None, head=head)
+        tv = _tool_vals(con, job, lane, (lanes.get(lane) or {}).get("tool"), lanes.get(lane), st, en,
+                        cwd=(srec or {}).get("cwd") or (cm[1] if cm else None), head=base or (srec or {}).get("base_sha"))
         for ck, vals, src in (("rows_from_sessions", sv, "session backfill"), ("rows_from_box_logs", bv, "box log backfill"), ("rows_from_claude", cv, "claude backfill"), ("rows_from_settings", rv, "settings backfill"), ("rows_from_tool_log", tv, "tool log backfill")):
             counts[ck] += bool(vals and enrich(con, rid, vals, src))
     counts["sessions_matching_two_rows"] = sum(v > 1 for v in matches.values())

@@ -701,7 +701,8 @@ def _codex_ts(v):
 
 def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
     """The one rollout that certainly belongs to this job: session created inside the job window and, when both are
-    known, matching both cwd and the job's head sha as the session's git commit. None when not certain."""
+    known, matching both cwd and the job's base commit as the session's git commit (the commit checked out when the
+    session started). None when not certain."""
     files = codex_rollout_files(home=homes)
     if st is None: return None, "none"
     lo = (st.timestamp() if hasattr(st, "timestamp") else float(st)) - 900
@@ -718,8 +719,13 @@ def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
     if not cands: return None, "none"
     keep = cands
     def same(p):
-        try: return str(pathlib.Path(str(p)).resolve()) == str(pathlib.Path(str(cwd)).resolve())
-        except OSError: return str(p).rstrip("/") == str(cwd).rstrip("/")
+        if p is None or cwd is None: return False
+        try:
+            if pathlib.Path(str(p)).resolve() == pathlib.Path(str(cwd)).resolve(): return True
+        except OSError:
+            if str(p).rstrip("/") == str(cwd).rstrip("/"): return True
+        parts = pathlib.PurePath(str(p)).parts
+        return bool(job) and any(a == "work" and parts[i + 1] == str(job) for i, a in enumerate(parts[:-1]))
     if head and cwd:
         keep = [c for c in cands if c[1]["git"].get("commit_hash") == head and same(c[1].get("cwd"))]
     elif head:

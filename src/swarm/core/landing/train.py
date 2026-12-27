@@ -225,7 +225,7 @@ class Pass:
             for it in items: self.say(it[2], it[0], "refused (no main)")
             return None
         # within READY and within unreviewed: longest untried first (a branch that keeps failing must not starve the rest), then clean merges;
-        # a never-tried branch is older first so conflicting READY work that has waited for hours is not buried behind every clean new branch,
+        # a never-tried conflicting branch goes before clean ones (it needs no test slot), then fewest-behind-main first and older first, so a slot is not spent on the oldest far-behind branch,
         # and a branch already resolving (a resolver re-queue) never displaces never-tried READY work: it sorts last
         def item_key(it):
             br, v = it[0], st["branches"].get(it[0], {}) or {}
@@ -238,7 +238,11 @@ class Pass:
             age = git(repo, "log", "-1", "--format=%ct", br) or "0"
             try: age = int(age)
             except ValueError: age = 0
-            return (0, age, br)
+            behind = git(repo, "rev-list", "--count", f"{br}..{base_ref}") or "0"
+            try: behind = int(behind)
+            except ValueError: behind = 0
+            conflicts = _conflict_count(repo, base_ref, br, _fork(repo, br, base_ref) if is_pr else None)
+            return (0, 0 if conflicts else 1, behind, age, br)
         items = sorted(items, key=item_key)
         self.runs[repo] = run = types.SimpleNamespace(
             repo=repo, name=name, is_pr=is_pr, main=base_ref, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green={}, pending=[], conflicts=set(),

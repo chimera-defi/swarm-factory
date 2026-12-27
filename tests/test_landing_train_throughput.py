@@ -117,3 +117,26 @@ def test_fifteen_ready_branches_merge_in_one_pass_at_the_default_per_tick(swarm_
     for tid in tids:
         assert f"lane/{tid}-swarm: merged" in out, out
     assert len(runs.read_text().splitlines()) <= 2, "the stack shares one suite run"
+
+
+def test_never_tried_readiest_work_is_fewest_behind_main_first(swarm_stack, tmp_path):
+    """Among never-tried READY branches the one fewest commits behind main is served first, so a slot is not spent on the oldest, far-behind branch."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    make_branch(repo, "far", [("far.txt", "far\n")])
+    add_worktree(root, repo, "far")
+    ready(root, "far")
+    for i in range(5):
+        (repo / f"fill{i}.txt").write_text(f"{i}\n")
+        git(repo, "add", f"fill{i}.txt")
+        git(repo, "commit", "-qm", f"fill {i}")
+    make_branch(repo, "near", [("near.txt", "near\n")])
+    add_worktree(root, repo, "near")
+    ready(root, "near")
+    cfg = {**land_cfg(repo, tests=f"echo run >> {runs}"), "per_tick": 1}
+    out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+    assert "lane/near-swarm: merged" in out, out
+    assert "lane/far-swarm: merged" not in out, out
