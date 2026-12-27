@@ -31,7 +31,8 @@ def _land(M, root, repo, tid, edits, **cfg):
 def test_each_kind_of_private_value_stops_the_landing_unnamed(swarm_stack, tmp_path):
     M, root, repo, _ = _train(swarm_stack, tmp_path)
     leaked = {"server address": OUTSIDE, "login": "me@" + OUTSIDE, "key file name": plain("~/.ss|h/my_own_key"), "private value (repos.private)": "secret-shop",
-              "private config value": "/home/" + "builder", "private key": "-----BEGIN " + "PRIVATE KEY-----\n" + "MIIB" * 8}
+              "private config value": "/home/" + "builder", "private key": "-----BEGIN " + "PRIVATE KEY-----\n" + "MIIB" * 8,
+              "api key / token": "sk-" + "live-" + "abcdefgh12345678"}
     leaked_config = {"server address": "192.0.2.7", "key file name": KEY}   # known only from the config
     cases = [*leaked.items(), *leaked_config.items()]
     for i, (kind, value) in enumerate(cases):
@@ -72,3 +73,40 @@ def test_without_a_readable_config_the_looks_are_still_checked_and_nothing_else_
     monkeypatch.setattr(leaks.config, "_parsed", lambda p: {"site": "broken"})
     assert _land(M, root, repo, "ok", [("a.txt", "night-desk-7\n")])[0]["state"] == "merged"
     assert _land(M, root, repo, "bad", [("b.txt", OUTSIDE + "\n")])[0]["state"] == "leak"
+
+
+def test_fixture_shaped_keys_are_not_flagged_but_a_real_one_is():
+    from swarm.core.landing import leaks
+    add = lambda *parts: "".join(parts)
+    fixtures = [
+        add('    assert privacy.secret_value("sk', '-raw-token==") == "sk', '-raw-token=="'),
+        add('        KEY = "sk', '-FAKE-SSH-LANE-KEY-12345"'),
+        add('    keyed = tar_of("priv_reports/r.md", b"token sk', '-KEYVALUE123")'),
+        add('    assert offload._tar_has_secret(keyed, ["sk', '-KEYVALUE123"]), "a returned write holding a key is caught"'),
+        add('        (d / "key.txt").write_text("api_', 'key = ', 'abc', 'defgh12345678\\n")'),
+        add('    secret = "CANARY', '-ENV-NOTE-917"'),
+    ]
+    assert [leaks._look(line) for line in fixtures] == [""] * len(fixtures)
+    real = add('    key = "sk', '-live-', '9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"')
+    assert leaks._look(real) == "api key / token"
+    assigned = add('api_', 'key = ', '9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c')
+    assert leaks._look(assigned) == "api key / token"
+    upper = add('api_', 'key = ', '9F8A7B6C5D4E3F2A')
+    assert leaks._look(upper) == "api key / token"
+
+
+def test_a_random_key_with_a_known_substring_is_still_flagged():
+    import secrets, string
+    from swarm.core import privacy
+    from swarm.core.landing import leaks
+    alphabet = string.ascii_letters + string.digits
+    def rand(n):
+        return "".join(secrets.choice(alphabet) for _ in range(n))
+    sk_key = "sk-" + rand(4) + "1234" + rand(12)
+    assert privacy.privacy_unsafe("key = " + sk_key)
+    assert leaks._look("key = " + sk_key) == "api key / token"
+    api_key = rand(4) + "abcd" + rand(20)
+    assert len(api_key) == 28
+    assigned = "api_key = " + api_key
+    assert privacy.privacy_unsafe(assigned)
+    assert leaks._look(assigned) == "api key / token"

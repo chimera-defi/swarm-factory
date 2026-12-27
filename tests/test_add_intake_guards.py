@@ -1,5 +1,6 @@
 """`swarm add` catches briefs that would otherwise die or run against the wrong inputs."""
 import argparse
+import pathlib
 
 import pytest
 
@@ -157,6 +158,17 @@ def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys
     (repo / "out" / "result.csv").write_text("old\n")
     _add(sw, tmp_path, "writecsv", _brief(repo, "Read a.txt, check it and write out/result.csv.\n"))
     assert "out/result.csv exists in" not in capsys.readouterr().out, "a named write target is not an input"
+
+
+def test_sample_briefs_do_not_warn_about_files_they_ask_to_create(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for i, src in enumerate((root / "examples/slugify/slugify.md", root / "examples/briefs/fix-a-bug.md")):
+        text = src.read_text().replace("/absolute/path/to/project", str(repo))
+        _add(sw, tmp_path, f"sample{i}", text)
+        out = capsys.readouterr().out
+        assert "named in the brief does not exist" not in out, out
 
 
 def test_oversized_brief_with_a_literal_key_is_rejected_before_it_is_split(swarm_stack, tmp_path):

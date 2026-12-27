@@ -31,6 +31,7 @@ class Receipt:
     frame: str = ""
     templates: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=dict)
+    preflight: dict = field(default_factory=dict)
 def receipt_path(out_dir, job_id) -> Path:
     return Path(out_dir) / f"{job_id}.json"
 def write_receipt(path, receipt) -> Path:

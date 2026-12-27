@@ -51,6 +51,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | `fails [--cause C] [--limit N]` | Recent failures with cause and detail. |
 | `stats [--window 24h\|7d\|all]` | Settings and their results, as JSON. |
 | `sql 'SELECT ...'` | Read-only query on the telemetry database. |
+| `research new QID QUESTION --objective TEXT` | Add one research question and its objective to the research ledger (options `--question`, `--metric`, `--direction max\|min`, `--baseline`). Other actions: `status`, `init`, `relay`, `arms`, `referee`, `score`, `backoff`, `artifacts`. |
 
 ## Brief format
 
@@ -72,7 +73,7 @@ One change in this repo, under about 20 minutes: what to do, the one narrow test
 |---|---|
 | `priority: N` | Higher runs first. Default 5. |
 | `model:` | Ask for a specific model. |
-| `check: CMD` | Must exit 0 before the job counts as ok. |
+| `check: CMD` | Must exit 0 before the job counts as ok. A check that already fails on the base commit is not blamed on the job: the result row and `swarm show` say plainly that the check failed on the base too. |
 | `output: PATH` | An ok job must leave this file. |
 | `after: ID[,ID]` | Start only once those jobs ended ok. |
 | `review: none` | Queue no automatic review. The branch then counts as approved for landing. |
@@ -99,6 +100,8 @@ Swarm keeps state in its checkout. `SWARM_ROOT` overrides the location.
 ## Public copy
 
 `swarm sync-public` publishes `main` to `export.remote` as one commit, after the checks below and the copy's own tests. `scripts/export.sh OUTDIR` builds and checks the same copy without publishing it. Both need [gitleaks](https://github.com/gitleaks/gitleaks) on `PATH` and refuse without it. Without `export.remote`, `sync-public` says that nothing is published and exits 0.
+
+Publishing also refuses while `export.private` is empty and your config names no private value of its own: those names are the leak guard. Put at least one word of your own in `export.private`, such as your account, organisation or a private repository name, that must never appear in the public copy. `SWARM_EXPORT_PRIVATE_NAMES` supplies extra words for one run.
 
 The copy is refused for:
 
@@ -396,6 +399,9 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `review.holdout` | `0.25` | Share of jobs that keep the full review anyway, to compare against. |
 | `review.tiny_lines` | `15` | Most changed lines of a tiny change. |
 | `review.ask_cmd` | `{}` | Reviewers outside the lanes for `swarm ask`: name -> command list; {file} is the prompt file. |
+| `verify.preflight` | `"off"` | Pre-flight checks before a review is queued: off, shadow (record only) or enforce (one repair turn, then hold the review). true means enforce, false off. |
+| `verify.preflight_share` | `100` | Percent of eligible jobs that get pre-flight, 0 to 100, chosen by a hash of the base job id so a retry stays in the same arm. |
+| `verify.preflight_repos` | `[]` | Repo names that get pre-flight. Empty: all repos. |
 | `gateway.url` | `""` | Its local address, for lanes with via_gateway. Empty: off. |
 | `gateway.key_file` | `""` | File with its key. |
 | `meter.browser_model` | `""` | Model of the Claude session that reads a lane with meter: browser. Empty: its default. |

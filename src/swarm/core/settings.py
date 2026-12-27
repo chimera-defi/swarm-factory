@@ -234,6 +234,10 @@ SETTINGS = {
     "review.holdout": (0.25, "Share of jobs that keep the full review anyway, to compare against."),
     "review.tiny_lines": (15, "Most changed lines of a tiny change."),
     "review.ask_cmd": ({}, "Reviewers outside the lanes for `swarm ask`: name -> command list; {file} is the prompt file."),
+    # pre-flight canary
+    "verify.preflight": ("off", "Pre-flight checks before a review is queued: off, shadow (record only) or enforce (one repair turn, then hold the review). true means enforce, false off."),
+    "verify.preflight_share": (100, "Percent of eligible jobs that get pre-flight, 0 to 100, chosen by a hash of the base job id so a retry stays in the same arm."),
+    "verify.preflight_repos": ([], "Repo names that get pre-flight. Empty: all repos."),
     # a proxy of yours that holds the provider keys
     "gateway.url": ("", "Its local address, for lanes with via_gateway. Empty: off."),
     "gateway.key_file": ("", "File with its key."),
@@ -440,6 +444,14 @@ def problems(cfg):
     """Settings whose type differs from their default's, one line each."""
     out = []
     def check(label, default, value):
+        if label == "verify.preflight":
+            if value is not None and not (isinstance(value, bool) or value in ("off", "shadow", "enforce")):
+                out.append(f"verify.preflight: must be off, shadow, enforce, true or false (got {value!r})")
+            return
+        if label == "verify.preflight_share":
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100):
+                out.append(f"verify.preflight_share: must be a number 0..100 (got {value!r})")
+            return
         if value is None or (isinstance(default, (int, float)) and not isinstance(default, bool) and isinstance(value, (int, float)) and not isinstance(value, bool)): return
         if not isinstance(value, type(default)): out.append(f"{label}: must be {_kind(default)} (got {type(value).__name__})")
     for key, (default, _) in SETTINGS.items(): check(key, default, _dig(cfg, key))

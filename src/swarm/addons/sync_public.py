@@ -319,7 +319,8 @@ def _run(state):
             r = subprocess.run(["bash", str(repo / "scripts" / "export.sh"), str(out)], cwd=repo, env=env,
                                capture_output=True, text=True)
             if r.returncode:
-                raise MirrorError("export: " + _err(r), r.stderr)
+                msg = _err(r)
+                raise MirrorError(msg if msg.startswith("export:") else "export: " + msg, r.stderr)
             clone = state / "mirror" / "public"
             _clone(clone, remote)
             branch, head = _prepare(clone)

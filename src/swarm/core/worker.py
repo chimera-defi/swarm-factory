@@ -154,7 +154,9 @@ def session_receipt(task, tree, start):
         env = _run.check_env(); rc2, text = _run.run_check(check, where, env)
         if rc2 != 0:
             task["check_tail"] = (text or "").strip()[-160:]
-            if not (rc2 is not None and tree and _run.check_fails_on_base(tree, check, env, rc2, text)):
+            if rc2 is not None and tree and _run.check_fails_on_base(tree, check, env, rc2, text):
+                task["check_base_failed"] = (text or "").strip()[-160:]
+            else:
                 missing.append(f"check command failed (rc={rc2})" if rc2 is not None else f"check command failed: {text[:80]}")
     if output:
         p = pathlib.Path(os.path.expanduser(output)); p = p if p.is_absolute() else pathlib.Path(where) / p
@@ -180,7 +182,7 @@ def run_session(lane, task, tree, brief, limit, name):
         base = f"{name}-{task['id']}"; name = base; i = 2; taken = False
         while _crss_has(name, 30, False): name = f"{base}-{i}"; i += 1
     try:
-        if taken: log.write_text(f"crss: {name} already exists\n")
+        if taken: log.write_text(f"session {name} already exists\n")
         else:
             r = _crss("spawn", name, task["cwd"], "--brief", str(bf), capture_output=True, text=True)
             if r.returncode:
@@ -559,13 +561,15 @@ def _emit_receipt(lane, task, result, detail, start, end, log, out_dir=None):
             hook_result = run_hooks(job, kind, diff, final_text, task.get("brief") or "")
         except Exception as e:
             hook_result = {"_error": {"status": "error", "error": f"{type(e).__name__}: {e}"[:200]}}
+        cause = "" if ok else _causes.classify_error(f"{result} {detail}", rc=1)
+        if not ok and str(result).startswith("fail preflight:"): cause = str(result).removeprefix("fail ").split()[0]
         rec = _receipt_mod.Receipt(task=job, attempt=int(task.get("attempt", 1) or 1), lane=str(lane),
             provider=str(cfg.get("provider") or pools.LANES.get(lane, ("", ""))[1] if lane in pools.LANES else ""), model_asked=str(cfg.get("model") or ""),
             model_used=str(task.get("model_eff") or cfg.get("model") or ""), where="box" if task.get("box_only") or task.get("box_id") else "host",
             box_id=str(task.get("box_id") or ""), queued=f["queued"], start=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
             end=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end)), rc=0 if ok else 1, result=str(result),
-            cause="" if ok else _causes.classify_error(f"{result} {detail}", rc=1), tokens=f["tokens"], cost_usd=f["cost_usd"], cost_source=f["cost_source"],
-            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result)
+            cause=cause, tokens=f["tokens"], cost_usd=f["cost_usd"], cost_source=f["cost_source"],
+            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result, preflight=dict(task.get("preflight") or {}))
         _receipt_mod.write_receipt(_receipt_mod.receipt_path(out_dir or OUT, job), rec)
     except Exception: pass
 def _mark_tried(task, lane):
@@ -680,6 +684,18 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     if cancel_requested(tid):
         _execute.close_job(lane, task, "cancelled", got, log, start=start); release(); return
     ltext = _execute.log_text(log)
+    pf_gate = task.get("_preflight_gate") if state == "ok" else None
+    if pf_gate:
+        check = pf_gate.get("check") or "unknown"
+        prompt = pf_gate.get("prompt") or ""
+        state = f"fail preflight:{check}"; got = prompt or got
+        if not pf_gate.get("already"):
+            _execute.close_job(lane, task, state, got, log, start=start, duration=True, receipt_detail=got, task_detail=got)
+            release(); _drop_reviews(tid)
+            why = (prompt + "\n\n" if prompt else "") + f"{pf_gate.get('marker') or 'Pre-flight repair turn already used'} ({check})"
+            if _run.requeue_once(task, why): note(lane, tid, "requeued", "preflight repair turn", check)
+            else: note(lane, tid, "preflight repair not queued", check)
+            _run.move(file, done_dir); return
     box_job = task.get("box_only") or task.get("box_id") or task.get("ssh_only")
     shared_error = "" if box_job else _run.stray_shared_change(task, log)
     if shared_error:

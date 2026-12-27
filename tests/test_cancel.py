@@ -197,6 +197,11 @@ def test_add_prints_who_will_wake_it_or_why_not(monkeypatch, capsys):
     other = r / "wake2.md"; other.write_text(f"cwd: {repo}\nlane: free\nAnother task; run the narrow test.\n")
     sw.cmd_add(argparse.Namespace(file=str(other), id="wake2", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
     out = capsys.readouterr().out
+    assert "no wake:" not in out, "no wake line on an install with no bus or session tool"
+    monkeypatch.setattr(recipient.settings, "session_cli", lambda: "/usr/bin/crss")
+    third = r / "wake3.md"; third.write_text(f"cwd: {repo}\nlane: free\nA third task; run the narrow test.\n")
+    sw.cmd_add(argparse.Namespace(file=str(third), id="wake3", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
+    out = capsys.readouterr().out
     assert "no wake:" in out and "no asking session" in out, out
 
 

@@ -783,8 +783,13 @@ def append_dropped(root, branches, why, successor=None):
     root, branches = pathlib.Path(root), [str(b) for b in branches if b] or ["-"]
     succ = successor_id(why) if successor is None else str(successor or "")
     clean = lambda x: re.sub(r"\s+", " ", str(x)).strip()
-    with open(root / "dropped.tsv", "a") as f:
-        for br in branches: f.write("\t".join((clean(br), clean(why), clean(succ))) + "\n")
+    lines = "".join("\t".join((clean(br), clean(why), clean(succ))) + "\n" for br in branches)
+    parent = os.path.dirname(os.path.abspath(root / "dropped.tsv"))
+    if parent: os.makedirs(parent, exist_ok=True)
+    with open(root / "dropped.tsv", "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try: f.write(lines); f.flush()
+        finally: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def _review_brief_sha(root, stem):
@@ -827,6 +832,35 @@ def final_row(root, tid):
     for r in rows(status_file(root))[-6000:]:
         if r.job_id != "-" and CHAIN_RE.sub("", r.job_id) == base: last = r.raw.split("\t")
     return last
+
+
+def brief_line(root, conf, ids=None):
+    """Queued/ready/stalled counts, or one `ID state` line per requested ID (queued when only in the queue, unknown flagged)."""
+    root = pathlib.Path(root)
+    if ids:
+        last = {r.job_id: r.status for r in rows(status_file(root)) if r.job_id != "-"}
+        queued = {p.stem for p in (root / "queue").glob("*.md")}
+        return "\n".join(f"{tid} {last.get(tid) or ('queued' if tid in queued else 'unknown')}" for tid in ids)
+    snap = snapshot(root, conf)
+    return f"queued {snap['queue']['total']} ready {snap['ready_count']} stalled {len(snap['stalled'])}"
+
+
+def history_lines(root, pattern, limit=10, full=False):
+    """Last `limit` STATUS.tsv events whose job id matches the regex, chronological; full keeps the raw rows."""
+    rx = re.compile(pattern)
+    found = [r for r in rows(status_file(root)) if r.job_id != "-" and rx.search(r.job_id)]
+    n = max(0, int(limit))
+    return [r.raw if full else f"{r.ts}\t{r.job_id}\t{r.status}" for r in (found[-n:] if n else [])]
+
+
+def status_extra(root, conf, a):
+    """Output for `swarm status --history` / `--brief`, or None when neither flag is set; ValueError on a bad regex."""
+    if (pattern := getattr(a, "history", None)) is not None:
+        try: return "\n".join(history_lines(root, pattern, getattr(a, "limit", 10), getattr(a, "all", False)))
+        except re.error as e: raise ValueError(f"bad history regex {pattern!r}: {e}") from e
+    if getattr(a, "brief", False):
+        return brief_line(root, conf, getattr(a, "ids", None))
+    return None
 
 
 def briefs_line(root, days=7):

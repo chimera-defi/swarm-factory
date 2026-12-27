@@ -44,7 +44,7 @@ Edit `~/.config/swarm/routing.json`:
 | `lanes.*.gateway`, `lanes.*.cost` | The provider's name, and a short note such as `flat plan` or `free`. Both are for reports. |
 | `lanes.*.privacy` | `any` lets the lane see every repo. Use `public` for a provider that may train on what it sees. |
 | `lanes.*.cap` | Jobs at once on that plan. Start with 1. |
-| `kinds.build`, `kinds.review`, `kinds.scan` | Your lane names, best first. `swarm ask KIND`, the reports and the pick of a second-try lane read them; they do not decide which lane takes a job or a review. |
+| `kinds.build`, `kinds.review`, `kinds.scan` | Your lane names, best first. `swarm ask --lane scan\|review\|plan PROMPT_FILE`, the reports and the pick of a second-try lane read them; they do not decide which lane takes a job or a review. |
 | `review` | Optional. `{"other_model": true}` has another model review each branch; `{"count": 2}` asks for two reviews. |
 | `repos.workspace` | The folder that holds your user's repos. |
 | `landing` | See below. Leave it out and nothing merges into their repos. |
@@ -74,7 +74,7 @@ Check: `status` prints an empty queue and your lanes.
 It must keep running after your session ends, so give it to systemd:
 
 ```sh
-systemd-run --user --unit=swarm --property=Restart=on-failure --working-directory="$PWD" --setenv=PATH="$PATH" "$PWD/current/swarm" run
+systemd-run --user --unit=swarm --property=Restart=on-failure --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" run
 ```
 
 Check: `systemctl --user is-active swarm` says `active`. This lasts until the machine restarts. For a permanent service, write a normal unit file with the absolute path this command expands to.
@@ -82,7 +82,7 @@ Check: `systemctl --user is-active swarm` says `active`. This lasts until the ma
 If your user wants merges without anyone asking, add a landing pass every 15 minutes:
 
 ```sh
-systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory="$PWD" --setenv=PATH="$PATH" "$PWD/current/swarm" train
+systemd-run --user --unit=swarm-train --on-calendar='*:0/15' --working-directory="$PWD" --setenv=PATH="$PATH" --setenv=SWARM_ROUTING="$SWARM_ROUTING" "$PWD/current/swarm" train
 ```
 
 ## 6. Prove it with one job
@@ -130,6 +130,15 @@ Say what is running, which repos it may merge into, which plans it uses, and how
 ```sh
 current/swarm drain                       # finish running jobs, start no more for 4 hours or until `resume`
 systemctl --user stop swarm        # stop; unfinished work is saved
+```
+
+## Run the tests
+
+Run the tests in a separate clone or worktree, not in this deployed checkout: there the test guard stops pytest writing its cache into the installation and exits 97 after the tests pass.
+
+```sh
+uv sync --frozen
+uv run --frozen pytest -q
 ```
 
 ## Next

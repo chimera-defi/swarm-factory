@@ -143,3 +143,21 @@ def test_host_blocked_report_never_ends_ok_and_stops_after_one_retry(swarm_stack
     assert "fail blocked" in states(run, "blind"), states(run, "blind")
     assert sr.report_outcome(rows_for(run, "blind")[-1]) == "fail"
     assert not list((root / "queue").glob("blind*")), "the retry must stop, never keep looping"
+
+
+def test_a_check_that_fails_on_the_base_is_noted_not_blamed(swarm_stack, tmp_path, fake_bin, capsys):
+    stack = swarm_stack({"laneA": lane(tool="opencode", model="test/a", gateway="test", cap=1, privacy="any")})
+    root, run = boot(stack, fake_bin)
+    fake_opencode(fake_bin, "echo x > feat.txt\ngit add -A\ngit -c user.name=t -c user.email=t@t commit -qm feat\necho ok")
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(root / "queue", "basefail", repo, "Do the work.\n",
+              extra='check: python3 -c "import sys; print(\'FAIL always\'); sys.exit(1)"\nreview: none\n')
+    worker_once(run, root, "laneA")
+    last = rows_for(run, "basefail")[-1]
+    assert last[3] == "ok" and "check failed on the base too" in last[4], last
+    from swarm.addons import views
+    views.job_show(root, "basefail", "done", root / "done" / "basefail.md", {"lane": "laneA"}, lambda *a: "")
+    out = capsys.readouterr().out
+    assert "failed on the base too" in out, out
+    ref = pathlib.Path(__file__).resolve().parents[1] / "docs/REFERENCE.md"
+    assert "check failed on the base too" in ref.read_text()

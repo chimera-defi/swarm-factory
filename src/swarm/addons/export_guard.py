@@ -56,7 +56,7 @@ PUBLIC_KEYS = re.compile(r"^(?:kinds|limits|frames|schedule|prices|groom|quota|b
 COMMAND_KEYS = re.compile(r"_cmd$|_install$|^site\.passthrough|^landing\.tests|^review\.ask_cmd")
 NAME_KEYS = {"site.owners", "site.desks", "site.retired", "site.supply_only", "landing.tests"}   # objects whose keys are names too
 REPO_KEYS = {"repos.private", "repos.extra_private", "repos.unowned"}
-PLAIN_WORDS = {"host", "server", "localhost", "127.0.0.1", "agents", "user", "root", "swarm", "home", "true", "false", "none", "main", "master", "test", "tests", "secrets", "swarm-", "-swarm"}
+PLAIN_WORDS = {"host", "server", "localhost", "127.0.0.1", "agents", "user", "root", "swarm", "home", "true", "false", "none", "main", "master", "test", "tests", "secrets", "swarm-", "-swarm", "shadow", "enforce"}
 BIN_DIRS = (".local/bin", "/usr/bin", "/usr/local/bin", "/bin")   # where a tool stands says nothing; its name may
 PLAIN_TAILS = {".claude/CLAUDE.md", ".local/bin", ".local/state", "workspace", "secrets",
                "workspace/project"}   # the example repo of the docs, so a config copied from them names nothing

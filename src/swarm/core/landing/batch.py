@@ -53,10 +53,12 @@ def rbb_text(cwd, chunk, ids=(), review="none"):
 
 def record_dropped_rb(root, repo_id, tips):
     """A dropped resolver's branch tips, so the train does not queue the same conflict again."""
-    state = lstate.json_read(root / "train.json", {})
-    receipts = state.setdefault("dropped_rb", {})
-    receipts.update({repo_id + "\0" + br: tip for br, tip in tips.items() if tip})
-    lstate.json_write(root / "train.json", state)
+    root = pathlib.Path(root)
+    with lstate.try_lock(root / ".train.lock", wait=True) as _lock:
+        state = lstate.json_read(root / "train.json", {})
+        receipts = state.setdefault("dropped_rb", {})
+        receipts.update({repo_id + "\0" + br: tip for br, tip in tips.items() if tip})
+        lstate.json_write(root / "train.json", state)
 
 
 def ready_names(root):

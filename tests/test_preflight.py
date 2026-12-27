@@ -173,3 +173,129 @@ def test_the_time_limit_reaches_the_diff_scan(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight.leaks, "worktree_lines", lambda wt, sha, timeout: seen.append(timeout) or [])
     run_preflight(repo, base, "cwd: %s\nlane: any\n" % repo, noop_expected=True, timeout_s=7)
     assert len(seen) == 1 and 0 < seen[0] <= 7
+
+
+LANES = {"laneA": {"tool": "opencode", "model": "test/a", "gateway": "test", "cap": 1, "privacy": "any", "time_limit_s": 3600, "cost": "test"},
+         "laneB": {"tool": "opencode", "model": "test/b", "gateway": "test", "cap": 1, "privacy": "any", "time_limit_s": 3600, "cost": "test"}}
+
+
+def _job_env(swarm_stack, tmp_path, fake_bin, mode):
+    from fixtures_retry import boot, fake_opencode, put_brief
+    stack = swarm_stack(LANES, verify={"preflight": mode, "preflight_share": 100})
+    root, run = boot(stack, fake_bin)
+    repo = mkrepo(tmp_path / "repo")
+    return stack, root, run, repo, boot, fake_opencode, put_brief
+
+
+def _receipt(root, job):
+    import json
+    return json.loads((root / "out" / f"{job}.json").read_text())
+
+
+def test_off_changes_nothing(swarm_stack, tmp_path, fake_bin):
+    stack, root, run, repo, boot, fake_opencode, put_brief = _job_env(swarm_stack, tmp_path, fake_bin, "off")
+    fake_opencode(fake_bin, "printf 'def broken(:\n    pass\n' > bad.py\ngit add bad.py\ngit -c user.name=t -c user.email=t@t commit -qm work\n")
+    put_brief(root / "queue", "pf-off", repo, "Fix the bug in foo.py and commit it.")
+    from fixtures_retry import worker_once
+    worker_once(run, root, "laneA")
+    assert (root / "queue" / "rv-pf-off.md").exists(), "off still queues the review"
+    assert not list((root / "queue").glob("pf-off-retry*.md"))
+    assert not _receipt(root, "pf-off").get("preflight")
+
+
+def test_shadow_records_and_still_queues_review(swarm_stack, tmp_path, fake_bin):
+    stack, root, run, repo, boot, fake_opencode, put_brief = _job_env(swarm_stack, tmp_path, fake_bin, "shadow")
+    fake_opencode(fake_bin, "printf 'def broken(:\n    pass\n' > bad.py\ngit add bad.py\ngit -c user.name=t -c user.email=t@t commit -qm work\n")
+    put_brief(root / "queue", "pf-shadow", repo, "Fix the bug in foo.py and commit it.")
+    from fixtures_retry import worker_once
+    worker_once(run, root, "laneA")
+    assert (root / "queue" / "rv-pf-shadow.md").exists(), "shadow only records"
+    rec = _receipt(root, "pf-shadow")["preflight"]
+    assert rec["mode"] == "shadow" and rec["arm"] == "on" and rec["ok"] is False
+    assert rec["failed"] == ["syntax"] and rec["repaired"] is False and rec["elapsed_s"] >= 0
+    assert not list((root / "queue").glob("pf-shadow-retry*.md"))
+
+
+def test_enforce_gives_one_repair_turn_then_reviews_when_fixed(swarm_stack, tmp_path, fake_bin):
+    stack, root, run, repo, boot, fake_opencode, put_brief = _job_env(swarm_stack, tmp_path, fake_bin, "enforce")
+    fake_opencode(fake_bin, "if grep -q broken bad.py 2>/dev/null; then printf 'def ok():\n    return 1\n' > bad.py; "
+                            "else printf 'def broken(:\n    pass\n' > bad.py; fi\n"
+                            "git add -A\ngit -c user.name=t -c user.email=t@t commit -qm work\n")
+    put_brief(root / "queue", "pf-fix", repo, "Fix the bug in foo.py and commit it.")
+    from fixtures_retry import worker_once
+    worker_once(run, root, "laneA")
+    retry = root / "queue" / "pf-fix-retry.md"
+    assert retry.exists() and "Pre-flight verification failed" in retry.read_text() and "syntax" in retry.read_text()
+    assert not list((root / "queue").glob("rv-*.md")), "the first failing attempt queues no review"
+    first = _receipt(root, "pf-fix")["preflight"]
+    assert first["mode"] == "enforce" and first["arm"] == "on" and first["ok"] is False and first["failed"] == ["syntax"]
+    worker_once(run, root, "laneA")
+    assert any(p.name.startswith("rv-") for p in (root / "queue").glob("*.md")), "fixed repair is reviewed"
+    assert not list((root / "queue").glob("pf-fix-retry*.md")), "exactly one repair turn"
+    repaired = _receipt(root, "pf-fix-retry")["preflight"]
+    assert repaired["ok"] is True and repaired["repaired"] is True
+
+
+def test_enforce_still_broken_keeps_branch_and_queues_no_review(swarm_stack, tmp_path, fake_bin):
+    stack, root, run, repo, boot, fake_opencode, put_brief = _job_env(swarm_stack, tmp_path, fake_bin, "enforce")
+    fake_opencode(fake_bin, "printf 'def broken(:\n    pass\n' > bad.py\necho \"# $(git rev-parse --short HEAD)\" >> bad.py\ngit add bad.py\ngit -c user.name=t -c user.email=t@t commit -qm work\n")
+    put_brief(root / "queue", "pf-bad", repo, "Fix the bug in foo.py and commit it.")
+    from fixtures_retry import worker_once
+    worker_once(run, root, "laneA")
+    worker_once(run, root, "laneA")
+    assert not list((root / "queue").glob("rv-*.md")), "still failing queues no review"
+    branches = git(repo, "branch", "--list", "lane/*")
+    assert "lane/pf-bad-swarm" in branches, "the original branch is kept"
+    rec = _receipt(root, "pf-bad-retry")
+    assert rec["result"] == "fail preflight:syntax" and rec["cause"] == "preflight:syntax"
+    assert rec["preflight"]["ok"] is False and rec["preflight"]["failed"] == ["syntax"]
+
+
+def test_crash_in_preflight_lets_the_job_through(swarm_stack, tmp_path, fake_bin, monkeypatch):
+    stack, root, run, repo, boot, fake_opencode, put_brief = _job_env(swarm_stack, tmp_path, fake_bin, "enforce")
+    from swarm.core import preflight
+    monkeypatch.setattr(preflight, "run_preflight", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    fake_opencode(fake_bin, "printf 'x = 1\n' > ok.py\ngit add ok.py\ngit -c user.name=t -c user.email=t@t commit -qm work\n")
+    put_brief(root / "queue", "pf-crash", repo, "Fix the bug in foo.py and commit it.")
+    from fixtures_retry import worker_once
+    worker_once(run, root, "laneA")
+    assert (root / "queue" / "rv-pf-crash.md").exists(), "a crashing preflight never holds the review"
+    rec = _receipt(root, "pf-crash")["preflight"]
+    assert rec["ok"] is True and rec["failed"] == [] and rec["error"] == "RuntimeError"
+
+
+def test_same_base_id_always_gets_the_same_arm():
+    from swarm.core import preflight, prompt
+    assert preflight.arm_for("pf-arm-1", 50) == preflight.arm_for("pf-arm-1-retry", 50)
+    assert preflight.arm_for("pf-arm-1", 50) == preflight.arm_for("pf-arm-1-cont", 50)
+    assert preflight.arm_for("pf-arm-1", 100) == "on" and preflight.arm_for("pf-arm-1", 0) == "control"
+    for i in range(50):
+        tid = f"job-{i}"
+        assert preflight.arm_for(tid, 50) == ("on" if prompt.trial_arm(tid, "preflight", 0.5) else "control")
+
+
+def test_preflight_stats_counts_both_arms_with_reviews_and_retries(tmp_path, monkeypatch):
+    import datetime as dt, json
+    from swarm.core import telemetry as T
+    from swarm.addons import views
+    routing = tmp_path / "routing.json"; routing.write_text(json.dumps({"lanes": {}}))
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(T.routing, "PATH", routing)
+    out = tmp_path / "out"; out.mkdir()
+    con = T.connect()
+    now = dt.datetime.now(dt.timezone.utc)
+    iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    for job, landed, fresh in (("a", 1, 100), ("a-retry", 0, 20), ("rv-a", 0, 30), ("c", 0, 40), ("b", 1, 200)):
+        con.execute("INSERT INTO jobs (id,job,lane,kind,brief_type,queued,started,ended,ok,success,landed,tok_in_fresh,tok_output) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", (job, job, "fw", "work", "build", iso, iso, iso, 1, 1, landed, fresh, 0))
+    con.commit(); con.close()
+    (out / "a.json").write_text(json.dumps({"task": "a", "lane": "fw", "end": iso, "preflight": {"mode": "enforce", "arm": "on", "ok": False, "failed": ["syntax"], "repaired": False, "elapsed_s": 0.1}}))
+    (out / "a-retry.json").write_text(json.dumps({"task": "a-retry", "lane": "fw", "end": iso, "preflight": {"mode": "enforce", "arm": "on", "ok": True, "failed": [], "repaired": True, "elapsed_s": 0.1}}))
+    (out / "c.json").write_text(json.dumps({"task": "c", "lane": "fw", "end": iso, "preflight": {"mode": "enforce", "arm": "on", "ok": False, "failed": ["syntax"], "repaired": False, "elapsed_s": 0.1}}))
+    (out / "b.json").write_text(json.dumps({"task": "b", "lane": "fw", "end": iso, "preflight": {"mode": "enforce", "arm": "control", "ok": True, "failed": [], "repaired": False, "elapsed_s": 0.0}}))
+    got = views.preflight_stats(T, "24h")
+    on, control = got["on"], got["control"]
+    assert on["jobs"] == 3 and on["landed"] == 1
+    assert on["fresh_tokens_per_landed_job"] == 190, on
+    assert on["failures"] == {"syntax": 2} and on["repairs_worked"] == 1
+    assert control["jobs"] == 1 and control["landed"] == 1 and control["fresh_tokens_per_landed_job"] == 200

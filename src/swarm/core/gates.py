@@ -279,7 +279,9 @@ def output_gate(task, state):
         env = check_env(); rc, text = run_check(cmd, where, env)
         if rc != 0:
             task["check_tail"] = text.strip()[-160:]
-            if rc is not None and tree and check_fails_on_base(tree, cmd, env, rc, text): return None
+            if rc is not None and tree and check_fails_on_base(tree, cmd, env, rc, text):
+                task["check_base_failed"] = (text or "").strip()[-160:]
+                return None
             return "fail check_failed"
     return None
 

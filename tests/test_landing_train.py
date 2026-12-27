@@ -959,3 +959,63 @@ def test_swarm_land_waits_for_a_busy_train(swarm_stack, tmp_path):
         ok = swarm_land(repo, "lane/x-swarm", "true", st.root, sleep=lambda s: fcntl.flock(fh, fcntl.LOCK_UN))
     assert ok.returncode == 0 and ok.stdout.count("merge train busy") == 1, ok.stdout + ok.stderr
     assert (repo / "b.txt").exists(), "the branch landed after the wait"
+
+
+def _lock_holder(path):
+    code = (
+        "import fcntl, sys\n"
+        f"f = open({str(path)!r}, 'a')\n"
+        "fcntl.flock(f.fileno(), fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    import subprocess as _sp
+    import sys as _sys
+    proc = _sp.Popen([_sys.executable, "-c", code], stdin=_sp.PIPE, stdout=_sp.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "locked"
+    return proc
+
+
+def test_record_dropped_rb_waits_for_the_train_lock_and_writes_atomically(tmp_path):
+    from swarm.core.landing import batch as B
+    holder = _lock_holder(tmp_path / ".train.lock")
+    done = threading.Event()
+    t = threading.Thread(target=lambda: (B.record_dropped_rb(tmp_path, "repo", {"lane/x-swarm": "tip1"}), done.set()))
+    try:
+        t.start()
+        assert not done.wait(0.3), "record_dropped_rb wrote train.json while another process held the train lock"
+    finally:
+        holder.stdin.close()
+        holder.wait(timeout=10)
+        t.join(timeout=10)
+    assert done.is_set()
+    state = json.loads((tmp_path / "train.json").read_text())
+    assert state["dropped_rb"] == {"repo\0lane/x-swarm": "tip1"}
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_record_dropped_rb_concurrent_processes_keep_every_update(tmp_path):
+    import subprocess as _sp
+    import sys as _sys
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from swarm.core.landing import batch\n"
+        "root, n = sys.argv[2], sys.argv[3]\n"
+        "for i in range(20):\n"
+        "    batch.record_dropped_rb(root, f'repo{n}', {f'lane/b{i}-swarm': f'tip{i}'})\n"
+    )
+    procs = [_sp.Popen([_sys.executable, "-c", code, str(pathlib.Path(__file__).resolve().parents[1] / "src"), str(tmp_path), str(n)]) for n in range(4)]
+    for p in procs:
+        assert p.wait(timeout=30) == 0
+    state = json.loads((tmp_path / "train.json").read_text())
+    assert len(state["dropped_rb"]) == 80
+
+
+def test_train_refreshes_land_ready_after_a_merge(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "aa", [("a.txt", "a\n")])
+    (root / "LAND_READY.tsv").write_text("repo\tlane/aa-swarm\t1\tland\tnone\tREADY\t\n")
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert ": merged " in out, out
+    assert "lane/aa-swarm" not in (root / "LAND_READY.tsv").read_text()

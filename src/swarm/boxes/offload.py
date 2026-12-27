@@ -113,8 +113,8 @@ def heavy_host_hold(lane, task, tree):
     if host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree)): return False   # this brief can never run on a box
     return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < settings.get("sandbox.box_wait_s", pools.R)
 def ssh_open():
-    """The SSH box may take a new job. Not while a restart waits: only Agent37 jobs are adopted by the next runner, so an SSH job would hold the restart up."""
-    return _run.sandbox_ssh.available() and _run.draining() != "restart"
+    """The SSH box may take a new job. Not while a fresh restart waits (only Agent37 jobs are adopted); once the drain passes its limit, SSH starts resume."""
+    return _run.sandbox_ssh.available() and (_run.draining() != "restart" or _run.drain_bound_reached())
 def box_available():
     """Some box provider can take a job now."""
     return ssh_open() or agent37.available() or bool(_own_providers())
@@ -125,7 +125,11 @@ def offload_why(lane, task=None, tree=None):
     if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
     if task and a37_only(task, tree) and not agent37.available(): return ""   # the SSH slot cannot take it: run on host, never starve waiting for Agent37
     if task and (host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree))): return ""
-    if _run.draining() == "restart": return "" if task and (same_path_brief(task, tree) or (task.get("opts") or {}).get("ssh_only")) else "restart drain"   # no new host, SSH-box or grouped starts
+    if _run.draining() == "restart":
+        if task and same_path_brief(task, tree): return ""
+        if task and (task.get("opts") or {}).get("ssh_only"):
+            return "ssh slot free" if _run.drain_bound_reached() and ssh_first(lane, task, tree) else ""
+        return "restart drain"   # no new host, SSH-box or grouped starts
     if pools.R["lanes"].get(lane, {}).get("boxes_only"): return "boxes-only lane"
     limit = settings.get("tick.offload_load", pools.R)
     if limit < 0: limit = (os.cpu_count() or 1) * float(settings.get("tick.offload_load_frac", pools.R))
@@ -380,7 +384,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     writes = task.get("box_writes") or {}; wrels = list(writes.values())
     collect = (o.get("collect", "") + (f' -C "$HOME" {" ".join(shlex.quote(r) for r in wrels)}' if wrels else ""))
     ssh_only = login or o.get("ssh_only")   # never spills onto a billed or cloud box
-    restart = _run.draining() == "restart"
+    restart = _run.draining() == "restart" and not _run.drain_bound_reached()
     box = BoxRun(lane, task, tree, fresh, login, att)
     if att: order = [found["agent37"]]
     elif ssh_only:
@@ -765,7 +769,7 @@ def offload(lane, task, tree, brief, limit, fresh=False):
             release_group(); return "cancelled", "-", log.name
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
-        if _run.draining() == "restart": _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
+        if _run.draining() == "restart" and not _run.drain_bound_reached(): _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
         if _run.host_busy():
             task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "back to queue: " + _scrub_box_error(task, e)[:110])
             return "held", "-", log.name

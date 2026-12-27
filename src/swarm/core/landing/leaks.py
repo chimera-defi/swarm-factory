@@ -1,6 +1,6 @@
 """What a branch must not bring to main in the repos of landing.scan_repos: an address, a login, a key, or a value of this installation's own config.
 A finding names its kind and file:line, never the value. The looks come from core/privacy; without a readable config only those are checked."""
-import fnmatch, os, re
+import fnmatch, hashlib, os, re
 
 from swarm.core import config, privacy, settings
 from swarm.core.landing import state as landing_state
@@ -10,6 +10,13 @@ _WHOLE = lambda value, kind: (r"(?<!\d)" if re.fullmatch(r"[\d.,\s-]+", value) e
 _PLAIN = re.compile(r"(?<![\d.])(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}(?![\d.])|(?<=@)(?:[\w-]+\.)*example\.\w+|\bgit@[\w.-]+")   # reserved for examples; a git host's shared login
 _KEY_BODY = re.compile(r"PRIVATE KEY-----\W*(?:\\n)?\W*[A-Za-z0-9+/=]{16}")
 _SITE_WORDS = ("supply_words", "usual_places")   # lists of ordinary words
+_FIXTURES = frozenset({   # sha256 of the known test-fixture key/token values
+    "6ca4c6f396f59833f696aee8d3ebc232cc4e3ee3e8a40ef8410332ba32b2d514",
+    "471c70449864bb7e732371d0ad317e606004dabdc686ba83fad587f13bca646f",
+    "7da09dff350a6dc6afc33004f439bc6b1cb21030be3fa97c5a6c25f0ed367329",
+    "25f94a2a5c7fbaf499c665bc73d67c1c87e496da8985131633ee0a95819db2e8",
+    "9480f5dd7dc6cdf6038b58cf35890e11acaddd1323ec2b1de95bb78ae0cce09f",
+})
 
 
 def scanned(repo, repos):
@@ -61,9 +68,20 @@ def _own_values(cfg):
     return (re.compile("|".join(_WHOLE(v, values[v]) for v in sorted(values, key=len, reverse=True))) if values else None), values
 
 
+def _made_up(name, text):
+    """True when a literal key/token match is exactly one of the known test-fixture values, matched by hash."""
+    if name == "key-assign" and (m := re.search(r"[A-Za-z0-9_\-+/=]{12,}$", text)): text = m[0]
+    return hashlib.sha256(text.encode()).hexdigest() in _FIXTURES
+
+
+def _unsafe(line):
+    return any(not _made_up(name, m[0]) for name, rx in privacy.PRIVACY_MARKERS if name in privacy.PRIVACY_UNSAFE for m in rx.finditer(line))
+
+
 def _look(line, after=""):
     """The kind of private thing a line shows by its look, or ''."""
     if _KEY_BODY.search(line + after): return "private key"
+    if _unsafe(line): return "api key / token"
     line = _PLAIN.sub("HOST", line)
     if not privacy.host_literals(line): return ""
     return "login" if privacy._LOGIN.search(line) else "key file name" if any(k not in privacy._PLAIN_KEYS for k in privacy._KEY_FILE.findall(line)) else "server address"

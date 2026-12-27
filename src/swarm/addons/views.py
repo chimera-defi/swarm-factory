@@ -97,6 +97,8 @@ def job_show(root, tid, place, brief_path, header, queued_block, host_reason="")
             verdict = [l for l in p.read_text(errors="replace").splitlines() if re.search(r"(?i)\bVERDICT:", l)]; print(verdict[-1].strip()) if verdict else None; break
     if c and c[3] == "skipped": print(f"skipped: {c[4] if len(c) > 4 else '-'}")
     if c and c[3] == "archived": print(f"reason: archived from {c[4] if len(c) > 4 else '-'}")
+    if c and "check failed on the base too" in " ".join(c[3:6]):
+        print("check: failed on the base too (the check already fails on the base commit, so the job is not blamed)")
 
 
 LEVERS = {"boost": "boost", "speed": "speed", "variant": "variant", "thinking": "thinking", "model": "model_pin", "model_pin": "model_pin", "pin": "model_pin", "frame": "frame", "surge": "surge"}
@@ -345,6 +347,81 @@ def hooks_stats(telemetry, window="24h", lane=None):
     return checks, templates
 
 
+def _preflight_base(job):
+    """The build base a pre-flight arm receipt or its review/retry belongs to."""
+    job = str(job or "")
+    strip = lambda x: re.sub(r"(?:-cont|-retry|-rq\d*|-again\d*|-r\d+)+$", "", x)
+    job = strip(job)
+    if m := re.match(r"rv\d*-(.+)$", job):
+        job = strip(m.group(1).removesuffix("-nodiff"))
+    return job
+
+
+def preflight_stats(telemetry, window="24h", lane=None):
+    """Per pre-flight arm: jobs, landed, fresh tokens per landed job (reviews and retries in the same base counted), failures by check, repairs that worked."""
+    root = pathlib.Path(telemetry.ROOT); out_dir = root / "out"
+    try:
+        con = telemetry.connect(ro=True)
+        try: rows = con.execute("SELECT id, job, lane, ended, coalesce(landed,0), coalesce(tok_in_fresh,0)+coalesce(tok_output,0) FROM jobs ORDER BY ended").fetchall()
+        finally: con.close()
+    except Exception: rows = []
+    by_job = {}
+    for rid, job, ln, ended, landed, fresh in rows: by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=fresh)
+    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
+    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
+    lane_want = lane if lane not in (None, "any", "all", "*") else None
+    def _receipt(p):
+        try:
+            if cutoff is not None and p.stat().st_mtime < cutoff - 6 * 3600: return None
+            return _receipt_record(p.read_text())
+        except (OSError, ValueError): return None
+    paths = sorted(out_dir.glob("*.json")) if out_dir.is_dir() else []
+    entries = []
+    with concurrent.futures.ThreadPoolExecutor(8) as ex:
+        for rec in ex.map(_receipt, paths):
+            if rec is None: continue
+            pf = rec.get("preflight") or {}
+            arm = pf.get("arm") if isinstance(pf, dict) else None
+            if arm not in ("on", "control"): continue
+            job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
+            if lane_want and ln != lane_want: continue
+            row = by_job.get((job, ln)) or {}
+            ended = _iso_epoch(row.get("ended") or rec.get("end"))
+            if cutoff is not None and (ended is None or ended < cutoff): continue
+            tok = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
+            entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)),
+                                fresh=row.get("fresh", (tok.get("fresh") or 0) + (tok.get("output") or 0)), pf=pf, arm=arm))
+    base_arm = {}
+    for e in entries:
+        base = _preflight_base(e["job"])
+        if base: base_arm.setdefault(base, e["arm"])
+    tokens = {"on": 0, "control": 0}; seen_bases = {"on": set(), "control": set()}
+    for _rid, job, ln, ended, _landed, fresh in rows:
+        if lane_want and ln != lane_want: continue
+        if cutoff is not None:
+            ep = _iso_epoch(ended)
+            if ep is None or ep < cutoff: continue
+        arm = base_arm.get(_preflight_base(job))
+        if arm:
+            tokens[arm] += fresh or 0; seen_bases[arm].add(_preflight_base(job))
+    out = {}
+    for arm in ("on", "control"):
+        ents = [e for e in entries if e["arm"] == arm]
+        landed = sum(1 for e in ents if e["landed"])
+        tok = tokens[arm]
+        if not seen_bases[arm]:
+            tok = sum((e["fresh"] or 0) for e in ents)
+        failures = collections.Counter()
+        for e in ents:
+            for check in e["pf"].get("failed") or []:
+                if check: failures[str(check)] += 1
+        out[arm] = {"jobs": len(ents), "landed": landed,
+                    "fresh_tokens_per_landed_job": round(tok / landed) if landed else None,
+                    "failures": dict(sorted(failures.items())), "failures_by_check": dict(sorted(failures.items())),
+                    "repairs_worked": sum(1 for e in ents if e["pf"].get("repaired"))}
+    return out
+
+
 def stats_view(telemetry, sumcols, window, lane, lever):
     """The article numbers as one JSON object: settings_summary rows plus finished attempts split by result."""
     cond, args = [], []
@@ -366,6 +443,8 @@ def stats_view(telemetry, sumcols, window, lane, lever):
         except Exception as e: out["success_by_day"] = {"error": f"{type(e).__name__}: {e}"}
         try: out["checks"], out["templates"] = hooks_stats(telemetry, window, lane)
         except Exception as e: out["checks"], out["templates"], out["hooks_error"] = [], [], f"{type(e).__name__}: {e}"
+        try: out["preflight"] = preflight_stats(telemetry, window, lane)
+        except Exception as e: out["preflight"] = {"error": f"{type(e).__name__}: {e}"}
     print(json.dumps(out))
 
 

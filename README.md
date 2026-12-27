@@ -161,7 +161,7 @@ uv sync --frozen
 uv run --frozen pytest -q
 ```
 
-Name one test file on the command line while you work, for example `uv run --frozen pytest -q tests/test_land_share.py`. The rest of the suite checks the landing, sandbox and CLI paths in temporary directories. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change, [SECURITY.md](SECURITY.md) how to report a leak or a hole.
+Name one test file on the command line while you work, for example `uv run --frozen pytest -q tests/test_land_share.py`. The rest of the suite checks the landing, sandbox and CLI paths in temporary directories. Run the tests in an undeployed clone or worktree, not in the deployed checkout: there the test guard stops pytest writing its cache into the installation and exits 97 after the tests pass. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change, [SECURITY.md](SECURITY.md) how to report a leak or a hole.
 
 ## 📚 Docs
 

@@ -13,6 +13,12 @@ from conftest import git, lane, mkrepo
 from fixtures_retry import put_brief, rows_for
 
 
+def test_box_test_stack_writes_proof_numstats_in_its_temp_root(swarm_stack, tmp_path):
+    st = swarm_stack({"free": lane()})
+    from swarm.core.landing import proof
+    assert proof.ROOT == st.root and proof._stats_file(str(tmp_path / "repo")).is_relative_to(st.root / "numstats")
+
+
 def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})
@@ -608,3 +614,69 @@ def test_member_commit_is_not_taken_as_the_no_change_primarys_own_branch(swarm_s
     assert subprocess.run(["git", "-C", str(repo), "show", "lane/nc-one-swarm:two.txt"], capture_output=True).returncode != 0
     assert not (st.root / "out" / "nc-one.patch").exists()
     assert git(repo, "show", "lane/nc-two-swarm:two.txt") == "two\n"
+
+
+def test_group_release_logs_a_move_failure_and_releases_the_rest(monkeypatch, caplog):
+    from swarm.boxes import group
+
+    class File:
+        def __init__(self, name): self.name = name
+        def exists(self): return True
+
+    moved = []
+    class Run:
+        QUEUE = "queue"
+        def move(self, f, to):
+            if f.name == "bad": raise OSError("move failed")
+            moved.append((f.name, to))
+
+    monkeypatch.setattr(group, "_run", Run())
+    with caplog.at_level("DEBUG", logger="swarm.boxes.group"):
+        group.group_release([{"id": "bad", "file": File("bad")}, {"id": "good", "file": File("good")}])
+    assert moved == [("good", "queue")]
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "box group release failed id=bad: OSError" in msg
+
+
+def test_group_finish_logs_a_failed_failure_note_and_returns(monkeypatch, caplog):
+    from swarm.boxes import group
+
+    class Run:
+        def note(self, *a): raise RuntimeError("note failed")
+        def scrub(self, text): raise RuntimeError("scrub failed")
+
+    monkeypatch.setattr(group, "_run", Run())
+    with caplog.at_level("DEBUG", logger="swarm.boxes.group"):
+        closed = group.group_finish("free", [{"id": "lead"}, {"id": "two", "task": {"id": "two"}}], [{"id": "two"}], "agent37", "box-1")
+    assert closed == []
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "box group finish failure note failed id=two: RuntimeError" in msg
+
+
+def test_group_finish_logs_blocked_memory_and_reset_failures(tmp_path, monkeypatch, caplog):
+    from swarm.boxes import group
+
+    class Fails(dict):
+        def __setitem__(self, k, v): raise RuntimeError("fails write failed")
+
+    class Run:
+        OUT = tmp_path
+        BOX_FAILS = Fails()
+        def scrub(self, text): return text
+        def note(self, *a): pass
+        def write_settings(self, *a): pass
+        def git(self, *a): return ""
+        def reset_tree(self, *a): raise RuntimeError("reset failed")
+        def base(self, tid): return tid
+        def blocked_report(self, *a): return "all", "blocked reason"
+        def _finish(self, *a, **k): pass
+
+    task = {"id": "two", "tree": ("box", tmp_path / "tree"), "start": 1.0}
+    monkeypatch.setattr(group, "_run", Run())
+    with caplog.at_level("DEBUG", logger="swarm.boxes.group"):
+        closed = group.group_finish("free", [{"id": "lead"}, {"id": "two", "task": task}],
+                                    [{"id": "two", "rc": 0, "log": "log"}], "agent37", "box-1")
+    assert closed == ["two"]
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "box group blocked memory update failed id=two: RuntimeError" in msg
+    assert "box group reset_tree failed id=two: RuntimeError" in msg

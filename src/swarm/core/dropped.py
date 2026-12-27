@@ -191,21 +191,33 @@ def _family(idx, x):
     return out
 
 
-def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
-    root = pathlib.Path(root or _HOOKS["ROOT"])
-    now = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
-    days = CLASSIFY_DAYS if days is None else int(days)
-    lp, dr = _HOOKS["lp"], _HOOKS["dr"]
+class _Ctx:
+    """Shared state the drop classifiers read: parsed rows, indexes, snapshots and caches."""
+
+    def __init__(self, root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists):
+        self.root, self.lp, self.dr = root, lp, dr
+        self.briefs, self.last, self.oks, self.byraw, self.folded = briefs, last, oks, byraw, folded
+        self.recidx, self.allidx, self.sidx = recidx, allidx, sidx
+        self.snaps, self.cache, self.ready = snaps, cache, ready
+        self.all_tips, self.exists = all_tips, exists
+
+
+def _load_events(root, days, now):
     events, _ = status_events(root, days, dt.datetime.fromtimestamp(now, dt.timezone.utc))
     events.sort(key=lambda e: e["ordinal"])
-    briefs = read_briefs(root)
-    bmap = by_base(briefs)
-    if conf is None:
-        try:
-            conf = _HOOKS["routing"].load()
-        except (Exception, SystemExit):
-            conf = {}
-    snaps, folded, ready = _snaps(conf, briefs), _folded(root), _ready(root)
+    return events
+
+
+def _load_conf(conf):
+    if conf is not None:
+        return conf
+    try:
+        return _HOOKS["routing"].load()
+    except (Exception, SystemExit):
+        return {}
+
+
+def _status_summary(events):
     last, oks = {}, set()
     for e in events:
         r = e["row"]
@@ -213,6 +225,10 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
             last[r[2]] = (r[3], "\t".join(r[4:]), e["time"])
             if r[3].startswith("ok"):
                 oks.add(r[2])
+    return last, oks
+
+
+def _read_dropped(root):
     parsed, byraw = [], {}
     try:
         lines = (root / "dropped.tsv").read_text(errors="replace").splitlines()
@@ -229,176 +245,218 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
             byraw[raw] = rec
     newest = {r["branch"]: r for r in parsed}   # a later record of a job's own branch corrects the earlier ones; its -train and -fix rows are also written for the base job
     parsed = [r for r in parsed if not r["branch"].endswith("-swarm") or newest[r["branch"]] is r]
-    recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
-    drop_ev = {e["row"][2]: ("\t".join(e["row"][4:]), e["time"]) for e in events if len(e["row"]) > 3 and e["row"][3] == "dropped"}
-    cache = {} if cache is None else cache
-    _pooled(lambda b: _landed(b, snaps, cache, root), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
-    all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
-    exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
+    return parsed, byraw
 
-    def brs_for(node, mrecs):
-        raw = _brief_id(node)
-        tid = _PREFX.sub("", raw) if raw.startswith(("rv-", "rv2-", "res-", "resb-", "rb-", "rbb-")) else raw
-        out = [f"lane/{x}-{s}" for x in (raw, tid) for s in ("swarm", "train", "rs")]
-        for rec in mrecs:
-            out += ([_branch_name(b)] if (b := rec["header"].get("branch")) else []) + [
-                _branch_name(b) for b in branch_names(rec) if _branch_name(b).startswith("lane/")
-            ]
-        return list(dict.fromkeys(out))
 
-    def evaluate(node, origin, seen, no_code):
-        """judge's answer; a LOST one is checked against the successor's own rows, and a successor the queue never had is "outside"."""
-        got, raw = judge(node, origin, seen, no_code), _brief_id(node)
-        if (
-            got[0] != "LOST"
-            or raw in seen
-            or "/" in raw
-            or "@" in node
-            or _HEX.fullmatch(raw)
-            or not (
-                raw in briefs
-                or raw in last
-                or raw in byraw
-                or raw in folded
-                or any(f"{p}lane/{raw}-{s}" in all_tips for p in ("", lp.ARCHIVE_REF) for s in ("swarm", "train", "rs"))
-            )
-        ):
-            return (
-                ("outside", f"successor {raw} is not a queue job")
-                if got[0] == "LOST"
-                and raw not in seen
-                and "/" not in raw
-                and "@" not in node
-                and not _HEX.fullmatch(raw)
-                and not (
-                    raw in briefs
-                    or raw in last
-                    or raw in byraw
-                    or raw in folded
-                    or any(f"{p}lane/{raw}-{s}" in all_tips for p in ("", lp.ARCHIVE_REF) for s in ("swarm", "train", "rs"))
-                )
-                else got
-            )
-        chain = [j for j in last if j != raw and j.startswith(raw) and _CHAINX.fullmatch(j[len(raw) :])]
-        for j in [raw, *sorted(chain, key=lambda j: last[j][2], reverse=True)[:1]]:
-            state, detail, _tm = last.get(j, ("", "", 0))
-            if (state.startswith("ok") or j in oks) and (no_code or exists(f"lane/{j}-swarm")):
-                return "replaced-waiting", f"successor {j} ran ok"
-            if state == "dropped" and dr.parse_why(detail)[0] in ("operator", "void"):
-                return "operator", f"successor {j} closed ({detail.split(chr(9))[0]})"
-            subs = [s for s in _succs(detail, "") if _brief_id(s) != raw] if state in ("dropped", "skipped") else []
-            if subs and (r := best([evaluate(s, origin, seen | {raw}, no_code) for s in subs]))[0] != "LOST":
-                return r
-        return evaluate(folded[raw], origin, seen | {raw}, no_code) if raw in folded else got
+def _drop_events(events):
+    return {e["row"][2]: ("\t".join(e["row"][4:]), e["time"]) for e in events if len(e["row"]) > 3 and e["row"][3] == "dropped"}
 
-    def judge(node, origin, seen, no_code):
-        ref, _, sha = node.partition("@")
-        if sha or ("/" in ref and not ref.startswith(("lane/", "held/", "refs/"))):
-            if sha and _sha_landed(sha, snaps):
-                return "replaced-landed", f"{sha} on main"
-            if _landed(ref, snaps, cache, root):
-                return "replaced-landed", f"{ref} landed"
-            return ("replaced-waiting", f"successor branch {ref} exists") if exists(ref) else ("LOST", f"successor branch {node} missing")
-        raw = _brief_id(node)
-        if _HEX.fullmatch(raw) and _sha_landed(raw, snaps):
-            return "replaced-landed", f"{raw} on main"
-        if raw in seen:
-            return "LOST", "successor cycle"
-        seen = seen | {raw}
-        mrecs = [briefs[i] for i in _family(recidx, raw) if i != origin]
-        brs = brs_for(raw, mrecs)
-        if any(_landed(b, snaps, cache, root) for b in brs):
-            return "replaced-landed", f"successor {raw} landed"
-        if drow := byraw.get(raw):
-            kind, target = dr.parse_why(drow["reason"])
-            if kind == "landed" and target and _sha_landed(target, snaps):
-                return "replaced-landed", f"{target} landed"
-            if kind in ("operator", "void") or drow["reason"].strip().lower() == "void":
-                return "operator", f"successor {raw} closed ({drow['reason']})"
-            return (
-                best([evaluate(s, origin, seen, no_code) for s in _succs(drow["reason"], drow["successor"])])
-                if _succs(drow["reason"], drow["successor"])
-                else ("LOST", f"successor {raw} dropped ({drow['reason']})")
-            )
-        if live := [r for r in mrecs if r["place"] in ("queue", "taken", "queue-parked")]:
-            return "replaced-waiting", f"successor {live[0]['id']} {live[0]['place']}"
-        if any(b in ready for b in brs):
-            return "replaced-waiting", "successor tested READY"
-        sids = [j for j in _family(sidx, raw) if j != origin]
-        state, detail, _tm = max((last[j] for j in sids if j in last), key=lambda x: x[2], default=("", "", 0))
-        if state:
-            if state.startswith("ok") or state in ("landed", "land-ready"):
-                if any(exists(b) for b in brs) or no_code or any(_report_only(r["id"], r["text"]) for r in mrecs):
-                    return "replaced-waiting", f"successor ok {state}"
-                return "LOST", f"successor {state} but has no branch"
-            if state.startswith(("start", "claimed", "offloaded")):
-                return "replaced-waiting", f"successor live {state}"
-            if state.startswith(("fail", "stopped", "dropped", "noop", "no_work", "skipped", "bad brief", "oom", "quota", "outage", "killed")):
-                return "LOST", f"successor {state} {detail}".strip()
-        if have := [b for b in brs if exists(b)]:
-            return "replaced-waiting", f"successor branch {have[0]} exists"
-        if mrecs:
-            return "LOST", f"successor {raw} has no branch"
-        if any(j != origin and j in oks for j in _family(sidx, raw)):
-            return ("replaced-waiting", "successor ran ok (no code)") if no_code else ("LOST", "successor ran ok but has no branch")
-        return (
-            ("operator", f"closed by hand: {raw} is a note, not a job id")
-            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,80}", raw)
-            else ("LOST", f"successor {raw} missing")
-        )
 
-    for rec in parsed:
-        br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
-        kind, target = dr.parse_why(reason)
-        orig = [briefs[i] for i in _family(recidx, raw)] if raw else []
-        src = source_record(raw, raw, bmap.get(base(raw), [])) or (orig[0] if orig else None)
-        rep = _report_only(raw, src["text"] if src else "")
-        times = [
-            drop_ev[j][1]
-            for j in _family(dropidx, raw)
-            if j in drop_ev and (not reason or reason in drop_ev[j][0] or (drop_ev[j][0] and drop_ev[j][0] in reason))
+def _branches_for(node, mrecs):
+    raw = _brief_id(node)
+    tid = _PREFX.sub("", raw) if raw.startswith(("rv-", "rv2-", "res-", "resb-", "rb-", "rbb-")) else raw
+    out = [f"lane/{x}-{s}" for x in (raw, tid) for s in ("swarm", "train", "rs")]
+    for rec in mrecs:
+        out += ([_branch_name(b)] if (b := rec["header"].get("branch")) else []) + [
+            _branch_name(b) for b in branch_names(rec) if _branch_name(b).startswith("lane/")
         ]
-        rec["time"] = max(times) if times else (src["mtime"] if src and src["place"] in ("done", "queue-parked", "queue-rejected") else 0)
-        rec["report_only"] = rep
-        if br and br != "-" and _landed(br, snaps, cache, root):
-            cls, detail = "landed", "branch on main"
-        elif kind == "landed" and target and _sha_landed(target, snaps):
-            cls, detail = "landed", f"{target} on main"
-        elif kind in ("operator", "void") or reason.strip().lower() == "void":
-            cls, detail = "operator", "explicit do-not-build"
-        elif (sha := _merged_sha(reason)) and _sha_landed(sha, snaps):
-            cls, detail = "replaced-landed", f"{sha} on main"
-        else:
-            subs = _succs(reason, succ) or sorted(i for i in _family(allidx, raw) if i != raw and _is_succ(i, raw))
-            cls, detail = (
-                best([evaluate(s, raw, set(), rep or bool(_REVIEW.match(raw))) for s in subs])
-                if subs
-                else (
-                    "LOST",
-                    f"landed:{target} not on main"
-                    if kind == "landed"
-                    else "rejected with no redo"
-                    if re.search(r"(?i)reject|declin|not land", reason)
-                    else "no successor",
-                )
-            )
-        if cls == "outside" or cls == "LOST" and _GENERATED.match(reason):
-            cls, rec["report"] = "LOST", True
-        if cls == "LOST" and _REVIEW.match(raw):
-            cls, detail = "closed", "review job: its product is a verdict"
-        elif cls == "LOST" and not rec.get("report") and _VERDICT.match(reason) and (_NO_VALUE.search(reason) or not _open_work(br, raw, snaps, cache)):
-            cls, detail = "closed", "nothing left to land: " + reason
-        elif cls == "LOST" and kind == "rejected" and src and (asker := dr.owner_part(src["header"].get("by")).removeprefix("ah_")):
-            if (ev := drop_ev.get(raw, ("",))[0]).startswith(reason) and re.search(rf"\tby=(?:ah_)?{re.escape(asker)}(?:\t|$)", ev):
-                cls, detail = "closed", "rejected by its own asker, who decides on a redo"
-        rec["class"], rec["detail"] = cls, detail
+    return list(dict.fromkeys(out))
+
+
+def _queue_known(raw, ctx):
+    return (
+        raw in ctx.briefs
+        or raw in ctx.last
+        or raw in ctx.byraw
+        or raw in ctx.folded
+        or any(f"{p}lane/{raw}-{s}" in ctx.all_tips for p in ("", ctx.lp.ARCHIVE_REF) for s in ("swarm", "train", "rs"))
+    )
+
+
+def _evaluate(ctx, node, origin, seen, no_code):
+    """judge's answer; a LOST one is checked against the successor's own rows, and a successor the queue never had is "outside"."""
+    got, raw = _judge(ctx, node, origin, seen, no_code), _brief_id(node)
+    eligible = got[0] == "LOST" and raw not in seen and "/" not in raw and "@" not in node and not _HEX.fullmatch(raw)
+    if not eligible:
+        return got
+    if not _queue_known(raw, ctx):
+        return "outside", f"successor {raw} is not a queue job"
+    chain = [j for j in ctx.last if j != raw and j.startswith(raw) and _CHAINX.fullmatch(j[len(raw) :])]
+    for j in [raw, *sorted(chain, key=lambda j: ctx.last[j][2], reverse=True)[:1]]:
+        state, detail, _tm = ctx.last.get(j, ("", "", 0))
+        if (state.startswith("ok") or j in ctx.oks) and (no_code or ctx.exists(f"lane/{j}-swarm")):
+            return "replaced-waiting", f"successor {j} ran ok"
+        if state == "dropped" and ctx.dr.parse_why(detail)[0] in ("operator", "void"):
+            return "operator", f"successor {j} closed ({detail.split(chr(9))[0]})"
+        subs = [s for s in _succs(detail, "") if _brief_id(s) != raw] if state in ("dropped", "skipped") else []
+        if subs and (r := best([_evaluate(ctx, s, origin, seen | {raw}, no_code) for s in subs]))[0] != "LOST":
+            return r
+    return _evaluate(ctx, ctx.folded[raw], origin, seen | {raw}, no_code) if raw in ctx.folded else got
+
+
+def _judge_ref(ctx, node, ref, sha):
+    if sha and _sha_landed(sha, ctx.snaps):
+        return "replaced-landed", f"{sha} on main"
+    if _landed(ref, ctx.snaps, ctx.cache, ctx.root):
+        return "replaced-landed", f"{ref} landed"
+    return ("replaced-waiting", f"successor branch {ref} exists") if ctx.exists(ref) else ("LOST", f"successor branch {node} missing")
+
+
+def _judge_dropped(ctx, raw, origin, seen, no_code, drow):
+    kind, target = ctx.dr.parse_why(drow["reason"])
+    if kind == "landed" and target and _sha_landed(target, ctx.snaps):
+        return "replaced-landed", f"{target} landed"
+    if kind in ("operator", "void") or drow["reason"].strip().lower() == "void":
+        return "operator", f"successor {raw} closed ({drow['reason']})"
+    subs = _succs(drow["reason"], drow["successor"])
+    return (
+        best([_evaluate(ctx, s, origin, seen, no_code) for s in subs])
+        if subs
+        else ("LOST", f"successor {raw} dropped ({drow['reason']})")
+    )
+
+
+def _judge_status(ctx, raw, origin, mrecs, brs, no_code):
+    sids = [j for j in _family(ctx.sidx, raw) if j != origin]
+    state, detail, _tm = max((ctx.last[j] for j in sids if j in ctx.last), key=lambda x: x[2], default=("", "", 0))
+    if state:
+        if state.startswith("ok") or state in ("landed", "land-ready"):
+            if any(ctx.exists(b) for b in brs) or no_code or any(_report_only(r["id"], r["text"]) for r in mrecs):
+                return "replaced-waiting", f"successor ok {state}"
+            return "LOST", f"successor {state} but has no branch"
+        if state.startswith(("start", "claimed", "offloaded")):
+            return "replaced-waiting", f"successor live {state}"
+        if state.startswith(("fail", "stopped", "dropped", "noop", "no_work", "skipped", "bad brief", "oom", "quota", "outage", "killed")):
+            return "LOST", f"successor {state} {detail}".strip()
+    if have := [b for b in brs if ctx.exists(b)]:
+        return "replaced-waiting", f"successor branch {have[0]} exists"
+    if mrecs:
+        return "LOST", f"successor {raw} has no branch"
+    if any(j != origin and j in ctx.oks for j in _family(ctx.sidx, raw)):
+        return ("replaced-waiting", "successor ran ok (no code)") if no_code else ("LOST", "successor ran ok but has no branch")
+    return (
+        ("operator", f"closed by hand: {raw} is a note, not a job id")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,80}", raw)
+        else ("LOST", f"successor {raw} missing")
+    )
+
+
+def _judge(ctx, node, origin, seen, no_code):
+    ref, _, sha = node.partition("@")
+    if sha or ("/" in ref and not ref.startswith(("lane/", "held/", "refs/"))):
+        return _judge_ref(ctx, node, ref, sha)
+    raw = _brief_id(node)
+    if _HEX.fullmatch(raw) and _sha_landed(raw, ctx.snaps):
+        return "replaced-landed", f"{raw} on main"
+    if raw in seen:
+        return "LOST", "successor cycle"
+    seen = seen | {raw}
+    mrecs = [ctx.briefs[i] for i in _family(ctx.recidx, raw) if i != origin]
+    brs = _branches_for(raw, mrecs)
+    if any(_landed(b, ctx.snaps, ctx.cache, ctx.root) for b in brs):
+        return "replaced-landed", f"successor {raw} landed"
+    if drow := ctx.byraw.get(raw):
+        return _judge_dropped(ctx, raw, origin, seen, no_code, drow)
+    if live := [r for r in mrecs if r["place"] in ("queue", "taken", "queue-parked")]:
+        return "replaced-waiting", f"successor {live[0]['id']} {live[0]['place']}"
+    if any(b in ctx.ready for b in brs):
+        return "replaced-waiting", "successor tested READY"
+    return _judge_status(ctx, raw, origin, mrecs, brs, no_code)
+
+
+def _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr):
+    br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
+    kind, target = dr.parse_why(reason)
+    orig = [briefs[i] for i in _family(recidx, raw)] if raw else []
+    src = source_record(raw, raw, bmap.get(base(raw), [])) or (orig[0] if orig else None)
+    rep = _report_only(raw, src["text"] if src else "")
+    times = [
+        drop_ev[j][1]
+        for j in _family(dropidx, raw)
+        if j in drop_ev and (not reason or reason in drop_ev[j][0] or (drop_ev[j][0] and drop_ev[j][0] in reason))
+    ]
+    rec["time"] = max(times) if times else (src["mtime"] if src and src["place"] in ("done", "queue-parked", "queue-rejected") else 0)
+    rec["report_only"] = rep
+    return kind, target, src
+
+
+def _initial_class(ctx, rec, kind, target):
+    br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
+    if br and br != "-" and _landed(br, ctx.snaps, ctx.cache, ctx.root):
+        return "landed", "branch on main"
+    if kind == "landed" and target and _sha_landed(target, ctx.snaps):
+        return "landed", f"{target} on main"
+    if kind in ("operator", "void") or reason.strip().lower() == "void":
+        return "operator", "explicit do-not-build"
+    if (sha := _merged_sha(reason)) and _sha_landed(sha, ctx.snaps):
+        return "replaced-landed", f"{sha} on main"
+    subs = _succs(reason, succ) or sorted(i for i in _family(ctx.allidx, raw) if i != raw and _is_succ(i, raw))
+    if subs:
+        return best([_evaluate(ctx, s, raw, set(), rec["report_only"] or bool(_REVIEW.match(raw))) for s in subs])
+    return (
+        "LOST",
+        f"landed:{target} not on main"
+        if kind == "landed"
+        else "rejected with no redo"
+        if re.search(r"(?i)reject|declin|not land", reason)
+        else "no successor",
+    )
+
+
+def _rejected_by_asker(dr, src, reason, raw, drop_ev):
+    asker = dr.owner_part(src["header"].get("by")).removeprefix("ah_") if src else ""
+    if not asker:
+        return False
+    ev = drop_ev.get(raw, ("",))[0]
+    return ev.startswith(reason) and bool(re.search(rf"\tby=(?:ah_)?{re.escape(asker)}(?:\t|$)", ev))
+
+
+def _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev):
+    br, reason, raw = rec["branch"], rec["reason"], rec["brief"]
+    if cls == "outside" or cls == "LOST" and _GENERATED.match(reason):
+        cls, rec["report"] = "LOST", True
+    if cls == "LOST" and _REVIEW.match(raw):
+        cls, detail = "closed", "review job: its product is a verdict"
+    elif cls == "LOST" and not rec.get("report") and _VERDICT.match(reason) and (_NO_VALUE.search(reason) or not _open_work(br, raw, ctx.snaps, ctx.cache)):
+        cls, detail = "closed", "nothing left to land: " + reason
+    elif cls == "LOST" and kind == "rejected" and src and _rejected_by_asker(ctx.dr, src, reason, raw, drop_ev):
+        cls, detail = "closed", "rejected by its own asker, who decides on a redo"
+    return cls, detail
+
+
+def _prune_cache(cache, snaps):
     valid = {f"{rp}\0{br}\0{tip}\0{msha}" for rp, (_main, msha, tips, _in) in snaps.items() for br, tip in tips.items()}
     for k in list(cache):
         if "\0".join(k.split("\0")[:4]) not in valid:
             cache.pop(k, None)
+
+
+def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
+    root = pathlib.Path(root or _HOOKS["ROOT"])
+    now = time.time() if now is None else (now.timestamp() if hasattr(now, "timestamp") else float(now))
+    days = CLASSIFY_DAYS if days is None else int(days)
+    lp, dr = _HOOKS["lp"], _HOOKS["dr"]
+    events = _load_events(root, days, now)
+    briefs = read_briefs(root)
+    bmap = by_base(briefs)
+    conf = _load_conf(conf)
+    snaps, folded, ready = _snaps(conf, briefs), _folded(root), _ready(root)
+    last, oks = _status_summary(events)
+    parsed, byraw = _read_dropped(root)
+    recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
+    drop_ev = _drop_events(events)
+    cache = {} if cache is None else cache
+    _pooled(lambda b: _landed(b, snaps, cache, root), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
+    all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
+    exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
+    ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists)
+    for rec in parsed:
+        kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
+        cls, detail = _initial_class(ctx, rec, kind, target)
+        rec["class"], rec["detail"] = _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev)
+    _prune_cache(cache, snaps)
     cutoff = now - days * 86400
     return [r for r in parsed if not r.get("time") or r["time"] >= cutoff]
-
 
 def best(results):
     for c in ("replaced-landed", "replaced-waiting", "operator", "outside"):

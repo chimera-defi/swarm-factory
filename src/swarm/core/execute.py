@@ -6,6 +6,7 @@ from swarm.core import brief as _brief
 from swarm.core import causes as _causes
 from swarm.core import history as _history
 from swarm.core import pools
+from swarm.core import preflight as _preflight
 from swarm.core import settings, tools
 from swarm.core import task as _task_mod
 from swarm.core import telemetry_parse as _telemetry_parse
@@ -181,6 +182,59 @@ def point_resolver_src(top, src, wt):
     w = _run.branch_worktree(top, src)
     if w and _run.owns_worktree(w) and not _run.git(w, "status", "--porcelain"): _run.git(w, "checkout", "-q", "--detach")
     return _run.git(wt, "branch", "-f", src, "HEAD") is not None
+def _preflight_brief(task):
+    """The job's full brief text, so headers (paths:, preflight:) reach the pre-flight parser."""
+    try:
+        f = task.get("file")
+        if f and pathlib.Path(f).exists(): return pathlib.Path(f).read_text(errors="replace")
+    except (OSError, TypeError): pass
+    return f"cwd: {task.get('cwd', '')}\nlane: any\n{task.get('brief') or ''}"
+
+
+def _preflight_job(task, tree, lane, ok):
+    """Canary pre-flight for an ok build with a git worktree; returns the receipt record, or None when ineligible.
+    Never raises: an error or timeout inside pre-flight counts as passed and is recorded."""
+    if not ok or not tree or len(tree) < 4: return None
+    tid = str(task.get("id") or ""); base_tid = _paths.CHAIN.sub("", tid)
+    if base_tid.startswith(("rv", "split-", "scan-", "plan-")): return None
+    brief = _preflight_brief(task)
+    opts = task.get("opts") or {}
+    header = opts.get("preflight")
+    if header is None:
+        try: header = _brief.parse_headers(brief)[0].get("preflight")
+        except Exception: header = None
+    mode = _preflight._mode_value(header) if header is not None else _preflight.preflight_mode()
+    if mode == "off": return None
+    try: kind = _run.telemetry.brief_type(base_tid, task.get("brief") or brief)
+    except Exception: kind = ""
+    if kind != "build": return None
+    if task.get("reported_nochange"): return None
+    if (_config.report_only(base_tid, brief) or _config.brief_allows_nochange(brief)
+            or _config.WRITES_NOTHING.search(brief) or _config.REPORT_ONLY_TEXT.search(brief)): return None
+    repos = _preflight.preflight_repos()
+    top = tree[0] if tree else task.get("cwd") or ""
+    if repos and os.path.basename(os.path.normpath(os.path.realpath(str(top)))) not in repos: return None
+    arm = _preflight.arm_for(base_tid, _preflight.preflight_share())
+    if arm == "control":
+        return {"mode": mode, "arm": "control", "ok": True, "failed": [], "repaired": False, "elapsed_s": 0.0}
+    already = _preflight.repair_used(brief) or _preflight.repair_used(task.get("brief") or "")
+    started = time.monotonic()
+    try:
+        result = _preflight.run_preflight(str(tree[1]), str(tree[3]), brief, timeout_s=30)
+        passed = bool(result.ok)
+        failed = list(dict.fromkeys(f.check for f in result.findings if getattr(f, "severity", "error") == "error")) if not passed else []
+        prompt = _preflight.format_repair_prompt(result) if not passed else ""
+        elapsed = round(float(getattr(result, "elapsed_s", 0.0) or (time.monotonic() - started)), 3)
+        record = {"mode": mode, "arm": "on", "ok": passed, "failed": failed, "repaired": bool(already and passed), "elapsed_s": elapsed}
+    except Exception as e:
+        record = {"mode": mode, "arm": "on", "ok": True, "failed": [], "repaired": False, "elapsed_s": round(time.monotonic() - started, 3), "error": type(e).__name__}
+        prompt = ""; passed = True
+    if mode == "enforce" and not passed:
+        check = failed[0] if failed else "unknown"
+        task["_preflight_gate"] = {"check": check, "prompt": prompt, "already": already, "marker": _preflight.REPAIR_MARKER}
+    return record
+
+
 def receipt(task, tree, lane=None, state="ok"):
     """What actually landed in git. Empty worktrees are removed; successful jobs with a substantive diff get a review."""
     tid = task["id"]; state = task.get("state", state); ok = state is True or state == "ok"; pp = OUT / f"{tid}.patch"
@@ -189,12 +243,17 @@ def receipt(task, tree, lane=None, state="ok"):
     raw = _run.git(path, "rev-list", "--count", f"{base}..HEAD"); ahead = int(raw) if raw and raw.isdigit() else 0; n = str(ahead) if raw and raw.isdigit() else "?"
     dirty = len((_run.git(path, "status", "--porcelain") or "").splitlines()); refs = task.get("box_refs")
     brought = f"branches={len(refs)} {','.join(refs)}" if refs else ""
+    moved = ahead > 0
+    try:
+        pf = _preflight_job(task, tree, lane, ok)
+        if pf is not None: task["preflight"] = pf
+    except Exception:
+        pass
     if n == "0" and not dirty:
-        if _run.owns_worktree(path) and not task.get("kept") and (not ok or not (o.get("output") or o.get("check"))):
+        if _run.owns_worktree(path) and not task.get("kept") and not task.get("_preflight_gate") and (not ok or not (o.get("output") or o.get("check"))):
             _run.git(top, "worktree", "remove", str(path)); _run.git(top, "branch", "-d", branch)
         return brought or "no-change"
     model = ""
-    moved = ahead > 0
     if lane and moved:
         model, tr = used_model(lane, task)
         if tr: rewrite_trailers(path, base, tr, pools.R["lanes"])
@@ -202,7 +261,7 @@ def receipt(task, tree, lane=None, state="ok"):
     if ok and moved and (src := resolver_src(task)):
         try: point_resolver_src(top, src, path)
         except Exception: pass
-    if ok and moved and not tid.startswith("rv") and o.get("review") not in ("none", "owner") and _run.reviewable_diff(path, base, tid=tid):
+    if ok and moved and not task.get("_preflight_gate") and not tid.startswith("rv") and o.get("review") not in ("none", "owner") and _run.reviewable_diff(path, base, tid=tid):
         _run.queue_branch_review(_paths.job_of(ROOT, tid), path, branch, top, spawn_by_line(task))
     return f"commits={n} sha={_run.git(path, 'rev-parse', '--short', 'HEAD')} dirty={dirty}" + (f" model={model}" if model else "") + (f" patch={pp}" if pp.exists() else "") + (f" {brought}" if brought else "")
 def status_rows():
@@ -300,6 +359,8 @@ def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, r
         _run.end_cancelled(lane, task["file"]); _record_states(task); return None, "cancelled"
     why = gate() if gate else None; result = why or state   # before the row: a job whose gate fails is never stored as ok
     if why: detail = " ".join(x for x in (str(detail), (task.get("check_tail") or "")[:160]) if x)
+    elif task.get("check_base_failed"):
+        detail = " ".join(x for x in ("check failed on the base too", "" if detail in (None, "", "-") else str(detail), (task.get("check_base_failed") or "")[:160]) if x)
     if row:
         cells = [why or row_state or state, row_detail if row_detail is not None else detail] + (list(row_extra) if row_extra else [f"{int(end - t0)}s", log] if duration else [])
         _run.note(lane, tid, *cells)

@@ -241,6 +241,19 @@ def taken_slots(root=None):
         except (OSError, ValueError): continue
     return keys
 
+DRAIN_LIMIT = 600   # seconds a restart drain holds starts that the next runner cannot adopt, before box starts resume
+def drain_limit():
+    """Seconds a drain restart waits: schedule.drain_limit_s of the routing config, default 600."""
+    try:
+        v = (_config.load().get("schedule") or {}).get("drain_limit_s")
+        return max(0, int(DRAIN_LIMIT if v is None else v))
+    except (OSError, ValueError, TypeError, SystemExit): return DRAIN_LIMIT
+def drain_bound_reached(root=None):
+    """A restart drain older than drain_limit no longer holds SSH-box starts: the restart was deferred and retried."""
+    r = pathlib.Path(root) if root else _run.ROOT
+    try: return time.time() - (r / "DRAIN").stat().st_mtime >= drain_limit()
+    except OSError: return False
+
 def draining(root=None):
     """"" for no DRAIN; "restart" for a waiting restart (box jobs still start: the next runner adopts them); "manual" stops every start."""
     r = pathlib.Path(root) if root else _run.ROOT

@@ -55,6 +55,7 @@ TOOL_ERROR = re.compile(
     re.I,
 )
 OOM = re.compile(r"out of memory|cannot allocate memory|memoryerror|\boom\b|rc=-9\b|rc=137\b", re.I)
+PREFLIGHT = re.compile(r"\bpreflight:([a-z0-9_]+)\b", re.I)
 
 
 def classify_error(text, rc=0) -> str:
@@ -62,6 +63,7 @@ def classify_error(text, rc=0) -> str:
     t = str(text or "").lower()
     try: rc_int = int(rc or 0)
     except (TypeError, ValueError): rc_int = 0
+    if m := PREFLIGHT.search(str(text or "")): return "preflight:" + m[1].lower()
 
     for rx, cause in (
         (NO_RECEIPT, "no_receipt"), (STALE_OUTPUT, "stale_output"), (MISSING_OUTPUT, "missing_output"),

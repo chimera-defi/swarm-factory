@@ -210,7 +210,7 @@ class Pass:
             items = [it for it in items if not is_blocked_undo(it[0], blocked)]
         refused = []
         for it in items:
-            bad, why = _rej.rejected(self.root, repo, it[0])
+            bad, why = _rej.rejected(self.root, repo, it[0], ask=True)
             if bad:
                 self.say(name, it[0], f"refused (rejected: {why})", state="refused-reject", note="rejected work")
                 refused.append(it)
@@ -761,11 +761,13 @@ class Pass:
         st["last_pass"] = stats
         _save(root, st)
         _write_landing(root, results)
-        if any(": merged " in r for r in results):   # the merge is final and on disk: archive what it proved
+        if any(": merged " in r for r in results):   # the merge is final and on disk: archive what it proved, then refresh the table land prints from
             try:
                 _ARCHIVE(root, {r.split(": merged ")[0].split()[-1] for r in results if ": merged " in r})
             except Exception:
                 pass
+            try: _rd.save_table(root, self.cfg)
+            except Exception: pass
         _sandbox_drain()
         tail = f"briefs spawned {stats['spawned']}, briefs folded {stats['folded']}, briefs cached {stats['cached']}"
         return (f"train: {len(results)} branches; " + "; ".join(results) if results else "train: nothing READY") + f" [{tail}]"

@@ -1,4 +1,7 @@
 """Agent37 box provider: fake API only, and the moved warm pool."""
+import io
+import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -188,3 +191,75 @@ def test_pin_only_boot_keeps_the_interpreters_site_packages(tmp_path):
     subprocess.run(["bash", "-c", boot], cwd=tmp_path, check=True)
     probe = "import site, sys; assert sys.prefix != sys.base_prefix; assert sys.base_prefix in site.PREFIXES"
     subprocess.run([".venv/bin/python3", "-c", probe], cwd=tmp_path, check=True)
+
+
+def test_cleanup_logs_a_delete_failure_without_raising(iso, monkeypatch, caplog):
+    monkeypatch.setattr(agent37, "_KEY", "SEKRET")
+    monkeypatch.setattr(agent37, "delete", lambda did: (_ for _ in ()).throw(RuntimeError("delete boom SEKRET")))
+    agent37.LIVE.add("box-1")
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        agent37.cleanup()
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "cleanup delete failed did=box-1: RuntimeError" in msg and "SEKRET" not in msg
+
+
+def test_create_logs_cleanup_failure_and_raises_the_original_error(iso, monkeypatch, caplog):
+    monkeypatch.setattr(agent37, "_KEY", "SEKRET")
+    monkeypatch.setattr(agent37, "_call", lambda method, url, *a, **k: (201, {"id": "box-1", "status": "failed"}))
+    monkeypatch.setattr(agent37, "delete", lambda did: (_ for _ in ()).throw(RuntimeError("delete boom SEKRET")))
+    monkeypatch.setattr(agent37, "alert", lambda text: None)
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        with pytest.raises(RuntimeError, match="instance box-1 failed"):
+            agent37.create("job-1", btype="vm")
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "failed-create delete failed did=box-1: RuntimeError" in msg and "SEKRET" not in msg
+
+
+def test_upload_logs_receiver_cleanup_failure_and_returns(iso, monkeypatch, caplog):
+    monkeypatch.setattr(agent37, "_KEY", "SEKRET")
+    calls = []
+
+    def drs(did, cmd, timeout=60, **kw):
+        calls.append(cmd)
+        if len(calls) == 2: raise RuntimeError("cleanup boom SEKRET")
+        return 0, "<<<>>>"
+
+    monkeypatch.setattr(agent37, "drs", drs)
+    monkeypatch.setattr(agent37, "_pace", lambda api: None)
+    monkeypatch.setattr(agent37, "http", lambda *a, **k: (200, b""))
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        assert agent37._upload("box-1", "/tmp/f", io.BytesIO(b"abc"), 3) == ""
+    assert len(calls) == 2
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "upload receiver cleanup failed did=box-1: RuntimeError" in msg and "SEKRET" not in msg
+
+
+def test_pool_take_logs_probe_and_delete_failure(iso, monkeypatch, caplog):
+    agent37.POOL.append(("bad", time.time()))
+    monkeypatch.setattr(agent37, "drs", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("probe boom")))
+    monkeypatch.setattr(agent37, "delete", lambda did: (_ for _ in ()).throw(ValueError("delete boom")))
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        assert agent37._pool_take("vm") is None
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "pool take probe failed did=bad: RuntimeError" in msg
+    assert "pool take delete failed did=bad: ValueError" in msg
+
+
+def test_load_logs_secret_box_delete_failure_and_keeps_adopting(iso, monkeypatch, caplog):
+    agent37._BOXES.write_text(json.dumps({"secret": [1.0, 1, 1], "warm": [1.0, 1, 0, "vm", [], 0]}))
+    monkeypatch.setattr(agent37, "delete", lambda did: (_ for _ in ()).throw(RuntimeError("delete boom")))
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        agent37._load()
+    assert "warm" in agent37.LIVE and [d for d, _ in agent37.POOL] == ["warm"]
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "stale keyed box delete failed did=secret: RuntimeError" in msg
+
+
+def test_load_pool_trim_logs_delete_failure(iso, monkeypatch, caplog):
+    agent37._BOXES.write_text(json.dumps({"warm": [1.0, 1, 0, "vm", [], 0]}))
+    monkeypatch.setattr(agent37, "cfg", lambda k: 0 if k == "pool_max" else settings.SETTINGS["agent37." + k][0])
+    monkeypatch.setattr(agent37, "delete", lambda did: (_ for _ in ()).throw(RuntimeError("trim boom")))
+    with caplog.at_level(logging.DEBUG, logger="swarm.boxes.agent37"):
+        agent37._load()
+    msg = " ".join(r.getMessage() for r in caplog.records)
+    assert "pool trim delete failed did=warm: RuntimeError" in msg

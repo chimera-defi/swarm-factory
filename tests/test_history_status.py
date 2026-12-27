@@ -436,3 +436,69 @@ def test_requirements_note_reaches_worktree_cont_and_review_fix_briefs(requireme
     cont = f"cwd: {repo}\nlane: any\nContinue x: your worktree holds the commits.\nOriginal brief:\n{orig}"
     assert brief_type("x-cont", cont) == "build"
     assert REQ_LINE in P.wrap("x-cont", cont, brief_type("x-cont", cont), "free")[0]
+
+
+def _hold_lock(path):
+    """Child subprocess holding an exclusive flock on path until its stdin closes."""
+    import textwrap
+    code = textwrap.dedent(f"""\
+        import fcntl, sys
+        f = open({str(path)!r}, "a")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        print("locked", flush=True)
+        sys.stdin.read()
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert proc.stdout.readline().strip() == "locked"
+    return proc
+
+
+def _release_lock(proc):
+    proc.stdin.close()
+    proc.wait(timeout=10)
+
+
+def test_append_dropped_waits_for_the_dropped_tsv_lock(tmp_path):
+    import threading
+    (tmp_path / "dropped.tsv").write_text("")
+    holder = _hold_lock(tmp_path / "dropped.tsv")
+    done = threading.Event()
+    t = threading.Thread(target=lambda: (H.append_dropped(tmp_path, ["lane/a-swarm"], "operator: no"), done.set()))
+    try:
+        t.start()
+        assert not done.wait(0.3), "append_dropped wrote while another process held the lock"
+    finally:
+        _release_lock(holder)
+        t.join(timeout=10)
+    assert done.is_set()
+    assert (tmp_path / "dropped.tsv").read_text() == "lane/a-swarm\toperator: no\t\n"
+
+
+def test_append_dropped_concurrent_writers_make_intact_rows(tmp_path):
+    import textwrap
+    code = textwrap.dedent(r"""
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        from swarm.core import history
+        root, n = sys.argv[2], int(sys.argv[3])
+        for i in range(40):
+            history.append_dropped(root, [f"lane/w{n}-{i}-swarm"], f"rejected:tests-fail\tbad\nline {i}")
+    """).lstrip("\n")
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(SRC), str(tmp_path), str(n)]) for n in range(4)]
+    for p in procs:
+        assert p.wait(timeout=30) == 0
+    lines = (tmp_path / "dropped.tsv").read_text().splitlines()
+    assert len(lines) == 160
+    for line in lines:
+        cells = line.split("\t")
+        assert len(cells) == 3, line
+        assert "\n" not in line and "\r" not in line
+        assert cells[0].startswith("lane/w") and cells[1].startswith("rejected:tests-fail bad line "), line
+
+
+def test_append_dropped_sanitizes_tabs_and_newlines(tmp_path):
+    H.append_dropped(tmp_path, ["lane/a\t-swarm"], "operator: no\nsplit\there", "succ\tx")
+    lines = (tmp_path / "dropped.tsv").read_text().splitlines()
+    assert len(lines) == 1
+    assert len(lines[0].split("\t")) == 3

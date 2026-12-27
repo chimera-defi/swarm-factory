@@ -863,7 +863,7 @@ def pinned_watchdog(st, now=None, *, env):
             key = f"stalled-queue-{oldest.stem}-{int(last)}"
             if key not in posted:
                 why = []
-                for probe in (lambda: env.sw.queue_waits_line(root), lambda: env.sw.host_hold_line(conf, root, len(q))):
+                for probe in (lambda: env.sw.host_hold_line(conf, root, len(q)), lambda: env.sw.queue_waits_line(root, "; ".join(why))):
                     try:
                         if (line := probe()): why.append(line)
                     except Exception: pass

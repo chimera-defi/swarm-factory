@@ -16,12 +16,25 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 for p in (REPO / "src", REPO):
     if str(p) not in sys.path: sys.path.insert(0, str(p))
+if str(REPO / "tests") not in sys.path:
+    sys.path.append(str(REPO / "tests"))
+try:
+    import testguard
+    testguard.install()
+except ModuleNotFoundError:
+    pass
+
+# No test sees the host's own home (config, ssh keys, caches) unless it sets one.
+_home = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-home-"))
+os.environ["HOME"] = str(_home)
+atexit.register(shutil.rmtree, _home, True)
 
 # Never the machine's own config, nor one the shell or a box set: a copy of the example, since a test may write it.
 _cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
@@ -139,15 +152,64 @@ def _mkrepo_template_dir():
     return _mkrepo_template
 
 
-def mkrepo(path):
+@pytest.fixture(scope="session")
+def git_template():
+    """The session's pre-initialized repository: clone_repo/mkrepo copy it instead of running git init per test."""
+    return _mkrepo_template_dir()
+
+
+def clone_repo(dest, template=None):
+    """A fresh copy of the template repo: its own .git, branches and commits, initialized once per session."""
+    path = pathlib.Path(dest)
+    template = pathlib.Path(template) if template is not None else _mkrepo_template_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(template, path, dirs_exist_ok=True)
+    return path
+
+
+def mkrepo(path, template=None):
     path = pathlib.Path(path)
     filled = path.is_dir() and any(path.iterdir())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(_mkrepo_template_dir(), path, dirs_exist_ok=True)
+    clone_repo(path, template)
     if filled:   # files that were there first belong to the base commit
         git(path, "add", "-A")
         git(path, "commit", "-q", "--amend", "-m", "base")
     return path
+
+
+class FakeClock:
+    """Deterministic wall clock: time.time/time_ns and time.sleep never wait; sleep advances the clock."""
+
+    def __init__(self, start=1_700_000_000.0):
+        self._now = float(start)
+
+    def now(self):
+        return self._now
+
+    def advance(self, seconds):
+        self._now += float(seconds)
+        return self._now
+
+    def sleep(self, seconds):
+        self.advance(max(0.0, float(seconds)))
+
+    def patch(self, monkeypatch, *modules):
+        monkeypatch.setattr(time, "time", self.now)
+        monkeypatch.setattr(time, "time_ns", lambda: int(self._now * 1_000_000_000))
+        monkeypatch.setattr(time, "sleep", self.sleep)
+        for mod in modules:
+            attr = getattr(mod, "time", None)
+            if callable(attr) and not isinstance(attr, types.ModuleType):
+                monkeypatch.setattr(mod, "time", self.now)
+            sleep = getattr(mod, "sleep", None)
+            if callable(sleep) and not isinstance(sleep, types.ModuleType):
+                monkeypatch.setattr(mod, "sleep", self.sleep)
+        return self
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    return FakeClock().patch(monkeypatch)
 
 
 def commit(path, name, when, env=None):
@@ -301,7 +363,7 @@ def _drop_runner_state():
     """Drop the package modules that hold runner state (pools, reviews, gates) and their attributes on the package, so a
     new runner reloads the test routing into them and re-points each module's configure() at itself."""
     sys.modules.pop("run", None)   # the wired runner answers to this name
-    for mod in ("app", "cli", "ops_loop", "fill", "addons.feed", "addons.land_share", "addons.sync_public", "boxes.ssh",
+    for mod in ("app", "cli", "commands", "commands.context", "commands.options", "ops_loop", "fill", "addons.feed", "addons.land_share", "addons.sync_public", "boxes.ssh",
                 "core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
                 "core.telemetry", "core.telemetry_boxes", "core.telemetry_host", "core.telemetry_export", "core.telemetry_ingest",
                 "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload", "boxes.group", "boxes.pins",
@@ -332,6 +394,8 @@ def swarm_stack(tmp_path, monkeypatch):
         monkeypatch.setenv("SWARM_ROUTING", str(routing))
         monkeypatch.setenv("SWARM_ROOT", str(root))
         monkeypatch.setattr(paths, "ROOT", paths.state_root())
+        from swarm.core.landing import proof as _proof
+        monkeypatch.setattr(_proof, "ROOT", paths.ROOT)
         _drop_runner_state()
         st = Stack(root, routing, cfg_dir, tmp_path)
         monkeypatch.setattr(st.load("swarm.boxes.agent37"), "available", lambda: False)   # no key read, no lookup: every brief runs on the host
@@ -383,7 +447,7 @@ class FakeBin:
                  '  shift; while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do [ "$1" = "-n" ] && shift 2 || shift; done\n'
                  'done\n'
                  'exec "$@"')
-        self.add("ionice", 'exec "$@"')
+        self.add("ionice", 'while [ "${1#-}" != "$1" ]; do shift; done\nexec "$@"')
         self.add("opencode", opencode_body or 'echo ok')
 
 

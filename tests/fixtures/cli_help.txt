@@ -1,0 +1,146 @@
+usage: swarm [-h]
+             {run,status,costbench,pulse,now,quota-pulse,digest,tokens,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+             ...
+
+The swarm command: `swarm status` is the hourly read; `swarm add` validates
+and queues a brief. Settings live in the routing config.
+
+positional arguments:
+  {run,status,costbench,pulse,now,quota-pulse,digest,tokens,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+    run                 the queue runner in the foreground (what the service
+                        unit starts)
+    status              the hourly read: queue, lanes vs caps, ok/fail 2 h,
+                        READY, STUCK; with ID: that job's row plus its rv
+                        verdict; --json: machine-readable snapshot
+                        (STATUS_NOW.json); --brief: queued/ready/stalled
+                        counts or ID state pairs; --history REGEX: matching
+                        ledger events
+    costbench           read provider usage and balances into
+                        provider_costs.tsv and SPEED.tsv (hourly)
+    pulse               one-screen swarm picture (alias: now); --json | --lane
+                        X | --hours N
+    now                 one-screen swarm picture (alias: now); --json | --lane
+                        X | --hours N
+    quota-pulse         quota pulse: each lane's windows, used %, target, next
+                        reset and meter age
+    digest              write DIGEST.md and PULSE.md (zero model tokens);
+                        --print outputs the digest
+    tokens              write the token and quota report (timer duty): swarm
+                        tokens --out FILE [--today D] [--days N] [--no-
+                        transcripts] [--db F]
+    meter               operator meter update: swarm meter LANE reset |
+                        used=NN
+    add                 validate and queue a brief
+    spawn               queue a brief NAME-first, same as add: spawn NAME
+                        FILE|- (or NAME --repo R --task T); existing NAME
+                        prints its state, exit 0
+    lint-brief          check a brief file before dropping it (exit 1 +
+                        reason)
+    cancel              stop a job in any state (queued, running, on a box)
+                        and finish it without a requeue
+    drop                move a queued brief to done/ and write a dropped
+                        STATUS row
+    reap                drop a queued brief NAME-first, same as drop: reap
+                        NAME --why TEXT [--json]
+    land                refresh the land-ready list; `swarm land ID --dry`
+                        shows the diff stat that would merge
+    nudge               tell owners about stale READY branches
+                        (site.session_cli); `swarm nudge ID TEXT` follows up a
+                        job with its submitter
+    train               the landing pass (timer duty)
+    tune                the lane cap pass (timer duty)
+    ops                 one full maintenance pass, for real; --train or --tune
+                        runs only that part, --dry prints what it would do
+    fill                queue standing repo work: swarm fill [ROUND]
+                        [KIND,KIND]
+    land-ready          print the branches waiting to land, one tab-separated
+                        row each
+    sync-public         copy main to the public mirror when it changed (timer
+                        duty)
+    drain               stop new starts
+    resume              allow starts again
+    caps                show lane caps, or set them: swarm caps LANE=N ...
+    model               set a lane's model: swarm model LANE=MODEL
+    restart             the one graceful restart after batched edits (drain:
+                        no new starts, waits for running jobs; never kills
+                        them)
+    config              every optional setting with its value and meaning:
+                        swarm config [WORD] filters, --check validates the
+                        file
+    doctor              outside programs, found or missing (--install, --all,
+                        --dry-run); with a lane, one real call that quotes the
+                        exact error
+    sql                 read-only SELECT on the telemetry DB: swarm sql
+                        'SELECT * FROM lane_day'
+    telemetry           swarm telemetry backfill [--dry-run] | export --hours
+                        48 [--out FILE]
+    ab                  on vs off for one lane lever, last 24 h: swarm ab LANE
+                        boost
+    stats               settings and their results as JSON (read-only): swarm
+                        stats [--window 7d] [--lane L] [--lever boost];
+                        --merged: share of finished builds merged within 6 h,
+                        per day
+    fails               recent failures with cause, blame, detail and
+                        brief_head
+    bench               daily per-lane bench and charts from the telemetry
+                        views (lane_day): swarm bench [--days 7] [--lane L]
+                        [--json] [--out DIR]
+    campaign            campaign view: swarm campaign ID [--plan |
+                        --reconcile] (briefs with campaign: ID, or an ASKS row
+                        id)
+    research            persistent research track: swarm research status|init|
+                        new|relay|arms|referee|score|backoff|artifacts ...
+    drops               dropped.tsv audit: counts then LOST rows (--all adds
+                        the rest), classed landed/replaced-landed/replaced-
+                        waiting/LOST/operator/closed
+    landed-verify       audit the landed ledger against git/proof; dry-run
+                        unless --apply removes false rows and requeues their
+                        briefs
+    study               token-usage study and rework per UTC day plus the
+                        north star per operator-zone day (job-level tokens per
+                        landed job split work/review/rebase with n and
+                        coverage; low coverage not comparable)
+    feedback            swarm feedback TEXT [--kind papercut|idea|bug] [--from
+                        NAME] | show KEY | close KEY --sha SHA | --stale-
+                        reason TEXT | no args lists open and dropped rows
+    news                print the 10 newest SWARM_NEWS.md entries
+    notify              watch brief prefixes for landed_notify: swarm notify
+                        add PREFIX [--to MAILBOX] | ls | rm PREFIX
+    tidy                remove merged/finished worktrees, scratch paths and
+                        old logs
+    groom               groom the queue: drop dead, dedupe, batch rb, merge
+                        fill kinds, park stale chains, bump rbb pri
+    queue-unmerge       undo a groom batch in queue-merged/INDEX.tsv (refuses
+                        once taken)
+    deploy              make main live: build and smoke-test a release, point
+                        current at it; --back undoes the last one
+    tick                one housekeeping round: landing, status and the
+                        maintenance pass (run it every 30 min)
+    wait                block until ID... finishes; exit 0 ok / 1 failed with
+                        the verdict line, 2 on --timeout; --on-done detaches
+                        and is woken by done_push
+    peek                last lines of a job's output log: swarm peek ID
+                        [LINES]
+    send                send TEXT to a session: NAME job (batch jobs get a
+                        swarm add hint): swarm send ID TEXT...
+    queue               queued-brief counts: swarm queue --by
+    unlanded            list done-but-not-landed work (id, repo, branch, age,
+                        verdict, reason), including reviewer branches holding
+                        code
+    unlanded-rv         dry run: reviewer branches with a land verdict the
+                        train would land (fix/drop never), changes nothing
+    ls                  jobs across queue, taken and done: swarm ls [--json]
+    show                one job: state/lane/branch/age: swarm show ID
+    edit                open a queued brief in place ($EDITOR) and re-lint:
+                        swarm edit ID
+    bump                queue priority: swarm bump ID [N] writes pri: N
+                        (higher first, ties by age)
+    ask                 run one prompt read-only on the first healthy lane of
+                        a class: swarm ask [--public] [--lane
+                        scan|review|plan] [--max-lines N] [--timeout S]
+                        PROMPT_FILE
+    search              web search through the API in search.url: swarm search
+                        QUERY...
+
+options:
+  -h, --help            show this help message and exit

@@ -251,3 +251,73 @@ def test_one_dropped_job_is_counted_once():
     from swarm.core import dropped
     rows = [{"class": "LOST", "branch": "lane/a-swarm", "brief": "a"}, {"class": "LOST", "branch": "lane/a-swarm"}, {"class": "LOST", "branch": "lane/b-swarm"}]
     assert dropped.dropped_counts(rows)["LOST"] == 2
+
+
+def test_read_dropped_keeps_newest_swarm_row_and_indexes_briefs(tmp_path):
+    from swarm.core import dropped
+    (tmp_path / "dropped.tsv").write_text(
+        "# comment\n\n"
+        "lane/a-swarm\trejected: old\t\n"
+        "lane/a-swarm\trejected: new\ta-again\n"
+        "lane/b-train\trejected: other\tb-again\n")
+    parsed, byraw = dropped._read_dropped(tmp_path)
+    assert [(r["brief"], r["reason"]) for r in parsed] == [("a", "rejected: new"), ("b", "rejected: other")]
+    assert byraw["a"]["reason"] == "rejected: new" and byraw["b"]["successor"] == "b-again"
+
+
+def test_status_summary_and_drop_events_split_status_rows():
+    from swarm.core import dropped
+    events = [
+        {"row": ["t", "plain", "a", "ok", "detail"], "time": 5, "ordinal": 1},
+        {"row": ["t", "plain", "b", "dropped", "rejected: x", "by=ah_k"], "time": 7, "ordinal": 2},
+        {"row": ["t", "plain", "-", "ok"], "time": 9, "ordinal": 3},
+    ]
+    last, oks = dropped._status_summary(events)
+    assert last == {"a": ("ok", "detail", 5), "b": ("dropped", "rejected: x\tby=ah_k", 7)}
+    assert oks == {"a"}
+    assert dropped._drop_events(events) == {"b": ("rejected: x\tby=ah_k", 7)}
+
+
+def test_branches_for_adds_lane_variants_and_brief_lane_branches():
+    from swarm.core import dropped
+    mrecs = [
+        {"header": {"branch": "lane/foo-swarm"}, "text": ""},
+        {"header": {}, "text": "branch lane/bar-train", "branch": "lane/bar-train"},
+    ]
+    got = dropped._branches_for("rv-foo", mrecs)
+    assert got[:6] == [
+        "lane/rv-foo-swarm", "lane/rv-foo-train", "lane/rv-foo-rs",
+        "lane/foo-swarm", "lane/foo-train", "lane/foo-rs",
+    ]
+    assert "lane/bar-train" in got and len(got) == len(set(got))
+
+
+def test_queue_known_reads_briefs_status_dropped_folded_and_tips():
+    from types import SimpleNamespace
+    from swarm.core import dropped
+    ctx = SimpleNamespace(
+        briefs={"inbrief": {}}, last={"instatus": None}, byraw={"indrop": {}},
+        folded={"infold": "x"}, all_tips={"lane/intip-swarm"},
+        lp=SimpleNamespace(ARCHIVE_REF="refs/archive/"),
+    )
+    assert all(dropped._queue_known(k, ctx) for k in ("inbrief", "instatus", "indrop", "infold", "intip"))
+    assert not dropped._queue_known("missing", ctx)
+
+
+def test_prune_cache_keeps_only_current_snapshot_keys():
+    from swarm.core import dropped
+    snaps = {"repo": ("main", "msha", {"lane/a-swarm": "tip"}, set())}
+    cache = {"repo\0lane/a-swarm\0tip\0msha": True, "repo\0lane/a-swarm\0tip\0msha\0same": True, "repo\0lane/gone\0tip\0msha": True}
+    dropped._prune_cache(cache, snaps)
+    assert set(cache) == {"repo\0lane/a-swarm\0tip\0msha", "repo\0lane/a-swarm\0tip\0msha\0same"}
+
+
+def test_rejected_by_asker_matches_only_its_own_drop_event():
+    from types import SimpleNamespace
+    from swarm.core import dropped
+    dr = SimpleNamespace(owner_part=lambda x: x)
+    src = {"header": {"by": "ah_kes-1"}}
+    event = {"a": ("rejected: bad\tby=ah_kes-1\tother", 1)}
+    assert dropped._rejected_by_asker(dr, src, "rejected: bad", "a", event)
+    assert not dropped._rejected_by_asker(dr, src, "rejected: bad", "a", {"a": ("rejected: bad\tby=ah_other", 1)})
+    assert not dropped._rejected_by_asker(dr, None, "rejected: bad", "a", event)

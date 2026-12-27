@@ -67,8 +67,10 @@ def test_uv_entry_points_and_python3_fallback(tmp_path, swarm_stack):
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "SWARM_ROOT": str(st.root), "SWARM_ROUTING": str(st.routing)}
     r = subprocess.run([sys.executable, str(repo / "swarm"), "--help"], env={**env, "SWARM_UV_RUN": "1"}, capture_output=True, text=True)
     assert r.returncode == 0 and "usage: swarm" in r.stdout, r.stderr
-    r = subprocess.run([str(repo / "swarm"), "--help"], env=env, capture_output=True, text=True, cwd=repo)
-    assert r.returncode == 0 and "usage: swarm" in r.stdout, r.stderr
+    old = subprocess.run(["python3", "-c", "import sys; sys.exit(sys.version_info < (3, 12))"], env=env).returncode
+    if not old:                                    # the plain python3 fallback needs what pyproject.toml asks for
+        r = subprocess.run([str(repo / "swarm"), "--help"], env=env, capture_output=True, text=True, cwd=repo)
+        assert r.returncode == 0 and "usage: swarm" in r.stdout, r.stderr
 
     if shutil.which("uv"):
         uenv = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(tmp_path / "venv"),

@@ -393,3 +393,23 @@ def test_failure_rows_record_parent_for_rq_and_retry_attempts(tmp_path, monkeypa
         assert con.execute("SELECT job, parent FROM failures ORDER BY job").fetchall() == [("f1-rq", "f1"), ("f2-retry", "f2")]
     finally:
         con.close()
+
+
+def test_repair_undated_keeps_a_row_whose_log_was_pruned(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write("11:50Z\tfw\tgone\tok\tno-change\t300s\tgone.fw.log\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    old_id = "gone|fw|2026-12-20T11:50Z"
+    con = T.connect()
+    con.execute("INSERT INTO jobs (id, job, lane, ok) VALUES (?,?,?,1)", (old_id, "gone", "fw"))
+    con.commit()
+    con.close()
+    assert not (root / "out" / "gone.fw.log").exists()
+    T.ingest(NOW, LANES, db=root / "oc.db")
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        assert con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone() == (1,)
+    finally:
+        con.close()

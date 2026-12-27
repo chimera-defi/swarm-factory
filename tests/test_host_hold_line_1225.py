@@ -40,6 +40,15 @@ def test_wait_for_box_only_for_briefs_that_could_start(tmp_path, monkeypatch):
     assert line == "held: host load 0, boxes 1/49 busy, 0 host only (held by load), 1 box eligible", line
 
 
+def test_a_queue_held_by_full_lanes_does_not_blame_the_load(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}, "held": {"tool": "opencode", "cap": 2}}, "schedule": {"total": 10}}
+    line = _line(tmp_path, monkeypatch, conf, {"a": 1}, queue=[("one.md", "cwd: /r\nlane: a\nDo it.\n")])
+    assert line.endswith(", nothing waits for load: 1 on full lanes, 0 on repo limits"), line
+    (tmp_path / "OPS_LOOP.log").write_text("tick skip-counter repo_cap=2 starved_peers=3\n")
+    assert cli.queue_waits_line(tmp_path, line) == "queue waits: 3 on lane caps, 2 on repo limits"
+    assert "host load" in cli.queue_waits_line(tmp_path)
+
+
 def test_ssh_busy_counts_only_non_empty_lines(tmp_path, monkeypatch):
     conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}}, "schedule": {"total": 10}}
     line = _line(tmp_path, monkeypatch, conf, {"a": 0}, ssh=["did1", "", "did2"])

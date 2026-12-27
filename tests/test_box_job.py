@@ -427,6 +427,40 @@ def test_an_ssh_only_brief_never_reaches_agent37_during_a_restart_drain(swarm_st
         )
 
 
+def test_an_ssh_only_brief_starts_on_the_ssh_box_once_the_restart_drain_passes_its_limit(swarm_stack, tmp_path, monkeypatch):
+    """A restart drain that was deferred and retried past drain_limit no longer idles the SSH box; the job starts there."""
+    from conftest import lane
+    st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
+    from swarm.app import runner
+    run = runner()
+    from swarm.boxes import agent37, offload
+    repo, wt = _repo_with_worktree(tmp_path)
+    drain = st.root / "DRAIN"; drain.write_text("restart\n"); old = time.time() - 3600; os.utime(drain, (old, old))
+    did = "job1.0123456789abcdef.job"
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
+    monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "take_slot", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "release_slot", lambda: None)
+    monkeypatch.setattr(run.sandbox_ssh, "create", lambda *a, **k: did)
+    monkeypatch.setattr(run.sandbox_ssh, "cleanup", lambda d: None)
+    monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
+    monkeypatch.setattr(offload.job, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
+    ran = []
+    def fake_run(did_, tid, tree_dir, cmd, collect="", timeout=60, paths="", backend=None, branches=(), **kw):
+        ran.append(backend); (kw.get("before_run") or (lambda: None))(); return 0, "ok\n", b"", b""
+    monkeypatch.setattr(offload.job, "run_job", fake_run)
+    monkeypatch.setattr(agent37, "available", lambda: True)
+    monkeypatch.setattr(agent37, "create", lambda *a, **k: pytest.fail("an ssh_only brief reached Agent37 after the restart drain was bounded"))
+    assert run.ssh_open() is True
+    state, _, _ = offload.sandbox_once(
+        "plain", {"id": "sp-old-drain-1", "cwd": str(wt), "brief": "x\n", "opts": {"ssh_only": True, "run": "true"}},
+        (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "sp-old-drain.log", False,
+        timeout=60, branches=(),
+    )
+    assert state == "ok" and ran == [run.sandbox_ssh], (state, ran)
+
+
 def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37"], "run_timeout_s": 60})

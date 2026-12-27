@@ -17,13 +17,10 @@ from swarm.core import needs
 from swarm.core.paths import CODE, ROOT, only_installed, tool
 from swarm.core.quota import go_meter, go_summary
 from swarm.core.requeue import repo_candidates
+from swarm.commands import ACTS, NEEDS, READS, READS_TELEMETRY, bind as _bind_commands, context as _context, options as _options
 
 ROUTING = _config.PATH
 brief_reason, sr = _brief, _history
-_brief.PRIVACY_HIT = lambda text: bool(privacy.privacy_scan(text or ""))
-_brief.PRIVACY_SCAN = lambda text: privacy.privacy_scan(text or "")
-_brief.CONF_LOADER = lambda: _config.load()
-_brief.REPO_CANDIDATES = repo_candidates
 
 def _ops():
     """The maintenance module, loaded on first use: it imports this one."""
@@ -31,65 +28,16 @@ def _ops():
 
 def _late(name): return lambda *a, **k: getattr(_ops(), name)(*a, **k)
 
-reports.PULSE.update(ROOT=ROOT, ready_tsv=_landing_state.ready_path("").name, train_json=_landing_state.train_path("").name, routing=routing,
-                     routing_source=_config.ROUTING_NAME, sandbox_a37=agent37, telemetry=_telemetry, archive_land=_archive, notify_once=_late("notify_once"))
+_wired = _context.wire(globals())
+CRSS, nudge = _wired.CRSS, _wired.nudge
+_tested_owner_pr, _nudge_held, _nudge_send, _nudge_ctx = _wired.tested_owner_pr, _wired.nudge_held, _wired.nudge_send, _wired.nudge_ctx
 
-_history.HOOKS.update(routing_load=lambda *a, **k: _config.load(*a, **k), ready_rows=ready_rows, train_line=lambda root, ready: _branch.status_line(root, ready),
-                      git_text=recipient.git_text, notify_load=recipient.notify_load)
-
-_campaign._CAMPAIGN_HOOKS.update(lp=lp, routing=routing, sr=sr, brief=_brief, history=_history, land_ready=_ready, merge_train=_train, ROOT=ROOT)
-_campaign.ROOT, _campaign.KNOWN = ROOT, _config.HEADER_KEYS
-
-def _tested_owner_pr(root):
-    try:
-        st = recipient.notify_load(_landing_state.train_path(root), {})
-        if not isinstance(st, dict) or "auto_repos" not in st: return {}
-        dropped = _branch._dropped(root)
-    except (OSError, ValueError):
-        return {}
-    out = {}
-    for branch, v in st.get("branches", {}).items():
-        repo = v.get("repo")
-        if v.get("state") != "tested" or branch in dropped or not repo or os.path.realpath(repo) in st["auto_repos"]: continue
-        vs = _branch._tested_verdicts(root, branch, v)
-        if "land" not in vs and ("drop" in vs or not any(_branch._review_none(root, t) for t in _branch._tested_tids(branch, v))): continue
-        train = v.get("train") or f"lane/{_branch._tested_tids(branch, v)[0]}-train"
-        sha = recipient.branch_sha(branch, {}, {"r": [repo]}, "r") or v.get("src") or ""
-        out[branch] = ([os.path.basename(repo), branch, "", "land", "owner PR from " + train, "READY"], sha)
-    return out
-
-def _nudge_held():
-    try: return {os.path.basename(x.rstrip("/")) for x in (_config.load().get("landing") or {}).get("hold", [])}
-    except BaseException: return set()
-
-def _nudge_send(s, m):
-    return recipient.crss_send(nudge.CRSS, recipient.run_notice, s, m, timeout=120)
-
-def _nudge_ctx():
-    r = nudge.ROOT
-    return recipient.NudgeCtx(
-        root=r, crss=nudge.CRSS, now=nudge.NOW,
-        rows_fn=lambda: ready_rows(r),
-        status_rows_fn=lambda: _history.rows(sr.status_file(r)),
-        row_stamp=sr.row_stamp, brief_owner=sr.brief_owner,
-        resolve_recipient=recipient.run_notice,
-        send_fn=_nudge_send,
-        held_fn=_nudge_held, tested_prs_fn=lambda: _tested_owner_pr(r),
-        is_automated=recipient.is_automated, seen_file=recipient.seen_file,
-        base_of=recipient._base, pending_bases=recipient.pending_bases)
-
-CRSS = _settings.session_cli()
-nudge = types.SimpleNamespace(
-    ROOT=ROOT, CRSS=CRSS, NOW=time.time, _LIVE=[None], OWNER=recipient.OWNER,
-    parked_names=lambda: recipient.parked_names(nudge._LIVE[0]),
-    wake_failures=lambda live, parked, now: recipient.wake_failures(live, parked, now, _nudge_ctx()),
-    main=lambda: recipient.nudge_main(_nudge_ctx()),
-)
-
-recipient.ROOT = ROOT
-recipient.CRSS = CRSS
-recipient.HOOKS.update(land_ready=_ready, campaign=_campaign, nudge=nudge, history=_history, landed_info=_late("_landed_info"),
-                       note=lambda *cells: runner().note(*cells), db_path=lambda root: db_path(root))
+KEYS = _options.KEYS
+MAX_BRIEF = _options.MAX_BRIEF
+TEMPLATE = _options.TEMPLATE
+OPTIONAL = _options.OPTIONAL
+_arg = _options.arg
+FLAG, INT = _options.FLAG, _options.INT
 
 def db_path(root=None):
     """The unified telemetry db path (cmd_quota_pulse reads it)."""
@@ -493,8 +441,6 @@ def pane_session():
             continue
     return ""
 
-DRAIN_LIMIT = 600   # drain restart: wait this many seconds per pass for running jobs; never kills them (schedule.drain_limit_s overrides)
-
 def service_age():
     """Seconds since the runner's service became active; endless when it is not running."""
     unit = _settings.get("ops.service_unit")
@@ -504,10 +450,8 @@ def service_age():
 
 def drain_limit():
     """Seconds a drain restart waits for running jobs to finish; schedule.drain_limit_s of the routing config, default 600."""
-    try:
-        v = (load().get("schedule") or {}).get("drain_limit_s")
-        return max(0, int(DRAIN_LIMIT if v is None else v))
-    except (OSError, ValueError, TypeError): return DRAIN_LIMIT
+    from swarm.core import claim as _claim
+    return _claim.drain_limit()
 
 def restart_waits(since=None):
     """Taken jobs a restart would cut off: every job except a recorded box job the next runner adopts (Agent37 only). A job started during the drain holds it too until its record exists, and a box job with no record (other provider, group, or still setting up) is never skipped."""
@@ -759,21 +703,6 @@ def ask_queue_fallback(prompt):
     tmp.rename(ROOT / "queue" / f"{tid}.md")
     return tid
 
-KEYS = set(_config.HEADER_KEYS)
-MAX_BRIEF = _brief.MAX_BRIEF
-
-TEMPLATE = """Brief format (copy, save as <id>.md, check with `swarm lint-brief F && swarm add F`):
-
-cwd: /absolute/path/to/repo
-lane: any
-One change in this repo, under about 20 minutes: what to do, the one narrow test to run, and what to leave behind (a commit on your branch, or the named report file).
-
-Lines 1 and 2 are always cwd: then lane: (any, or a lane name). Optional lines go directly under lane:
-tier: 0|1|2, priority: INT (default 5, higher first), by: NAME (who asked), where: host (only when a box cannot do it: a box gets the repo and every branch the brief names; say why in host_why:, else the pin may be dropped)|sandbox|sandbox-or-local, run:, collect:, paths:, model:, parallel: yes, frame: none|NAME, campaign: ID
-check: CMD (must exit 0 before ok), output: PATH (an ok job must leave it), review: none|owner (no auto rv; owner keeps it for its owner), worktree: NAME, branch: NAME, session: NAME (interactive crss session)
-after: ID[,ID] (start only once those jobs ended ok); rv-* briefs: repo: DIR and commit: SHA (reviewed there if the cwd worktree is gone)
-No new docs, no review briefs (rv-* only for a branch about to merge), few tests, verify the real thing end to end."""
-
 def sh(*a):
     try: return subprocess.run(a, capture_output=True, text=True, timeout=30, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}).stdout.strip()
     except (OSError, subprocess.SubprocessError): return ""
@@ -874,7 +803,7 @@ def host_hold_line(conf, root, queued, run=None):
         caps = {k: v.get("cap") or 0 for k, v in lanes_conf.items() if (v.get("cap") or 0) > 0}
         if caps and all(run.get(k, 0) >= cap for k, cap in caps.items()): return f"{base}, lanes full"
         if not boxes: return base
-        host, box, tops = 0, 0, {"": ""}
+        host, box, full, repo, tops = 0, 0, 0, 0, {"": ""}
         for p in (root / "queue").glob("*.md"):
             try:
                 h, body = header(p.read_text(errors="replace"))
@@ -882,13 +811,14 @@ def host_hold_line(conf, root, queued, run=None):
                 want, cwd, opts = h.get("lane", "any").strip(), h.get("cwd", ""), _brief.options(h)
                 if cwd not in tops: tops[cwd] = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
                 top = tops[cwd]; blocked = "" if p.name.startswith("rv") else R.queued_block(p, root)
-                if blocked and not blocked.startswith("hold"): continue   # a repo cap or an overlap holds it, not a box; take() caps no review
+                if blocked and not blocked.startswith("hold"): repo += 1; continue   # a repo cap or an overlap holds it, not a box; take() caps no review
                 cands = [want] if want in lanes_conf else lanes
                 room = [c for c in cands if c not in lanes_conf or lanes_conf[c].get("cap") is None or run.get(c, 0) < (lanes_conf[c].get("cap") or 0)]
-                if not room: continue
+                if not room: full += 1; continue
                 if top and not R.host_only(p.stem, opts, cwd, body): box += 1
                 else: host += 1
             except Exception: continue
+        if (full or repo) and not host and not box: return f"{base}, nothing waits for load: {full} on full lanes, {repo} on repo limits"
         return f"{base}, {host} host only (held by load), {box} box eligible"
     except Exception: return ""
 
@@ -907,13 +837,13 @@ def lane_why(lane, v, now=None, bounds=None):
     c = next((c for l in reversed(tune) if len(c := l.split("\t")) >= 5 and c[1] == lane), ())   # newest line only: older ones are out of date
     return "cap 0: " + c[4][:40] if c and c[3] == "0" else "cap 0"
 
-def queue_waits_line(root=None):
-    """One line naming what the queue waits on (lane caps, host load, repo limits) from the runner's skip-counter; '' when nothing waits."""
+def queue_waits_line(root=None, hold=""):
+    """One line naming what the queue waits on (lane caps, host load, repo limits) from the runner's skip-counter; '' when nothing waits. hold: host_hold_line's text, which knows whether load is the limit."""
     try: log = (pathlib.Path(root or ROOT) / "OPS_LOOP.log").read_text(errors="replace").splitlines()
     except OSError: return ""
     m = {k: int(v) for k, v in re.findall(r"([a-z_]+)=(\d+)", next((l for l in reversed(log) if "tick skip-counter" in l), ""))}
     waits = [f"{m['starved_peers']} on lane caps"] if m.get("starved_peers") else []
-    if host_held(root or ROOT): waits.append("host load")
+    if host_held(root or ROOT) and not re.search("swarm full|lanes full|nothing waits for load", hold): waits.append("host load")
     if (repo := m.get("repo_cap", 0) + m.get("overlap", 0)): waits.append(f"{repo} on repo limits")
     return "queue waits: " + ", ".join(waits) if waits else ""
 
@@ -1001,6 +931,9 @@ def cmd_status(a):
     conf = load(); R = conf["lanes"]; ids = getattr(a, "ids", None)
     if getattr(a, "providers", False) and not ids:
         print("\n".join(provider_table(conf, running_by_lane(conf)))); return
+    try: out = _history.status_extra(ROOT, conf, a)
+    except ValueError as e: _fail(str(e))
+    if out is not None: out and print(out); return
     if getattr(a, "json", False) and not ids:
         snap = sr.snapshot(ROOT, conf); snap["providers"] = provider_entries(conf, running_by_lane(conf))
         print(json.dumps(snap, indent=1)); return
@@ -1027,7 +960,7 @@ def cmd_status(a):
     print(sr.saved_work_disk(ROOT))
     try: print("\n".join(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith(("done but not landed", "-- weekly better?"))))   # pulse lines the status read needs
     except (OSError, StopIteration): pass
-    for line in (held_why(), host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT)):
+    for line in (held_why(), hold := host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT, hold)):
         if line: print(line)
     lim = [f"{l} {q.get(l, 0)} queued, run {run.get(l, 0)}/{v.get('cap') or 0} at cap" for l, v in R.items() if q.get(l, 0) and (v.get("cap") or 0) and run.get(l, 0) >= (v.get("cap") or 0)]
     if lim: print("queue lane-limited: " + "; ".join(lim))
@@ -1197,7 +1130,7 @@ def cmd_add(a):
     extra = queue_eta(tid)
     print(f"queued {tid} (lane {h.get('lane', 'any')}, {len(text)} bytes)" + (f"; {extra}" if extra else ""))
     if line := host_only_line(tid, h, body): print(line)
-    print(recipient.wake_line(text))
+    if wake := recipient.wake_line(text): print(wake)
 
 def host_only_line(tid, h, body):
     """The one-line host-only reason `swarm add` and `swarm show` both print; '' when a box can take the brief."""
@@ -1401,7 +1334,11 @@ def cmd_doctor(a):
     With lanes: one real call each, 3 s apart; prints ok or the exact error tail."""
     as_json = bool(getattr(a, "json", False))
     if getattr(a, "install", False):
-        raise SystemExit(1 if needs.install(load()["lanes"], a.all, a.dry_run) else 0)
+        try: lanes = load()["lanes"]
+        except SystemExit:
+            if _config.active_path().exists(): raise
+            lanes = {}
+        raise SystemExit(1 if needs.install(lanes, a.all, a.dry_run) else 0)
     if not a.lanes:
         found = needs.report()
         print(json.dumps({"tools": found}) if as_json else "\n".join(needs.line(r) for r in found))
@@ -1648,7 +1585,10 @@ def cmd_queue(a):
     """Queued-brief counts grouped by raw by header, extracted owner, repo and lane."""
     views.queue_counts(ROOT, _repo_key)
 
-def cmd_unlanded(a): unlanded.print_rows(ROOT, fresh=bool(getattr(a, "fresh", False)))
+def cmd_unlanded(a):
+    fresh = bool(getattr(a, "fresh", False))
+    if fresh or unlanded._cached_rows(ROOT / unlanded.ROWS_FILE, time.time()) is None: _telemetry.ready()
+    unlanded.print_rows(ROOT, fresh=fresh)
 
 def cmd_unlanded_rv(_):
     """Dry run of the reviewer-branch land rule: what the train would take, changed by nothing."""
@@ -1827,10 +1767,6 @@ def cmd_ask(a):
         print("\n".join(answer.splitlines()[:max_lines])); print(f"lane={lane} tokens={tokens} cost={cost:.6f}")
     finally: shutil.rmtree(scratch, ignore_errors=True)
 
-ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fill", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
-
-READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench"}
-
 def acts(a):
     """True when this command line changes something a copy of the code must leave alone: anything outside its own state
     directory, and everything but a read when that directory (SWARM_ROOT) belongs to an installed swarm."""
@@ -1838,10 +1774,6 @@ def acts(a):
     return {"caps": lambda: bool(a.pairs), "wait": lambda: a.on_done, "ops": lambda: not a.dry, "deploy": lambda: (CODE / ".git").is_file(),
             "landed-verify": lambda: a.apply, "doctor": lambda: bool(a.lanes), "drops": lambda: a.requeue and not a.dry_run}.get(a.cmd, lambda: a.cmd in ACTS and not getattr(a, "dry_run", False))()
 
-READS_TELEMETRY = {"ab", "bench", "fails", "pulse", "sql", "stats", "study"}
-
-# Commands that work one provider's account: not listed, and one line instead of a run, until that provider is configured.
-NEEDS = {"hamster-feed": ("tool", "hamster"), "fw-meter": ("gateway", "fireworks"), "flyrouter-guard": ("gateway", "flyrouter"), "a37-watch": ("sandbox", "agent37")}
 
 def _unmet(cmd):
     """What to configure before cmd can run, or ""."""
@@ -1880,17 +1812,6 @@ def main():
         os.dup2(devnull, sys.stdout.fileno())
         raise SystemExit(0)
 
-def _arg(p, spec):
-    if isinstance(spec, str):
-        if spec.startswith("--") and spec.endswith("!"): p.add_argument(spec[:-1], action="store_true")
-        elif not spec.startswith("-") and spec[-1] in "*+?": p.add_argument(spec[:-1], nargs=spec[-1])
-        else: p.add_argument(spec)
-    else:
-        name, kw = spec; p.add_argument(name, **kw)
-
-FLAG = lambda **kw: {"action": "store_true", **kw}
-INT = lambda d, **kw: {"type": int, "default": d, **kw}
-
 def cmd_run(_=None):
     """The queue runner, what the service unit starts."""
     runner().main()
@@ -1909,105 +1830,7 @@ def cmd_land_ready(_):
 def cmd_sync_public(_):
     raise SystemExit(importlib.import_module("swarm.addons.sync_public").main())
 
-COMMANDS = [
-    ("run", "the queue runner in the foreground (what the service unit starts)", cmd_run, ()),
-    ("status", "the hourly read: queue, lanes vs caps, ok/fail 2 h, READY, STUCK; with ID: that job's row plus its rv verdict; --json: machine-readable snapshot (STATUS_NOW.json)", cmd_status,
-     ("ids*", "--json!", "--providers!", ("--all", FLAG(help="full detail; the default read is short")))),
-    ("costbench", "read provider usage and balances into provider_costs.tsv and SPEED.tsv (hourly)", cmd_costbench, ()),
-    ("pulse now", "one-screen swarm picture (alias: now); --json | --lane X | --hours N", cmd_pulse,
-     ("--json!", "--lane", ("--hours", INT(24)))),
-    ("quota-pulse", "quota pulse: each lane's windows, used %%, target, next reset and meter age", cmd_quota_pulse, ()),
-    ("digest", "write DIGEST.md and PULSE.md (zero model tokens); --print outputs the digest", cmd_digest,
-     (("--print", {"dest": "print_out", "action": "store_true"}),)),
-    ("tokens", "write the token and quota report (timer duty): swarm tokens --out FILE [--today D] [--days N] [--no-transcripts] [--db F]", cmd_tokens,
-     ("--db", "--out", "--today", "--days", "--no-transcripts!")),
-    ("meter", "operator meter update: swarm meter LANE reset | used=NN", cmd_meter, ("lane", "action")),
-    ("add", "validate and queue a brief", cmd_add,
-     ("file?", "--repo", "--task", "--lane", "--where", "--run", "--model", "--id", "--by",
-      ("--priority", {"type": int, "help": "priority: INT (default 5, higher first)"}),
-      ("--replace", {"help": "lint FILE, cancel job ID, then queue FILE (nothing changes when the lint fails)"})),
-      {"epilog": TEMPLATE, "formatter_class": argparse.RawDescriptionHelpFormatter}),
-    ("spawn", "queue a brief NAME-first, same as add: spawn NAME FILE|- (or NAME --repo R --task T); existing NAME prints its state, exit 0", cmd_spawn,
-     ("name", "file?", "--repo", "--task", "--lane", "--where", "--run", "--model", "--id", "--by", "--json!",
-      ("--priority", {"type": int, "help": "priority: INT (default 5, higher first)"}),
-      ("--replace", {"help": "lint FILE, cancel job ID, then queue FILE (nothing changes when the lint fails)"})),
-      {"epilog": TEMPLATE, "formatter_class": argparse.RawDescriptionHelpFormatter}),
-    ("lint-brief", "check a brief file before dropping it (exit 1 + reason)", cmd_lint, ("file",)),
-    ("cancel", "stop a job in any state (queued, running, on a box) and finish it without a requeue", cmd_cancel, ("id", ("--why", {"required": True}))),
-    ("drop", "move a queued brief to done/ and write a dropped STATUS row", cmd_drop,
-     ("id", ("--why", {"required": True, "help": "dup-of:<id|branch>, landed:<sha>, superseded-by:<id|branch> (or moved-to:<id>), 'operator: <reason>', 'void: <reason>' or rejected:<wrong|incomplete|tests-fail|off-brief|bloat|bad-brief>"}))),
-    ("reap", "drop a queued brief NAME-first, same as drop: reap NAME --why TEXT [--json]", cmd_reap, ("name", ("--why", {"required": True}), "--json!")),
-    ("land", "refresh the land-ready list; `swarm land ID --dry` shows the diff stat that would merge", cmd_land, ("id?", "--dry!", "--json!")),
-    ("nudge", "tell owners about stale READY branches (site.session_cli); `swarm nudge ID TEXT` follows up a job with its submitter", cmd_nudge, ("id?", "text*", "--json!")),
-    ("train", "the landing pass (timer duty)", cmd_train, ("--dry!",)),
-    ("tune", "the lane cap pass (timer duty)", cmd_tune, ("--dry!",)),
-    ("ops", "one full maintenance pass, for real; --train or --tune runs only that part, --dry prints what it would do", cmd_ops, ("--train!", "--tune!", "--dry!")),
-    ("fill", "queue standing repo work: swarm fill [ROUND] [KIND,KIND]", cmd_fill, ("round?", "kinds?")),
-    ("land-ready", "print the branches waiting to land, one tab-separated row each", cmd_land_ready, ()),
-    ("sync-public", "copy main to the public mirror when it changed (timer duty)", cmd_sync_public, ()),
-    ("hamster-feed", "queue review briefs for the hamster lane (timer duty)", cmd_hamster_feed, ()),
-    ("drain", "stop new starts", cmd_flag, ()),
-    ("resume", "allow starts again", cmd_flag, ()),
-    ("caps", "show lane caps, or set them: swarm caps LANE=N ...", cmd_caps, ("pairs*", "--no-restart!", "--json!")),
-    ("model", "set a lane's model: swarm model LANE=MODEL", cmd_model, ("pair", "--no-restart!", "--json!")),
-    ("restart", "the one graceful restart after batched edits (drain: no new starts, waits for running jobs; never kills them)", cmd_restart,
-     (("--now", FLAG(help="restart at once, no drain and schedule.restart_min_gap_s does not hold it (kills running jobs; work is kept)")), "--json!")),
-    ("config", "every optional setting with its value and meaning: swarm config [WORD] filters, --check validates the file", cmd_config,
-     (("prefix", {"nargs": "?", "default": ""}), "--check!", "--json!", "--reference!")),
-    ("doctor", "outside programs, found or missing (--install, --all, --dry-run); with a lane, one real call that quotes the exact error", cmd_doctor, ("lanes*", "--json!", "--install!", "--all!", "--dry-run!")),
-    ("sql", "read-only SELECT on the telemetry DB: swarm sql 'SELECT * FROM lane_day'", cmd_sql, ("query", "--json!")),
-    ("telemetry", "swarm telemetry backfill [--dry-run] | export --hours 48 [--out FILE]", cmd_telemetry,
-     (("action", {"choices": ("backfill", "export")}), "--dry-run!", ("--hours", INT(48)), "--out",
-      ("--root", {"help": "swarm dir to read"}), ("--db", {"help": "telemetry db to read/write"}))),
-    ("ab", "on vs off for one lane lever, last 24 h: swarm ab LANE boost", cmd_ab, ("lane", ("lever", {"help": "boost | speed | variant | model | surge"}), "--json!")),
-    ("stats", "settings and their results as JSON (read-only): swarm stats [--window 7d] [--lane L] [--lever boost]; --merged: share of finished builds merged within 6 h, per day", cmd_stats,
-     (("--window", {"choices": ("24h", "7d", "all"), "default": "24h"}), "--lane", "--lever", "--merged!")),
-    ("fails", "recent failures with cause, blame, detail and brief_head", cmd_fails,
-     ("--submitter", "--cause", ("--limit", INT(30)), "--json!")),
-    ("bench", "daily per-lane bench and charts from the telemetry views (lane_day): swarm bench [--days 7] [--lane L] [--json] [--out DIR]", cmd_bench,
-     (("--days", INT(7)), "--lane", "--json!", ("--out", {"help": "write LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md into DIR (the ops tick does this daily)"}))),
-    ("campaign", "campaign view: swarm campaign ID [--plan | --reconcile] (briefs with campaign: ID, or an ASKS row id)", cmd_campaign, ("id", "--plan!", "--reconcile!")),
-    ("research", "persistent research track: swarm research status|init|new|relay|arms|referee|score|backoff|artifacts ...", cmd_research,
-     (("action", {"choices": ("status", "init", "new", "relay", "arms", "referee", "score", "round", "backoff", "artifacts")}), "args*",
-      "--question", "--objective", "--metric", "--direction", ("--baseline", {"type": float}), "--repo", "--lane",
-      ("--round", {"type": int}), "--solution-file", "--out", "--out-dir", "--ideas", "--frame", "--brief", "--receipt",
-      "--outcome", "--artifact", "--arm", "--dry-run!")),
-    ("drops", "dropped.tsv audit: counts then LOST rows (--all adds the rest), classed landed/replaced-landed/replaced-waiting/LOST/operator/closed", cmd_drops,
-     (("--days", INT(7)), "--requeue!", "--dry-run!", "--all!")),
-    ("landed-verify", "audit the landed ledger against git/proof; dry-run unless --apply removes false rows and requeues their briefs", cmd_landed_verify,
-     ("--apply!", ("--root", {"help": argparse.SUPPRESS}))),
-    ("study", "token-usage study and rework per UTC day plus the north star per operator-zone day (job-level tokens per landed job split work/review/rebase with n and coverage; low coverage not comparable)", cmd_study, (("--days", INT(7)),)),
-    ("feedback", "swarm feedback TEXT [--kind papercut|idea|bug] [--from NAME] | show KEY | close KEY --sha SHA | --stale-reason TEXT | no args lists open and dropped rows", cmd_feedback,
-     ("text*", ("--kind", {"choices": ("papercut", "idea", "bug"), "default": "papercut"}), ("--from", {"dest": "from_name"}), "--sha",
-      ("--stale-reason", {"dest": "stale_reason"}))),
-    ("news", "print the 10 newest SWARM_NEWS.md entries", cmd_news, ()),
-    ("notify", "watch brief prefixes for landed_notify: swarm notify add PREFIX [--to MAILBOX] | ls | rm PREFIX", cmd_notify, (),
-     {"sub": (("add", ("prefix", ("--to", {"default": _config.status_recipient()}), ("--sender", {"default": "swarm"}), "--json!")), ("ls", ("--json!",)), ("rm", ("prefix", "--json!")))}),
-    ("tidy", "remove merged/finished worktrees, scratch paths and old logs", cmd_tidy, ("--dry-run!", "--json!")),
-    ("groom", "groom the queue: drop dead, dedupe, batch rb, merge fill kinds, park stale chains, bump rbb pri", cmd_groom, ("--dry-run!",)),
-    ("queue-unmerge", "undo a groom batch in queue-merged/INDEX.tsv (refuses once taken)", cmd_queue_unmerge, ("id",)),
-    ("deploy", "make main live: build and smoke-test a release, point current at it; --back undoes the last one", cmd_deploy,
-     (("sha", {"nargs": "?", "default": "main"}), "--back!", "--list!")),
-    ("tick", "one housekeeping round: landing, status and the maintenance pass (run it every 30 min)", cmd_tick, ("--json!",)),
-    ("wait", "block until ID... finishes; exit 0 ok / 1 failed with the verdict line, 2 on --timeout; --on-done detaches and is woken by done_push", cmd_wait,
-     ("ids+", ("--timeout", INT(None)), "--json!", ("--on-done", {"dest": "on_done", "action": "store_true"}))),
-    ("peek", "last lines of a job's output log: swarm peek ID [LINES]", cmd_peek, ("id", ("lines", {"nargs": "?", "type": int}))),
-    ("send", "send TEXT to a session: NAME job (batch jobs get a swarm add hint): swarm send ID TEXT...", cmd_send, ("id", "text*")),
-    ("queue", "queued-brief counts: swarm queue --by", cmd_queue, ("--by!",)),
-    ("unlanded", "list done-but-not-landed work (id, repo, branch, age, verdict, reason), including reviewer branches holding code", cmd_unlanded, ("--fresh!",)),
-    ("unlanded-rv", "dry run: reviewer branches with a land verdict the train would land (fix/drop never), changes nothing", cmd_unlanded_rv, ()),
-    ("ls", "jobs across queue, taken and done: swarm ls [--json]", cmd_ls, ("--json!",)),
-    ("show", "one job: state/lane/branch/age: swarm show ID", cmd_show, ("id",)),
-    ("edit", "open a queued brief in place ($EDITOR) and re-lint: swarm edit ID", cmd_edit, ("id",)),
-    ("bump", "queue priority: swarm bump ID [N] writes pri: N (higher first, ties by age)", cmd_bump, ("id", "n?")),
-    ("ask", "run one prompt read-only on the first healthy lane of a class: swarm ask [--public] [--lane scan|review|plan] [--max-lines N] [--timeout S] PROMPT_FILE", cmd_ask,
-     ("prompt_file", ("--public", FLAG(help="the prompt holds nothing private: public-only lanes may take it")),
-      ("--lane", {"choices": ("scan", "review", "plan"), "default": "scan"}), ("--max-lines", INT(40)), ("--timeout", INT(60)))),
-    ("search", "web search through the API in search.url: swarm search QUERY...", cmd_search, ("query+",)),
-    ("fw-meter", "timer duty: read the Fireworks plan meter", cmd_fw_meter, ("--root",)),
-    ("flyrouter-guard", "timer duty: on any FlyRouter charge turn that lane off and tell the operator", cmd_flyrouter_guard, ()),
-    ("a37-watch", "timer duty: log Agent37 balance, boxes and job counts, then run the care checks", cmd_a37_watch, ()),
-]
+COMMANDS = _bind_commands(globals())
 
 def _main():
     p = argparse.ArgumentParser(prog="swarm", description=__doc__)

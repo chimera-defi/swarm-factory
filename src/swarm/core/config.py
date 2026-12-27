@@ -29,7 +29,7 @@ def _env_path():
 PATH = _INIT_PATH = _env_path()
 LANE_KEYS = {"tool", "model", "gateway", "privacy", "cap", "time_limit_s", "cost"}
 # Brief header keys: one list. The swarm CLI (KEYS/OPTIONAL), the runner (OPT_LINE/HEADER_KEYS) and core.history (OPTION_RE) build theirs from it.
-HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier priority pri session keep variant speed parallel frame consumes scratch check output review worktree branch campaign campaign_from timeout after repo commit privacy media".split())
+HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier priority pri session keep variant speed parallel frame consumes scratch check output review worktree branch campaign campaign_from timeout after repo commit privacy media preflight".split())
 OPTIONAL_KEYS = HEADER_KEYS - {"cwd", "lane"}   # header lines that may follow the cwd:/lane: pair
 # Scheduler/tool tuning knobs live in routing.json "tuning" (or the matching schedule/limits/tick key); these are only fallbacks for older configs.
 TUNING_DEFAULTS = {

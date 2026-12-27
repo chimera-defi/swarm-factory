@@ -1,10 +1,11 @@
 """Same-project box groups: claim compatible queued briefs, open their worktrees, and close each grouped run.
 The runner module arrives through configure(); the queue scan only claims briefs this lane could take itself."""
-import os, re, time
+import logging, os, re, time
 from swarm.core import brief as _brief, pools, queue as _queue, settings
 from swarm.core.execute import CommitError
 from . import outputs
 from .pins import kind_prefix
+_log = logging.getLogger(__name__)
 _run = None
 
 
@@ -102,7 +103,8 @@ def group_release(tasks):
         try:
             f = task.get("file")
             if f and f.exists(): _run.move(f, _run.QUEUE)
-        except Exception: pass
+        except Exception as exc:
+            _log.debug("box group release failed id=%s: %s", task.get("id", "-"), type(exc).__name__)
 
 
 def group_open(lane, tasks):
@@ -165,10 +167,12 @@ def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
                 blocked, bline = _run.blocked_report(text, tree, task.get("start") or start)
             if blocked:
                 try: _run.BOX_FAILS[tid] = 2
-                except Exception: pass
+                except Exception as exc:
+                    _log.debug("box group blocked memory update failed id=%s: %s", tid, type(exc).__name__)
                 if blocked == "all":
                     try: _run.reset_tree(tree[1], task.get("start") or start)
-                    except Exception: pass
+                    except Exception as exc:
+                        _log.debug("box group reset_tree failed id=%s: %s", tid, type(exc).__name__)
                     (_run.OUT / f"{tid}.patch").unlink(missing_ok=True)
                 _run.note(lane, tid, "offload blocked, needs host", bline[:200])
                 _run._finish(lane, task, "fail blocked", bline[:200] or "blocked", log.name, start, slot_release=False)
@@ -192,6 +196,7 @@ def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
             group_release([task])
         except Exception as e:
             try: _run.note(lane, task.get("id", "-"), "box group finish failed", str(e)[:120])
-            except Exception: pass
+            except Exception as exc:
+                _log.debug("box group finish failure note failed id=%s: %s", task.get("id", "-"), type(exc).__name__)
             group_release([task])
     return closed

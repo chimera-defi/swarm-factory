@@ -93,8 +93,8 @@ def allowed_text(text):
     return FORBIDDEN.sub(" ", text or "")
 
 FILE_TOKEN = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?![\w/])")   # "~/.local/share/x" is no file "~/.local"
-WRITE_VERBS = re.compile(r"(?i)\b(?:edit\w*|chang\w+|modif\w*|add(?:s|ing)?\s+to|fix(?:es|ing)?\s+in|patch\w*|writ(?:e|es|ing|ten))\b(?![._\w])")
-READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?)\b(?![._\w])")
+WRITE_VERBS = re.compile(r"(?i)\b(?:edit\w*|chang\w+|modif\w*|add(?:s|ing)?(?:\s+to)?|fix(?:es|ing)?\s+in|patch\w*|writ(?:e|es|ing|ten))\b(?![._\w/])")
+READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?(?!\s+(?:in|for|that|which)\b)|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?)\b(?![._\w/])")
 # a verb after a negation: up to 3 words on, or a noun ("never carry a return across a seg change") up to the next comma
 NEGATED = re.compile(r"(?i)\b(?:no|not|never|without|avoid(?:s|ing)?|don'?t|doesn'?t|mustn'?t|cannot|can'?t)\b(?:(?:\W+\w+){0,3}\W*|[^,;:]*\b(?:an?|the|any|or|each|every)\s+(?:\w+\s+)?)$")
 HAS_NOUN = re.compile(r"(?i)\b(?:has|have|had|holds?|contains?|carr(?:y|ies)|includes?)\s+(?:an?|the|this|that|its|your)\s+$")   # "main already has the change" states a fact, "make the change" is a write
@@ -373,6 +373,8 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append("parallel must be yes or no")
     if headers.get("review") not in (None, "none", "owner"):
         err.append("review must be none or owner")
+    if headers.get("preflight") not in (None, "off", "shadow", "enforce"):
+        err.append("preflight must be off, shadow or enforce")
     if (w := headers.get("worktree")) and (w in (".", "..") or not re.fullmatch(r"[\w.-]+", w)):
         err.append(f"worktree {w!r} must be a simple name")
     if (br := headers.get("branch")) and _bad_branch(br):

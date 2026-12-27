@@ -1471,7 +1471,7 @@ def test_static_queue_watchdog_posts_the_gate_holding_it_not_just_an_alert(tmp_p
     env = types.SimpleNamespace(
         ROOT=root,
         sw=types.SimpleNamespace(pinned_stalls=lambda **k: [], load=lambda: {},
-                                 queue_waits_line=lambda r: "queue waits: 3 on lane caps",
+                                 queue_waits_line=lambda r, hold="": "queue waits: 3 on lane caps" if hold.startswith("held:") else "",
                                  host_hold_line=lambda c, r, n: "held: host load 9, boxes 2/49 busy"),
         jload=lambda p, d: {"free": {"why": "held: provider", "since": now - 120}},
         post=lambda st, to, text, key=None: (posted.append((to, text, key)), st.setdefault("posted", []).append(key), True)[2],

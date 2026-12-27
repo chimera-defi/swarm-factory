@@ -166,3 +166,33 @@ def test_flyrouter_notify_program_missing_is_one_line(tmp_path, monkeypatch, cap
     monkeypatch.setattr(settings, "alert_cmd", lambda *a: [str(tmp_path / "missing-notify")])
     assert probe.flyrouter_guard() == 1
     assert "is not installed" in capsys.readouterr().out.splitlines()[-1]
+
+
+def test_messages_without_a_session_cli_never_name_crss(tmp_path):
+    cfg, bins = _cfg(tmp_path, OPENCODE, site={"session_cli": ""}), _bins(tmp_path, BASE + ("crss",))
+    _session_brief(tmp_path)
+    (tmp_path / "w").mkdir()
+    brief = tmp_path / "b.md"
+    brief.write_text(f"cwd: {tmp_path / 'w'}\nlane: any\nby: desk\nDo the work and run its narrow test.\n")
+    r = _run(tmp_path, cfg, bins, "add", str(brief), "--id", "j02")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "crss" not in out.lower() and "CRSS_SESSION" not in out, out
+    r = _run(tmp_path, cfg, bins, "wait", "j1", "--on-done")
+    out = r.stdout + r.stderr
+    assert r.returncode != 0 and "crss" not in out.lower() and "CRSS_SESSION" not in out, out
+
+
+def test_doctor_install_dry_run_works_before_a_config_exists(tmp_path):
+    bins = _bins(tmp_path, BASE)
+    r = _run(tmp_path, tmp_path / "missing.json", bins, "doctor", "--install", "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "install systemd-session" in r.stdout and "routing file" not in r.stdout + r.stderr, r.stdout + r.stderr
+
+
+def test_report_commands_without_telemetry_say_so_in_one_line(tmp_path):
+    cfg, bins = _cfg(tmp_path, OPENCODE), _bins(tmp_path, BASE)
+    for args in (("now",), ("tokens", "--out", str(tmp_path / "t.md")), ("unlanded",), ("digest", "--print")):
+        r = _run(tmp_path, cfg, bins, *args)
+        out = (r.stdout + r.stderr).strip().splitlines()
+        assert r.returncode != 0 and len(out) == 1 and "no telemetry" in out[0] and "Traceback" not in out[0], (args, out)

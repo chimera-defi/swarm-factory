@@ -49,17 +49,45 @@ def crss_live(crss=None, run_notice=None, timeout=5):
     if flat: HOOKS["nudge"]._LIVE[0] = data; return names
     return names, data
 
-def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False):
-    """True when `crss send` exits 0; no session command, a missing one or a timeout is False."""
+_KEY_CACHE = {}   # session_cli -> whether its send takes --key (checked once)
+
+def _has_key(crss, run_notice):
+    """True when the session tool takes `send --key`; other programs keep the old unkeyed send."""
+    if crss in _KEY_CACHE: return _KEY_CACHE[crss]
+    supported = None
+    try:
+        r = run_notice([crss, "--help"], strict=False, capture_output=True, text=True, timeout=2)
+        out = (r.stdout or "") + (r.stderr or "")
+        if "--key" in out: supported = True
+        elif re.search(r"(?i)(usage|crss\s+send|send NAME)", out): supported = False
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if supported is None: supported = "crss" in os.path.basename(str(crss)).lower()
+    _KEY_CACHE[crss] = supported
+    return supported
+
+def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, key=None):
+    """True when `crss send` exits 0; exit 1/2, no session command, a missing one or a timeout is False."""
     if not crss: return False
     env = {"env": {**os.environ, "CRSS_NO_BUS_MIRROR": "1"}} if no_bus_mirror else {}
-    try: r = run_notice([crss, "send", session, msg], strict=True, capture_output=True, text=True, timeout=timeout, **env)
+    argv = [crss, "send", session, msg]
+    if key and _has_key(crss, run_notice):
+        k = batch.clean_key(key)
+        argv = [crss, "send", session, "--key", k, msg]
+        try: r = run_notice(argv, strict=True, capture_output=True, text=True, timeout=timeout, **env)
+        except (OSError, subprocess.TimeoutExpired): return False
+        if r.returncode == 2 and re.search(r"(?i)unknown (option|flag)|unrecognized|invalid option|unexpected.*--key|--key.*(unknown|unrecognized)", (r.stderr or "") + (r.stdout or "")):
+            _KEY_CACHE[crss] = False   # another program: one cached check, then send as before
+            argv = [crss, "send", session, msg]
+        else:
+            return r.returncode == 0
+    try: r = run_notice(argv, strict=True, capture_output=True, text=True, timeout=timeout, **env)
     except (OSError, subprocess.TimeoutExpired): return False
     return r.returncode == 0
 
 def sent(target, rec):
     """True when every channel target needs is already marked in rec."""
-    return not ((target.get("bus_to") and not rec.get("bus")) or (target.get("live_s") and not rec.get("wake"))) and bool(target.get("bus_to") or target.get("live_s"))
+    return not ((target.get("bus_to") and not rec.get("bus")) or (target.get("live_s") and not (rec.get("wake") or rec.get("gave_up")))) and bool(target.get("bus_to") or target.get("live_s"))
 
 def post_message_id(res):
     if isinstance(res, dict): return str(res.get("message_id") or "")
@@ -72,21 +100,57 @@ def ack_bus(message_id, recipient, timeout=5):
     try: return run_notice([sys.executable, str(bus), "ack", "--message-id", message_id, "--recipient", bus_recipient(recipient)], strict=True, cwd=bus.parents[1], capture_output=True, text=True, timeout=timeout).returncode == 0
     except Exception: return False
 
+MAX_WAKE_TRIES = 3   # then stop waking and post the notice once to the owner mailbox
+WAKE_TRIES = MAX_WAKE_TRIES
+
+def _post_ok(res):
+    return res.returncode == 0 if hasattr(res, "returncode") else bool(res)
+
+def _wake_ok(res):
+    return res == "ok" if isinstance(res, str) else bool(res)
+
+def _call_wake(wake, session, summary, key=None, no_bus_mirror=False):
+    try: return wake(session, summary, key=key, no_bus_mirror=no_bus_mirror)
+    except TypeError:
+        try: return wake(session, summary, no_bus_mirror=no_bus_mirror)
+        except TypeError: return wake(session, summary)
+
+def _call_send(fn, to, msg, key=None):
+    try: return fn(to, msg, key=key)
+    except TypeError: return fn(to, msg)
+
 def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
-    """Send to each target, marking each channel so retries never repeat."""
+    """Send to each target, marking each channel so retries never repeat; wake attempts are capped, then mailed."""
     ok = True
     for t in targets:
+        before = ok
         rec = done.setdefault(t["who"], {})
         if t.get("bus_to") and not rec.get("bus"):
             res = post(summary, key, to=t["bus_to"], sender=sender)
-            if not (res.returncode == 0 if hasattr(res, "returncode") else bool(res)):
+            if not _post_ok(res):
                 ok = False; continue
             rec["bus"] = True; rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
-        if t.get("live_s") and not rec.get("wake"):
-            no_mirror = bool(t.get("bus_to") and rec.get("bus"))
-            if wake(t["live_s"], summary, no_bus_mirror=no_mirror): rec["wake"] = True; ack_bus(rec.get("message_id", ""), t.get("bus_to") or "")   # a failed wake is retried; the bus line is never repeated
-            else: ok = False; continue
-        if rec.get("bus") or rec.get("wake"): rec["at"] = now
+        if t.get("live_s") and not rec.get("wake") and not rec.get("gave_up"):
+            tries = int(rec.get("tries") or 0)
+            if tries < MAX_WAKE_TRIES:
+                no_mirror = bool(t.get("bus_to") and rec.get("bus"))
+                res = _call_wake(wake, t["live_s"], summary, key=key, no_bus_mirror=no_mirror)
+                if _wake_ok(res):
+                    rec["wake"] = True; rec.pop("tries", None)
+                    ack_bus(rec.get("message_id", ""), t.get("bus_to") or "")   # a failed wake is retried; the bus line is never repeated
+                else:
+                    rec["tries"] = tries + 1; ok = False
+                    if rec["tries"] < MAX_WAKE_TRIES: continue
+            if rec.get("tries", 0) >= MAX_WAKE_TRIES and not rec.get("wake"):
+                if rec.get("bus"):
+                    rec["gave_up"] = True; rec.pop("tries", None); ok = before   # bus already has the notice: no second post
+                else:
+                    res = post(summary, key, to=t.get("bus_to") or t["who"], sender=sender)
+                    if _post_ok(res):
+                        rec["gave_up"] = True; rec.pop("tries", None); ok = before
+                        rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
+                    else: ok = False; continue
+        if rec.get("bus") or rec.get("wake") or rec.get("gave_up"): rec["at"] = now
     return ok
 
 def seen_told(seen, tid, live_owner, live, resolve):
@@ -269,6 +333,7 @@ def wake_failures(live, parked, now, ctx):
     if not fails: return 0
     f = root / "nudged_fail.json"; woken = notify_load(f, {})
     if not isinstance(woken, dict): woken = {}
+    tries = woken.pop("_tries", {}) if isinstance(woken.get("_tries"), dict) else {}
     by_owner = {}
     for tid, row in fails.items():
         if tid in woken or ctx.is_automated(tid) or chain_alive(tid, latest, root, ctx.base_of, ctx.pending_bases): continue
@@ -278,14 +343,28 @@ def wake_failures(live, parked, now, ctx):
         if (live_owner is None or live_owner not in live) and FALLBACK in live: live_owner = FALLBACK
         if live_owner is None or live_owner not in live or live_owner in parked: continue
         if done_push_told(tid, live_owner, live, ctx.seen_file): continue
-        by_owner.setdefault(live_owner, []).append((tid, row))
+        by_owner.setdefault(live_owner, []).append((tid, row, owner))
     for live_owner, items in by_owner.items():
-        msg = "swarm failure: " + "; ".join(f"{tid} {row[3]} ({row[4] if len(row) > 4 else '-'})" for tid, row in items) + "; requeue or fix now"
-        if ctx.send_fn(live_owner, msg):
-            delivered += 1
-            for tid, _row in items:
-                woken[tid] = now; print(f"nudge: failure {tid} -> {live_owner} (at once)")
-    notify_save(f, {t: at for t, at in woken.items() if now - at <= FAIL_WINDOW})
+        msg = "swarm failure: " + "; ".join(f"{tid} {row[3]} ({row[4] if len(row) > 4 else '-'})" for tid, row, _owner in items) + "; requeue or fix now"
+        stamps = ",".join(str(ctx.row_stamp(row)[0] if ctx.row_stamp else "") for _tid, row, _owner in items)
+        key = batch.safe_key("failure", ",".join(sorted(tid for tid, _r, _o in items)), stamps)
+        n = int(tries.get(key) or 0)
+        ok = False
+        if n < MAX_WAKE_TRIES:
+            ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key))
+            if not ok: tries[key] = n + 1
+        if ok or (n >= MAX_WAKE_TRIES or tries.get(key, 0) >= MAX_WAKE_TRIES):
+            if not ok:
+                owner = items[0][2]
+                ok = _post_ok(POST(msg, key, to=owner))
+            if ok:
+                delivered += 1
+                tries.pop(key, None)
+                for tid, _row, _owner in items:
+                    woken[tid] = now; print(f"nudge: failure {tid} -> {live_owner} (at once)")
+    out = {t: at for t, at in woken.items() if isinstance(at, (int, float)) and now - at <= FAIL_WINDOW}
+    if tries: out["_tries"] = tries
+    notify_save(f, out)
     return delivered
 
 def nudge_main(ctx):
@@ -294,7 +373,9 @@ def nudge_main(ctx):
     if (root / "NO_NUDGE").exists():
         print("nudge: paused (NO_NUDGE)"); return 0
     live, data = crss_live(ctx.crss, ctx.resolve_recipient, timeout=120)
-    if live is None: print("nudge: crss ls --json unreadable; no owner checked"); return 0
+    if live is None:
+        print("nudge: no session runner configured (set site.session_cli); no owner checked" if not ctx.crss else "nudge: session list unreadable; no owner checked")
+        return 0
     parked, now = parked_names(data), ctx.now()
     sent_n = wake_failures(live, parked, now, ctx) or 0   # failures/decisions/money wake their owner (job end normally did it); only routine READY lines go to the digest
     seen_f, raw = root / "nudged.json", notify_load(root / "nudged.json", {})
@@ -332,7 +413,7 @@ def nudge_main(ctx):
         waited = [b for b in waiting if now - first_of(seen.get(b), now) >= SEND_AFTER]
         gap, last = st.get("gap", BASE_GAP), st.get("last")
         reason = None
-        if live_owner is None or live_owner not in live: reason = "not in crss ls --json"
+        if live_owner is None or live_owner not in live: reason = "not in the live session list"
         elif live_owner in DESK.values(): reason = "desk session; it passes up decisions"
         elif live_owner in parked: reason = "parked"
         elif not waited: reason = "no branch has waited 24 h yet"
@@ -341,14 +422,22 @@ def nudge_main(ctx):
         else:
             msg = ("READY swarm branches for your repos, a land verdict each: " + ", ".join(waiting) + f". Full digest: swarm/DIGEST/{owner}.md. The merge train lands them (auto repos merge --no-ff on local main; product repos owner-PR on lane/<id>-train). Never hand-edit landed" + ".txt; "
                    "a deliberate close goes through swarm drop ID --why dup-of:<id>|landed:<sha>|superseded-by:<id>|operator:<reason>|void:<reason>|rejected:<reason>, recorded in dropped.tsv.")
-            if ctx.send_fn(live_owner, msg):
-                sent_n += 1
-                st["last"], st["branches"] = now, list(waiting)
-                st["unanswered"] = int(st.get("unanswered") or 0) + 1
-                st["gap"] = BASE_GAP * (2 ** st["unanswered"])   # loops back off until the owner answers
-                for b in waiting:
-                    seen[b]["at"], seen[b]["state"] = now, sig[b]
-                    seen[b]["sha"] = last_sha(sig[b]) or seen[b].get("sha", "")
+            key = batch.safe_key("nudge", owner, ",".join(f"{b}={sig.get(b, '')}" for b in sorted(waiting)))
+            n = int(st.get("wake_tries") or 0)
+            ok = False
+            if n < MAX_WAKE_TRIES:
+                ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key))
+                if not ok: st["wake_tries"] = n + 1
+            if ok or (n >= MAX_WAKE_TRIES or st.get("wake_tries", 0) >= MAX_WAKE_TRIES):
+                if not ok: ok = _post_ok(POST(msg, key, to=owner))
+                if ok:
+                    st.pop("wake_tries", None); sent_n += 1
+                    st["last"], st["branches"] = now, list(waiting)
+                    st["unanswered"] = int(st.get("unanswered") or 0) + 1
+                    st["gap"] = BASE_GAP * (2 ** st["unanswered"])   # loops back off until the owner answers
+                    for b in waiting:
+                        seen[b]["at"], seen[b]["state"] = now, sig[b]
+                        seen[b]["sha"] = last_sha(sig[b]) or seen[b].get("sha", "")
         owners[owner] = st
     notify_save(seen_f, {b: rec for b, rec in seen.items() if b in ready})
     notify_save(own_f, owners)
@@ -462,8 +551,8 @@ def pending_bases():
         except OSError: pass
     return out
 
-def send_crss(session, msg, no_bus_mirror=False):
-    return crss_send(CRSS, run_notice, session, msg, timeout=CALL_TIMEOUT_S, no_bus_mirror=no_bus_mirror)
+def send_crss(session, msg, no_bus_mirror=False, key=None):
+    return crss_send(CRSS, run_notice, session, msg, timeout=CALL_TIMEOUT_S, no_bus_mirror=no_bus_mirror, key=key)
 
 def live_match(name, live):
     if not name or not live: return None
@@ -563,7 +652,7 @@ def _line(base, info):
 def completion_push(ids=None, wait=True, background=False, flush=False, now=None):
     """Push one message per finished/failed/stuck job to each asker, per person."""
     if background:
-        threading.Thread(target=lambda: _quiet(completion_push, ids, now), daemon=True).start()
+        threading.Thread(target=lambda: _quiet(completion_push, ids, now), daemon=False).start()
         return "push scheduled"
     try: fd = open(ROOT / LOCK_F, "a+")
     except OSError: return _completion_push(ids, now)
@@ -670,9 +759,10 @@ def _completion_push(ids=None, now=None):
             done = dict(prev["to"]) if prev.get("jobs") == (jobs := sorted(runs.values())) and not since else {}   # who already got this very list
             todo = [t for t in targets if not sent(t, done.get(t["who"], {}))]
             if not todo: continue
-            key = "swarm-campaign-" + hashlib.sha1((cid + "|" + ",".join(jobs)).encode()).hexdigest()[:16]
+            stamp = max((HOOKS["history"].row_stamp(rows[t])[0] or 0 for t in jobs if t in rows), default=0)
+            key = batch.safe_key("campaign", cid + "-" + hashlib.sha1((cid + "|" + ",".join(jobs)).encode()).hexdigest()[:16], stamp)
             if not _deliver("\n".join(lines_out[:20]), key, todo, done, now):
-                if any(r.get("bus") or r.get("wake") for r in done.values()):
+                if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in done.values()):
                     seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": done}; save_seen()
                 campaign_posted.add(cid); failed.append(tid); continue
             seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done,
@@ -720,9 +810,9 @@ def register_on_done(root, ids, who, place_of, resolve):
     """`swarm wait --on-done`: detach instead of blocking. ONDONE.json names the caller, and the completion push wakes it. The brief is
     never rewritten (a worker may be taking it), another asker is never replaced, and a wake that was not set is never claimed."""
     if not who:
-        sys.exit("wait --on-done: no calling session ($CRSS_SESSION or tmux); block with `swarm wait ID` instead")
+        sys.exit("wait --on-done: no calling session (no session name from the environment or tmux); block with `swarm wait ID` instead")
     if not resolve(who, "", None, fallback=None):
-        sys.exit(f"wait --on-done: asker {who!r} cannot be resolved (neither a registered mailbox nor a live crss session); block with `swarm wait {' '.join(ids)}` instead")
+        sys.exit(f"wait --on-done: asker {who!r} cannot be resolved (neither a registered mailbox nor a live session); block with `swarm wait {' '.join(ids)}` instead")
     def finished(tid):   # print its result line and exit like `swarm wait`
         c = _history.final_row(root, tid)
         if c:
@@ -826,9 +916,12 @@ def wake_line(text=""):
     """The line `swarm add` prints: the queuing session completion push will wake, or why there is none."""
     who = asker(text); live = (live_sessions() or None) if who else None   # empty: crss ls failed or timed out, not "nobody is live"
     t = _target(who, live) if who else None
-    if t and live is None: return f"crss ls gave no answer; {t['live_s'] or _clean(who)} is tried when the job ends"
+    if t and live is None: return f"the session list gave no answer; {t['live_s'] or _clean(who)} is tried when the job ends"
     if t and t.get("live_s"): return "you will be woken: " + t["live_s"]
-    return "no wake: " + ("no asking session (no by:, BUS_SENDER or CRSS_SESSION)" if not who or who in BAD else f"{who} is not a live session")
+    if not who or who in BAD:
+        if not (_config.site_path("bus") or settings.session_cli()): return ""
+        return "no wake: no asking session (no by:, BUS_SENDER or CRSS_SESSION)"
+    return "no wake: " + f"{who} is not a live session"
 
 
 _HOME = pwd.getpwuid(os.getuid()).pw_dir   # the account's real home: a test that moves HOME must not move the guard

@@ -239,6 +239,13 @@ def test_a_failed_run_prints_every_finding_line_but_no_value(world, capsys):
     assert "seat-launcher-77" not in err + world.result()["error"]
 
 
+def test_an_export_error_keeps_one_prefix(world):
+    (world.main / "scripts/export.sh").write_text('echo "export: private value (export.private) in a.txt:1" >&2; exit 1\n')
+    commit_all(world.main, "two")
+    assert sync_public._run(world.state) == 1
+    assert world.result()["error"] == "export: private value (export.private) in a.txt:1"
+
+
 def test_every_export_finding_is_printed_not_only_the_last(world, capsys):
     (world.main / "scripts/export.sh").write_text('echo "export: email in a.txt:1" >&2; echo "export: home path in b.txt:2" >&2; exit 1\n')
     commit_all(world.main, "two findings")

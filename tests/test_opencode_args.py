@@ -30,7 +30,7 @@ def test_devin_model_header_and_fallback(swarm_stack, fake_bin, tmp_path):
                  '  shift; while [ $# -gt 0 ] && [ "${1#-}" != "$1" ]; do [ "$1" = "-n" ] && shift 2 || shift; done\n'
                  'done\n'
                  'exec "$@"')
-    fake_bin.add("ionice", 'exec "$@"')
+    fake_bin.add("ionice", 'while [ "${1#-}" != "$1" ]; do shift; done\nexec "$@"')
     st = swarm_stack({"devin": lane(tool="devin", model="swe-2-1", light_model="swe-2-1", gateway="devin", cap=1,
                                     trailer_by_model={"swe-2-1": "Devin", "swe-2-1-max": "Devin Max"})})
     r = st.load("run")

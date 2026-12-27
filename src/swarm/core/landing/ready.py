@@ -473,6 +473,20 @@ def _rows(repos=(), skip_no_code=True):
     return out
 
 
+def save_table(root, cfg=None):
+    """Rewrite LAND_READY.tsv with the current rows (what `swarm land-ready` prints). Returns the row count."""
+    root = pathlib.Path(root)
+    old = (ROOT, LANDED_F, LANDED)
+    globals()["ROOT"], globals()["LANDED_F"], globals()["LANDED"] = root, lp.landed_file(root), lp.landed_set(root)
+    try:
+        cfg = cfg if cfg is not None else config.load().get("landing", {})
+        got = rows(listed_repos(cfg, root))
+        landing_state.ready_path(root).write_text("".join("\t".join(str(x) for x in r[:7]) + "\n" for r in got))
+        return len(got)
+    finally:
+        globals()["ROOT"], globals()["LANDED_F"], globals()["LANDED"] = old
+
+
 def _rv_job(br):
     """(reviewed build job id, its chain-stripped verdict id, the branch it reviewed) of an rv branch, else None."""
     rev = br.removeprefix("lane/").removesuffix("-swarm")

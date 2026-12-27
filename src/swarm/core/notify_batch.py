@@ -6,6 +6,15 @@ BATCH_S = 1800   # a routine notice waits this long plus a tick while its asker 
 BATCH_MAX = 18   # jobs in one message
 TEXT_MAX = 3900   # the bus refuses a summary over 4000 characters
 QUIET = ("ok", "no-change", "reviewed", "noop", "dropped")   # noop turns into stuck (urgent) when it repeats
+_SAFE = re.compile(r"[^A-Za-z0-9._:-]")
+
+def clean_key(key):
+    """A crss message key: letters, digits and . _ : - only, at most 200 characters."""
+    return _SAFE.sub("-", str(key))[:200]
+
+def safe_key(kind, ident, stamp=""):
+    """Stable key for one notice: its kind, what it is about (job/campaign) and its result stamp."""
+    return clean_key(f"{kind}:{ident}:{stamp}")
 
 def quiet(verdict, rv="", why=""):
     """True when the notice can wait. A failed or stuck job, a review that did not say land, and an operator's drop cannot."""
@@ -39,12 +48,13 @@ def flush(root, held, now, *, room, send, mark, line, mailbox_of, by_of, posted,
         while len(lines) > 1 and sum(map(len, lines)) + len(lines) > TEXT_MAX - 40: lines.pop()
         items = items[:len(lines)]   # the rest go out on the next tick
         (tid, base, info, tgt, done, _), tids = items[0], [i[0] for i in items]
-        if len(items) == 1: text, key = f"swarm job {lines[0]}", tid
+        if len(items) == 1: text, key = f"swarm job {lines[0]}", safe_key("job", tid, items[0][5])
         else:
             text = "\n".join([f"swarm jobs finished ({len(items)}):", *lines])
-            key = "swarm-batch-" + hashlib.sha1("|".join([who, *sorted(tids)]).encode()).hexdigest()[:16]
+            ident = "|".join([who, *sorted(f"{i[0]}@{i[5]}" for i in items)])
+            key = safe_key("batch", hashlib.sha1(ident.encode()).hexdigest()[:16], max((i[5] or 0) for i in items))
         ok = send(text, key, [tgt], done, now)
-        if ok or any(r.get("bus") or r.get("wake") for r in done.values()): mark(items, done)
+        if ok or any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in done.values()): mark(items, done)
         if not ok: failed += tids; continue
         posted += tids; sent += 1
         if not later: loud.add(who)

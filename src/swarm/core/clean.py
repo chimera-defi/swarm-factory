@@ -443,55 +443,72 @@ def _tidy_pressure(conf, env=None):
     return free_pct, work_gb, bool(history.disk_hold(env.root, conf)) or work_gb > float(conf["work_max_gb"])
 
 
-def _tidy_run(st, dry=None, conf=None, now=None, env=None):
-    """One tidy sweep: reconcile landed proof, remove finished clean worktrees, archive small ignored paths and declared scratch; dry changes nothing."""
-    now = time.time() if now is None else now
-    if dry is None: dry = bool(env.DRY) if env is not None else False
-    conf = tidy_conf(conf, env)
-    c, (statuses, fail_ids), briefs = env.gather_live(), tidy_statuses(env), tidy_briefs(env)
-    free_pct, work_gb, guard = _tidy_pressure(conf, env)
-    half = 2 if guard else 1
-    job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
-    rows, kept, kept_bytes, removed, wt_removed, freed, repos = [], {}, {}, 0, 0, 0, set()
-    deferred, work_over = [], work_gb > float(conf["work_max_gb"])
-    cache = {"statuses": statuses}
+class _TidyRun:
+    """Accumulators and shared removal actions for one tidy sweep."""
 
-    def keep(reason, p="", size=None):
-        kept[reason] = kept.get(reason, 0) + 1
-        if size is not None: kept_bytes[reason] = kept_bytes.get(reason, 0) + (size or 0)
-        rows.append((str(p), reason, size or 0))
+    def __init__(self, env, dry):
+        self.env, self.dry = env, dry
+        self.rows, self.kept, self.kept_bytes = [], {}, {}
+        self.removed, self.freed, self.wt_removed = 0, 0, 0
+        self.repos, self.deferred = set(), []
 
-    def gone(p, reason, size=0, repo=""):
-        nonlocal removed, freed
+    def keep(self, reason, p="", size=None):
+        """Record a kept path and its reason."""
+        self.kept[reason] = self.kept.get(reason, 0) + 1
+        if size is not None: self.kept_bytes[reason] = self.kept_bytes.get(reason, 0) + (size or 0)
+        self.rows.append((str(p), reason, size or 0))
+
+    def gone(self, p, reason, size=0, repo=""):
+        """Record a removed path, adding its size to the freed total."""
         size = size or 0
-        removed += 1; freed += size; rows.append((str(p), reason, size))
+        self.removed += 1; self.freed += size; self.rows.append((str(p), reason, size))
 
-    def remove_wt(d, repo, why, size, pin_sha=None, force=()):
-        nonlocal removed, freed, wt_removed
+    def remove_wt(self, d, repo, why, size, pin_sha=None, force=()):
+        """Pin and remove one worktree, or record why it was kept."""
+        env = self.env
         d = pathlib.Path(d)
         if size is None: size = env.du(d)
-        if dry: wt_removed += 1; gone(d, why, size); return True
+        if self.dry: self.wt_removed += 1; self.gone(d, why, size); return True
         tips = env.reflog_tips(repo, d)
-        if tips is None: keep("reflog check failed", d, size); return False
-        if tips and not env.pin(repo, d.name, tips): keep("reflog pin failed", d, size); return False
+        if tips is None: self.keep("reflog check failed", d, size); return False
+        if tips and not env.pin(repo, d.name, tips): self.keep("reflog pin failed", d, size); return False
         sha = pin_sha or (env.gq(d, "rev-parse", "HEAD") or "").strip()
-        if sha and not env.pin_tidy(repo, d.name, sha): keep("swarm-pin failed", d, size); return False
+        if sha and not env.pin_tidy(repo, d.name, sha): self.keep("swarm-pin failed", d, size); return False
         rc, _ = env.niced("git", "-C", repo, "worktree", "remove", *force, str(d))
         if rc:
             gitdir = (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
             if os.path.exists(os.path.join(str(d), ".gitmodules")) or (gitdir and os.path.isdir(os.path.join(gitdir, "modules"))):
                 rc, _ = env.niced("git", "-C", repo, "worktree", "remove", "--force", str(d))
                 if rc == 0: why += "+submodule force"
-        if rc: keep("worktree remove failed", d, size); return False
-        wt_removed += 1; gone(d, why, size, repo); repos.add(repo); return True
+        if rc: self.keep("worktree remove failed", d, size); return False
+        self.wt_removed += 1; self.gone(d, why, size, repo); self.repos.add(repo); return True
 
-    work, wts = env.root / "work", []
+
+class _TidyContext:
+    """Read-only inputs shared by the tidy sweep phases."""
+
+    def __init__(self, *, env, dry, now, conf, c, statuses, fail_ids, cache, job_age, out_cut, old_cut, work_gb, work_over, guard, free_pct):
+        self.env, self.dry, self.now, self.conf = env, dry, now, conf
+        self.c, self.statuses, self.cache, self.fail_ids = c, statuses, cache, fail_ids
+        self.job_age, self.out_cut, self.old_cut = job_age, out_cut, old_cut
+        self.work_gb, self.work_over = work_gb, work_over
+        self.guard, self.free_pct = guard, free_pct
+
+
+def _tidy_worktrees_under(work):
+    """Every child worktree dir under work/, plus the children of work/land/."""
+    wts = []
     if work.is_dir() and not work.is_symlink():
         for d in sorted(work.iterdir()):
             if d.is_symlink() or not d.is_dir(): continue
             kids = [x for x in sorted(d.iterdir()) if x.is_dir() and not x.is_symlink()] if d.name == "land" else []
             if kids: wts += kids; continue
             wts.append(d)
+    return wts
+
+
+def _tidy_discover_repos(wts, cache, env):
+    """Repos owning the discovered worktrees, cached by common git dir."""
     discovered = set()
     for d in wts:
         common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -499,181 +516,255 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
         if common and common.strip():
             repo = os.path.dirname(common.strip())
             if os.path.isdir(repo): discovered.add(os.path.realpath(repo))
-    sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
-    added_landed, merged_git = tidy_reconcile(c, sweep_repos, dry, env, cache)
+    return discovered
+
+
+def _tidy_dirty_worktree(run, ctx, d, info):
+    """Keep a dirty tree younger than a day; otherwise archive small ignored paths, pin and force-remove it."""
+    env, now = ctx.env, ctx.now
+    ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+    if now - ct < 86400 or now - max(ct, env.newest(d)) < 86400:
+        run.keep("dirty <24h", d, None); return
+    sha = None
+    if not ctx.dry:
+        if tidy_busy(d, env.gather_live(), env): run.keep("in use", d, None); return   # the sweep's own snapshot may be minutes old
+        if any((env.du(d / e) if (d / e).is_dir() else (d / e).lstat().st_size) > ARCHIVE_MAX for e in info["ignored"]):
+            run.keep("dirty, ignored files over 50 MB", d, None); return
+        if info["ignored"] and not env.archive_ignored(d.name, d, info["ignored"]):
+            run.keep("archive failed", d, None); return
+        sha = env.pin_dirty(info["repo"], d.name, d)
+        if not sha: run.keep("dirty, not pinned", d, None); return
+    run.remove_wt(d, info["repo"], "dirty >24h (pinned)", None, None if ctx.dry else sha, ("--force",))
+
+
+def _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size):
+    """Removal reason for a clean worktree, or None after recording why it stays."""
+    env, now = ctx.env, ctx.now
+    if branch:
+        if train:
+            if info["merged"] or info["ahead"] == 0: why = "train merged" if info["merged"] else "train ended"
+            elif tip_match and _tidy_proof(info["repo"], branch, info["base"], cache=ctx.cache, env=env): why = "train landed (branch ref kept)"
+            elif tip_match and tidy_picked(d, info["base"], env): why = "train patches on base (branch ref kept)"
+            else: run.keep("unmerged train", d, size); return None
+        elif info["merged"]: why = "merged"
+        elif info["ahead"] == 0: why = "failed/no-change old"
+        elif not tip_match: run.keep("unmerged (branch ref moved)", d, size); return None
+        else: why = "finished clean (branch ref kept)"
+    else: why = "detached finished (pinned)"
+    if info["ignored"]: why += "+ignored-only"
+    # A finished lane already on base needs no two-hour grace period.
+    row = ctx.statuses.get(name)
+    finished = (row and row[3] in {"ok", "reviewed", "dropped"} and not train
+                and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
+    if not finished:
+        ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+        last = ct if (not ctx.work_over and now - ct < ctx.job_age) else max(ct, env.newest(d))
+        if now - last < ctx.job_age:
+            if ctx.work_over:
+                run.deferred.append((last, d, info["repo"], size, why, info["head"], info["ignored"])); return None
+            run.keep("recent <2h", d, size); return None
+    if info["ignored"] and not ctx.dry and not env.archive_ignored(name, d, info["ignored"]):
+        run.keep("archive failed", d, size); return None
+    return why
+
+
+def _tidy_sweep_worktrees(run, ctx, wts):
+    """Handle each registered worktree under work/: leftovers, dirty trees and finished lanes; return seen paths."""
+    env = ctx.env
     seen_paths = set()
     for d in wts:
         seen_paths.add(os.path.realpath(d))
-        info = tidy_wt(d, cache, env)
+        info = tidy_wt(d, ctx.cache, env)
         if not info:
-            if tidy_leftover_dir(d, env) and not tidy_busy(d, c, env):
+            if tidy_leftover_dir(d, env) and not tidy_busy(d, ctx.c, env):
                 size = env.du(d)
-                if dry: gone(d, "leftover merge dir", size)
-                elif env.rmtree(d) == 0: gone(d, "leftover merge dir", size)
-                else: keep("leftover remove failed", d, size)
-            else: keep("not a worktree", d)
+                if ctx.dry: run.gone(d, "leftover merge dir", size)
+                elif env.rmtree(d) == 0: run.gone(d, "leftover merge dir", size)
+                else: run.keep("leftover remove failed", d, size)
+            else: run.keep("not a worktree", d)
             continue
         size = None
-        if info["busy"]: keep("merge/rebase in progress", d, size); continue
-        if tidy_busy(d, c, env): keep("in use", d, size); continue
+        if info["busy"]: run.keep("merge/rebase in progress", d, size); continue
+        if tidy_busy(d, ctx.c, env): run.keep("in use", d, size); continue
         if info["dirty"]:
-            ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
-            if now - ct < 86400 or now - max(ct, env.newest(d)) < 86400: keep("dirty <24h", d, size); continue
-            if not dry:
-                if tidy_busy(d, env.gather_live(), env): keep("in use", d, size); continue   # the sweep's own snapshot may be minutes old
-                if any((env.du(d / e) if (d / e).is_dir() else (d / e).lstat().st_size) > ARCHIVE_MAX for e in info["ignored"]): keep("dirty, ignored files over 50 MB", d, size); continue
-                if info["ignored"] and not env.archive_ignored(d.name, d, info["ignored"]): keep("archive failed", d, size); continue
-                sha = env.pin_dirty(info["repo"], d.name, d)
-                if not sha: keep("dirty, not pinned", d, size); continue
-            remove_wt(d, info["repo"], "dirty >24h (pinned)", size, None if dry else sha, ("--force",)); continue
+            _tidy_dirty_worktree(run, ctx, d, info); continue
         name, branch = d.name, info["branch"]
         tip_match = bool(branch) and bool(info["ref_sha"]) and info["head"] == info["ref_sha"]
         train = bool(branch) and (name.startswith(("train-", "land-", "merge", "landing")) or d.parent.name == "land" or branch.startswith(("land/", "train/")))
-        if branch:
-            if train:
-                if info["merged"] or info["ahead"] == 0: why = "train merged" if info["merged"] else "train ended"
-                elif tip_match and _tidy_proof(info["repo"], branch, info["base"], cache=cache, env=env): why = "train landed (branch ref kept)"
-                elif tip_match and tidy_picked(d, info["base"], env): why = "train patches on base (branch ref kept)"
-                else: keep("unmerged train", d, size); continue
-            elif info["merged"]: why = "merged"
-            elif info["ahead"] == 0: why = "failed/no-change old"
-            elif not tip_match: keep("unmerged (branch ref moved)", d, size); continue
-            else: why = "finished clean (branch ref kept)"
-        else: why = "detached finished (pinned)"
-        if info["ignored"]: why += "+ignored-only"
-        # A finished lane already on base needs no two-hour grace period.
-        row = statuses.get(name)
-        finished = (row and row[3] in {"ok", "reviewed", "dropped"} and not train
-                    and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
-        if not finished:
-            ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
-            last = ct if (not work_over and now - ct < job_age) else max(ct, env.newest(d))
-            if now - last < job_age:
-                if work_over: deferred.append((last, d, info["repo"], size, why, info["head"], info["ignored"])); continue
-                keep("recent <2h", d, size); continue
-        if info["ignored"] and not dry and not env.archive_ignored(name, d, info["ignored"]):
-            keep("archive failed", d, size); continue
-        remove_wt(d, info["repo"], why, size, info["head"])
-    if deferred and work_over:
-        cap = float(conf["work_max_gb"]) * GIB
-        for last, d, repo, size, why, sha, ignored in sorted(deferred, key=lambda x: x[0]):
-            if work_gb * GIB - freed <= cap: keep("recent <2h", d, size); continue
-            if tidy_busy(d, c, env): keep("in use", d, size); continue
-            if ignored and not dry and not env.archive_ignored(d.name, d, ignored): keep("archive failed", d, size); continue
-            remove_wt(d, repo, why, size, sha)
+        why = _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size)
+        if why is None: continue
+        run.remove_wt(d, info["repo"], why, size, info["head"])
+    return seen_paths
 
-    # any other registered worktree in the swept repos: a proven-merged branch, or one under /tmp (reviewers' checkouts) idle for a day; its commits are pinned
+
+def _tidy_sweep_deferred(run, ctx):
+    """When work/ is over its cap, remove deferred recent trees oldest first until under the cap."""
+    if not run.deferred or not ctx.work_over: return
+    env = ctx.env
+    cap = float(ctx.conf["work_max_gb"]) * GIB
+    for last, d, repo, size, why, sha, ignored in sorted(run.deferred, key=lambda x: x[0]):
+        if ctx.work_gb * GIB - run.freed <= cap: run.keep("recent <2h", d, size); continue
+        if tidy_busy(d, ctx.c, env): run.keep("in use", d, size); continue
+        if ignored and not ctx.dry and not env.archive_ignored(d.name, d, ignored): run.keep("archive failed", d, size); continue
+        run.remove_wt(d, repo, why, size, sha)
+
+
+def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
+    """Other registered worktrees in swept repos: a proven-merged branch, or one under /tmp idle for a day; its commits are pinned."""
+    env, now = ctx.env, ctx.now
     for repo in sweep_repos:
         out = env.niced("git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain")
         porcelain = out[1] if out[0] == 0 else ""
         for i, block in enumerate((b for b in porcelain.split("\n\n") if b.strip())):
             if i == 0: continue   # main checkout: never touch
-            wtp = next((l[9:].strip() for l in block.splitlines() if l.startswith("worktree ")), ""); ref = next((l[7:].strip() for l in block.splitlines() if l.startswith("branch ")), "")
-            rp = os.path.realpath(wtp) if wtp else ""; tmp = _inside(rp, TMP) if rp else False
+            wtp = next((l[9:].strip() for l in block.splitlines() if l.startswith("worktree ")), "")
+            ref = next((l[7:].strip() for l in block.splitlines() if l.startswith("branch ")), "")
+            rp = os.path.realpath(wtp) if wtp else ""
+            tmp = _inside(rp, TMP) if rp else False
             if not rp or not (tmp or ref.startswith("refs/heads/")): continue
             if rp in seen_paths or rp == os.path.realpath(repo) or not os.path.isdir(rp) or os.path.islink(wtp): continue
             seen_paths.add(rp)
-            info = tidy_wt(rp, cache, env)
+            info = tidy_wt(rp, ctx.cache, env)
             if not info or info["dirty"] or info["busy"]: continue
             if not info["merged"] and not (tmp and now - max(int(env.gq(rp, "log", "-1", "--format=%ct") or 0), env.newest(rp)) > 86400): continue
             size = env.du(rp)
-            if tidy_busy(pathlib.Path(rp), c, env): keep("in use", rp, size); continue
-            if info["ignored"] and not dry and not env.archive_ignored(pathlib.Path(rp).name, rp, info["ignored"]):
-                keep("archive failed", rp, size); continue
-            remove_wt(pathlib.Path(rp), info["repo"] or repo, ("merged" if info["merged"] else "idle in /tmp (pinned)") + ("+ignored-only" if info["ignored"] else ""), size, info["head"])
-    if not dry:
-        for repo in repos: env.niced("git", "-C", repo, "worktree", "prune")
-        land_dir = env.root / "work" / "land"
-        if land_dir.is_dir() and not land_dir.is_symlink() and not any(land_dir.iterdir()):
-            try: land_dir.rmdir()
-            except OSError: pass
-    archived = ""
-    if not dry: archived = env.archive_hook(env.root)
+            if tidy_busy(pathlib.Path(rp), ctx.c, env): run.keep("in use", rp, size); continue
+            if info["ignored"] and not ctx.dry and not env.archive_ignored(pathlib.Path(rp).name, rp, info["ignored"]):
+                run.keep("archive failed", rp, size); continue
+            why = ("merged" if info["merged"] else "idle in /tmp (pinned)") + ("+ignored-only" if info["ignored"] else "")
+            run.remove_wt(pathlib.Path(rp), info["repo"] or repo, why, size, info["head"])
+
+
+def _tidy_prune_repos(run, ctx):
+    """Prune the swept repos' worktree metadata and drop work/land once empty."""
+    if ctx.dry: return
+    for repo in run.repos: ctx.env.niced("git", "-C", repo, "worktree", "prune")
+    land_dir = ctx.env.root / "work" / "land"
+    if land_dir.is_dir() and not land_dir.is_symlink() and not any(land_dir.iterdir()):
+        try: land_dir.rmdir()
+        except OSError: pass
+
+
+def _tidy_known_paths(briefs, run, conf, env):
+    """Tidy roots plus every real repo/brief cwd, used to guard declared scratch paths and tmp entries."""
     roots = tidy_roots(conf, env)
     known = set()
     for cwd in {rec["cwd"] for rec in briefs.values() if rec.get("cwd") and os.path.isdir(rec["cwd"])}:   # most name a job folder long gone
         top = env.gq(cwd, "rev-parse", "--show-toplevel")
         if top: known.add(os.path.realpath(top.strip()))
-    known |= {os.path.realpath(r) for r in repos}
+    known |= {os.path.realpath(r) for r in run.repos}
+    return roots, known
+
+
+def _tidy_scratch_index(briefs):
+    """Map declared paths to (brief id, kind) pairs and scratch producers to their brief ids."""
     by_path, scratch_prod = {}, {}
     for bid, rec in briefs.items():
         for kind, raw in rec["decls"]:
             key = os.path.abspath(os.path.expanduser(raw.strip()))
             by_path.setdefault(key, set()).add((bid, kind))
             if kind == "scratch": scratch_prod.setdefault(key, set()).add(bid)
+    return by_path, scratch_prod
+
+
+def _tidy_sweep_scratch(run, ctx, briefs, roots, known):
+    """Delete declared scratch paths once their consumer is ok or their producer is committed/merged."""
+    env = ctx.env
+    by_path, scratch_prod = _tidy_scratch_index(briefs)
     for key, decls in sorted(by_path.items()):
         ap, err = tidy_safe(key, roots, known, env)
-        if err: keep("refused: " + err, key); continue
+        if err: run.keep("refused: " + err, key); continue
         consumers = {bid for bid, kind in decls if kind == "consumes"}
         prods = {bid for bid, kind in decls if kind == "scratch"} | scratch_prod.get(key, set())
         for bid in briefs:
             if bid in pathlib.Path(key).parts or pathlib.Path(key).name.startswith((bid + ".", bid + "-")): prods.add(bid)
         trigger = ""
-        if any((row := statuses.get(bid)) and row[3] == "ok" for bid in consumers): trigger = "consumer ok"
+        if any((row := ctx.statuses.get(bid)) and row[3] == "ok" for bid in consumers): trigger = "consumer ok"
         if not trigger:
             for bid in prods:
-                if tidy_committed(bid, briefs.get(bid, {}), c, statuses, env): trigger = "producer merged/report committed"; break
+                if tidy_committed(bid, briefs.get(bid, {}), ctx.c, ctx.statuses, env): trigger = "producer merged/report committed"; break
         exists = os.path.lexists(ap)
         size = (env.du(ap) if os.path.isdir(ap) and not os.path.islink(ap) else (os.lstat(ap).st_size if exists else 0))
         if not trigger:
-            if exists: keep("scratch waiting", ap, size)
+            if exists: run.keep("scratch waiting", ap, size)
             continue
         if not exists: continue
-        if dry: gone(ap, "scratch: " + trigger, size); continue
+        if ctx.dry: run.gone(ap, "scratch: " + trigger, size); continue
         try:
             if os.path.islink(ap): os.unlink(ap)
             elif os.path.isdir(ap):
                 if env.rmtree(ap): raise OSError("rmtree failed")
             else: os.unlink(ap)
-            gone(ap, "scratch: " + trigger, size)
-        except OSError: keep("scratch remove failed", ap, size)
+            run.gone(ap, "scratch: " + trigger, size)
+        except OSError: run.keep("scratch remove failed", ap, size)
 
-    out, fail_logs = env.root / "out", []
-    landed_ids = {w[5:-6] if w.startswith("lane/") and w.endswith("-swarm") else w for w in c["landed"]}
+
+def _tidy_pack_out(run, ctx, out, out_cut, old_cut):
+    """Pack old out logs and .files dirs per day into archives, keeping recent, unlanded and failure logs."""
+    env, dry = ctx.env, ctx.dry
+    landed_ids = {w[5:-6] if w.startswith("lane/") and w.endswith("-swarm") else w for w in ctx.c["landed"]}
+    fail_logs = []
+    for p in out.glob("*.log"):
+        if p.is_file() and not p.is_symlink() and p.name.split(".", 1)[0] in ctx.fail_ids: fail_logs.append(p)
+    fail_logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    keep_fail = set(fail_logs[:200])
+    by_day = {}
+    for p in sorted(out.iterdir()):
+        if p.name.endswith((".log", ".session.json")) and p.is_file() and not p.is_symlink():
+            mt, jid, size = p.stat().st_mtime, p.name.split(".", 1)[0], p.stat().st_size
+        elif p.name.endswith(".files") and p.is_dir() and not p.is_symlink():
+            mt, jid, size = p.stat().st_mtime, p.name[:-6].split(".", 1)[0], 0
+            if mt < out_cut: mt, size = max(env.newest(p), mt), env.du(p)   # a recent folder stays whatever its size: not measured
+        else: continue
+        if p in keep_fail: run.keep("failure log (last 200)", p, size); continue
+        if mt >= out_cut: run.keep("out recent", p, size); continue
+        if jid not in landed_ids and jid not in ctx.c["landed"] and mt >= old_cut: run.keep("unlanded <30d", p, size); continue
+        if dry: run.gone(p, "out archive", size); continue
+        day = dt.datetime.fromtimestamp(mt, dt.timezone.utc).strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append((p, size))
+    for day, items in sorted(by_day.items()):
+        if _pack_out_archive(out, day, [p for p, _ in items]):
+            for p, size in items:
+                try:
+                    if p.is_dir():
+                        if env.rmtree(p): raise OSError("rmtree failed")
+                    else: p.unlink()
+                    run.gone(p, "out archived", size)
+                except OSError: run.keep("out remove failed", p, size)
+        else:
+            for p, size in items: run.keep("out archive failed", p, size)
+
+
+def _tidy_expire_archives(run, ctx, out):
+    """Remove out/archive tar.zst packs older than archive_days."""
+    env, now = ctx.env, ctx.now
+    adir = out / "archive"
+    if not (adir.is_dir() and not adir.is_symlink()): return
+    arc_cut = now - float(ctx.conf["archive_days"]) * 86400
+    for p in sorted(adir.iterdir()):
+        if not p.name.endswith(".tar.zst") or p.is_symlink() or not p.is_file(): continue
+        size = p.stat().st_size
+        cut_day = dt.datetime.fromtimestamp(arc_cut, dt.timezone.utc).strftime("%Y-%m-%d")
+        m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.tar\.zst", p.name)
+        if p.stat().st_mtime >= arc_cut and not (m and m[1] < cut_day): run.keep("archive recent", p, size); continue
+        if ctx.dry: run.gone(p, "archive expired", size); continue
+        try: p.unlink(); run.gone(p, "archive expired", size)
+        except OSError: run.keep("archive remove failed", p, size)
+
+
+def _tidy_sweep_out(run, ctx):
+    """Archive old out/ entries and expire old out/archive packs."""
+    env = ctx.env
+    out = env.root / "out"
     if out.is_dir() and not out.is_symlink():
-        for p in out.glob("*.log"):
-            if p.is_file() and not p.is_symlink() and p.name.split(".", 1)[0] in fail_ids: fail_logs.append(p)
-        fail_logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        keep_fail = set(fail_logs[:200])
-        by_day = {}
-        for p in sorted(out.iterdir()):
-            if p.name.endswith((".log", ".session.json")) and p.is_file() and not p.is_symlink():
-                mt, jid, size = p.stat().st_mtime, p.name.split(".", 1)[0], p.stat().st_size
-            elif p.name.endswith(".files") and p.is_dir() and not p.is_symlink():
-                mt, jid, size = p.stat().st_mtime, p.name[:-6].split(".", 1)[0], 0
-                if mt < out_cut: mt, size = max(env.newest(p), mt), env.du(p)   # a recent folder stays whatever its size: not measured
-            else: continue
-            if p in keep_fail: keep("failure log (last 200)", p, size); continue
-            if mt >= out_cut: keep("out recent", p, size); continue
-            if jid not in landed_ids and jid not in c["landed"] and mt >= old_cut: keep("unlanded <30d", p, size); continue
-            if dry: gone(p, "out archive", size); continue
-            day = dt.datetime.fromtimestamp(mt, dt.timezone.utc).strftime("%Y-%m-%d")
-            by_day.setdefault(day, []).append((p, size))
-        for day, items in sorted(by_day.items()):
-            if _pack_out_archive(out, day, [p for p, _ in items]):
-                for p, size in items:
-                    try:
-                        if p.is_dir():
-                            if env.rmtree(p): raise OSError("rmtree failed")
-                        else: p.unlink()
-                        gone(p, "out archived", size)
-                    except OSError: keep("out remove failed", p, size)
-            else:
-                for p, size in items: keep("out archive failed", p, size)
-        adir = out / "archive"
-        if adir.is_dir() and not adir.is_symlink():
-            arc_cut = now - float(conf["archive_days"]) * 86400
-            for p in sorted(adir.iterdir()):
-                if not p.name.endswith(".tar.zst") or p.is_symlink() or not p.is_file(): continue
-                size = p.stat().st_size
-                cut_day = dt.datetime.fromtimestamp(arc_cut, dt.timezone.utc).strftime("%Y-%m-%d")
-                m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})\.tar\.zst", p.name)
-                if p.stat().st_mtime >= arc_cut and not (m and m[1] < cut_day): keep("archive recent", p, size); continue
-                if dry: gone(p, "archive expired", size); continue
-                try: p.unlink(); gone(p, "archive expired", size)
-                except OSError: keep("archive remove failed", p, size)
+        _tidy_pack_out(run, ctx, out, ctx.out_cut, ctx.old_cut)
+        _tidy_expire_archives(run, ctx, out)
 
-    for name in (*ARCHIVE_DIRS, *conf["archive_dirs"], "queue-merged"):
+
+def _tidy_archive_dirs(run, ctx):
+    """Move old archive-dir files into done/ and drop queue-merged files older than 3 days."""
+    env, dry, now = ctx.env, ctx.dry, ctx.now
+    for name in (*ARCHIVE_DIRS, *ctx.conf["archive_dirs"], "queue-merged"):
         d = env.root / name
         if not d.is_dir() or d.is_symlink(): continue
         cutoff = now - (3 if name == "queue-merged" else 7) * 86400
@@ -683,17 +774,22 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                 size = p.stat().st_size
                 if name == "queue-merged":
                     if not dry: p.unlink()
-                    rows.append((str(p), "merged >3d", size))
-                elif (env.root / "done" / p.name).exists(): keep("archive collision", p, size)
+                    run.rows.append((str(p), "merged >3d", size))
+                elif (env.root / "done" / p.name).exists(): run.keep("archive collision", p, size)
                 else:
                     if not dry:
                         dest = env.root / "done" / p.name; p.rename(dest); os.utime(dest, None)
                         history.append(env.status_file(env.root), env.status_stamp(), p.stem, "-", "archived", name)
-                    rows.append((str(p), f"archived {name}", size))
-            except OSError: keep("archive failed", p)
+                    run.rows.append((str(p), f"archived {name}", size))
+            except OSError: run.keep("archive failed", p)
         if not dry and not any(d.iterdir()):
             try: d.rmdir()
             except OSError: pass
+
+
+def _tidy_clean_leftovers(run, ctx):
+    """Remove old files and symlinks under done/ and taken/, archiving old briefs first."""
+    env, dry, old_cut = ctx.env, ctx.dry, ctx.old_cut
     for base in [env.root / "done", env.root / "taken"]:
         if not base.is_dir() or base.is_symlink(): continue
         for r, ds, fs in os.walk(base, followlinks=False):
@@ -707,68 +803,118 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                     size = 0 if p.is_symlink() else stt.st_size
                     brief = (not p.is_symlink()) and stat.S_ISREG(stt.st_mode) and n.endswith(".md") and not dry
                     if brief and _brief_archive(p, env.root, stt.st_mtime) is None:
-                        keep("brief archive failed", p, size); continue
-                    if dry: gone(p, "old leftover", size)
-                    else: p.unlink(); gone(p, "old leftover", size)
-                except OSError: keep("leftover remove failed", p)
+                        run.keep("brief archive failed", p, size); continue
+                    if dry: run.gone(p, "old leftover", size)
+                    else: p.unlink(); run.gone(p, "old leftover", size)
+                except OSError: run.keep("leftover remove failed", p)
 
-    if os.path.isdir(TMP) and not os.path.islink(TMP):
-        opens = tmp_scan.open_paths()
-        live = {os.path.realpath(x) for x in c.get("cwds", [])} | known
-        def tmp_sweep(base, names, cut, reason, every=False):
-            rb = os.path.realpath(base)
-            busy = {o[len(rb)+1:].split(os.sep, 1)[0] for o in opens if o.startswith(rb + os.sep)}
-            inside = [rb] if rb in live else [o for o in live if o != rb]
-            for name in sorted(names):
-                p = os.path.join(base, name)
-                kind = "listed" if every else _tmp_kind(name, p, conf["tmp_globs"])
-                if not kind: continue
-                try: stt = os.lstat(p)
-                except OSError: continue
-                if stat.S_ISLNK(stt.st_mode): keep("tmp symlink refused", p); continue
-                if stt.st_uid != os.getuid(): continue
-                try:
-                    guard, label, size = tmp_scan.inspect_entry(p, stt, kind, cut)
-                except OSError: keep("tmp unreadable", p); continue
-                if guard: keep(guard, p); continue
-                why = label or reason
-                if name in busy: keep("tmp open", p); continue
-                if (any(p in t for t in c.get("texts", []))
-                        or any(o == p or o.startswith(p + os.sep) for o in live)
-                        or any(p.startswith(o + os.sep) for o in inside)):
-                    keep("tmp live brief", p); continue
-                if stat.S_ISDIR(stt.st_mode): size = env.du(p)
-                if dry: gone(p, why, size); continue
-                try:
-                    if label == "tmp empty": os.rmdir(p)
-                    elif stat.S_ISDIR(stt.st_mode):
-                        if env.rmtree(p): raise OSError("rmtree failed")
-                    else: os.unlink(p)
-                except OSError: keep("tmp remove failed", p, size); continue
-                gone(p, why, size); env.log_line("tidy", f"{why}: {p}")
-        try: names = os.listdir(TMP)
-        except OSError: names = []
-        tmp_sweep(TMP, names, now - 86400, "tmp swarm leftover")
-        for d in (os.path.join(TMP, x) for x in conf["tmp_dirs"]):
-            if os.path.isdir(d) and not os.path.islink(d): tmp_sweep(d, os.listdir(d), now - 3 * 86400, f"{os.path.basename(d)} tmp old", every=True)
 
+def _tmp_sweep(run, ctx, opens, live, base, names, cut, reason, every=False):
+    """Remove old owned/listed tmp entries under base that are not busy, live or held open."""
+    env, dry, conf = ctx.env, ctx.dry, ctx.conf
+    rb = os.path.realpath(base)
+    busy = {o[len(rb)+1:].split(os.sep, 1)[0] for o in opens if o.startswith(rb + os.sep)}
+    inside = [rb] if rb in live else [o for o in live if o != rb]
+    for name in sorted(names):
+        p = os.path.join(base, name)
+        kind = "listed" if every else _tmp_kind(name, p, conf["tmp_globs"])
+        if not kind: continue
+        try: stt = os.lstat(p)
+        except OSError: continue
+        if stat.S_ISLNK(stt.st_mode): run.keep("tmp symlink refused", p); continue
+        if stt.st_uid != os.getuid(): continue
+        try:
+            guard, label, size = tmp_scan.inspect_entry(p, stt, kind, cut)
+        except OSError: run.keep("tmp unreadable", p); continue
+        if guard: run.keep(guard, p); continue
+        why = label or reason
+        if name in busy: run.keep("tmp open", p); continue
+        if (any(p in t for t in ctx.c.get("texts", []))
+                or any(o == p or o.startswith(p + os.sep) for o in live)
+                or any(p.startswith(o + os.sep) for o in inside)):
+            run.keep("tmp live brief", p); continue
+        if stat.S_ISDIR(stt.st_mode): size = env.du(p)
+        if dry: run.gone(p, why, size); continue
+        try:
+            if label == "tmp empty": os.rmdir(p)
+            elif stat.S_ISDIR(stt.st_mode):
+                if env.rmtree(p): raise OSError("rmtree failed")
+            else: os.unlink(p)
+        except OSError: run.keep("tmp remove failed", p, size); continue
+        run.gone(p, why, size); env.log_line("tidy", f"{why}: {p}")
+
+
+def _tidy_sweep_tmp(run, ctx, known):
+    """Sweep /tmp and tidy.tmp_dirs for old swarm-owned or listed entries."""
+    if not (os.path.isdir(TMP) and not os.path.islink(TMP)): return
+    opens = tmp_scan.open_paths()
+    live = {os.path.realpath(x) for x in ctx.c.get("cwds", [])} | known
+    try: names = os.listdir(TMP)
+    except OSError: names = []
+    _tmp_sweep(run, ctx, opens, live, TMP, names, ctx.now - 86400, "tmp swarm leftover")
+    for d in (os.path.join(TMP, x) for x in ctx.conf["tmp_dirs"]):
+        if os.path.isdir(d) and not os.path.islink(d):
+            _tmp_sweep(run, ctx, opens, live, d, os.listdir(d), ctx.now - 3 * 86400, f"{os.path.basename(d)} tmp old", every=True)
+
+
+def _tidy_finish(run, ctx, sweep_repos, archived, st):
+    """Write the dry TSV, format and store the summary line, save disk history and notify on guard."""
+    env, dry, conf = ctx.env, ctx.dry, ctx.conf
     if dry:
         try:
-            (env.root / "out").mkdir(exist_ok=True); (env.root / "out" / "tidy-dry.tsv").write_text("path\treason\tbytes\n" + "".join(f"{p}\t{r}\t{b}\n" for p, r, b in rows))
+            (env.root / "out").mkdir(exist_ok=True)
+            (env.root / "out" / "tidy-dry.tsv").write_text(
+                "path\treason\tbytes\n" + "".join(f"{p}\t{r}\t{b}\n" for p, r, b in run.rows))
         except OSError: pass
-    kept_s = ", ".join(f"{k} {v}" + (f" ({kept_bytes[k] / GIB:.2f} GB)" if k in kept_bytes else "") for k, v in sorted(kept.items())) or "none"
+    kept_s = ", ".join(f"{k} {v}" + (f" ({run.kept_bytes[k] / GIB:.2f} GB)" if k in run.kept_bytes else "")
+                       for k, v in sorted(run.kept.items())) or "none"
     if dry:
-        line = (f"dry: would remove {wt_removed} worktrees, {freed / GIB:.2f} GB freed, {len(sweep_repos)} repos swept; "
-                f"kept {sum(kept.values())} ({kept_s}); guard {'on' if guard else 'off'}")
+        line = (f"dry: would remove {run.wt_removed} worktrees, {run.freed / GIB:.2f} GB freed, {len(sweep_repos)} repos swept; "
+                f"kept {sum(run.kept.values())} ({kept_s}); guard {'on' if ctx.guard else 'off'}")
     else:
         after_gb = env.du(env.root / "work") / GIB if (env.root / "work").is_dir() else 0.0
-        line = (f"{wt_removed} worktrees removed, {freed / GIB:.2f} GB freed, {len(sweep_repos)} repos swept; "
-                f"kept {sum(kept.values())} ({kept_s}); guard {'on' if guard else 'off'}; free {free_pct:.0f}%, work {work_gb:.2f} GB before, {after_gb:.2f} GB after")
+        line = (f"{run.wt_removed} worktrees removed, {run.freed / GIB:.2f} GB freed, {len(sweep_repos)} repos swept; "
+                f"kept {sum(run.kept.values())} ({kept_s}); guard {'on' if ctx.guard else 'off'}; free {ctx.free_pct:.0f}%, work {ctx.work_gb:.2f} GB before, {after_gb:.2f} GB after")
         history.save_work_disk(env.root, {"tidy": conf})
     if archived: line += f"; {archived}"
     st["tidy"] = line
-    if guard and not dry: env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {free_pct:.0f}% (min {conf['min_free_pct']}% or {conf['min_free_gb']} GB), work {work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
+    if ctx.guard and not dry:
+        env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {ctx.free_pct:.0f}% (min {conf['min_free_pct']}% or {conf['min_free_gb']} GB), work {ctx.work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
     return line
+
+
+def _tidy_run(st, dry=None, conf=None, now=None, env=None):
+    """One tidy sweep: reconcile landed proof, remove finished clean worktrees, archive small ignored paths and declared scratch; dry changes nothing."""
+    now = time.time() if now is None else now
+    if dry is None: dry = bool(env.DRY) if env is not None else False
+    conf = tidy_conf(conf, env)
+    c, (statuses, fail_ids), briefs = env.gather_live(), tidy_statuses(env), tidy_briefs(env)
+    free_pct, work_gb, guard = _tidy_pressure(conf, env)
+    half = 2 if guard else 1
+    job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
+    work_over = work_gb > float(conf["work_max_gb"])
+    cache = {"statuses": statuses}
+    run = _TidyRun(env, dry)
+    ctx = _TidyContext(env=env, dry=dry, now=now, conf=conf, c=c, statuses=statuses, fail_ids=fail_ids, cache=cache,
+                       job_age=job_age, out_cut=out_cut, old_cut=old_cut, work_gb=work_gb,
+                       work_over=work_over, guard=guard, free_pct=free_pct)
+    wts = _tidy_worktrees_under(env.root / "work")
+    discovered = _tidy_discover_repos(wts, cache, env)
+    sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
+    tidy_reconcile(c, sweep_repos, dry, env, cache)
+    seen_paths = _tidy_sweep_worktrees(run, ctx, wts)
+    _tidy_sweep_deferred(run, ctx)
+    _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths)
+    _tidy_prune_repos(run, ctx)
+    archived = ""
+    if not dry: archived = env.archive_hook(env.root)
+    roots, known = _tidy_known_paths(briefs, run, conf, env)
+    _tidy_sweep_scratch(run, ctx, briefs, roots, known)
+    _tidy_sweep_out(run, ctx)
+    _tidy_archive_dirs(run, ctx)
+    _tidy_clean_leftovers(run, ctx)
+    _tidy_sweep_tmp(run, ctx, known)
+    return _tidy_finish(run, ctx, sweep_repos, archived, st)
 
 
 def tidy(st, dry=None, conf=None, now=None, env=None):

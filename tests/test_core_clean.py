@@ -656,3 +656,18 @@ def test_symlinks_and_other_files_are_removed_without_archiving(env):
     plain.write_text("y"); os.utime(plain, (t, t))
     clean.tidy({}, dry=False, conf=CONF, env=e)
     assert not link.exists() and not plain.exists() and not (root / "archive").exists()
+
+
+def test_tidy_worktrees_under_includes_land_children(tmp_path):
+    work = tmp_path / "work"
+    (work / "land" / "a").mkdir(parents=True)
+    (work / "b").mkdir()
+    (work / "file").write_text("x")
+    assert {p.name for p in clean._tidy_worktrees_under(work)} == {"a", "b"}
+
+
+def test_tidy_scratch_index_maps_declared_paths(tmp_path):
+    p = str(tmp_path / "scratch")
+    by_path, prod = clean._tidy_scratch_index({"b1": {"decls": [("scratch", p)]}, "b2": {"decls": [("consumes", p)]}})
+    assert by_path[p] == {("b1", "scratch"), ("b2", "consumes")}
+    assert prod[p] == {"b1"}

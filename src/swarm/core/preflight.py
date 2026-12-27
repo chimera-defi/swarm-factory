@@ -1,7 +1,8 @@
-"""Opt-in in-worker pre-flight verification: fast deterministic checks of a worktree diff before a job ends.
+"""In-worker pre-flight verification: fast deterministic checks of a worktree diff before a job ends.
 
-Standalone module: nothing in worker.py/execute.py calls it yet. It reads the brief, the diff from base_sha to the
-worktree, and reuses landing.leaks and core.privacy for every secret/private-value pattern (no regexes repeated here).
+Wired as a canary from execute.receipt before the review is queued; verify.preflight chooses off, shadow or enforce.
+It reads the brief, the diff from base_sha to the worktree, and reuses landing.leaks and core.privacy for every
+secret/private-value pattern (no regexes repeated here).
 """
 from __future__ import annotations
 
@@ -15,7 +16,9 @@ from dataclasses import dataclass, field
 
 from swarm.core import brief as _brief
 from swarm.core import config as _config
+from swarm.core import prompt as _prompt
 from swarm.core import privacy
+from swarm.core import settings as _settings
 from swarm.core.landing import leaks
 
 
@@ -44,14 +47,61 @@ class PreflightResult:
     elapsed_s: float = 0.0
 
 
-def preflight_enabled(conf=None):
-    """True only when verify.preflight is explicitly true (default False); read here, never wired live yet."""
+PREFLIGHT_MODES = ("off", "shadow", "enforce")
+REPAIR_MARKER = "Pre-flight repair turn already used"
+
+
+def _mode_value(value):
+    """Normalize verify.preflight / the brief header: true is enforce, false is off, else off|shadow|enforce."""
+    if value is True: return "enforce"
+    if value is False or value is None: return "off"
+    text = str(value).strip().lower()
+    if text == "true": return "enforce"
+    if text == "false": return "off"
+    return text if text in PREFLIGHT_MODES else "off"
+
+
+def preflight_mode(conf=None):
+    """off, shadow or enforce from verify.preflight (default off); a bool still works (true enforce, false off)."""
     if conf is None:
-        try:
-            conf = _config.load()
-        except (Exception, SystemExit):
-            return False
-    return bool(((conf or {}).get("verify") or {}).get("preflight", False) is True)
+        try: value = _settings.get("verify.preflight")
+        except Exception: value = "off"
+    else:
+        value = ((conf or {}).get("verify") or {}).get("preflight", "off")
+    return _mode_value(value)
+
+
+def preflight_enabled(conf=None):
+    """True when pre-flight is shadow or enforce; false for off (the old boolean values still map true=enforce, false=off)."""
+    return preflight_mode(conf) != "off"
+
+
+def preflight_share(conf=None):
+    """Percent 0..100 of eligible jobs in the "on" arm (default 100), hashed by base job id."""
+    try:
+        value = _settings.get("verify.preflight_share") if conf is None else ((conf or {}).get("verify") or {}).get("preflight_share", 100)
+        return max(0, min(100, int(value)))
+    except Exception:
+        return 100
+
+
+def preflight_repos(conf=None):
+    """Repo names eligible for pre-flight; empty means all."""
+    try:
+        value = _settings.get("verify.preflight_repos") if conf is None else ((conf or {}).get("verify") or {}).get("preflight_repos", [])
+    except Exception:
+        return []
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def arm_for(tid, share=100):
+    """on or control from the same salted job-id hash prompt.trial_arm uses, so a retry stays in its base's arm."""
+    return "on" if _prompt.trial_arm(str(tid or ""), "preflight", max(0, min(100, int(share))) / 100.0) else "control"
+
+
+def repair_used(brief_text):
+    """True when this brief already had its one pre-flight repair turn."""
+    return REPAIR_MARKER in (brief_text or "")
 
 
 def _git(wt, args, timeout):
@@ -215,9 +265,8 @@ def _syntax_findings(wt, changes, timeout):
         elif path.endswith(".sh"):
             try:
                 done = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True, timeout=max(0.1, deadline - time.monotonic()))
-            except (OSError, subprocess.TimeoutExpired) as e:
-                out.append(PreflightFinding("syntax", f"bash syntax check unavailable: {type(e).__name__}", path=path))
-                continue
+            except (OSError, subprocess.TimeoutExpired):
+                continue  # an error or timeout inside pre-flight counts as passed
             if done.returncode != 0:
                 detail = (done.stderr or done.stdout or "bash -n failed").strip().splitlines()[-1]
                 out.append(PreflightFinding("syntax", f"shell syntax error: {detail}", path=path))

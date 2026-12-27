@@ -789,7 +789,7 @@ def _seed_plan_hist(con, lanes, now):
                     (lane, ts or "1970-01-01T00:00Z", m["provider_key"], m["route"], "plan", m["model"], float(usd), period, m["tool"], m["active"], source or "plan"))
 
 def _repair_undated(con, now):
-    """Replace jobs rows old ingest dated by guessed clock age for undated STATUS: re-derive from out log mtime where it exists, else drop the guessed row."""
+    """Replace jobs rows old ingest dated by guessed clock age for undated STATUS: re-derive from out log mtime where it exists, keep the row when the log is gone, and drop a duplicate only once the new id exists."""
     raw, sr = [l.split("\t") for l in _read_status().splitlines()], _T["sr"]
     if not raw: return
     raw = [r + [""] * (7 - len(r)) for r in raw if len(r) > 3 and (sr.ts_epoch(r[0]) is not None or sr.ts_minute(r[0]) is not None) and r[1] not in ("host", "go")]
@@ -804,13 +804,14 @@ def _repair_undated(con, now):
         old_id = f"{job}|{lane}|{_tp.iso(t0 - dt.timedelta(minutes=age))}"
         lep = _log_ts(job, lane)
         new_id = f"{job}|{lane}|{_tp.iso(dt.datetime.fromtimestamp(lep, dt.timezone.utc))}" if lep else None
-        if new_id != old_id:
+        if new_id != old_id and new_id:
             old_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone()
-            if new_id and old_exists and not con.execute("SELECT 1 FROM jobs WHERE id=?", (new_id,)).fetchone():
+            new_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (new_id,)).fetchone()
+            if old_exists and not new_exists:
                 con.execute("UPDATE jobs SET id=? WHERE id=?", (new_id, old_id))   # preserve rows older than a 72 h ingest window
                 con.execute("UPDATE OR IGNORE job_settings SET id=? WHERE id=?", (new_id, old_id))
                 con.execute("UPDATE OR IGNORE job_submitters SET id=? WHERE id=?", (new_id, old_id))
-            else:
+            elif old_exists and new_exists:
                 con.execute("DELETE FROM jobs WHERE id=?", (old_id,))
 
 def _dedupe_failures(con):

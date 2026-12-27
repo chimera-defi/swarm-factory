@@ -1,11 +1,13 @@
 """Agent37 sandbox provider: control plane creates one VM per job, the instance plane runs shell commands."""
 from __future__ import annotations
 
-import base64, collections, fcntl, hashlib, io, json, os, pathlib, re, shlex, subprocess, threading, time
+import base64, collections, fcntl, hashlib, io, json, logging, os, pathlib, re, shlex, subprocess, threading, time
 from swarm.core import config as _config, paths as _paths, settings
 from swarm.adapters.opencode import run_args as opencode_args
 from .base import box_reply, http, reply_size
 from .pins import SCAN_ID, kind_prefix
+
+log = logging.getLogger(__name__)
 
 CONTROL, PLANE = "https://api.agent37.com", "https://sandbox.agent37.app"
 CHUNK = 90_000   # base64 chars per exec call: the whole bash -c argument must stay under the 128 KB single-argument limit
@@ -127,7 +129,8 @@ def available():
 def cleanup():
     for did in list(LIVE):
         try: delete(did)
-        except Exception: pass
+        except Exception as exc:
+            log.debug("agent37 cleanup delete failed did=%s: %s", did, type(exc).__name__)
 
 
 _job = threading.local()
@@ -272,7 +275,8 @@ def _create(job_id="job", fresh=False, env=None, btype=None, repo=None, public_o
             except Exception as e: why = f"agent37 instance {did} poll failed: {e}"; break
         if not why: step("create"); return did
         try: delete(did)
-        except Exception: pass
+        except Exception as exc:
+            log.debug("agent37 failed-create delete failed did=%s: %s", did, type(exc).__name__)
         if vm_fallback(): continue
         raise RuntimeError(why)
 
@@ -402,7 +406,8 @@ def _upload(did, path, f, size):
             off += len(c)
     finally:
         try: got = drs(did, f"p=$(cat /tmp/rx.pid 2>/dev/null); grep -q 'rx[.]py' /proc/$p/cmdline 2>/dev/null && kill $p; rm -f /tmp/rx.py /tmp/rx.pid /tmp/rx.log; echo '<<<'$(wc -c < {path})'>>>'", 60)[1].strip()
-        except Exception: pass
+        except Exception as exc:
+            log.debug("agent37 upload receiver cleanup failed did=%s: %s", did, type(exc).__name__)
     return got
 
 
@@ -577,9 +582,11 @@ def _pool_take(want="vm", repo=None, public_only=False):
                 continue
             if repo: _job.repo_match = "hit" if hold else "miss"
             USES[did] = USES.get(did, 0) + 1; return did
-        except Exception:
+        except Exception as exc:
+            log.debug("agent37 pool take probe failed did=%s: %s", did, type(exc).__name__)
             try: delete(did)
-            except Exception: pass
+            except Exception as exc2:
+                log.debug("agent37 pool take delete failed did=%s: %s", did, type(exc2).__name__)
 
 
 def release(did):
@@ -651,7 +658,8 @@ def _load(keep=()):
         if len(rec) > 2 and rec[2] and d in keep: SECRET.add(d)
         elif len(rec) > 2 and rec[2]:
             try: delete(d)
-            except Exception: pass
+            except Exception as exc:
+                log.debug("agent37 stale keyed box delete failed did=%s: %s", d, type(exc).__name__)
             continue
         BTYPE[d] = rec[3] if len(rec) > 3 else "vm"
         if len(rec) > 4: REPOS[d] = set(rec[4])
@@ -660,7 +668,8 @@ def _load(keep=()):
         if d not in keep: POOL.append((d, time.time()))
     for e in POOL[:max(0, len(POOL) - cfg("pool_max"))]:
         try: delete(e[0]); POOL.remove(e)
-        except Exception: pass
+        except Exception as exc:
+            log.debug("agent37 pool trim delete failed did=%s: %s", e[0], type(exc).__name__)
 
 
 STALL_S, REVIEW_STALL_S, POLL_S, OC_TMP = 300, 900, 30, "/tmp"   # opencode: no new output for STALL_S (work) or REVIEW_STALL_S (rv reviews) and no live child = stalled; tests shrink these and OC_TMP
