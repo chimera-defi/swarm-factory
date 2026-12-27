@@ -3,6 +3,8 @@ import json
 import sys
 import time
 
+import pytest
+
 from conftest import commit, git, lane, mkrepo, point_root
 from fixtures_land import add_worktree, land_cfg, make_branch, ready, train_state
 from swarm.core import queue
@@ -108,11 +110,14 @@ def test_reviews_on_unowned_repo_are_not_queued_or_started(swarm_stack, tmp_path
     assert run.skip_reason("rv-x", str(r), f.read_text()) == "unowned repo"
 
 
-def test_a_flat_guard_duty_patch_does_not_outlive_its_test(monkeypatch):
+def test_a_flat_guard_duty_patch_does_not_outlive_its_test():
     from swarm import ops_loop
+    real = ops_loop.guard_duty
     fake = lambda st, duty, day=None: "patched"
-    monkeypatch.setattr(ops_loop, "guard_duty", fake)
-    assert ops_loop.guard_duty({}, lambda st: "") == "patched"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(ops_loop, "guard_duty", fake)
+        assert ops_loop.guard_duty({}, lambda st: "") == "patched"
+    assert ops_loop.guard_duty is real
 
 
 def test_a_fresh_ops_loop_import_after_a_flat_patch_wires_the_owner_guard_duty():
@@ -120,7 +125,8 @@ def test_a_fresh_ops_loop_import_after_a_flat_patch_wires_the_owner_guard_duty()
     try:
         from swarm import ops_loop
         from swarm.addons import operator as op
-        assert callable(ops_loop.guard_duty) and callable(op.guard_duty) and op.guard_duty.__module__ == op.__name__
+        assert ops_loop._guard._orig is op.guard_duty
+        assert ops_loop.guard_duty.__module__ == "swarm.ops_loop"
     finally:
         sys.modules.pop("swarm.ops_loop", None)
         if saved is not None:
