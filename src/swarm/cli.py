@@ -55,7 +55,7 @@ def problems(text, tid):
     """Why this brief would not run as written ([] when it is fine): shared by add and lint-brief."""
     L = load()["lanes"]
     h, body = header(text)
-    at = tid.startswith("rv") and h.get("commit") and pathlib.Path(h.get("repo", "")).is_dir()   # an rv brief outlives its worktree
+    at = tid.startswith("rv") and h.get("commit") and (rvrepo := (h.get("repo") or "").strip()) and pathlib.Path(rvrepo).is_dir()   # an rv brief outlives its worktree
     err = _brief.problems(text)
     if at:
         err = [why for why in err if not why.startswith(brief_reason.CWD_NOT_DIR)]
