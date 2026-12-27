@@ -1693,7 +1693,7 @@ def cmd_unlanded_rv(_):
     from swarm.core import config as _cfg
     from swarm.core.landing import ready as _ready
     cfg = (_cfg.load() or {}).get("landing") or {}
-    repos = _ready.restack.landing_repos(cfg, ROOT)
+    repos = _ready.listed_repos(cfg, ROOT)
     rows = _ready.rv_land_candidates(ROOT, repos, None)
     print("\t".join(("branch", "repo", "ahead", "rv", "rv2")))
     for r in rows: print("\t".join(str(x) for x in (r[1], r[0], r[2], r[3], r[4])))

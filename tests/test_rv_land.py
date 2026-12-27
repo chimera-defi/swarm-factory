@@ -115,3 +115,16 @@ def test_each_land_verdict_rv_branch_lands_its_own_fixes(swarm_stack, tmp_path):
     assert "lane/rv2-aa-swarm: merged" in out, out
     assert (repo / "fix.txt").read_text() == "fix1\n"
     assert (repo / "fix2.txt").read_text() == "fix2\n"
+
+
+def test_unlanded_rv_dry_run_includes_a_tested_repo_outside_the_landing_config(swarm_stack, tmp_path, capsys):
+    import json
+    root = swarm_stack({}).root
+    repo = mkrepo(tmp_path / "repo")
+    _orphan_rv(root, repo, "aa", "fix.txt")
+    (root / "train.json").write_text(json.dumps({"branches": {"lane/other-swarm": {"state": "tested", "repo": str(repo)}}}))
+    from swarm import cli
+    cli.ROOT = root
+    cli.cmd_unlanded_rv(None)
+    out = capsys.readouterr().out
+    assert "lane/rv-aa-swarm" in out and "count: 1" in out, out
