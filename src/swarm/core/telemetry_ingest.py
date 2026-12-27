@@ -2,6 +2,7 @@
 import collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
 import time as _time
 
+from swarm.core import brief as _brief
 from swarm.core import config as _config
 from swarm.core import history as _history
 from swarm.core import settings as _settings
@@ -405,8 +406,8 @@ def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
     return con.execute(f"INSERT OR IGNORE INTO jobs ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(cols.values())).rowcount
 def _campaign_of(text):
     """The brief header's own campaign: id (campaign_from: filled ids are skipped)."""
-    m = re.search(r"(?im)^campaign:[ \t]*(\S+)", text or "")
-    return m.group(1) if m else None
+    headers, _ = _brief.parse_headers(text)
+    return None if headers.get("campaign_from") else headers.get("campaign") or None
 
 
 _ASK_MENTION = re.compile(r"\bASKS?[ _#:-]*(?:row[ ]*)?#?(\d+[a-z]?)\b")
@@ -455,14 +456,14 @@ def _fill_trace(con, now=None, days=7):
             n += cur.rowcount
     for rid, job in con.execute("SELECT id, job FROM jobs WHERE ended>=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (cut,)).fetchall():
         base = _tp._base(job)
-        c = camp_cache.get(job, camp_cache.get(base, None) if base in camp_cache else None)
-        if job not in camp_cache and base not in camp_cache:
+        if job not in camp_cache:
             text = btext_at(root, job) or ""
             c = _campaign_of(text) or (_campaign_of(btext_at(root, base) or "") if base != job else None)
             if not c:
                 auto = _ask_id_of(job, text) or (_ask_id_of(base, text) if base != job else "")
                 if auto and not re.match(r"^rv\d?-|^rvb-", job or ""): c = auto
-            camp_cache[job] = camp_cache[base] = c or ""
+            camp_cache[job] = c
+        c = camp_cache[job]
         if c:
             cur = con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.campaign',?) WHERE id=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (c, rid))
             n += cur.rowcount
