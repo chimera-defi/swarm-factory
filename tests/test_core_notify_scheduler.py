@@ -637,14 +637,14 @@ def test_a_review_job_with_no_build_wakes_the_status_seat(tmp_path, monkeypatch)
 
 
 def test_live_submitter_with_no_mailbox_is_woken(tmp_path, monkeypatch):
-    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_live-1", "cwd: /w/repo\nlane: free\nDo the work.\n")
+    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_live-1", "cwd: /w/repo\nlane: free\nDo the work.\n", verdict="fail rc=1")
     assert wakes == ["live-1"], wakes
     assert posts == [], "a live queuing session without a mailbox is woken directly"
     assert notify._target("mux_live-1", frozenset({"live-1"}))["live_s"] == "live-1"
 
 
 def test_gone_submitter_is_not_woken_and_falls_back_to_owner(tmp_path, monkeypatch):
-    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n")
+    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n", verdict="fail rc=1")
     assert wakes == ["owner-1"], wakes
     assert notify._target("gone-1", frozenset({"owner-1"})) is None
     ask = "cwd: /w/repo\nlane: free\nby: owner-1\nDo it.\n"

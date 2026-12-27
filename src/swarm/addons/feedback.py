@@ -764,12 +764,13 @@ def _lane_off(L):
     return cap <= 0 or any(bool(L.get(k)) for k in ("off", "held", "parked", "spent"))
 
 def _lane_recovered(con, lane, kind, opened):
+    at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(opened)) if isinstance(opened, (int, float)) else opened
     if kind == "build":
         try:
-            if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND j.brief_type='build' AND l.ts>=? LIMIT 1", (lane, opened)).fetchone(): return True
+            if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND j.brief_type='build' AND l.ts>=? LIMIT 1", (lane, at)).fetchone(): return True
         except Exception: pass
-        return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='build' AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
-    return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='review' AND coalesce(success,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
+        return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='build' AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, at)).fetchone())
+    return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='review' AND coalesce(success,0)=1 AND ended>=? LIMIT 1", (lane, at)).fetchone())
 
 def lane_silent(st, now=None, *, env):
     """Per lane over 24 h from telemetry: build jobs with zero lands, or review jobs with zero verdicts, files one bug row with an owner.

@@ -40,3 +40,19 @@ def test_review_brief_with_later_fix_ask_is_review():
 
 def test_body_mention_of_review_is_review():
     assert brief_type("t3", "Please review the current diff and report your findings.") == "review"
+
+def test_resolver_review_fix_brief_is_build_not_review():
+    text = ("cwd: /r\nlane: any\npri: 7\nparallel: yes\nreview: none\n"
+            "Resolve the review-fix conflict of lane/x-swarm (merge train, attempt 1/1).\n"
+            "Review branch: lane/rv-x-swarm\nBranch intent (brief x): Fix the parser.\n")
+    assert brief_type("res-x", text) == "build"
+    assert brief_type("resb-y", "Resolve the rebase conflict of lane/y-swarm onto main. Review branch: lane/rv-y-swarm\n") == "build"
+
+
+def test_change_verb_after_a_sentence_start_is_build():
+    assert brief_type("t6", "Summarise the logs. Fix the off-by-one in the parser.") == "build"
+
+
+def test_numbered_or_polite_first_review_is_review():
+    assert brief_type("t4", "1. Please review the current diff.") == "review"
+    assert brief_type("t5", "Kindly re-review the current diff.") == "review"

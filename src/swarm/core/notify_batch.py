@@ -21,6 +21,12 @@ def quiet(verdict, rv="", why=""):
     if verdict not in QUIET or any(v != "land" for v in rv.split(",") if v): return False
     return not (verdict == "dropped" and re.search(r"\boperator:", why))
 
+def add(held, tid, base, info, tgt, done, ended, rv, why):
+    """Hold one notice. Urgent ones get their own group; a notice already on the bus keeps apart so only its wake is retried."""
+    lone = base.startswith(("rv-", "rv2-", "rvb-")) and info["verdict"] != "dropped"   # a review with no build: its verdict is in why
+    later = quiet(info["verdict"], rv, why) and not (lone and not re.match(r"\W*land\b", why, re.I))
+    held.setdefault((tgt["who"], later, "" if later else tid, bool(done.get(tgt["who"], {}).get("bus"))), []).append((tid, base, info, tgt, done, ended, rv, why))
+
 def in_flight(root, same_asker, by_of):
     """True while a queued or running brief names this asker: more results are coming, so this one can ride with them."""
     for d in ("queue", "taken"):
@@ -30,24 +36,26 @@ def in_flight(root, same_asker, by_of):
             if who and same_asker(who): return True
     return False
 
-def add(held, tid, base, info, tgt, done, ended, rv, why):
-    """Hold one notice. Urgent ones get their own group; a notice already on the bus keeps apart so only its wake is retried."""
-    lone = base.startswith(("rv-", "rv2-", "rvb-")) and info["verdict"] != "dropped"   # a review with no build: its verdict is in why
-    later = quiet(info["verdict"], rv, why) and not (lone and not re.match(r"\W*land\b", why, re.I))
-    held.setdefault((tgt["who"], later, "" if later else tid, bool(done.get(tgt["who"], {}).get("bus"))), []).append((tid, base, info, tgt, done, ended))
-
-def flush(root, held, now, *, room, send, mark, line, mailbox_of, by_of, posted, failed):
+def flush(root, held, now, *, room, send, mark, line, mailbox_of, by_of, posted, failed, needs=None, pend=None):
     """Send what is due, urgent first (held ones ride along with an asker just woken). Returns how many jobs ran out of room."""
     loud, sent, over = set(), 0, 0
     for (who, later, _, _), items in sorted(held.items(), key=lambda kv: kv[0][1]):
         same = lambda n: mailbox_of(n) == mailbox_of(who)
         ends = [i[5] for i in items]
-        if later and who not in loud and now - min(ends) < BATCH_S and len(ends) < BATCH_MAX and in_flight(root, same, by_of): continue
+        wake = any(i[3].get("live_s") for i in items)   # bus-row-only targets never wake: they post at once
+        plain = all(i[2].get("verdict") == "ok" for i in items)   # only plain ok waits for the digest
+        busy = in_flight(root, same, by_of) or (plain and wake and not (needs and needs(who, [i[0] for i in items])))
+        if later and who not in loud and now - min(ends) < BATCH_S and len(ends) < BATCH_MAX and busy:
+            if pend is not None:
+                d = pend.setdefault((root, mailbox_of(who)), {})
+                for it in items: d[it[0]] = it
+            continue
         if sent >= room: over += len(items); continue
         lines = [line(i[1], i[2]) for i in items[:BATCH_MAX]]
         while len(lines) > 1 and sum(map(len, lines)) + len(lines) > TEXT_MAX - 40: lines.pop()
         items = items[:len(lines)]   # the rest go out on the next tick
-        (tid, base, info, tgt, done, _), tids = items[0], [i[0] for i in items]
+        tid, base, info, tgt, done = items[0][:5]
+        tids = [i[0] for i in items]
         if len(items) == 1: text, key = f"swarm job {lines[0]}", safe_key("job", tid, items[0][5])
         else:
             text = "\n".join([f"swarm jobs finished ({len(items)}):", *lines])

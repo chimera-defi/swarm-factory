@@ -292,6 +292,26 @@ def _job_receipts(out_dir, cutoff):
                 yield rec
 
 
+def _window_scope(window, lane):
+    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
+    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
+    lane_want = lane if lane not in (None, "any", "all", "*") else None
+    return cutoff, lane_want
+
+
+def _receipt_rows(out_dir, by_job, cutoff, lane_want, keep=None):
+    rows = []
+    for rec in _job_receipts(out_dir, cutoff):
+        if keep and not keep(rec): continue
+        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
+        if lane_want and ln != lane_want: continue
+        row = by_job.get((job, ln)) or {}
+        ended = _iso_epoch(row.get("ended") or rec.get("end"))
+        if cutoff is not None and (ended is None or ended < cutoff): continue
+        rows.append((rec, job, ln, row, ended))
+    return rows
+
+
 def hooks_stats(telemetry, window="24h", lane=None):
     """Per-check and per-template-version sections read from job receipts (out/<job>.json) joined to telemetry jobs."""
     from swarm.hooks import load_checks
@@ -303,16 +323,9 @@ def hooks_stats(telemetry, window="24h", lane=None):
     except Exception: rows = []
     by_job = {}
     for rid, job, ln, ended, landed, tf, to in rows: by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=(tf or 0) + (to or 0))
-    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
-    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
-    lane_want = lane if lane not in (None, "any", "all", "*") else None
+    cutoff, lane_want = _window_scope(window, lane)
     entries = []
-    for rec in _job_receipts(out_dir, cutoff):
-        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
-        if lane_want and ln != lane_want: continue
-        row = by_job.get((job, ln)) or {}
-        ended = _iso_epoch(row.get("ended") or rec.get("end"))
-        if cutoff is not None and (ended is None or ended < cutoff): continue
+    for rec, job, ln, row, ended in _receipt_rows(out_dir, by_job, cutoff, lane_want):
         entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)), fresh=row.get("fresh", 0), hooks=rec.get("hooks") or {},
                             unnamed_test_deletions=rec.get("unnamed_test_deletions", (rec.get("tests") or {}).get("deleted") if isinstance(rec.get("tests"), dict) else None),
                             frame=rec.get("frame") or "", templates=rec.get("templates") or {}))
@@ -371,19 +384,11 @@ def preflight_stats(telemetry, window="24h", lane=None):
     except Exception: rows = []
     by_job = {}
     for rid, job, ln, ended, landed, fresh in rows: by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=fresh)
-    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
-    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
-    lane_want = lane if lane not in (None, "any", "all", "*") else None
+    cutoff, lane_want = _window_scope(window, lane)
     entries = []
-    for rec in _job_receipts(out_dir, cutoff):
-        pf = rec.get("preflight") or {}
-        arm = pf.get("arm") if isinstance(pf, dict) else None
-        if arm not in ("on", "control"): continue
-        job, ln = str(rec.get("task") or ""), str(rec.get("lane") or "")
-        if lane_want and ln != lane_want: continue
-        row = by_job.get((job, ln)) or {}
-        ended = _iso_epoch(row.get("ended") or rec.get("end"))
-        if cutoff is not None and (ended is None or ended < cutoff): continue
+    keep = lambda rec: isinstance(rec.get("preflight"), dict) and rec["preflight"].get("arm") in ("on", "control")
+    for rec, job, ln, row, ended in _receipt_rows(out_dir, by_job, cutoff, lane_want, keep=keep):
+        pf, arm = rec["preflight"], rec["preflight"]["arm"]
         tok = rec.get("tokens") if isinstance(rec.get("tokens"), dict) else {}
         entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)),
                             fresh=row.get("fresh", (tok.get("fresh") or 0) + (tok.get("output") or 0)), pf=pf, arm=arm))

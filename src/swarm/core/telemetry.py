@@ -491,8 +491,9 @@ def lane_target(R, lane):
     return 0.5
 
 REVIEW_ID_PREFIXES = ("rv", "hamster-rv", "sec-", "hunt-")
-_CHANGE_RE = re.compile(r"^(?:please\s+)?(?:implement|fix|add|build)\b", re.I)
-_FIRST_REVIEW_RE = re.compile(r"^(?:re-)?review\b|^audit\b", re.I)
+RESOLVER_ID_PREFIXES = ("res-", "resb-", "rb-", "rbb-")
+_CHANGE_RE = re.compile(r"(?:^|[.!?]\s+)(?:please\s+)?(?:implement|fix|add|build)\b", re.I)
+_FIRST_REVIEW_RE = re.compile(r"^(?:\d+[.)]\s*)?(?:please\s+|kindly\s+)?(?:re-)?review\b|^audit\b", re.I)
 _CODE_EXT_RE = re.compile(r"\.(?:py|js|ts|tsx|jsx|go|rs|c|h|cc|cpp|hpp|sh|bash|zsh|rb|java|kt|swift|cs|php|pl|lua|sql|html|css|scss|vue|svelte|ex|exs|erl|hs|ml)\b", re.I)
 
 def _paths_code(headers):
@@ -509,6 +510,7 @@ def brief_type(job, text):
     if first.startswith("Continue ") and (m := re.search(r"\nOriginal brief:\n", text or "")):
         return brief_type(re.sub(r"(?:-cont|-retry\d*|-rq\d*)+$", "", str(job or "")), text[m.end():])
     if str(job or "").startswith(REVIEW_ID_PREFIXES): return "review"
+    if str(job or "").startswith(RESOLVER_ID_PREFIXES): return "build"
     if re.search(r"(?mi)^by:[ \t]*review-fix\b", headers): return "build"
     if _FIRST_REVIEW_RE.search(first): return "review"
     if _CHANGE_RE.search(first) or _paths_code(headers): return "build"

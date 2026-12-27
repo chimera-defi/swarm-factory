@@ -169,6 +169,12 @@ def done_unlanded_line(d):
     return f"done but not landed after {d['after_h']} h: {d['n']}" + (f" ({d['unread']} not checked: no brief, repo or commit found here)" if d["unread"] else "")
 
 
+def _report_path(p):
+    """True for paths that are notes or reports, not code: docs/tests/markdown, the landing report patterns, and report named note files in common formats."""
+    return bool(core_state.NOT_CODE.search(p) or landing_state.REPORT_FILE.search(p) or landing_state.REPORT_DIFF.search(p)
+                or re.search(r"(?:^|/)(?:REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT[-_][^/]*|review\.notes)\.(?:md|txt|json|log|csv|tsv|html|pdf)$", p, re.I))
+
+
 def _rv_commits(repo, f, br, build):
     """br's own code commits (not the build's) that main holds neither as they are nor as a copy, by patch or by author time and subject."""
     built = f"refs/heads/{build}" if f"refs/heads/{build}" in f["heads"] else (f["archived"].get(build) or ("",))[0]
@@ -177,7 +183,7 @@ def _rv_commits(repo, f, br, build):
     if rc: return []
     ids = landing_state.main_identities(repo, f["main"]) or ()
     own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
-    return [c for c in own if any(not core_state.NOT_CODE.search(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+    return [c for c in own if any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
 
 
 def _rv_rows(root, now, read, dropped, checkout, days=3):

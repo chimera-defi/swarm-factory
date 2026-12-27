@@ -344,3 +344,20 @@ def test_the_requeued_review_says_why_it_waits_when_no_lane_has_a_checkout(repo,
     retry = _no_checkout_land(repo, monkeypatch, "h.py", "x = 1\n")
     body = retry.read_text(); monkeypatch.setitem(run.pools.LANES, "hs", ("m", "p", False, 1)); monkeypatch.setitem(run.pools.cap, "hs", 1)
     assert run.lane_refuses_brief("hs", "rv-a-1-retry", "any", str(repo.path), body, {}, True, 1, 60) == "needs a lane with a checkout"
+
+
+def test_a_sensitive_branch_waiting_for_its_adversarial_review_gets_one_queued(repo, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
+    (repo.path / "src/swarm/core").mkdir(parents=True)
+    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
+    repo.review("rv-a-1-rq", late)
+    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT)
+    (repo.root / "LAND_READY.tsv").write_text("repo\tlane/a-1-swarm\t1\tland\tnone\t\twaits for its adversarial review\n")
+    queued = []
+    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
+    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(repo.path)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
+    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
+    monkeypatch.setattr(ops_loop.swarm_run, "batched_reviews", lambda: set())
+    monkeypatch.setattr(ops_loop.swarm_run, "queue_review", lambda tid, path, br, mb, by="", repo="": queued.append((tid, br)) or True)
+    line = ops_loop.groom_unreviewed({})
+    assert queued == [("a-1-rq", "lane/a-1-swarm")], (queued, line)

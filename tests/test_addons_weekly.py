@@ -99,3 +99,24 @@ def test_plain_words_when_code_rises_and_landings_do_not(tmp_path):
     assert "landed jobs did not (6->3)" in _rising_line(prev + last)
     assert _rising_line(prev + [d(3, 50, 4)] * 3) is None
     assert _rising_line(prev + [d(3, 50, 1)] * 3) is not None
+
+
+def test_weekly_line_shows_this_week_when_the_previous_week_has_no_data(tmp_path):
+    con = _db(tmp_path)
+    try:
+        con.executemany("INSERT INTO jobs VALUES (?,?,?,?,?)", [
+            ("seed", "j0", "x", "2026-12-18T00:00Z", 1), ("a", "j1", "x", "2026-12-24T10:00Z", 1),
+        ])
+        con.executemany("INSERT INTO lane_obs VALUES (?,?,?,?,?,?)", [("2026-12-24T00:00Z", "x", 1, 4, 2, 2), ("2026-12-24T06:00Z", "x", 4, 4, 2, 2)])
+        con.executemany("INSERT INTO failures VALUES (?,?,?,?)", [
+            ("seed", "x", "2026-12-18T00:00Z", "seed"), ("j", "x", "2026-12-24T10:00Z", "timeout"),
+        ])
+        w = weekly_trend(con, NOW)
+        assert w["prev"]["okh"] is None and w["week"]["okh"] is not None
+        assert w["prev"]["depth"] is None and w["week"]["depth"] == 2
+        assert w["prev"]["fails"] is None and w["week"]["fails"] == {"timeout": 1}
+        line = weekly_line(w)
+        assert "ok/h ?->0.01" in line and "queue depth ?->2.0" in line
+        assert "idle slot-min ?->1080.0" in line and "timeout ?->1" in line
+    finally:
+        con.close()

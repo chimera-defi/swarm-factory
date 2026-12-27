@@ -3,9 +3,9 @@ import threading
 import time
 
 import pytest
+from test_core_notify_scheduler import _camp_push, notify
 
 import swarm.core.notify_batch as batch
-from test_core_notify_scheduler import _camp_push, notify
 
 
 @pytest.mark.parametrize("verdict, rv, why, waits", [
@@ -139,3 +139,59 @@ def test_a_job_with_no_asker_wakes_the_session_that_waits_for_it(tmp_path, monke
     notify.mark_on_done(tmp_path, "demo-job", "alice")
     wakes, _ = _push_case(tmp_path, monkeypatch, "rv", "cwd: /w/repo\nlane: free\nDo the work.\n", mailboxes=("alice",), live=("alice",))
     assert wakes == ["alice"] and not notify.on_done_waiting(tmp_path, "demo-job")
+
+
+
+def test_a_plain_ok_notice_waits_for_the_next_urgent_wake_or_the_digest(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import time
+    import types
+
+    from swarm.core import history
+    brief = "cwd: /w/repo\nlane: free\nby: alice\nDo the work.\n"
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": []}))
+    for k, v in (("REGISTRY", tmp_path / "owners.json"), ("_cache", (None, None)), ("_live_cache", (0.0, None, None)), ("ROOT", tmp_path)): monkeypatch.setattr(notify, k, v)
+    for d in ("queue", "taken", "done"): (tmp_path / d).mkdir()
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 60))
+    (tmp_path / "STATUS.tsv").write_text(f"{ts}\tfree\tdemo-job\tok\tcommits=1 sha=abc\t2s\tdemo-job.free.log\n")
+    (tmp_path / "done" / "demo-job.md").write_text(brief)
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE job_submitters (id TEXT PRIMARY KEY, submitter TEXT, brief_id TEXT)")
+    con.execute("INSERT INTO job_submitters VALUES (?,?,?)", (f"demo-job|free|{ts}", "alice", "demo-job"))
+    con.commit(); con.close()
+    sent = []
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: {"alice"})
+    monkeypatch.setattr(notify, "live_sessions", lambda ttl=30: frozenset({"alice"}))
+    monkeypatch.setattr(notify, "send_crss", lambda session, msg, **kw: sent.append((session, msg)) or True)
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: True)
+    monkeypatch.setattr(notify, "HOOKS", {
+        "history": history,
+        "campaign": types.SimpleNamespace(brief_campaign=lambda tid, root: None, scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: []),
+        "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
+        "nudge": types.SimpleNamespace(_LIVE=[None], CRSS="", wake_failures=lambda *a, **k: ""),
+        "landed_info": lambda tid, cells: {"verdict": cells[3], "lane": cells[1], "branch": "lane/demo-job-swarm", "detail": cells[4], "sha": "abc", "commits": "1"},
+        "note": lambda *a: None, "db_path": lambda root: db})
+    notify.completion_push(now=time.time())
+    assert sent == [], "a plain ok notice wakes nobody at once"
+    ts2 = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 60))
+    with open(tmp_path / "STATUS.tsv", "a") as f: f.write(f"{ts2}\tfree\tdemo-job2\tfail rc=1\t-\t2s\t-\n")
+    (tmp_path / "done" / "demo-job2.md").write_text("cwd: /w/repo\nlane: free\nby: alice\nDo it.\n")
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO job_submitters VALUES (?,?,?)", (f"demo-job2|free|{ts2}", "alice", "demo-job2"))
+    con.commit(); con.close()
+    notify.completion_push(["demo-job2"], now=time.time())
+    assert {s for s, _ in sent} == {"alice"}, sent   # the urgent wake carries the held plain ok notice with it
+    assert any("demo-job ok" in m for _, m in sent), sent
+    sent.clear()
+    ts3 = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 60))
+    with open(tmp_path / "STATUS.tsv", "a") as f: f.write(f"{ts3}\tfree\tdemo-job3\tok\tcommits=1 sha=abc\t2s\t-\n")
+    (tmp_path / "done" / "demo-job3.md").write_text(brief)
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO job_submitters VALUES (?,?,?)", (f"demo-job3|free|{ts3}", "alice", "demo-job3"))
+    con.commit(); con.close()
+    notify.completion_push(["demo-job3"], now=time.time())
+    assert sent == [], "still nobody at once"
+    notify.completion_push(now=time.time() + batch.BATCH_S + 60)
+    assert len(sent) == 1 and sent[0][0] == "alice" and "demo-job3 ok" in sent[0][1], sent   # one periodic digest

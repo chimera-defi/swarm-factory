@@ -49,9 +49,9 @@ def weekly_trend(con, now, root=None):
 def weekly_line(w):
     """One line: the four weekly numbers, this week after the previous week."""
     p, k = w["prev"], w["week"]
-    cell = lambda a, b, d=1: "-" if a is None or b is None else f"{a:.{d}f}->{b:.{d}f}"
+    cell = lambda a, b, d=1: "-" if b is None else f"{'?' if a is None else f'{a:.{d}f}'}->{b:.{d}f}"
     causes = sorted(set(p["fails"] or {}) | set(k["fails"] or {}), key=lambda c: -((k["fails"] or {}).get(c, 0) or 0))
-    fl = "-" if p["fails"] is None or k["fails"] is None else (", ".join(f"{c} {p['fails'].get(c, 0)}->{k['fails'].get(c, 0)}" for c in causes) or "none")
+    fl = "-" if k["fails"] is None else (", ".join(f"{c} {'?' if p['fails'] is None else p['fails'].get(c, 0)}->{k['fails'].get(c, 0)}" for c in causes) or ("none" if p["fails"] is not None else "?->none"))
     return f"-- weekly better? (7d vs prev 7d) -- ok/h {cell(p['okh'], k['okh'], 2)} | queue depth {cell(p['depth'], k['depth'])} | idle slot-min {cell(p['idle'], k['idle'])} | failures by cause: {fl}"
 
 

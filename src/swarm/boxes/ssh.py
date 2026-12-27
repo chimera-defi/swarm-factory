@@ -286,13 +286,24 @@ def _diag(did, text):
     return text + "\n" + more if more.strip() else text
 
 
-def drs(did, cmd, timeout=300, env=None):
+def drs(did, cmd, timeout=300, env=None, bg=None):
     """One remote bash command, same return shape as sandbox.drs; past timeout the exit code and the last <<<>>> are 124.
-    env arrives only in this call's stdin script (shell env), never on the box's disk."""
+    env arrives only in this call's stdin script (shell env), never on the box's disk. bg: the detached job's file stem,
+    for a caller that must find it again after its runner died: the job keeps running detached and bg_wait collects it."""
     env = env or {}
     bad = [str(k) for k in env if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))]
     if bad: raise RuntimeError(f"ssh box cannot set env names: {', '.join(bad)[:100]}")
     exports = "".join(f"export {k}={shlex.quote(str(v))}; " for k, v in env.items())
+    if bg:
+        n = bg
+        script = exports + cmd
+        launch = (f"umask 077; echo {base64.b64encode(script.encode()).decode()} | base64 -d > {n}.sh; setsid bash -c 'bash {n}.sh > {n}.out 2>&1; c=$?; echo $c > {n}.code; touch {n}.done' > /dev/null 2>&1 < /dev/null & echo $! > {_pidf(did)}; "
+                  f"for i in $(seq {LAUNCH_WAIT}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; exit; }}; sleep 1; done; echo started")
+        r = _ssh(did, ["bash", "-s"], "launch", data=launch.encode(), timeout=LAUNCH_WAIT + 30)
+        out = r.stdout.decode(errors="replace")
+        got = _done(out)
+        code, text = (bg_wait(did, n, time.time() + timeout) if got is None else (_bg_code(did, n), got[1]))
+        return code, text
     script = _WATCH.format(exports=exports, cmd=base64.b64encode(cmd.encode()).decode(), timeout=max(1, int(timeout)))
     r = _ssh(did, ["bash", "-s"], "command", data=script.encode(), timeout=timeout + 60)
     out = r.stdout.decode(errors="replace")
@@ -301,6 +312,66 @@ def drs(did, cmd, timeout=300, env=None):
     if m and r.returncode != 0 and not (r.returncode == 124 and m[-1].strip() == "124"):
         text = _diag(did, text)
     return r.returncode, text
+
+
+LAUNCH_WAIT = 40
+
+
+def _pidf(did):
+    """The detached job's pidfile, per job user: /tmp is shared by every job user on the box."""
+    return f"/tmp/swarm-job-{_user(did)}.pid"
+
+
+def _reap(did):
+    return (f'p=$(cat {_pidf(did)} 2>/dev/null); if [ -n "$p" ] && {{ [ ! -e /proc/$p ] || grep -q /tmp/bg /proc/$p/cmdline; }}; '
+            f'then pkill -9 -s $p; fi; rm -f {_pidf(did)}; ')
+
+
+def _done(out):
+    return _marked(out[11:]) if out.startswith("swarm-done\n") else None
+
+
+def _marked(out, code=0):
+    m = re.findall(r"<<<(.*?)>>>", out, re.S)
+    return code, (m[-1] if m else out)
+
+
+def _bg_code(did, n):
+    """The exit code the detached wrapper recorded for job n (124 while it never finished); 0 when unknown."""
+    try:
+        r = _ssh(did, ["bash", "-c", f'c=""; [ -f {n}.code ] && c=$(cat {n}.code 2>/dev/null); [ -f {n}.done ] || c=124; echo "<<<${{c:-0}}>>>"'], "code", timeout=30)
+        out = r.stdout.decode(errors="replace")
+    except Exception:
+        return 0
+    m = re.findall(r"<<<(.*?)>>>", out, re.S)
+    try: return int((m[-1] if m else "").strip() or 0)
+    except ValueError: return 0
+
+
+def bg_wait(did, n, end):
+    """Wait for the detached job n until it ends or the clock passes end (then it is killed, result 124); its marked output."""
+    fails = 0
+    while (left := end - time.time()) > 0:
+        w = max(1, int(min(60, left)))
+        try:
+            r = _ssh(did, ["bash", "-c", f"for i in $(seq {w}); do test -f {n}.done && {{ echo swarm-done; tail -c 400000 {n}.out; break; }}; sleep 1; done"], "wait", timeout=w + 30)
+            out = r.stdout.decode(errors="replace")
+            fails = 0
+        except Exception:
+            if (fails := fails + 1) >= 3: raise
+            time.sleep(5)
+            continue
+        if (got := _done(out)) is not None: return _bg_code(did, n), got[1]
+    r = _ssh(did, ["bash", "-c", f"test -f {n}.done || {{ {_reap(did)}}}; tail -c 400000 {n}.out; test -f {n}.done || echo '<<<124>>>'"], "end", timeout=90)
+    return _marked(r.stdout.decode(errors="replace"), _bg_code(did, n))
+
+
+def bg_state(did, n):
+    """What the box knows of the detached job n: done, running, dead (its process is gone, no result) or none (never started here)."""
+    pidf = _pidf(did)
+    r = _ssh(did, ["bash", "-c", f"if test -f {n}.done; then s=done; elif ! test -f {n}.sh; then s=none; elif kill -0 $(cat {pidf} 2>/dev/null) 2>/dev/null; then s=running; else s=dead; fi; echo \"<<<$s>>>\""], "state", timeout=60)
+    m = re.findall(r"<<<(.*?)>>>", r.stdout.decode(errors="replace"), re.S)
+    return (m[-1] if m else "").strip()
 
 
 def put(did, path, data):
@@ -318,14 +389,18 @@ def get(did, path):
     return r.stdout
 
 
+_CLEANED = set()
+
+
 def cleanup(did):
     """Kill everything the job left and wipe its user's home and temp dirs; the box's reaper covers a lost call."""
     m = re.match(r"(job[0-9]+)\.([0-9a-f]+)\.", str(did))
     if not m: return
+    if did in _CLEANED: _unrecord(did); return   # delete() already released it in this process
     user, token = m.groups()
     for _ in range(2):
         try:
-            _jobctl("release", user, token); _unrecord(did); return
+            _jobctl("release", user, token); _unrecord(did); _CLEANED.add(did); return
         except RuntimeError:
             time.sleep(5)   # a release that failed leaves the id recorded, so the next runner start gives it back
 
@@ -334,14 +409,15 @@ def delete(did):
     cleanup(did); return True
 
 
-def release_leftovers(live_dir=None):
-    """Runner start: give back every ssh box lease a dead runner left recorded (jobctl release user token).
+def release_leftovers(live_dir=None, keep=()):
+    """Runner start: give back every ssh box lease a dead runner left recorded (jobctl release user token),
+    except the ones a recorded job still runs on (keep): their takeover after a restart needs the lease.
     A release that fails keeps the id recorded for the next start; an id whose token no longer holds the user drops out."""
     if not host() or not reachable(): return 0, []
     p = pathlib.Path(live_dir) / DIDS_FILE if live_dir else _dids_path()
     if p is None or not p.exists(): return 0, []
-    ids = _read_ids(p)
-    kept, released, failed = [], [], []
+    ids = [i for i in _read_ids(p) if i not in keep]
+    kept, released, failed = list(keep), [], []
     for did in ids:
         m = re.match(r"(job[0-9]+)\.([0-9a-f]+)\.", str(did))
         if not m:

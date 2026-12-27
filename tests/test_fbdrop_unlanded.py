@@ -178,3 +178,36 @@ def test_done_but_not_landed_reads_the_status_sha_when_telemetry_has_no_head(swa
     con.close()
     got = pulse.done_unlanded(root, now)
     assert (got["n"], got["unread"]) == (1, 0)
+
+
+def test_reviewer_report_only_branches_in_any_report_format_do_not_count(swarm_stack, tmp_path, monkeypatch):
+    swarm_stack({"a": lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setitem(rep.PULSE, "ROOT", root)
+    monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
+    repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
+    when = now.timestamp() - 8 * 3600
+    branches = {
+        "rv-report-txt": "reports/NOTES.txt",
+        "rv-review-txt": "REVIEW.txt",
+        "rv-audit-json": "reports/AUDIT.json",
+        "rv-code-fix": "rv-fix.py",
+        "rv-reports-py": "reports.py",
+    }
+    for job, rel in branches.items():
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        _commit_file(repo, rel, "review\n", job, when)
+        git(repo, "checkout", "-q", "main")
+    (root / "done").mkdir()
+    for job in branches:
+        (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\nReview.\n")
+    T.connect().close()
+    from swarm.addons import unlanded
+    rows = unlanded.unlanded_rows(root, now)
+    ids = {r["id"] for r in rows}
+    assert {"rv-code-fix", "rv-reports-py"} <= ids, rows
+    assert not ({"rv-report-txt", "rv-review-txt", "rv-audit-json"} & ids), rows

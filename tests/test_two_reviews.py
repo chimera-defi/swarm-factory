@@ -149,3 +149,5 @@ def test_a_stale_first_review_is_due_again_when_only_the_second_covers_head(runn
     (root / "out" / "rv2-x.a.log").write_text("VERDICT: land\n")
     body = f"Independent review of commits abc..{head} in this repo.\ncommit: {old}\n"
     assert run.skip_reason("rv-x", str(r), body) is None, "the stale first review is due again"
+    fresh = f"Independent review of commits abc..{head} in this repo.\ncommit: {head}\n"
+    assert run.skip_reason("rv2-x", str(r), fresh) == "review verdict already exists", "the fresh second review is not due again"

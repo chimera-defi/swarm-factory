@@ -1,5 +1,5 @@
 """Your own server over SSH (sandbox.ssh): one leased user per job."""
-import contextlib
+import contextlib, time
 
 from swarm.boxes import mirror, ssh as backend
 from swarm.core import pools
@@ -19,7 +19,23 @@ def delete(did): return backend.delete(did)
 
 @contextlib.contextmanager
 def open(job):
-    did = backend.create(job.task["id"], env=job.env, mirror=mirror.lane_may(job.lane), **({"login": job.login} if job.login else {}), stop=lambda: pools.STOPPING[0])
+    host, task, att = job.host, job.task, job.attach; tid = task["id"]
+    if att:
+        did = att["did"]; t0 = att.get("t0") or time.time()   # the restarted runner takes the lease over, not a new one
+    else:
+        did = backend.create(job.task["id"], env=job.env, mirror=mirror.lane_may(job.lane), **({"login": job.login} if job.login else {}), stop=lambda: pools.STOPPING[0])
+        t0 = time.time()
+        job.on_start = lambda st: host._save_box(job.lane, task, did, t0, st, "ssh")
     job.host.SSH_DIDS.add(did)
-    try: yield did
-    finally: backend.cleanup(did)   # per-job dirs are always removed from the shared box
+    left = False
+    try:
+        yield did
+    except BaseException:
+        left = host._left_running(tid)
+        if not left: backend.delete(did)
+        raise
+    else:
+        left = host._left_running(tid)
+    finally:
+        if not left: backend.cleanup(did)   # per-job dirs are always removed from the shared box
+    job.left = left

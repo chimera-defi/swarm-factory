@@ -490,7 +490,7 @@ def re_review_due(tid, cwd, body):
         same, other = _run.land_ready.reviewed_as_is(repo, base, head, rv_target(tid), _run.ROOT)
         only = same if other else None
         covered = [p for p in ("rv", "rv2") if [x for x in _run.land_ready.verdict(p, rv_target(tid), _run.ROOT, names, only).split(",") if x != "none"]]
-        if len(covered) == 2: return False
+        if tid.split("-")[0] in covered: return False
         changed = bool(other)
     return bool(reviewed and reviewed != head) or changed
 

@@ -387,8 +387,8 @@ def groom_unreviewed(st, now=None, *, env):
         rec("to review" + (" (conflicts with main)" if conflict else ""), name, br)
         if dry or (env.ROOT / "queue" / f"{rid}.md").exists(): continue
         if rid.startswith("rv2-"):
-            wpath = str(env.ROOT / "work" / tid) if on_wt else str(repo)
-            if env.swarm_run.queue_review(rid[4:], wpath, br, mb, "", repo): queued_rv.append(rid)
+            path = str(env.ROOT / "work" / tid) if on_wt else str(env.ROOT / "work" / rid)
+            if env.swarm_run.queue_review(rid[4:], path, br, mb, "", repo): queued_rv.append(rid)
             else: rec("could not queue review", name, br)
             continue
         tip = env.git(repo, "rev-parse", br)

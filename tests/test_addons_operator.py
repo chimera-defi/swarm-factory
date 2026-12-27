@@ -1043,12 +1043,15 @@ def test_silent_lanes_file_one_owned_bug_row_and_close_when_the_lane_lands_or_vo
         ("b2", "buildlane", "build", iso(now - 1800), 0, 0, None),
         ("r0", "reviewlane", "review", iso(now - 7200), 0, 0, None),
         ("r1", "reviewlane", "review", iso(now - 3600), 0, 0, None),
+        ("b0", "buildlane", "build", iso(now - 48 * 3600), 1, 0, None),
+        ("rold", "reviewlane", "review", iso(now - 48 * 3600), 0, 1, None),
         ("o1", "offlane", "build", iso(now - 3600), 0, 0, None),
         ("h1", "heldlane", "build", iso(now - 3600), 0, 0, None),
         ("g1", "goodlane", "build", iso(now - 3600), 1, 0, None),
     ]
     for r in rows:
         con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", (r[0], r[0], r[1], r[2], r[3], r[4], r[5], r[6]))
+    con.execute("INSERT INTO lands VALUES (?,?,?)", ("b0", "b0", iso(now - 48 * 3600)))
     con.commit()
     tm = types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db))
     pauses = {"holds": {"heldlane": now + 3600}}

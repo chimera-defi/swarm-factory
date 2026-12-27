@@ -158,7 +158,7 @@ def main():
     for d in (QUEUE, TAKEN, DONE, OUT, WORK): d.mkdir(parents=True, exist_ok=True)   # the runner may start before any add, on a new state folder
     deploy.mark_running()
     sandbox.cleanup_snaps()
-    sandbox_a37._load(_offload.attach_boxes())   # adopt boxes a previous process left; those with a recorded job stay with it
+    sandbox_a37._load(_offload.attach_boxes("agent37"))   # adopt boxes a previous process left; those with a recorded job stay with it
     sandbox_a37.QUEUE_WORK = lambda: any(QUEUE.glob("*.md"))
     A37_SLOTS._show()   # clear the count a previous process left
     load_tried()

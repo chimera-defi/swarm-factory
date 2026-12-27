@@ -450,6 +450,7 @@ def nudge_main(ctx):
 HOOKS = {}   # {land_ready, campaign, nudge, history, landed_info, note, db_path}
 BUS = _config.site_path("bus")   # the message-bus CLI; None posts nothing
 CRSS = settings.session_cli()   # the session command; "" sends nothing
+PEND = {}   # (root, mailbox) -> {tid: entry}: routine notices held back for the next urgent wake of the same asker
 
 def post_command(summary, key, to, kind="report"):
     """Run site.notify_cmd with {to}, {kind}, {subject} and {text} filled in; without one the line goes to the log."""
@@ -682,6 +683,17 @@ def _completion_push(ids=None, now=None):
     posted, skipped, failed, deferred, chain_skipped = [], [], [], 0, False
     campaign_posted, waiting, held = set(), {}, {}   # held: job notices per asker, sent after the loop (routine ones together)
     campaign, landed_info, scan = HOOKS["campaign"], HOOKS["landed_info"], ()
+    proc = set(ids) if ids else set(rows)
+    for (r, mb), pend_items in list(PEND.items()):
+        if r != ROOT: continue
+        for tid, entry in list(pend_items.items()):
+            if tid in proc: continue
+            base = _base(tid)
+            later = last.get(base, tid)
+            if later != tid and rows[later][3] != "dropped": pend_items.pop(tid, None); continue
+            if isinstance(seen_all.get(tid), dict): pend_items.pop(tid, None); continue
+            try: batch.add(held, *entry)
+            except Exception: pass
 
     def save_seen(): notify_save(f, seen_all, indent=1)
 
@@ -785,8 +797,11 @@ def _completion_push(ids=None, now=None):
         for t, _b, i, *_ in items:
             seen_all[t] = {"at": time.time(), **{k: i[k] for k in ("verdict", "branch", "sha", "commits")}, "to": {k: dict(v) for k, v in done.items()}}
             drop_on_done(ROOT, t)
+            for (r, mb), pend_items in list(PEND.items()):
+                if r == ROOT: pend_items.pop(t, None)
         save_seen()
-    deferred += batch.flush(ROOT, held, now, room=MAX_POSTS - len(posted), send=_deliver, mark=mark, line=_line, mailbox_of=mailbox_of, by_of=by_of, posted=posted, failed=failed)
+    deferred += batch.flush(ROOT, held, now, room=MAX_POSTS - len(posted), send=_deliver, mark=mark, line=_line, mailbox_of=mailbox_of, by_of=by_of, posted=posted, failed=failed,
+                            needs=lambda who, tids: any(waits_on(ROOT, t, _base(t)) for t in tids), pend=PEND)
     if chain_skipped or stale: save_seen()
     nudge_mod = HOOKS["nudge"]
     if not notice_blocked([nudge_mod.CRSS], strict=True):   # job end: wake a failed job's repo owner now, not in 2 h

@@ -319,11 +319,11 @@ def _put_key(did, backend=agent37):
     if not backend.put(did, agent37.KEY_FILE, _run.api_key().encode()): raise RuntimeError("the model key did not reach the box")
 PROBE_WAIT_S = 20   # between the looks at a box whose job outlived its runner
 def _box_file(tid): return _run.ROOT / "live" / f"{tid}.box.json"
-def _save_box(lane, task, did, t0, st):
+def _save_box(lane, task, did, t0, st, prov="agent37"):
     """Record the detached box job the moment before it starts, so the next runner finds it; no key and no command goes in."""
     if pools.STOPPING[0]: raise RuntimeError("runner is stopping")
     st["run"] = {**st["run"], "installed": _run.scrub(st["run"]["installed"])}
-    rec = dict(st, lane=lane, did=did, t0=t0, t_start=task.get("t_start") or t0, model=task.get("model_eff"), variant=task.get("variant_eff"), start=task.get("start"), box_only=bool(task.get("box_only")), tier=int(task.get("_tier", 0) or 0), scratch=bool(task.get("_scan_tree")), job_tmp=str(task.get("_job_tmp") or ""))
+    rec = dict(st, lane=lane, did=did, t0=t0, t_start=task.get("t_start") or t0, model=task.get("model_eff"), variant=task.get("variant_eff"), start=task.get("start"), box_only=bool(task.get("box_only")), tier=int(task.get("_tier", 0) or 0), scratch=bool(task.get("_scan_tree")), job_tmp=str(task.get("_job_tmp") or ""), prov=prov)
     p = _box_file(task["id"]); p.parent.mkdir(exist_ok=True); tmp = p.with_suffix(".tmp"); tmp.unlink(missing_ok=True)
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(rec, f)
     os.replace(tmp, p)
@@ -334,27 +334,30 @@ def box_record(tid):
     return rec if isinstance(rec, dict) and all(rec.get(k) for k in ("lane", "did", "bg", "end", "run", "t0", "t_start")) else None
 def _box_records():
     return {t: r for f in (_run.ROOT / "live").glob("*.box.json") if (r := box_record(t := f.name[:-len(".box.json")]))}
-def attach_boxes():
+def attach_boxes(only=None):
     """Boxes that may still run a recorded job: agent37._load() keeps them out of the pool."""
-    return {r["did"] for r in _box_records().values()}
-def _drop_box(tid, did, delete=True):
+    return {r["did"] for r in _box_records().values() if only is None or r.get("prov", "agent37") == only}
+def _drop_box(tid, did, delete=True, prov=None):
     _box_file(tid).unlink(missing_ok=True)
-    try: (agent37.delete if delete else agent37.release)(did)
+    back = _run.sandbox_ssh if (prov == "ssh" or (prov is None and ssh_did(did))) else agent37
+    try: (back.delete if delete else back.release)(did)
     except Exception: pass
-def _free_box(tid, did): _drop_box(tid, did, True)
+def _free_box(tid, did, prov=None): _drop_box(tid, did, True, prov)
 def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
-    _, left = _run.sandbox_ssh.release_leftovers(pathlib.Path(_run.ROOT) / "live"); left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
-    for tid, rec in _box_records().items():
+    records = _box_records()
+    keep = {r["did"] for r in records.values() if r.get("prov", "agent37") == "ssh"}   # their leases still run a job: the takeover needs them
+    _, left = _run.sandbox_ssh.release_leftovers(pathlib.Path(_run.ROOT) / "live", keep=keep); left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
+    for tid, rec in records.items():
         f, lane = _run.TAKEN / f"{tid}.md", rec["lane"]
-        if not f.exists(): _free_box(tid, rec["did"]); continue   # cancelled, finished or queued again meanwhile
+        if not f.exists(): _free_box(tid, rec["did"], rec.get("prov")); continue   # cancelled, finished or queued again meanwhile
         task = {"id": tid, "file": f, "t_start": rec["t_start"]}
         try:
             headers, brief = parse_headers(f.read_text()); opts = options(headers); cwd, brief = _run.rv_retarget(tid, headers["cwd"], brief, opts); pools.LANES[lane]
             assert os.path.isdir(cwd), f"worktree gone: {cwd}"
             task.update(cwd=cwd, brief=brief, opts=opts, key=_run.repo_slot(cwd, tid.startswith("rv"), opts, tid)[1])
         except Exception as e:
-            _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"]); _run.restart_row(lane, task, None); continue
+            _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"], rec.get("prov")); _run.restart_row(lane, task, None); continue
         opts.pop("media", None)   # made before the box run
         if tid.startswith("rv") and rec.get("start"): opts["at"] = rec["start"]
         if rec.get("box_only"): task["box_only"] = True
@@ -363,17 +366,20 @@ def reattach_boxes():
             task["_scan_tree"] = True
             if rec.get("job_tmp"): task["_job_tmp"] = rec["job_tmp"]
         with pools.lock: pools.active[lane] += 1; _run.running.append(task["key"])
-        A37_SLOTS.adopt(); rec["slot"] = True; BOXED[tid] = rec["did"]
+        if rec.get("prov", "agent37") == "agent37": A37_SLOTS.adopt(); rec["slot"] = True
+        BOXED[tid] = rec["did"]
         threading.Thread(target=_reattach, args=(lane, task, rec)).start()
 def _reattach(lane, task, rec):
     """Take over one recorded box job: wait for it, or collect what it left; a box that does not know it gives the brief back."""
     tid, did, state = task["id"], rec["did"], "box unreachable"
+    prov = rec.get("prov", "agent37")
     def let_go():   # the job never reached sandbox_once, which frees all of this itself
-        if rec.pop("slot", None): _free_box(tid, did); A37_SLOTS.release()
+        if rec.pop("slot", None): _free_box(tid, did, prov); A37_SLOTS.release()
+        elif prov == "ssh": _free_box(tid, did, prov)
         BOXED.pop(tid, None)
     for i in range(3):
         if pools.STOPPING[0]: return
-        try: state = agent37.bg_state(did, rec["bg"]); break
+        try: state = (agent37 if prov == "agent37" else _run.sandbox_ssh).bg_state(did, rec["bg"]); break
         except Exception as e:
             if i == 2: _run.note(lane, tid, "reattach failed", _run.scrub(str(e))[:120])
             else: time.sleep(PROBE_WAIT_S)
@@ -443,7 +449,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     ssh_only = login or o.get("ssh_only")   # never spills onto a billed or cloud box
     restart = _run.draining() == "restart" and not _run.drain_bound_reached()
     box = BoxRun(lane, task, tree, fresh, login, att)
-    if att: order = [found["agent37"]]
+    if att: order = [found[att.get("prov") or "agent37"]]
     elif ssh_only:
         if restart: raise SshBusy("no sandbox provider: restart drain")   # no new SSH-box starts: the next runner cannot adopt it
         if not ssh_may(lane, task, tree):
