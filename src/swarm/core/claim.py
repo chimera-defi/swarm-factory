@@ -251,6 +251,28 @@ def draining(root=None):
     if _pend_dead(r): return ""   # the waiting restart died: its flag no longer guards the drain
     return "restart"
 
+def awaited_children(root=None):
+    """Ids a running job is blocked on in `swarm wait`: a restart drain lets those start, or the restart would wait for a job that waits for the restart."""
+    r = pathlib.Path(root) if root else _run.ROOT
+    ids = set()
+    for f in (r / "live").glob("wait.*"):
+        try:
+            pid = int(f.name.split(".", 1)[1])
+            if not os.path.exists(f"/proc/{pid}"): f.unlink(missing_ok=True); continue
+            ids.update(f.read_text().split())
+        except (OSError, ValueError): continue
+    return ids
+
+def drain_tail():
+    """True when every job from before the drain is done or adoptable: box starts pause too, since one is always still
+    setting up and the restart would wait for ever."""
+    try: since = (_run.ROOT / "DRAIN").stat().st_mtime
+    except OSError: return False   # lifted a moment ago
+    def old(tid):
+        try: return float((_run.ROOT / "live" / f"{tid}.start").read_text()) < since
+        except (OSError, ValueError): return True
+    return not any(old(f.stem) and not _run.box_record(f.stem) for f in _run.TAKEN.glob("*.md"))
+
 def _pend_dead(root):
     """True when .restart_pending sits there but its waiting process is gone or its expiry passed."""
     try: text = (root / ".restart_pending").read_text()
@@ -311,7 +333,8 @@ def _queue_files():
 def take(lane, sbx_only=False, box=False, floor=False):
     """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane. floor: under a load hold, only a brief that no box can run."""
     drain = draining()
-    if drain and not (box and drain == "restart") or time.time() < pools.lane_stops.get(lane, 0): return None
+    awaited = awaited_children() if drain == "restart" and not box else None   # None: any brief
+    if drain == "manual" or awaited is not None and not awaited or drain and box and drain_tail() or time.time() < pools.lane_stops.get(lane, 0): return None
     yielding = pools.pool_yield(lane)
     with pools.lock: _run.skip_yields[lane] = yielding
     if yielding is True: return None
@@ -344,6 +367,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
         for own in (True, False):
             for f in files:
                 if not f.exists() or time.time() - f.stat().st_mtime < 5: continue
+                if awaited is not None and f.stem not in awaited and _run.base(f.stem) not in awaited: continue
                 age = time.time() - f.stat().st_mtime
                 try: text, headers, body = _run._read_brief_entry(f)
                 except OSError as e: park(f, f"read failed: {e}"); continue

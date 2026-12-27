@@ -140,9 +140,9 @@ def run_git(repo_dir, *args, input=None, env=None, timeout=None, text=True, erro
     except (OSError, ValueError, subprocess.TimeoutExpired): return None
 
 
-def git_output(repo_dir, *args, timeout=None, errors=None, config=(), strip=True, stdin=subprocess.DEVNULL):
-    """(returncode, stdout) of one git command; (124, '') when it cannot run."""
-    done = run_git(repo_dir, *args, timeout=timeout, errors=errors, config=config, stdin=stdin)
+def git_output(repo_dir, *args, timeout=None, errors=None, config=(), strip=True, stdin=subprocess.DEVNULL, text=True):
+    """(returncode, stdout) of one git command; (124, '') when it cannot run. text=False keeps a carriage return as it is instead of a line end."""
+    done = run_git(repo_dir, *args, timeout=timeout, errors=errors, config=config, stdin=stdin, text=text)
     if done is None: return 124, ""
     out = done.stdout.decode(errors="replace") if isinstance(done.stdout, bytes) else done.stdout
     return done.returncode, out.strip() if strip else out

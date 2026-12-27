@@ -46,6 +46,16 @@ def test_each_kind_of_private_value_stops_the_landing_unnamed(swarm_stack, tmp_p
     assert _land(M, root, repo, "wide", [("pic.bin", "\0\1\n" + wide)])[0]["state"] == "leak"
 
 
+def test_a_carriage_return_in_a_file_neither_stops_the_scan_nor_hides_a_value(tmp_path):
+    from swarm.core.landing import leaks
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\r\r\n" + f"a\rx = {OUTSIDE}\n".encode())
+    (repo / "after.txt").write_text(f"x = {OUTSIDE}\n")
+    git(repo, "add", "."); git(repo, "commit", "-qm", "pic")
+    assert leaks.found(repo, base, "HEAD", cfg={}) == ["server address in after.txt:1", "server address in pic.png:4"]
+
+
 def test_the_scan_lets_ordinary_work_and_other_repos_land(swarm_stack, tmp_path):
     M, root, repo, config = _train(swarm_stack, tmp_path)
     (repo / "old.txt").write_text(f"was here: {OUTSIDE}\n"); git(repo, "add", "old.txt"); git(repo, "commit", "-qm", "old")

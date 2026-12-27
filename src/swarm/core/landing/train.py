@@ -14,7 +14,7 @@ from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_coun
                                         _review_refs, _rv_conflict_needs_resolve, _take_review_commits, _task_text)
 from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
-from swarm.core.landing.testrun import (_batch_green, _box_gap, _dirty_tracked, _main_worktree, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
+from swarm.core.landing.testrun import (_batch_green, _box_gap, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
                                         _train_has_lane_commits)
 from swarm.core.paths import ROOT
 
@@ -54,7 +54,7 @@ class Pass:
         if self.st.get("merged_today", {}).get("date") != today:
             self.st["merged_today"] = {"date": today, "branches": []}
         self.results, self.stats = [], {"spawned": 0, "folded": 0, "cached": 0}
-        self.by_repo, self.runs, self.reported = {}, {}, set()
+        self.by_repo, self.runs, self.reported, self.tips = {}, {}, set(), {}
         self.auto = set(restack.auto_repos(cfg, self.root))
         self.st["auto_repos"] = sorted(self.auto)
         self.local = tuple(os.path.realpath(os.path.expanduser(str(x))) + os.sep for x in cfg.get("local_auto", []))
@@ -83,6 +83,9 @@ class Pass:
     # ---- gather
     def gather(self, only_repo, only_branch):
         ok_jobs, dropped, tstates = _ok_jobs(self.root), _dropped(self.root), _rd.train_states(self.root)
+        # the tips as they were before any verdict was read: a merge is refused when one has moved since
+        self.tips = {(os.path.realpath(r), br): sha for r in _rd.listed_repos(self.cfg, self.root) if os.path.isdir(r)
+                     for br, sha in (x.split() for x in git(r, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane").splitlines())}
         for r in _ready_rows(self.root, self.cfg):
             if only_branch and r[1] != only_branch: continue
             if only_repo and os.path.realpath(r[7]) != os.path.realpath(only_repo): continue
@@ -93,6 +96,8 @@ class Pass:
                 self.by_repo.setdefault(r[7], []).append((r[1], r[8], r[0], approved))
         self._reenter_resolved(ok_jobs, dropped, only_repo, only_branch)
         self._close_dead_waiting(dropped, only_repo, only_branch)
+        for repo, items in self.by_repo.items():
+            for it in items: self.tips.setdefault((os.path.realpath(repo), it[0]), git(repo, "rev-parse", it[0]))   # a branch outside lane/
     def _listed(self, branch):
         return any(branch == it[0] for items in self.by_repo.values() for it in items)
 
@@ -139,7 +144,7 @@ class Pass:
             trainable = bool(resolv) and resolv not in dropped and not self._listed(resolv)
             def train_output():
                 _set(self.st, resolv, parent=branch)
-                self.by_repo.setdefault(repo, []).append((resolv, rid, name, not _review_owner(root, job_tid) and not _review_owner(root, rid)))
+                self.by_repo.setdefault(repo, []).append((resolv, rid, name, _review_none(root, job_tid) and not _review_owner(root, rid)))
             if not git(repo, "rev-parse", "--verify", "-q", branch):
                 if trainable and branch not in dropped:   # never drop the family while the resolver's output can still land
                     self.say(name, branch, f"parked (branch deleted; resolver output {resolv} is trained)", state="parked", note=f"branch deleted; resolver {rid} output {resolv} is trained")
@@ -248,7 +253,7 @@ class Pass:
         branch, job_tid, _, approved = item
         v = self.st["branches"].get(branch, {})
         if not (approved and v.get("tested") and self.is_auto(repo)): return False
-        ref = v["candidate"] if v.get("candidate") and git(repo, "rev-parse", "--verify", "-q", v["candidate"]) else branch
+        ref = _candidate(repo, v, branch)
         return (v["tested"] == git(repo, "rev-parse", ref) and v.get("base") == git(repo, "rev-parse", _main_ref(repo))
                 and not _review_branches(repo, self.root, job_tid))
     def run(self):
@@ -345,7 +350,7 @@ class Pass:
                 return True
             b.brst["state"] = ""; b.brst.pop("note", None)
         brst = b.brst
-        b.source = brst["candidate"] if brst.get("candidate") and git(repo, "rev-parse", "--verify", "-q", brst["candidate"]) else branch
+        b.source = _candidate(repo, brst, branch)
         b.candidate = branch
         b.rv_resolve = brst.get("state") == "rv-conflict" and bool(brst.get("res_id"))
         resolving = brst.get("state") == "resolving" or b.rv_resolve
@@ -360,6 +365,11 @@ class Pass:
             elif not rid or not _brief_done(self.root, rid):
                 self.say(b.name, branch, f"resolving ({rid})")
                 return True
+        made_for = brst.get("res_tip") or (brst.get("src") if b.rv_resolve else (brst.get("res_pair") or [None])[0])   # rows asked before res_tip was kept
+        if resolving and made_for != git(repo, "rev-parse", branch):   # the parent moved: that resolve is of older content
+            _set(st, branch, state="", res_id=None, attempts=0)
+            b.brst = st["branches"].setdefault(branch, {})
+            b.rv_resolve = resolving = False
         if resolving:
             for rb in [f"lane/{rid}-swarm"] + ([f"lane/{b.tid}-rs"] if rid.startswith("rb-") else []):
                 if git(repo, "rev-parse", "--verify", "-q", rb):
@@ -499,7 +509,7 @@ class Pass:
         note = f"conflict{'' if not rr else f' ({rr} rerere-resolved)'}: " + ",".join(files)
         chash = _conflict_hash(repo, b.sha_main, candidate, b.mbase)
         tag = f" ({rr} rerere-resolved)" if rr else ""
-        asked = dict(state="resolving", attempts=attempts, note=note, conflict=True, conflict_pair=b.pair, res_pair=b.pair, res_hash=chash, **b.ids)
+        asked = dict(state="resolving", attempts=attempts, note=note, conflict=True, conflict_pair=b.pair, res_pair=b.pair, res_hash=chash, res_tip=git(repo, "rev-parse", branch), **b.ids)
         if attempts > 1:
             _park(st, repo, b.sha_main, branch, b.source, b.is_pr, attempts, b.name, brst.get("res_hash") if candidate != b.source else None)
             self.say(b.name, branch, "parked (conflict after 1 resolve; retries when the conflict changes)")
@@ -610,7 +620,7 @@ class Pass:
             created = _queue_rv_resolve(root, b.wt, b.tid, branch, candidate, rid, why, b.reviews, _task_text(root, b.tid), attempts, False,
                                         review="owner" if _review_owner(self.root, b.tid) else "none")
             self.stats["spawned" if created is not False else "folded"] += 1
-            self.say(b.name, branch, f"blocked {why} -> resolving {rid}", state="rv-conflict", res_id=rid, attempts=attempts, **held)
+            self.say(b.name, branch, f"blocked {why} -> resolving {rid}", state="rv-conflict", res_id=rid, attempts=attempts, res_tip=git(repo, "rev-parse", branch), **held)
         return True
 
     def test(self, b):
@@ -659,6 +669,10 @@ class Pass:
         repo, branch = b.repo, b.branch
         if gone := _dropped(self.root) & {branch, b.candidate}:
             return f"dropped during the pass ({', '.join(sorted(gone))}), not merged", dict(state="dropped", note="closed by swarm drop during the pass")
+        for ref in {branch, b.source, b.candidate}:
+            if (was := self.tips.get((os.path.realpath(repo), ref))) and git(repo, "rev-parse", ref) != was:
+                return f"{ref} moved during the pass, not merged", {}
+        if _rd.newest_verdict(b.tid, self.root) == "drop": return "review verdict drop during the pass, not merged", {}
         holds = _active_holds((_ROUTING_LOAD().get("landing") or {}).get("hold", []), time.time())
         h = _hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate)) or _live_hook_hold(self.root, repo, branch, b.main, b.train, landing=self.cfg)
         if h: return f"held branch {h.get('branch') or branch} by {h['owner']} during the pass: {h['why']}, not merged", {}

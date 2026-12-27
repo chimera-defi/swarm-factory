@@ -245,6 +245,48 @@ def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
     assert ok is False and "host fail (host); box: 1 failed in 0.2s" == tail and host == [cmd]
 
 
+def test_a_busy_box_is_retried_once_before_the_host_fallback(tmp_path, repo, monkeypatch):
+    """rc 75 (no job user / box unreachable) is transient: boxrun itself says run here or retry, so one retry
+    may still take the test off the host before the serial host fallback burns the pass."""
+    from types import SimpleNamespace
+    from swarm.core import settings
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "ROOT", repo)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(testrun, "_SSH", None)
+    monkeypatch.setitem(settings.SETTINGS, "landing.remote_tests_cmd", (["elsewhere", "--in", "{dir}", "{cmd}"], ""))
+    monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
+    host, box = [], []
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    replies = [SimpleNamespace(returncode=75, stdout="", stderr="could not get a job user on the box (exit 255), run here or retry\n"),
+               SimpleNamespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")]
+
+    real_run = testrun.subprocess.run
+
+    def fake_run(cmd, **kw):
+        if cmd and cmd[0] == "elsewhere":
+            box.append(cmd)
+            return replies.pop(0)
+        return real_run(cmd, **kw)
+
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    cmd = "python3 -m pytest tests -q"
+    assert testrun._run_tests(cmd, repo) == (True, "1 passed in 0.1s")
+    assert len(box) == 2 and not host, "the busy box was retried once and its pass was taken"
+
+    replies.append(SimpleNamespace(returncode=75, stdout="", stderr="could not get a job user on the box (exit 255), run here or retry\n"))
+    replies.append(SimpleNamespace(returncode=75, stdout="", stderr="ssh box acquire failed: pool empty\n"))
+    box.clear()
+    try:
+        testrun._run_tests_remote(cmd, repo)
+        raise AssertionError("still-unavailable box must raise")
+    except RuntimeError as e:
+        assert "rc 75" in str(e) and "pool empty" in str(e), str(e)
+    assert len(box) == 2
+
+
 def test_failed_test_names_are_kept_beside_the_count_line(tmp_path, repo, monkeypatch):
     """A red note names the failing tests (FAILED lines, capped) after the count line, so callers still read the count first."""
     from types import SimpleNamespace

@@ -638,8 +638,19 @@ def _completion_push(ids=None, now=None):
             try: mem = campaign.members(cid, ROOT, *scan)
             except FileNotFoundError: skipped.append(tid); continue
             runs = {m: last.get(m, m) for m in mem}
+            if miss := [m for m in mem if runs[m] not in rows]:   # old member rows age out of the 6000-row tail, not the ledger
+                lastall = {_base(r.job_id): r for r in HOOKS["history"].rows(HOOKS["history"].status_file(ROOT)) if r.job_id != "-"}
+                for m in miss:
+                    if r := lastall.get(m): runs[m] = r.job_id; rows[r.job_id] = list(r.cells)
             infos = {m: landed_info(t, rows[t]) for m, t in runs.items() if t in rows}
-            new = [m for m, t in runs.items() if m == base or infos.get(m) and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since] if since else mem
+            prev_mem = set(prev.get("members") or ())
+            prev_jobs = set(prev.get("jobs") or ())
+            if not prev_mem and prev_jobs: prev_mem = {getattr(campaign, "owner", lambda j, _m: _base(j))(j, set(mem)) for j in prev_jobs}
+            prev_fin = set(prev.get("finals", prev_mem))
+            new = mem if not since else [m for m, t in runs.items()
+                if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
+            if since and not new:
+                seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
             lines_out, targets, bad = [f"campaign {cid} done: {len(mem)} job(s)" + (f", {len(new)} new" if since else "")], [], False
             for mid in new[:18]:
                 mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
@@ -664,7 +675,8 @@ def _completion_push(ids=None, now=None):
                 if any(r.get("bus") or r.get("wake") for r in done.values()):
                     seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": done}; save_seen()
                 campaign_posted.add(cid); failed.append(tid); continue
-            seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done}
+            seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done,
+                            "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
             for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked
             save_seen(); campaign_posted.add(cid); posted.append(cid); continue
         if len(posted) >= MAX_POSTS: deferred += 1; continue
@@ -746,6 +758,8 @@ def wait_jobs(root, ids, *, place_of, session_of, crss, timeout, as_json):
     ids = local
     if not ids and not sess: raise SystemExit(rc)
     watch = list(ids)
+    if os.environ.get("SWARM_JOB"):   # a running job waits here: its children may start during a restart drain (claim.awaited_children)
+        mark = pathlib.Path(root) / "live" / f"wait.{os.getpid()}"; mark.parent.mkdir(parents=True, exist_ok=True); mark.write_text("\n".join(ids) + "\n")
     t0, deadline = time.time(), (time.time() + timeout if timeout else None)
     while True:
         for t in list(watch):

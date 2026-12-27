@@ -66,15 +66,17 @@ def banner():
 
 def overview():
     where = ('<div class="group"><h3>Where it runs</h3><div class="three">'
-             + mini("host", "This machine", "the default") + mini("server", "Your server", "over SSH, optional")
-             + mini("cloud", "Cloud box", "on demand, optional") + "</div></div>")
+             + mini("host", "This machine", "the default") + mini("gear", "Local container", "Docker or Podman")
+             + mini("server", "Your server", "over SSH, optional") + mini("cloud", "Cloud box", "Agent37 or Devin")
+             + mini("agent", "Hamster", "model and sandbox") + mini("file", "Your provider", "provider_dir")
+             + "</div></div>")
     return 440, "".join([
         card("agent", "You or your agent", "has work to hand off", "accent"), down(),
         card("file", "Brief files", "one short text file per job"), down("swarm add"),
         card("queue", "Queue", "jobs wait for a free slot"), down(),
         card("lanes", "Lanes", "each is a coding tool plus a model plan, working on its own git branch"), down(),
         where, down(),
-        card("review", "Review by a model", "verdict: land or drop"), down(),
+        card("review", "Review by a model", "verdict: land, fix or drop"), down(),
         card("test", "Tests", "the branch is rebased, then tested"),
         '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">',
         "<div>" + down("if all pass") + card("merge", "Merged into local main", "only in repos you allow", "ok") + "</div>",
@@ -106,9 +108,10 @@ def where_jobs_run():
              "no", "Runs on this machine", "ok"), down("yes", spine=True),
         step(card("server", "Your own server, over SSH", "if a slot is free", "accent"),
              "never sent here", "Private-marked briefs and denied repos"), down("otherwise", spine=True),
-        step(card("cloud", "On-demand cloud box", "created when needed, billed by use", "accent"),
+        step(card("cloud", "On-demand cloud box", "Agent37 or Devin, created when needed", "accent"),
              "no box free", "Runs on this machine", "ok"),
-        '<div class="note">Both boxes are optional. Only some lanes can run on a box.</div>',
+        '<div class="note">The setting sandbox.provider can name local containers or your own provider '
+        'instead. A Hamster lane can build in Hamster&#39;s own sandbox. Boxes are optional; only some lanes can use one.</div>',
     ])
 
 
@@ -124,7 +127,7 @@ def life_of_brief():
         'After too many attempts: STUCK.md</div></div></div>', down("ok", spine=True),
         card("check", "OK, with a code change"), down(),
         card("review", "Review brief rv-ID is queued", "another model run"), down(),
-        card("file", "VERDICT: land or drop"), down(),
+        card("file", "VERDICT: land, fix or drop"), down(),
         card("merge", "Landing pass", "see below", "ok"),
     ])
 
@@ -155,10 +158,10 @@ def modules():
     return 468, ('<div style="position:relative;height:426px;width:440px">' + svg
                  + '<div class="card accent" style="position:absolute;left:0;top:0;width:440px;height:74px;display:block;text-align:center">'
                    "<b>entry scripts and cli</b><span>wire the modules together</span></div>"
-                 + box(0, 152, 175, "adapters", "usage and quota readings")
+                 + box(0, 152, 175, "adapters", "coding tools, usage and quota")
                  + box(265, 152, 175, "addons", "reports, feedback, views")
                  + box(0, 318, 200, "core", "queue, runner, reviews, landing")
-                 + box(240, 318, 200, "boxes", "remote sandboxes")
+                 + box(240, 318, 200, "boxes", "local and remote sandboxes")
                  + "</div>")
 
 
@@ -167,7 +170,7 @@ def architecture():
         return f'<div class="group"><h3>{title}</h3>{"".join(cards)}</div>'
     db = ("task DB",)
     return 440, "".join([
-        card("gear", "cli.py", "composition root: wires the three groups below", "accent"), down(),
+        card("gear", "app.py", "composition root: wires the three groups below", "accent"), down(),
         group("src/swarm/core/ (no add-on imports)", [
             card("file", "paths.py, secrets.py", "bottom layer"),
             card("check", "config.py", "validated schema"),
@@ -177,8 +180,8 @@ def architecture():
             card("merge", "landing/: state.py, review.py, train.py", "async, non-blocking", tags=db),
             card("queue", "notify.py, scheduler.py", "sweep line and insights", tags=("task DB", "paths")),
         ]), '<div style="height:12px"></div>',
-        group("Plug-in providers, injected by cli.py", [
-            card("cloud", "boxes/", "base.py, devin.py, agent37.py, hamster.py", tags=("paths",))]),
+        group("Plug-in box providers", [
+            card("cloud", "boxes/", "providers: docker, ssh, agent37, devin, your own; also hamster", tags=("paths",))]),
         '<div style="height:12px"></div>',
         group("src/swarm/addons/ (off by default)", [
             card("review", "reports.py", "read-only SQLite views", tags=db),

@@ -67,7 +67,7 @@ def test_show_hold_names_host_only_or_box_eligible(tmp_path, monkeypatch):
     from swarm.core import claim
     fake = types.SimpleNamespace(running=[], host_only=offload.host_only, repo_path=lambda cwd, *a: "/r" if cwd == "/r" else "")
     monkeypatch.setattr(claim, "_run", fake); monkeypatch.setattr(offload, "_run", fake)
-    monkeypatch.setattr(offload, "host_file_brief", lambda task: False)
+    monkeypatch.setattr(offload, "host_pin", lambda *a, **k: None)
     monkeypatch.setattr(claim, "repo_slot", lambda *a: (False, "k"))
     monkeypatch.setattr(claim, "_cap_reason", lambda *a, **k: "")
     monkeypatch.setattr(claim, "_overlap_reason", lambda *a, **k: "")

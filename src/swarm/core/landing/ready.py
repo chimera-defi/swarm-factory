@@ -116,7 +116,7 @@ def newest_verdict(tid, root=None, names=None):
         for n, _, _ in _verdict_logs(p, tid, root, names):
             f = root / "out" / n
             if v := parse_verdict(_log_text(f)): got.append((os.stat(f).st_mtime_ns, v))
-    return max(got)[1] if got else ""
+    return max(got, key=lambda g: (g[0], g[1] == "drop"))[1] if got else ""
 
 
 def _asked(prefix, tid, root=None):
@@ -185,16 +185,22 @@ def standing(repo, main, br, tid, root=None, names=None):
     return [x for v in got for x in v.split(",") if x != "none"], bool(other)
 
 
+def _two_block(repo, base, br, tid, root=None, names=None):
+    """review.count 2: why the reviews of what br holds now do not both say land, or ""."""
+    same, other = reviewed_as_is(repo, base, br, tid, root)
+    cur = {p: verdict(p, tid, root, names, only=same if other else None).split(",") for p in ("rv", "rv2")}
+    if any(v != ["none"] and "land" not in v or "drop" in v for v in cur.values()): return "a reviewer said drop"
+    if any(v == ["none"] and _asked(p, tid, root) for p, v in cur.items()): return ONE_OF_TWO
+    return ""
+
+
 def policy_block(repo, base, br, tid, verdicts, root=None, names=None):
     """Why a branch carrying a land verdict must not land, or "" (drop, second review, sensitive diff, lockfile-only, newest drop)."""
     root = pathlib.Path(root or ROOT)
     if names is None:
         try: names = sorted(p.name for p in (root / "out").iterdir())
         except OSError: names = []
-    if "drop" in verdicts: return "a reviewer said drop"
-    if config.review_rule()[0]:
-        v1, v2 = verdict("rv", tid, root, names), verdict("rv2", tid, root, names)
-        if any(v == "none" and _asked(p, tid, root) for p, v in (("rv", v1), ("rv2", v2))): return ONE_OF_TWO
+    if config.review_rule()[0] and (why := _two_block(repo, base, br, tid, root, names)): return why
     if _lockfile_only(repo, base, br): return LOCKFILE_ONLY
     if _rv.sensitive_diff(repo, base, br):
         same, other = reviewed_as_is(repo, base, br, tid, root)
@@ -440,12 +446,7 @@ def _rows(repos=(), skip_no_code=True):
         if ready:   # the train merges what was reviewed: a verdict on an older state of the branch does not count
             now, changed = standing(repo, base, br, vtid, names=out_names)
             if changed and "land" not in now: ready, warn = "", CHANGED
-            elif changed and two:
-                same, other = reviewed_as_is(repo, base, br, vtid)
-                cur = {p: verdict(p, vtid, names=out_names, only=same if other else None).split(",") for p in ("rv", "rv2")}
-                if "drop" in cur["rv"] or "drop" in cur["rv2"]: ready, warn = "", "a reviewer said drop"
-                elif any("land" not in v and _asked(p, vtid) for p, v in cur.items()): ready, warn = "", ONE_OF_TWO
-            elif two and ("drop" in now or not changed and any(v != "none" and "land" not in v for v in (v1, v2))): ready, warn = "", "a reviewer said drop"
+            elif two and (why := _two_block(repo, base, br, vtid, names=out_names)): ready, warn = "", why
             elif _lockfile_only(repo, base, br): ready, warn = "", LOCKFILE_ONLY
             elif _rv.sensitive_diff(repo, base, br):
                 same, other = reviewed_as_is(repo, base, br, vtid)

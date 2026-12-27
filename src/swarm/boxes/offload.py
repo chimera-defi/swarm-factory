@@ -5,7 +5,7 @@ from swarm.core.execute import CommitError
 from swarm.core.brief import options, parse_headers, without_retry_note
 from . import agent37, job, mirror, outputs, providers
 from .outputs import _tar_has_secret
-from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, box_brief, box_report, done_reports_named, host_file_brief, host_need, kind_prefix, live_file_named, read_only_job, same_path_brief, write_ok, write_targets
+from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, _negated, box_brief, box_report, done_reports_named, host_file_brief, host_need, host_pin, kind_prefix, live_file_named, read_only_job, same_path_brief, write_ok, write_targets
 _run = None
 HOST, BOX_LEFT, BOXED, BOX_FAILS = set(), {}, {}, {}
 BOX_WAIT = {}   # job id -> when its hold for a box began; after sandbox.box_wait_s it runs on the host
@@ -34,9 +34,24 @@ def host_slot(lane, tid, only=False, floor=False):
     with pools.lock:
         if len(HOST) >= _run.host_jobs_max() - keep or (held and not _run.host_floor()): return False
         HOST.add(tid); return True
+def _why(kind, text="", line=1):
+    return {"kind": kind, "text": str(text or "")[:200], "line": line}
+def host_only_reason(tid, opts, cwd="", body=""):
+    """Why no box can run this brief: {kind, text, line}, or None. The one function host_only, add and show all ask."""
+    opts = opts or {}
+    if opts.get("session"): return _why("crss session", opts.get("session"))
+    if opts.get("where") == "host":
+        m = re.search(r"(?im)^where:\s*host\s*$", body or "")
+        return _why("pinned where:host", m.group(0) if m else "where: host", (body or "").count("\n", 0, m.start()) + 1 if m else 1)
+    if BOX_FAILS.get(tid, 0) >= 2: return _why("box fallback", "2 box failures")
+    if not _run.repo_path(cwd, "--show-toplevel"): return _why("no git tree", cwd)
+    return host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts})
 def host_only(tid, opts, cwd="", body=""):
     """True when no box can run this brief: the claim, the start and the status counts all ask here."""
-    return bool(opts.get("session") or opts.get("where") == "host" or BOX_FAILS.get(tid, 0) >= 2 or not _run.repo_path(cwd, "--show-toplevel") or host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}))
+    return host_only_reason(tid, opts, cwd, body) is not None
+def host_why_line(reason):
+    """One line for `swarm add` and `swarm show`: the reason, the line and the matched text."""
+    return f"host only: {reason['kind']} (line {reason['line']}: {reason['text']})" if reason else ""
 def host_wait(tid, opts, cwd="", body="", lane=None):
     """Host-only work stays queued by the same limits its start checks: claimed and given back, it would sit out a growing cooldown while newer briefs pass it. An API lane's one prompt takes no host slot, so it never waits."""
     if not opts.get("session") and not tools.of(pools.R["lanes"].get(lane) or {}).checkout: return False
@@ -51,12 +66,6 @@ _BIG_SUITE = re.compile(r"(?i)\b(?:whole|entire|full)\s+(?:test\s+)?suite\b|\bal
 _RUN_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:tests|test\s+suite)\b(?![/_-]|\.\w)")
 _BARE_PYTEST = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b")
 _HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing)?\s+(?:the\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
-_NEGATED = re.compile(r"(?i)(?:\b(?:never|not|no|without|avoid|skip|instead of|rather than)\b|\b(?:don'?t|do not)\s+(?:run|execute|use|need|bother)\b)[^.;\n]{0,32}$")
-_NOT_NEEDED = re.compile(r"(?i)^[^.;\n]{0,24}\b(?:is|are|should)\s+(?:not|never)\b|^\s*(?:is|are)?\s*(?:not|never)\s+(?:needed|required|necessary)\b")
-def _negated(text, pos):
-    before = re.split(r"[.;\n!?]", text[:pos])[-1][-48:]
-    if _NEGATED.search(before): return True
-    return bool(_NOT_NEEDED.search(re.split(r"[.;\n!?]", text[pos:])[0][:48]))
 def brief_heavy(task):
     text = without_retry_note((task or {}).get("brief") or "")
     files = {m.group(0).rsplit("/", 1)[-1] for m in _TEST_FILE.finditer(text) if not _negated(text, m.start())}
@@ -561,13 +570,10 @@ def box_block_reason(lane):
         return f"lane cannot run on box: {tool.name or '?'} " + ("CLI needs sign-in" if tool.sign_in else "has no box support")
     return ""
 def host_path_reason(task, tree):
-    """Which pin kept a brief on this host, as one fixed label."""
-    body = task.get("brief") or ""
+    """Which pin kept a brief on this host, as one fixed label, from the same reason host_only decides by."""
     if tree and tree[1] and not _run.sandbox_ssh.allowed(tree[1]): return "repo denied on box"
-    if not _run.base(str(task.get("id") or "")).startswith("rv") and live_file_named(task.get("cwd") or "", body): return "brief names a live file"
-    if REF_READS.search(body) and not _REF_GLOB_CARRY.search(body): return "brief reads all refs"
-    if HOST_SAID.search(body): return "brief says where: host"
-    return "brief names host path"
+    reason = host_pin(task, tree)
+    return reason["kind"] if reason else "brief names host path"
 def offload(lane, task, tree, brief, limit, fresh=False):
     L = pools.R["lanes"].get(lane, {}); _run.zdr_guard(L)
     def host(reason):

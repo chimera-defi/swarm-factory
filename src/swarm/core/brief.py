@@ -148,6 +148,21 @@ def parse_headers(text: str) -> tuple[dict[str, str], str]:
         i += 1
     return headers, "\n".join(lines[i:])
 
+ROUTING_KEYS = ("where", "by", "tier", "pri", "priority", "after", "repo", "commit", "privacy", "campaign", "timeout")   # never run: or session:, or task text could become a command
+
+def lift_headers(text):
+    """(text, keys moved): an unknown `word: value` line ends the header, so routing lines written below it were read as task text; they go above it."""
+    headers, body = parse_headers(text)
+    block, gap, rest = body.partition("\n\n"); lines = block.split("\n")
+    if not headers or not re.match(r"[a-z]\w*: ", lines[0]) or lines[0].split(":")[0] in KEYS: return text, []
+    moved = {}
+    for l in lines[1:]:
+        if not (m := HEADER_RE.fullmatch(l)): break
+        if m[1] in ROUTING_KEYS and m[1] not in headers and m[1] not in moved: moved[m[1]] = l
+    if not moved: return text, []
+    kept = [l for l in lines if l not in moved.values()]
+    return "\n".join([*(text.split("\n")[:len(headers)]), *moved.values(), *kept]) + gap + rest, list(moved)
+
 def _parse_brief(text):
     """(headers, body) of a brief, via the one header parser."""
     return parse_headers(text)

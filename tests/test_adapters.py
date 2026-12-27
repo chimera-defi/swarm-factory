@@ -79,7 +79,7 @@ def test_the_command_and_environment_of_each_tool(stack, monkeypatch, name, tid,
     monkeypatch.setattr(run, "public_brief", lambda cwd, body, o, tid: o.get("public", True))
     got, extra = built(stack, name, stack.repo, tid, **opts)
     got[-1] = got[-1].split(" List only real defects")[0]
-    assert (got, extra) == (cmd, env)
+    assert (got, extra) == (cmd, {**env, "SWARM_JOB": tid})
 
 
 def test_every_adapter_keeps_the_interface(stack, monkeypatch, tmp_path):

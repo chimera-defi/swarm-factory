@@ -1,7 +1,7 @@
 """Hamster (tryhamster / Chief) MCP client and delivery-sandbox handling. Functions that talk to the service take ``call`` in,"""
 from __future__ import annotations
 
-import hashlib, json, os, pathlib, re, subprocess, time
+import hashlib, json, os, pathlib, re, subprocess, threading, time
 
 from swarm.core import config as _config, settings
 from swarm.core.landing import state as _landing_state
@@ -246,40 +246,60 @@ def _repo_public(full_name):
     except (OSError, subprocess.SubprocessError, ValueError): return False
 
 
-_CONNECTED = {}
-CONNECTED_TTL = 60
+_SOURCES = {"at": 0.0, "repos": []}   # the one list of connected repositories, for every brief
+_ORIGINS = {}                           # folder -> (read at, GitHub name, origin address, folder name)
+CONNECTED_TTL = 600
+_refreshing = threading.Lock()
 
 
-def connected(cwd, call_fn=None):
-    """(fullName, url) of cwd's repository when it is in Hamster's connected source repos and owned, else None."""
-    fn = call_fn or call
-    try: top = git_run(cwd, "rev-parse", "--show-toplevel", check=False) or cwd
-    except (Exception, SystemExit): top = cwd
-    key = (os.path.realpath(top), id(fn))
-    now = time.time()
-    if (hit := _CONNECTED.get(key)) and now - hit[0] < CONNECTED_TTL: return hit[1]
-    out = None
+def refresh_sources():
+    """Read the list of connected repositories once; while Hamster does not answer it is empty until the next read."""
     try:
+        src = _read(call, SOURCE_READ, tries=0)
+        repos = [r for r in (src.get("repositories") or []) if isinstance(r, dict)] if isinstance(src, dict) else []
+    except (Exception, SystemExit): repos = []
+    _SOURCES.update(at=time.time(), repos=repos)
+
+
+def _sources():
+    """The last list read. An old one is read again on its own thread: the caller holds the lock every lane needs to start a job."""
+    if time.time() - _SOURCES["at"] >= CONNECTED_TTL and _refreshing.acquire(blocking=False):
+        def work():
+            try: refresh_sources()
+            finally: _refreshing.release()
+        threading.Thread(target=work, daemon=True).start()
+    return _SOURCES["repos"]
+
+
+def _origin_of(cwd):
+    """(GitHub name, origin address, folder name) of cwd's repository, read again after CONNECTED_TTL."""
+    key, now = os.path.realpath(cwd), time.time()
+    if (hit := _ORIGINS.get(key)) and now - hit[0] < CONNECTED_TTL: return hit[1:]
+    top, slug, origin = cwd, None, ""
+    try:
+        top = git_run(cwd, "rev-parse", "--show-toplevel", check=False) or cwd
         slug, origin = _github_origin(cwd)
         origin = (origin or git_run(cwd, "config", "--get", "remote.origin.url", check=False) or "").rstrip("/")
-        src = _read(fn, SOURCE_READ, tries=0)
-        repos = [r for r in (src.get("repositories") or []) if isinstance(r, dict)] if isinstance(src, dict) else []
-        unowned = {str(x).casefold() for x in _config.unowned()}
-        base = os.path.basename(os.path.realpath(top)).removesuffix(".git").casefold()
-        for r in repos:
-            full = str(r.get("fullName") or "")
-            short = full.split("/")[-1].casefold() if full else ""
-            urls = [str(r.get(k) or "").rstrip("/") for k in URL_KEYS if r.get(k)]
-            matched = bool(slug or origin) and ((slug and full.casefold() == slug.casefold()) or (origin and origin in urls))
-            if not (slug or origin): matched = bool(short and short == base)
-            if not matched: continue
-            if full.casefold() in unowned or short in unowned or base in unowned: continue
-            out = (full, next((str(r.get(k)) for k in URL_KEYS if r.get(k)), ""))
-            break
-    except (Exception, SystemExit):
-        out = None
-    _CONNECTED[key] = (now, out)
-    return out
+    except (Exception, SystemExit): pass
+    _ORIGINS[key] = (now, slug, origin, os.path.basename(os.path.realpath(top)).removesuffix(".git").casefold())
+    return _ORIGINS[key][1:]
+
+
+def connected(cwd):
+    """(fullName, url) of cwd's repository when it is in Hamster's connected source repos and owned, else None."""
+    repos = _sources()
+    if not repos: return None
+    slug, origin, base = _origin_of(cwd)
+    unowned = {str(x).casefold() for x in _config.unowned()}
+    for r in repos:
+        full = str(r.get("fullName") or "")
+        short = full.split("/")[-1].casefold() if full else ""
+        urls = [str(r.get(k) or "").rstrip("/") for k in URL_KEYS if r.get(k)]
+        if slug or origin: matched = (slug and full.casefold() == slug.casefold()) or (origin and origin in urls)
+        else: matched = short and short == base
+        if matched and not {full.casefold(), short, base} & unowned:
+            return (full, next((str(r.get(k)) for k in URL_KEYS if r.get(k)), ""))
+    return None
 
 
 def _github_match(call, cwd):

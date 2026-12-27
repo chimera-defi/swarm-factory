@@ -69,13 +69,12 @@ def _look(line, after=""):
     return "login" if privacy._LOGIN.search(line) else "key file name" if any(k not in privacy._PLAIN_KEYS for k in privacy._KEY_FILE.findall(line)) else "server address"
 
 
-def added_lines(repo, base, ref):
-    """(path, line number, text) of every line ref adds to base, and (path, 0, path) of every file it adds."""
-    rc, out = landing_state.git_output(repo, "diff", "--text", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", base, ref,
-                                       timeout=120, errors="replace", config=("core.quotePath=false",), strip=False)
+def _diff_lines(repo, *refs, timeout=120):
+    rc, out = landing_state.git_output(repo, "diff", "--text", "-U0", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", *refs,
+                                       timeout=timeout, text=False, config=("core.quotePath=false",), strip=False)
     path, n, left = "", 0, 0
     for line in out.split("\n") if rc == 0 else ():
-        if left and line[:1] in "+-":
+        if left and line.startswith(("+", "-")):
             if line[0] == "+": yield path, n, line[1:].replace("\0", ""); n += 1   # UTF-16 text reads as plain
             left -= 1
         elif m := re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line):
@@ -84,11 +83,20 @@ def added_lines(repo, base, ref):
         elif line.startswith("new file mode"): yield path, 0, path
 
 
-def found(repo, base, ref, cfg=None, private_files=()):
-    """["kind in file:line"] of the private things ref adds to base. private_files: patterns of files that are never published, where names from the config may stand
-    (addresses, logins and keys may not); one without a slash means the top folder. A diff git cannot make finds nothing: the scan never holds a branch by failing."""
+def added_lines(repo, base, ref):
+    """(path, line number, text) of every line ref adds to base, and (path, 0, path) of every file it adds."""
+    return _diff_lines(repo, base, ref)
+
+
+def worktree_lines(repo, base, timeout=120):
+    """(path, line number, text) of every line the working tree (committed to HEAD, staged, unstaged) adds to base."""
+    return _diff_lines(repo, base, timeout=timeout)
+
+
+def found_in_lines(lines, cfg=None, private_files=()):
+    """["kind in file:line"] of the private things in (path, line number, text) lines; names of private files are (path, 0, path)."""
     rx, values = _own_values(config._parsed(config.active_path()) if cfg is None else cfg)
-    lines, out = list(added_lines(repo, base, ref)), []
+    lines, out = list(lines), []
     hidden = lambda path: any(fnmatch.fnmatchcase(path, p) and ("/" in p or "/" not in path) for p in private_files)
     def kind(path, text, after=""):
         if look := _look(text, after): return look
@@ -100,3 +108,9 @@ def found(repo, base, ref, cfg=None, private_files=()):
         if k := kind(path, text, text2 if n and path2 == path and n2 == n + 1 else ""):
             out.append(f"{k} in " + ("the name of a file" if n == 0 else f"{'a file whose name is private' if path in named else path}:{n}"))
     return list(dict.fromkeys(out))
+
+
+def found(repo, base, ref, cfg=None, private_files=()):
+    """["kind in file:line"] of the private things ref adds to base. private_files: patterns of files that are never published, where names from the config may stand
+    (addresses, logins and keys may not); one without a slash means the top folder. A diff git cannot make finds nothing: the scan never holds a branch by failing."""
+    return found_in_lines(added_lines(repo, base, ref), cfg=cfg, private_files=private_files)

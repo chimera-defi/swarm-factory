@@ -23,6 +23,8 @@ OPTIONAL = {
     "PRIVATE": False,          # may hold private code
     "ENV": True,               # drs takes env
     "SURVIVES_RESTART": False, # a restarted runner finds its jobs again (needs the box records only agent37 has)
+    "slots": None,             # slots() -> int: concurrent job capacity, when the provider reports one
+    "metadata": None,          # metadata() -> dict: plain provider description for status output
 }
 _loaded = {}   # file -> (mtime, provider)
 

@@ -5,8 +5,11 @@ import pytest
 
 from conftest import mkrepo
 
+import datetime as dt
+
 from swarm.boxes import mirror
 from swarm.core import config
+from swarm.core import mirror as core_mirror
 
 
 def git(repo, *a):
@@ -248,3 +251,32 @@ def test_a_second_sync_does_not_overlap_a_running_one(tmp_path, monkeypatch):
         assert calls == ["land", "nudge", "status"]
         with mirror.sync_lock(sw.ROOT) as again:
             assert not again
+
+
+def write(root, rec):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "mirror.json").write_text(json.dumps(rec))
+
+
+def test_failed_mirror_keeps_the_last_good_public_sync(tmp_path):
+    root = tmp_path / "swarm"
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    write(root, {"error": "push rejected", "public_sha": sha, "synced_at": "2026-12-26T10:00:00Z",
+                 "main_sha": "ffffffffffffffffffffffffffffffffffffffff"})
+    now = dt.datetime.fromisoformat("2026-12-26T10:05:00+00:00").timestamp()
+    line = core_mirror.line(root, now=now)
+    assert line == "public mirror FAILED push rejected; public 0123456789 synced 5m ago"
+
+
+def test_failed_mirror_never_synced(tmp_path):
+    root = tmp_path / "swarm"
+    write(root, {"error": "no route to host", "public_sha": "0123456789abcdef0123456789abcdef01234567"})
+    assert core_mirror.line(root, now=1e9) == "public mirror FAILED no route to host; never synced"
+
+
+def test_no_recorded_commit_is_not_shown_as_up_to_date(tmp_path):
+    # The checkout has commits, so an empty left side of the range would count and print 0.
+    subprocess.run(["git", "init", "-q", "-b", "main", tmp_path], check=True)
+    subprocess.run(["git", "-C", tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    write(tmp_path, {"main_sha": "", "synced_at": "2026-12-26T10:00:00Z"})
+    assert core_mirror.line(tmp_path, now=1e9).endswith("main ? commits ahead")

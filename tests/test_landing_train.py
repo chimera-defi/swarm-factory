@@ -433,6 +433,24 @@ def test_a_queued_resolver_does_not_stall_clean_work_and_a_batched_one_waits_for
     assert M._brief_done(root, "rb-repo-bar")
 
 
+def test_a_stale_queued_resolver_drop_marks_only_the_resolver_branch(swarm_stack, tmp_path):
+    """A queued resolver names the build branch it was meant to resolve; dropping the stale resolver must not drop that live target branch."""
+    from swarm.core import history
+    from swarm.core.landing.resolve import _resolver_live
+    M, root, repo = _train(swarm_stack, tmp_path)
+    make_branch(repo, "feat", [("feat.txt", "feature\n")])
+    q = root / "queue" / "res-feat.md"
+    q.write_text(f"cwd: {repo}\nlane: any\nResolve the rebase conflict of lane/feat-swarm onto main (merge train, attempt 1/1).\nBranch intent (brief feat):\nadd feat\nConflicting files: feat.txt\n")
+    history.append(history.status_file(root), history.ts_stamp(), "feat", "-", "dropped", "operator: superseded")
+
+    _resolver_live(root, repo, "repo")
+
+    assert not q.exists() and (root / "done" / "res-feat.md").exists()
+    rows = (root / "dropped.tsv").read_text().splitlines()
+    assert any(r.startswith("lane/res-feat-swarm\toperator: target lane/feat-swarm already dropped\t") for r in rows), rows
+    assert not any(r.startswith("lane/feat-swarm\t") for r in rows), rows
+
+
 def test_root_REPORT_md_is_never_merged(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path, [("REPORT.md", "main report\n")])
     _branch(root, repo, "rp", [("REPORT.md", "job report\n")])
@@ -828,3 +846,116 @@ def test_live_hook_branch_base(swarm_stack, tmp_path, monkeypatch, ahead):
     assert not M._live_hook_hold(root, repo, "lane/other-swarm", files={"hook.py"})
     assert not M._live_hook_hold(root, repo, "lane/other-swarm", "origin/master", files={"hook.py"})
     assert M._live_hook_hold(root, repo, "lane/hook-swarm", files={"hook.py"})
+
+
+def _asked_to_resolve(swarm_stack, tmp_path, verdict):
+    """aa conflicts with main and its resolver res-aa has been queued."""
+    M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
+    make_branch(repo, "aa", [("c.txt", "theirs\n" + LINES[3:])]); add_worktree(root, repo, "aa")
+    if verdict: ready(root, "aa", verdict)
+    else:
+        with open(root / "STATUS.tsv", "a") as f: f.write("00:00Z\tplain\taa\tok\tx\n")
+    _move_main(repo, "c.txt", "mine\n" + LINES[3:])
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert res_briefs(root) == ["res-aa.md"]
+    return M, root, repo
+
+
+def _resolver_finishes(root, repo, start):
+    wt = root.parent / "reswt"
+    git(repo, "worktree", "add", "-q", "-b", "lane/res-aa-swarm", str(wt), start)
+    git(wt, "merge", "-q", "--no-commit", "main", check=False)
+    (wt / "c.txt").write_text("merged\n" + LINES[3:]); git(wt, "add", "c.txt"); git(wt, "commit", "-qm", "resolve")
+    (root / "queue" / "res-aa.md").rename(root / "done" / "res-aa.md")
+
+
+def test_a_resolve_of_older_commits_never_lands_for_the_newer_branch(swarm_stack, tmp_path):
+    """Commits reviewed after the resolve was asked for were left out of main while the row read merged."""
+    M, root, repo = _asked_to_resolve(swarm_stack, tmp_path, "land")
+    old = git(repo, "rev-parse", "lane/aa-swarm").strip()
+    wt = root / "work" / "aa"
+    (wt / "fix.txt").write_text("fix\n"); git(wt, "add", "fix.txt"); git(wt, "commit", "-qm", "review fix")
+    ready(root, "aa", "land")
+    _resolver_finishes(root, repo, old)
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    row, files = train_state(root, "lane/aa-swarm"), git(repo, "ls-tree", "--name-only", "main").split()
+    assert ("fix.txt" in files) == (row["state"] == "merged") and ("fix.txt" in files or git(repo, "show", "main:c.txt").startswith("mine")), row
+
+
+@pytest.mark.parametrize("verdict", ["drop", None])
+def test_a_resolve_of_an_unreviewed_branch_does_not_land_when_that_branch_is_renamed(swarm_stack, tmp_path, verdict):
+    M, root, repo = _asked_to_resolve(swarm_stack, tmp_path, None)
+    if verdict: ready(root, "aa", verdict)
+    git(repo, "branch", "-m", "lane/aa-swarm", "held/aa")
+    _resolver_finishes(root, repo, "held/aa")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    assert git(repo, "show", "main:c.txt").startswith("mine")
+
+
+def test_a_commit_made_while_the_verdicts_are_read_stops_the_merge(swarm_stack, tmp_path, monkeypatch):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "aa", [("x.txt", "aa")])
+    rows = M._ready_rows
+
+    def rows_then_commit(*a):
+        out, wt = rows(*a), root / "work" / "aa"
+        (wt / "late.txt").write_text("x"); git(wt, "add", "late.txt"); git(wt, "commit", "-qm", "late")
+        return out
+
+    monkeypatch.setattr(M, "_ready_rows", rows_then_commit)
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "late.txt" not in git(repo, "ls-tree", "--name-only", "main").split()
+
+
+@pytest.mark.parametrize("during", ["commit", "drop"])
+def test_a_commit_or_drop_verdict_during_the_tests_stops_the_merge(swarm_stack, tmp_path, during):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    make_branch(repo, "aa", [("x.txt", "aa")]); add_worktree(root, repo, "aa"); ready(root, "aa")
+    late = f"cd {root}/work/aa && echo late > late.txt && git add late.txt && git commit -qm late" if during == "commit" \
+        else f"sleep 0.1; echo 'VERDICT: drop' > {root}/out/rv-aa.plain.log"
+    M.run_tick(root=root, cfg=land_cfg(repo, f"[ -e {tmp_path}/once ] || {{ touch {tmp_path}/once; ( {late} ); }}"), now=time.time())
+    assert (tmp_path / "once").exists()
+    assert "x.txt" not in git(repo, "ls-tree", "--name-only", "main").split()
+def test_box_test_timeout_is_cached_then_retried_after_ttl(swarm_stack, tmp_path, monkeypatch):
+    """A box test-timeout is cached like a failed test: same main/branch/review waits out TIMEOUT_TTL instead of burning every pass."""
+    st = swarm_stack({"plain": lane()})
+    from swarm.core.landing import train as M
+    point_root(st.root, M)
+    root, repo = st.root, mkrepo(tmp_path / "repo")
+    make_branch(repo, "to", [("a.txt", "changed\n")])
+    add_worktree(root, repo, "to")
+    ready(root, "to")
+    calls = []
+    from swarm.core.landing import train as T
+    monkeypatch.setattr(T, "_run_tests", lambda cmd, wt: (calls.append(1), (None, "box test no progress for 1200 s (not tested)"))[1])
+    t0 = time.time()
+    M.run_tick(root=root, cfg=land_cfg(repo), now=t0)
+    assert train_state(root, "lane/to-swarm")["state"] == "test-timeout" and len(calls) == 1
+    M.run_tick(root=root, cfg=land_cfg(repo), now=t0 + 60)
+    assert train_state(root, "lane/to-swarm")["state"] == "test-timeout" and len(calls) == 1, "cached timeout retried too soon"
+    M.run_tick(root=root, cfg=land_cfg(repo), now=t0 + T.TIMEOUT_TTL + 1)
+    assert len(calls) == 2, "timeout retried after TIMEOUT_TTL"
+
+
+def test_swarm_land_waits_for_a_busy_train(swarm_stack, tmp_path):
+    """swarm-land waits out a busy merge train instead of failing for a manual retry."""
+    from conftest import point_root
+    from swarm.core.landing import train as M
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    make_branch(repo, "x", [("b.txt", "feature\n")])
+    add_worktree(st.root, repo, "x")
+    ready(st.root, "x")
+
+    cfg = json.loads(open(os.environ["SWARM_ROUTING"]).read())
+    cfg["landing"] = {"auto": [str(repo)], "tests": {"repo": "true"}}
+    open(os.environ["SWARM_ROUTING"], "w").write(json.dumps(cfg))
+
+    lock = st.root / ".train.lock"
+    fh = open(lock, "a+")
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with fh:   # the other pass ends while swarm-land waits
+        ok = swarm_land(repo, "lane/x-swarm", "true", st.root, sleep=lambda s: fcntl.flock(fh, fcntl.LOCK_UN))
+    assert ok.returncode == 0 and ok.stdout.count("merge train busy") == 1, ok.stdout + ok.stderr
+    assert (repo / "b.txt").exists(), "the branch landed after the wait"

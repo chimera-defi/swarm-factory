@@ -205,6 +205,11 @@ def test_study_lines_from_jobs_table(tmp_path):
     lines = R.study_lines(tmp_path, days=3, now=NOW, tele=tele)
     assert lines and "swarm study" in lines[0]
     assert any(l.startswith("2026-12-20") and "commits 0" in l for l in lines[1:])
+    con = sqlite3.connect(db)   # the study writes one row per lane and model: a day is their sum, not the last row
+    con.executescript("CREATE TABLE swarm_day(day TEXT, lane TEXT, commits_landed INTEGER, jobs_landed INTEGER, code_added INTEGER);"
+                      "INSERT INTO swarm_day VALUES('2026-12-20','a',4,NULL,90),('2026-12-20','b',3,2,10),('2026-12-20','c',NULL,1,NULL);")
+    con.close()
+    assert any("commits 7 " in l and "lines+ 100 " in l for l in R.study_lines(tmp_path, days=3, now=NOW, tele=tele)[1:])
 
 
 def test_north_star_partial_coverage_not_comparable_and_missing_never_zero(tmp_path):

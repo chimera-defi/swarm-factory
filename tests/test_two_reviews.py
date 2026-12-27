@@ -6,6 +6,7 @@ import pytest
 import swarm.core.config as config
 from conftest import git, lane, mkrepo, point_root
 from swarm.core import settings
+from swarm.core.landing import ready as land_ready
 from test_reviewed_commit import repo   # noqa: F401  (fixture: a reviewed branch and its verdict logs)
 
 
@@ -28,6 +29,26 @@ def test_with_two_reviews_both_must_say_land(repo, monkeypatch):   # noqa: F811
     repo.review("rv-a-1-rq", late)
     assert repo.ready() == ("", "waits for its second review"), "both fresh approvals are needed after a change"
     repo.review("rv2-a-1-rq", late); assert repo.ready() == ("READY", ""), "both fresh reviews cover the change"
+
+
+def test_the_list_and_the_train_apply_the_same_two_review_rule(repo, monkeypatch):   # noqa: F811
+    """The train asks policy_block when a resolved branch comes back; it must refuse what the list refuses."""
+    br = "lane/a-1-swarm"
+    def train_says():
+        verdicts, _ = land_ready.standing(str(repo.path), "main", br, "a-1", repo.root)
+        assert "land" in verdicts
+        return land_ready.policy_block(str(repo.path), "main", br, "a-1", verdicts, repo.root)
+    tip = repo.g("rev-parse", br)
+    _rule(monkeypatch, two=True)
+    monkeypatch.setitem(settings.SETTINGS, "landing.verdict_words", (["ship-ok"], ""))
+    repo.review("rv2-a-1", tip, "not ship-ok")
+    assert repo.ready()[1] == train_says() == "a reviewer said drop", "an answer without land never lands"
+    repo.review("rv2-a-1", tip); assert repo.ready() == ("READY", "") and train_says() == ""
+    late = repo.commit("h", "a fix\n"); repo.review("rv-a-1-rq", late)
+    assert repo.ready()[1] == train_says() == "waits for its second review", "the second review read the old content"
+    repo.review("rv2-a-1-rq", late); assert repo.ready() == ("READY", "") and train_says() == ""
+    monkeypatch.setattr(land_ready, "_lockfile_only", lambda *a: True)
+    assert repo.ready()[1] == train_says() == land_ready.LOCKFILE_ONLY, "a changed branch with both reviews still meets the later checks"
 
 
 @pytest.fixture

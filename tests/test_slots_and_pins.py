@@ -5,8 +5,9 @@ import pytest
 
 from conftest import lane, mkrepo, point_root, write_routing
 
+from swarm import cli
 from swarm.addons import pulse
-from swarm.core import claim
+from swarm.core import claim, history
 
 
 def git(repo, *a):
@@ -125,9 +126,10 @@ def test_a_build_job_keeps_its_pin_for_a_real_host_need(repo, tmp_path, monkeypa
     for body in ("Start: git merge --no-edit lane/start then fix f.", "Start: git merge --ff-only held/x then fix f.", "Start: git merge wt/fix-1 then fix f."):
         assert need("fix-b", body) == "", body
     for body in ("git merge --no-ff lane/start", "git merge x", "git merge --no-edit origin/main",
-                 "Read origin/main and report.", "git diff origin/main...HEAD", "git push origin main",
-                 "git fetch origin", "gh pr list", "You own landing."):
+                 "git push origin main", "git fetch origin", "gh pr list", "You own landing."):
         assert need("fix-b", body), body
+    for body in ("Read origin/main and report.", "git diff origin/main...HEAD", "Explain the origin of the bug.", "original wording stays."):
+        assert need("fix-b", body) == "", body
 
 
 def test_a_coding_briefs_where_host_pin_drops_so_a_box_can_take_it(swarm_stack, tmp_path, monkeypatch):
@@ -211,10 +213,33 @@ def test_a_restart_drain_keeps_agent37_starts_and_a_manual_drain_stops_all(swarm
     drain.write_text("manual\n")
     assert claim() is None and r.box_take("free") is None and r.queued_block(f) == "hold", "a manual drain stops every start"
     drain.write_text("restart\n")
+    old = st.root / "taken" / "old-1.md"; old.write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
     assert r.take("free") is None and r.queued_block(f) == "hold", "no host start while a restart waits"
     assert r.ssh_open() is False and r.group_claim("free", {"id": "x", "cwd": str(repo), "brief": "b", "opts": {}}, most=4) == [], "SSH and grouped jobs are not adopted, so none start"
     t = claim()
     assert t and t["id"] == "fix-drain" and t["box_only"] and not t["ssh_only"], "the box job starts though load is low and host slots are free"
+    old.unlink(); f.write_text(f"cwd: {repo}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(f, (time.time() - 60,) * 2)
+    assert claim() is None, "once the jobs from before the drain are done nothing new starts, or one is always setting up and the restart never comes"
+
+
+def test_a_restart_drain_starts_the_child_a_running_job_waits_for(swarm_stack, tmp_path, monkeypatch):
+    """27 Dec: a nightly job waited for its own queued children, the drain held them and the restart waited for the job: 50 minutes without a start."""
+    from swarm.core import notify
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)})
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
+    repo = mkrepo(tmp_path / "repo"); (st.root / "DRAIN").write_text("restart\n")
+    for tid in ("other-1", "child-1"):
+        f = st.root / "queue" / f"{tid}.md"; f.write_text(f"cwd: {repo}\nlane: any\nwhere: host\n\nRead a.txt.\n"); os.utime(f, (time.time() - 60,) * 2)
+    def wait_and_claim():
+        with pytest.raises(SystemExit): notify.wait_jobs(st.root, ["child-1"], place_of=lambda t: "queue", session_of=lambda t: "", crss="", timeout=0.1, as_json=False)
+        r.look_after.clear(); r.start_due.clear(); r.cooling.clear()
+        return r._claim("free", "g")
+    monkeypatch.delenv("SWARM_JOB", raising=False)
+    assert wait_and_claim() is None, "a wait from a terminal is no running job: nothing starts for it"
+    monkeypatch.setenv("SWARM_JOB", "nightly-1")
+    assert wait_and_claim()["id"] == "child-1"
+    assert wait_and_claim() is None
 
 
 def test_a_brief_that_needs_live_files_stays_on_the_host(repo):
@@ -255,6 +280,46 @@ def test_a_build_job_keeps_a_file_a_line_writes(repo):
                  f"Write the summary to ~/notes.md.\nRead {out} for the ids.\n", f"Read {out} for the ids.\nWrite the summary to ~/notes.md.\n"):
         assert run.host_file_brief({"id": "fix-1", "cwd": str(repo_dir), "brief": body}, (str(repo_dir), str(repo_dir), None, None)) is True, body
         assert run.done_reports_named(body) == [], body
+
+
+def test_negated_or_read_only_mentions_and_plain_origin_do_not_pin(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    out = home / "notes.md"; out.write_text("plain\n")
+    hostfile = lambda body: run.host_file_brief({"id": "fix-1", "cwd": str(repo_dir), "brief": body}, (str(repo_dir), str(repo_dir), None, None))
+    for body in (f"Read {out}; do not edit it.\n", f"A copy to read at {out}.\n", f"Read {out}, a read-only copy.\n"):
+        assert hostfile(body) is False, body
+    for body in (f"Edit {out} and save it.\n", f"Write the summary to {out}.\n", f"Read {out}; then write the ids to it.\n",
+                 f"Do not skip writing {out}.\n", f"Read {out}, not read-only: write it.\n", f"Read {out}; do not just read, edit it.\n"):
+        assert hostfile(body) is True, body
+    need = lambda body: run.host_need("fix-b", str(repo_dir), body, {"where": "host"})
+    for body in ("Read origin/main and report.", "git diff origin/main...HEAD", "Explain the origin of the bug.", "original wording stays."):
+        assert need(body) == "", body
+    for body in ("git push origin main", "git fetch origin", "push origin main"):
+        assert need(body), body
+
+
+def test_add_and_show_print_the_same_host_only_reason(swarm_stack, tmp_path, monkeypatch, capsys):
+    import argparse, types
+    st = swarm_stack({"free": lane()})
+    r = st.load("run")
+    from swarm import cli as sw
+    sw.ROOT = st.root
+    home = tmp_path / "home"; home.mkdir(); monkeypatch.setenv("HOME", str(home))
+    repo = mkrepo(home / "repo")
+    notes = home / "notes.md"; notes.write_text("plain\n")
+    fake = lambda: types.SimpleNamespace(host_only_reason=r.host_only_reason, queued_block=lambda qp, root: "")
+    monkeypatch.setattr(sw, "runner", fake)
+    f = tmp_path / "why-1.md"
+    f.write_text(f"cwd: {repo}\nlane: free\n\nRead {notes} for ids.\nWrite the summary to {notes}.\n")
+    sw.cmd_add(argparse.Namespace(file=str(f), id="why-1", repo=None, task=None, lane=None, where=None,
+                                  run=None, model=None, by=None, replace=None, priority=None))
+    add_out = capsys.readouterr().out
+    sw.cmd_show(argparse.Namespace(id="why-1"))
+    show_out = capsys.readouterr().out
+    line = next((l for l in add_out.splitlines() if l.startswith("host only: ")), "")
+    assert line and line in show_out, (add_out, show_out)
+    assert "brief names host path" in line and "line 2" in line and str(notes) in line, line
 
 
 def test_a_secret_or_private_file_never_ships_to_a_build_job(repo):
@@ -344,6 +409,7 @@ def test_a_ref_listing_brief_a_box_cannot_see_stays_on_the_host(repo):
                  "git show-ref | count", "git stash list first", "rev-list --all"):
         assert need(body), body
     for body in ("List: git for-each-ref --no-merged=origin/main 'refs/heads/lane/*' (skip rv*).",
+                 'Run: b=$(git branch --show-current) && git checkout -B "$b" origin/main',
                  "Create git branch lane/new on main.", "Review wt/fix-1."):
         assert not need(body), body
 
@@ -1255,7 +1321,25 @@ def hamster_queue(swarm_stack, tmp_path, monkeypatch):
     from swarm.boxes import hamster
     monkeypatch.setattr(hamster, "call", lambda tool, args, *a: {"repositories": [
         {"fullName": "Owner/Repo", "cloneUrl": "https://github.com/Owner/Repo.git"}]})
+    monkeypatch.setattr(hamster, "_SOURCES", {}); hamster.refresh_sources()
     return st, r, repo
+
+
+def test_a_dead_vendor_never_holds_up_a_start(tmp_path, monkeypatch):
+    """The scan of the queue asks once per brief while it holds the start lock: 45 folders at 10 s each stopped every start (27 Dec)."""
+    from swarm.boxes import hamster
+    asked, answer = [], threading.Event()
+    def slow(*a): asked.append(1); answer.wait(20); raise SystemExit("hamster: HTTP 500")
+    monkeypatch.setattr(hamster, "call", slow)
+    monkeypatch.setattr(hamster, "_SOURCES", {"at": 0.0, "repos": []})
+    t0 = time.time()
+    try:
+        assert [hamster.connected(str(tmp_path / str(i))) for i in range(45)] == [None] * 45
+        assert time.time() - t0 < 5 and len(asked) <= 1, "nobody waits, and only one call is made"
+    finally: answer.set()
+    end = time.time() + 5
+    while hamster._refreshing.locked() and time.time() < end: time.sleep(0.01)
+    assert hamster.connected(str(tmp_path)) is None and len(asked) == 1, "a failed read is not repeated at once"
 
 
 @pytest.mark.parametrize("block", ["used_up", "hold_active", "lane_stop"])
@@ -1343,6 +1427,7 @@ def test_hamster_sandbox_leaves_private_unowned_and_unconnected_builds_alone(swa
         r = st.load("run")
         monkeypatch.setattr(hamster, "call", lambda tool, args, *a, full=full: {"repositories": [
             {"fullName": full, "cloneUrl": "https://github.com/" + full + ".git"}]})
+        monkeypatch.setattr(hamster, "_SOURCES", {}); hamster.refresh_sources()
         monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
         f = st.root / "queue" / f"fix-{name}.md"
         f.write_text(f"cwd: {repo}\nlane: any\n{body}")
@@ -1559,3 +1644,58 @@ def test_host_pins_take_the_session_tool_and_private_reports_folder_from_config(
     assert run.host_tool_hit("Run crss status now.") and not run.host_tool_hit("Run mytool status now."), "nothing configured: the built-in names still count"
     q = home / "priv_reports" / "report.md"; q.parent.mkdir(exist_ok=True); q.write_text("plain\n")
     assert not run.box_ships_file(q)
+
+
+def test_parked_hard_pins_are_named(tmp_path):
+    (tmp_path / "queue").mkdir()
+    for name, lane, age in (("dev", "devin", 900), ("only", "solo", 900), ("moves", "other", 900), ("fresh", "devin", 60), ("free", "any", 900)):
+        p = tmp_path / "queue" / f"{name}.md"
+        p.write_text(f"cwd: /tmp\nlane: {lane}\ndo it\n")
+        os.utime(p, (time.time() - age,) * 2)
+    lanes = {"devin": {"cap": 0, "keep_pins": "always"}, "solo": {"cap": 0, "pinned_only": True}, "other": {"cap": 0}}
+    got = cli.parked_pins({"lanes": lanes}, root=tmp_path)
+    assert [(i, lane) for i, lane, _ in got] == [("dev", "devin"), ("only", "solo")]
+    assert cli.parked_pins({"lanes": {k: {**v, "cap": 1} for k, v in lanes.items()}}, root=tmp_path) == []
+
+
+def test_a_guard_failure_written_twice_counts_once():
+    row = lambda ev: ["t", "fw", "job", ev]
+    rows = [row("start"), row("fail priv-report-in-diff"), row("fail priv-report-in-diff")]
+    assert history.counts(rows, "fw")["fail"] == 1
+    assert history.counts(rows + rows, "fw")["fail"] == 2, "a second run counts again"
+
+
+def test_zero_cap_reason_is_current(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path, raising=False)
+    (tmp_path / "POOL_TUNE.tsv").write_text("at\tlane\tfrom\tto\treason\nt1\tfw\t3\t0\told reason\nt2\tfw\t0\t2\tback\n")
+    assert cli.lane_why("fw", {"cap": 0}, bounds=[0, 8]) == "cap 0"
+    assert cli.lane_why("fw", {"cap": 0}, bounds=[0, 0]) == "off (bounds 0)"
+
+
+def test_a_spent_or_host_held_lane_lends_its_idle_spare(swarm_stack, monkeypatch):
+    lanes = {"a": lane(tool="opencode", model="m/a", gateway="ga", cap=4),
+             "k": lane(tool="opencode", model="m/k", gateway="gk", cap=4)}
+    st = swarm_stack(lanes, schedule={"total": 8}, bounds={"a": [0, 8], "k": [0, 8]})
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "devin_ok", lambda lane=None: True)
+    r.active.update({"a": 4, "k": 0})
+    r.cap.update({"a": 4, "k": 4})
+
+    # quota spent: lane k cannot start a brief, so its idle spare must be lent, not kept for it
+    monkeypatch.setattr(r.pools, "used_up", lambda M, k=None: k == "k")
+    assert r.wants_slot("k", time.time()) is False, "a quota-spent lane wants no slot"
+    assert r.slot_cap("a") == 8, "the healthy lane borrows the spent lane's idle spare"
+
+    # host-load hold stops k from starting host work the same way
+    monkeypatch.setattr(r.pools, "used_up", lambda M, k=None: False)
+    monkeypatch.setattr(r, "host_hold", lambda l: l == "k")
+    assert r.wants_slot("k", time.time()) is False, "a host-load-held lane wants no slot"
+    assert r.slot_cap("a") == 8, "the healthy lane borrows the held lane's idle spare while it cannot start"
+
+    # the moment k can start again its share goes back
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    assert r.wants_slot("k", time.time()) is True
+    assert r.slot_cap("a") == 4, "the spare goes back to its owner as soon as it may start work again"

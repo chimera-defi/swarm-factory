@@ -64,7 +64,7 @@ This goes from a clean install to a merged branch. A small script plays the mode
 |---|---|
 | 📥 **Queue** | Plain text briefs with priorities, dependencies, checks and time limits. Bad briefs are caught before they cost anything. |
 | 🔀 **Many tools, many plans** | A lane is one coding tool plus one model. Each has its own job limit, quota windows and privacy class. When a plan runs out, work moves to the next. |
-| 🖥️ **Runs where there is room** | This machine, your own server over SSH, on-demand cloud boxes or Devin's cloud. |
+| 🖥️ **Runs where there is room** | This machine, a local container (Docker or rootless Podman), your own server over SSH, Agent37 or Devin cloud boxes, Hamster's delivery sandbox or a custom provider. |
 | 🌿 **Clean branches** | Every job gets its own git worktree and branch. Your checkout is never edited. |
 | 🔍 **Review** | A model reviews each branch before it can merge. Add a second reviewer or a different model if you want. |
 | 🚂 **Merge train** | Rebases, runs your tests, resolves conflicts, checks for secrets and merges into the repos you allow. |
@@ -76,7 +76,7 @@ This goes from a clean install to a merged branch. A small script plays the mode
 
 ## 🧭 How it works
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png"><img alt="Overview, top to bottom: you or your agent write brief files; swarm add puts them in a queue; lanes (a coding tool plus a model plan) work on their own git branches, on this machine, your own server over SSH or an on-demand cloud box; a model reviews each branch and tests run; branches that pass are merged into local main in repos you allow, and the rest are kept for you." src="docs/images/overview-light.png" width="380"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png"><img alt="Overview, top to bottom: you or your agent write brief files; swarm add puts them in a queue; lanes (a coding tool plus a model plan) work on their own git branches, on this machine, in a local container, on your own server over SSH, in a cloud box or in Hamster's sandbox; a model reviews each branch and tests run; branches that pass are merged into local main in repos you allow, and the rest are kept for you." src="docs/images/overview-light.png" width="380"></picture></p>
 
 A brief is a text file:
 
@@ -100,14 +100,17 @@ The work is on `lane/slugify-swarm` until it merges into your local main with a 
 
 ## 📦 Where jobs run
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/where-jobs-run-dark.png"><img alt="Where a job runs: it stays on this machine if the brief says where: host or needs files only this machine has, or if there is no reason to move it; otherwise it goes to your own server over SSH when a slot is free, else to an on-demand cloud box, and back to this machine if no box is free." src="docs/images/where-jobs-run-light.png" width="400"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/where-jobs-run-dark.png"><img alt="Where a job runs: it stays on this machine if the brief says where: host or needs files only this machine has, or if there is no reason to move it; otherwise it goes to your own server over SSH when a slot is free, else to an on-demand cloud box, and back to this machine if no box is free. The setting sandbox.provider can name local containers or your own provider instead, and a Hamster lane can build in Hamster's own sandbox." src="docs/images/where-jobs-run-light.png" width="400"></picture></p>
 
 | Place | Good for | You pay |
 |---|---|---|
-| **This machine** | The default, and jobs that need local files | Nothing extra |
-| **Your own server over SSH**, from Hetzner or anyone else | A steady load. Each job gets its own locked-down user, wiped afterwards | The flat server price |
+| **This machine** | The default, and jobs that need local files. A worktree keeps changes apart but is not a sandbox | Nothing extra |
+| **Local container**, Docker or rootless Podman | Isolation on this machine. Each job gets its own container with memory, CPU and PID limits, removed afterwards (`examples/docker/Dockerfile`, `sandbox.docker.*`) | Nothing extra |
+| **Your own server over SSH** | A steady load. Each job gets its own locked-down user, wiped afterwards | The flat server price |
 | **Agent37 boxes** | Bursts. Rented when needed, reused, deleted when idle | By use |
 | **Devin's cloud** | Long jobs and browser work | Your Devin plan |
+| **Hamster** (bundled provider + sandbox) | A hosted model lane that can build in its own delivery sandbox when `lanes.<name>.sandbox` is true (or `swarm hamster --sandbox`), for public repos and briefs | Hamster balance |
+| **Your own provider** | A single Python file in `sandbox.provider_dir`, listed in `sandbox.provider` | Whatever it uses |
 
 Name the repos that must never go to your server. For the cloud boxes, the lane's privacy class decides what may go there. [How to set up each one](docs/SANDBOXES.md), with a [setup script for a fresh server](examples/ssh-server/README.md).
 

@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from swarm.core import config, settings
+from swarm.core import config, paths, settings
 
 TOP = pathlib.Path(__file__).resolve().parent.parent
 
@@ -97,6 +97,8 @@ def _runtime_settings_keys():
         used.add("agent37." + m.group(1))
     for m in re.finditer(r'\bcfg\(\s*["\'](\w+)["\']', files[TOP / "src" / "swarm" / "boxes" / "ssh.py"]):
         used.add("sandbox.ssh." + m.group(1))
+    for m in re.finditer(r'\bcfg\(\s*["\'](\w+)["\']', files[TOP / "src" / "swarm" / "boxes" / "providers" / "docker.py"]):
+        used.add("sandbox.docker." + m.group(1))
     for m in re.finditer(r'agent37\.cfg\(\s*["\'](\w+)["\']', whole):
         used.add("agent37." + m.group(1))
     for m in re.finditer(r'\b_sched\(\s*["\'](\w+)["\']', whole):
@@ -137,3 +139,19 @@ def test_every_declared_setting_is_read_by_a_runtime_consumer():
     assert not missing, f"settings declared and never read: {missing}"
     lane_missing = [k for k in settings.LANE_SETTINGS if not re.search(r'["\']' + re.escape(k) + r'["\']', whole)]
     assert not lane_missing, f"lane settings declared and never read: {lane_missing}"
+
+
+def test_mirror_keeps_tools_and_drops_host_instructions(tmp_path, monkeypatch):
+    """Keyed host jobs must not load the host opencode.json's instruction files; the rest of ~/.config stays reachable."""
+    real = tmp_path / "config"
+    (real / "git").mkdir(parents=True)
+    (real / "git" / "ignore").write_text("*.tmp\n")
+    (real / "opencode").mkdir()
+    (real / "opencode" / "opencode.json").write_text(json.dumps({"instructions": ["/host/rules.md"]}))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(real))
+    monkeypatch.setattr(paths, "ROOT", tmp_path / "root")
+    paths.job_config_home()
+    home = pathlib.Path(paths.job_config_home())   # every job calls it
+    assert "instructions" not in json.loads((home / "opencode" / "opencode.json").read_text())
+    assert (home / "git" / "ignore").read_text() == "*.tmp\n"
+    assert not (home / "opencode").is_symlink()

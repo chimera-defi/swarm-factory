@@ -11,7 +11,7 @@ def configure(run_module=None):
     _shippable.clear(); _needs.clear(); _gstate.clear(); live_file_named.cache_clear()
 PATH_END = ".,:;?!”’"
 HOME_PATH = re.compile(r"(?:~|/)[^\s'\"`<>|;,()\[\]]+")
-_HOST_TOOL_WORDS = r"systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|origin|gh (?:pr|api|run)|merge into|you own landing|swarm (?:add|status|pulse|drop|deploy|restart|train)"
+_HOST_TOOL_WORDS = r"systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|(?:push|fetch|pull)\s+(?:to\s+|from\s+)?origin\b|gh (?:pr|api|run)|merge into|you own landing|swarm (?:add|status|pulse|drop|deploy|restart|train)"
 def _host_tools():
     names = {"crss", pathlib.Path(settings.session_cli()).name} - {""}
     extra = "".join(f"|{re.escape(n)} [a-z]+" for n in sorted(names))
@@ -122,11 +122,30 @@ def box_ships_report(p, orig=None):
         top = _run.git(p.parent, "rev-parse", "--show-toplevel")
         return bool(top) and pathlib.Path(top).resolve() / "done" == p.parent
     except OSError: return False
+_NEGATED = re.compile(r"(?i)(?:\b(?:never|not|no|without|avoid|skip|instead of|rather than)\b|\b(?:don'?t|do not)\s+(?:run|execute|use|need|bother)\b)(?:(?!\b(?:skip|forget|neglect|omit|fail|stop|only)\b)[^,.;\n]){0,32}$")
+_NOT_NEEDED = re.compile(r"(?i)^[^.;\n]{0,24}\b(?:is|are|should)\s+(?:not|never)\b|^\s*(?:is|are)?\s*(?:not|never)\s+(?:needed|required|necessary)\b")
+_DOUBLE_NEG = re.compile(r"(?i)\b(?:not|never|no|don'?t|do not)\s+(?:just\s+)?$")
+def _negated(text, pos):
+    before = re.split(r"[.;\n!?]", text[:pos])[-1][-48:]
+    if m := _NEGATED.search(before):
+        if not (re.match(r"(?i)(?:skip|avoid)\b", m.group(0)) and _DOUBLE_NEG.search(before[:m.start()])): return True
+    return bool(_NOT_NEEDED.search(re.split(r"[.;\n!?]", text[pos:])[0][:48]))
 WRITE_MENTION = re.compile(r"(?i)\b(?:writ(?:e|es|ing|ten)|append(?:s|ed|ing)?|add(?:s|ed|ing)?|updat(?:e|es|ed|ing)|sav(?:e|es|ed|ing)|edit(?:s|ed|ing)?|mov(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|creat(?:e|es|ed|ing)|touch(?:es|ed|ing)?|overwrit(?:e|es|ten|ing)|rewrit(?:e|es|ten|ing)|renam(?:e|es|ed|ing)|drop(?:s|ped|ping)?|put(?:s|ting)?|modif(?:y|ies|ied|ying)|chang(?:e|es|ed|ing)|cop(?:y|ies|ied|ying)|cp|tee)\b")
+_READ_ONLY = re.compile(r"(?i)\bread[- ]?only\b")
+_READ_AFTER = re.compile(r"(?i)^\s*(?:to|for)\s+(?:a\s+)?(?:read|reading|read[- ]?only|reference|inspection|viewing)\b")
+_NOT_RO = re.compile(r"(?i)(?:\b(?:not|never|no)\s+(?:a\s+)?|\bnon-|n['’]t\s+)$")
+def _says_read_only(text):
+    return any(not _NOT_RO.search(text[:m.start()]) for m in _READ_ONLY.finditer(text or ""))
+def _writes(line, m):
+    if _negated(line, m.start()): return False
+    clause = re.split(r"[.;\n!?]", line[:m.start()])[-1][-32:]
+    after = re.split(r"[.;\n!?]", line[m.end():])[0][:40]
+    if _says_read_only(clause) or _READ_AFTER.match(after) or re.match(r"(?i)^\s*(?:is|are)\s+read[- ]?only\b", after): return False
+    return True
 def reads_only(text, raw, p):
-    """Every line that names the file only reads it: a write word on any such line means a copy would lose the work."""
+    """Every line that names the file only reads it: a real write word on any such line means a copy would lose the work."""
     lines = [l for l in (text or "").splitlines() if raw in l or any(q == p for _, q, _ in named_mentions(l))]
-    return bool(lines) and not any(WRITE_MENTION.search(l) for l in lines)
+    return bool(lines) and not any(_writes(l, m) for l in lines for m in WRITE_MENTION.finditer(l))
 def box_denied(p):
     """The box deny list against this file's path and, inside a git repo, its common dir and origin url."""
     try: return _run.sandbox_ssh.denied(p)
@@ -186,7 +205,7 @@ def box_brief(text, files, tree="", writes=None):
         return box_report(p) + m[0][len(raw):] if p in files else m[0]
     return HOME_PATH.sub(sub, text or "") if files or writes else text
 HOST_SAID = re.compile(r"(?im)(?:^|[.;:]\s+)where:\s*host\b")
-REF_READS = re.compile(r"(?i)(?<![\w/.-])(git (?:for-each-ref|show-ref|ls-remote)|git branch\b(?![ ]\w)|git tag\b(?![ ]\w)|rev-list --all|git log --all|git stash list)\b")
+REF_READS = re.compile(r"(?i)(?<![\w/.-])(git (?:for-each-ref|show-ref|ls-remote)|git branch\b(?![ ](?:\w|--show-current\b))|git tag\b(?![ ]\w)|rev-list --all|git log --all|git stash list)\b")
 _REF_GLOB_CARRY = re.compile(r"refs/heads/[\w./-]*\*")
 _CODE_USE = r"""(?i)\bsame(?::[^\n]*?)? NAME (?:lines|text)\b|\bsame (?:state )?keys in NAME|\b(?:nor|never reach) (?:[\w ./-]+, )*NAME|\bdirect [`"]*NAME|NAME[`"]* (?:readers?|writers?|parsers?|parsing|literals?)\b|\bhardcode[sd]? (?:[`"]*[\w.]+[`"]*,? (?:or |and )?)*?[`"]*NAME|"NAME"(?=`?(?:,? (?:and |or )?`?"[\w.]+"`?)*,? (?:filename )?(?:literals?|strings)\b)|\b(?:functions?|readers?|writers?|scanners?)\s+(?:scan|read|write|parse)s?\s+(?:the\s+)?NAME\b|\bwhat\s+(?:the\s+)?NAME\s*(?:\([^)]*\)\s*)?(?:records?|holds|stores)\b|\b(?:tell|told|distinguish\w*)\s+apart\s+in\s+(?:the\s+)?NAME\b|\bratchet\s+(?:[\w./-]+\s+\d+\s*->\s*\d+\s*,\s*)*NAME\s+\d+\s*->\s*\d+\b"""   # plainly about code; any other wording needs the file
 @functools.lru_cache(maxsize=2048)
@@ -201,13 +220,28 @@ def live_file_named(cwd, body, dirs=False):
     if not here or not _run.repo_path(cwd, "--show-toplevel"): return ""
     return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
 live_file_named.cache_clear = lambda _c=live_file_named.cache_clear: (_HB.clear(), _c())
+def _at(text, needle, m=None):
+    if m is not None: s, pos = m.group(0), m.start()
+    else:
+        s = str(needle or ""); pos = text.find(s)
+        if pos < 0:
+            stem = pathlib.Path(s).name.split(".")[0]
+            mm = re.search(rf"(?i)(?<![\w]){re.escape(stem)}(?![\w])", text) if stem else None
+            if mm: s, pos = mm.group(0), mm.start()
+            else: pos = 0
+    return {"kind": "", "text": s[:200], "line": text.count("\n", 0, max(0, pos)) + 1}
+def _why(kind, text, needle, m=None):
+    r = _at(text, needle, m); r["kind"] = kind; return r
+def host_pin(task, tree=None, home=None):
+    """The reason no box can run this brief: {kind, text, line}, or None. The one rule set behind host_file_brief and host_only."""
+    return _paths(task, tree, home)[2]
 def host_file_brief(task, tree=None, home=None):
-    return _paths(task, tree, home)[0]
+    return host_pin(task, tree, home) is not None
 def same_path_brief(task, tree=None, home=None):
     """Runs off this host only because a box holds the same paths: it goes to that box, never to one without them."""
-    return _paths(task, tree, home) == (False, True)
+    return _paths(task, tree, home)[:2] == (False, True)
 def _paths(task, tree, home):
-    """(needs this host, relies on the box's same paths), cached per brief while its repo state is unchanged, at most mirror.TTL_S."""
+    """(needs this host, relies on the box's same paths, reason), cached per brief while its repo state is unchanged, at most mirror.TTL_S."""
     cwd, body = task.get("cwd") or "", task.get("brief") or ""
     body = without_retry_note(body)
     task = dict(task, brief=body)
@@ -220,25 +254,30 @@ def _paths(task, tree, home):
     key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
     if key in _HB: return _HB[key]
     val = _paths_uncached(task, tree, home)
-    if val == (False, True) and (not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) or _run.brief_private(body, task.get("opts"), task.get("id", ""))): val = (True, False)   # the one box with these paths may not run it: only this host can
+    if val[:2] == (False, True) and (not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) or _run.brief_private(body, task.get("opts"), task.get("id", ""))):
+        kind = "repo denied on box" if not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) else "private brief"
+        val = (True, False, _why(kind, body, tree[1] if tree and kind == "repo denied on box" else "privacy: private"))   # the one box with these paths may not run it: only this host can
     if len(_HB) > 2000: _HB.clear()
     _HB[key] = val; return val
 def _paths_uncached(task, tree, home):
     body = task.get("brief") or ""
-    if REF_READS.search(body) and not _REF_GLOB_CARRY.search(body): return True, False
-    if HOST_SAID.search(body) or (not _run.base(str(task.get("id") or "")).startswith("rv") and live_file_named(task.get("cwd") or "", body)): return True, False
+    if (m := REF_READS.search(body)) and not _REF_GLOB_CARRY.search(body): return True, False, _why("brief reads all refs", body, "", m)
+    if m := HOST_SAID.search(body): return True, False, _why("brief says where: host", body, "", m)
+    if not _run.base(str(task.get("id") or "")).startswith("rv") and (hit := live_file_named(task.get("cwd") or "", body)):
+        w = re.sub(r"^names (.*), which git does not hold$", r"\1", hit)
+        return True, False, _why("brief names a live file", body, w)
     read_only = read_only_job(task.get("id"))
     try: home = pathlib.Path(home or pathlib.Path.home()).expanduser().resolve()
-    except OSError: return False, False
+    except OSError: return False, False, None
     same = False
     top = (tree[0] if tree else "") or (_run.repo_path(task.get("cwd") or "", "--show-toplevel") if task.get("cwd") else "")
     try: root = pathlib.Path(top).resolve() if top else None
     except OSError: root = None
-    for orig, p, raw in named_mentions(allowed_text(pin_text(task.get("brief")))):
+    for orig, p, raw in named_mentions(allowed_text(pin_text(body))):
         if not p.is_relative_to(home) or not p.exists(): continue
         if p.is_file() and top and _run.git(top, "ls-files", "--error-unmatch", "--", str(p)): continue
-        if ships_ref(p, orig, task.get("brief"), raw, home, read_only): continue
+        if ships_ref(p, orig, body, raw, home, read_only): continue
         if orig == p and root and p == root and root != home and mirror.manifest(_run.sandbox_ssh): same = True; continue
         if orig == p and mirror.holds(_run.sandbox_ssh, p, top, body, home): same = True; continue
-        return True, False
-    return False, same
+        return True, False, _why("brief names host path", body, raw)
+    return False, same, None

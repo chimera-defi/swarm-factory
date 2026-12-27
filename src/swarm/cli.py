@@ -1130,6 +1130,8 @@ def cmd_add(a):
         why = brief_reason.named(str(e)); print(bounce(tid, [why], text), file=sys.stderr); sys.exit("add rejected:\n  " + why)
     if a.file and flags: text = with_headers(text, flags)   # after the rewrite: a header put above frontmatter or a BOM would hide the file's own
     text = brief_reason.repair_cwd(text, tid)
+    text, lifted = brief_reason.lift_headers(text)
+    if lifted: print(f"fixed: {', '.join(lifted)} stood below a line that is no header; moved up")
     if (pri := getattr(a, "priority", None)) is not None:
         try: pri = int(pri)
         except (TypeError, ValueError): sys.exit(f"add: --priority must be an integer, got {pri!r}")
@@ -1194,7 +1196,15 @@ def cmd_add(a):
     tmp = ROOT / "queue" / f".{tid}.tmp"; tmp.write_text(text); tmp.rename(ROOT / "queue" / f"{tid}.md")
     extra = queue_eta(tid)
     print(f"queued {tid} (lane {h.get('lane', 'any')}, {len(text)} bytes)" + (f"; {extra}" if extra else ""))
+    if line := host_only_line(tid, h, body): print(line)
     print(recipient.wake_line(text))
+
+def host_only_line(tid, h, body):
+    """The one-line host-only reason `swarm add` and `swarm show` both print; '' when a box can take the brief."""
+    try:
+        fn = getattr(runner(), "host_only_reason", None)
+        return offload.host_why_line(fn(tid, _brief.options(h), (h.get("cwd") or "").strip(), body)) if fn else ""
+    except Exception: return ""
 
 def cmd_cancel(a):
     """Stop ID in any state (12-24): a queued brief drops, a running one is stopped."""
@@ -1662,7 +1672,13 @@ def cmd_show(a):
     tid = _id(a)
     if not known_job(tid): sys.exit(f"no job {tid}")
     _d, bp, h = brief_header(tid)
-    views.job_show(ROOT, tid, brief_place(tid), bp, h, lambda qp, root: held_why(tid) or runner().queued_block(qp, root))
+    why = ""
+    if brief_place(tid) in ("queue", "queue-parked") and bp:
+        try:
+            _hh, body = header(bp.read_text(errors="replace"))
+            why = host_only_line(tid, _hh, body)
+        except OSError: pass
+    views.job_show(ROOT, tid, brief_place(tid), bp, h, lambda qp, root: held_why(tid) or runner().queued_block(qp, root), why)
 
 def cmd_edit(a):
     tid = _id(a); p = ROOT / "queue" / f"{tid}.md"

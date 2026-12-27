@@ -12,7 +12,7 @@ import time
 import types
 
 from conftest import git, lane, mkrepo
-from swarm.core import settings
+from swarm.core import queue, settings
 
 LANES = {
     "pub": lane(tool="opencode", model="test/pub", gateway="test", cap=1, privacy="public"),
@@ -477,3 +477,39 @@ def test_a_job_started_while_another_ends_stays_in_the_live_list(monkeypatch):
     worker.untrack(ended)
     starts[0].join(5)
     assert [x[0] for x in list.__iter__(worker.live)] == [kept, late]
+
+
+def env_with(rows, tmp_path, ledger_files=None):
+    root = tmp_path / "gateroot"
+    return types.SimpleNamespace(ROOT=root, LEDGER=tmp_path / "gateledger",
+                                 sw=types.SimpleNamespace(status_rows=lambda hours: rows))
+
+
+def test_noop_last_attempt_blocks_unchanged_row(tmp_path, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "site.asks_file", ("ASKS.md", ""))
+    monkeypatch.setenv("CRSS_SESSION", "desk-coord")
+    rows = [["2026-12-25T10:00Z", "free", "fx-731-recap-1226", "noop", "no-change"]]
+    env = env_with(rows, tmp_path)
+    env.LEDGER = tmp_path / "ledger"
+    env.LEDGER.mkdir()
+    why = queue.ask_step_blocked("731", "731 | 2026-12-25 | recap | desk-coord | - | OPEN | ev | next", env=env)
+    assert why and "noop" in why, why
+    (env.LEDGER / "ASKS.md").write_text("x")
+    time.sleep(0.01)
+    os.utime(env.LEDGER / "ASKS.md", (time.time() + 100,) * 2)
+    assert queue.ask_step_blocked("731", "731 | 2026-12-25 | recap | desk-coord | - | OPEN | ev | next", env=env) == ""
+
+
+def test_other_owner_blocks(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRSS_SESSION", "desk-coord")
+    env = env_with([], tmp_path)
+    why = queue.ask_step_blocked("731", "731 | 2026-12-25 | recap | desk-lander | - | OPEN | ev | next", env=env)
+    assert why and "desk-lander" in why, why
+    assert queue.ask_step_blocked("731", "731 | 2026-12-25 | recap | desk-coord | - | OPEN | ev | next", env=env) == ""
+
+
+def test_owner_is_cell_3_not_owed_by(tmp_path, monkeypatch):
+    """ASKS.md columns: id | date | words | owner | owed-by | state | evidence | next check"""
+    monkeypatch.setenv("CRSS_SESSION", "desk-coord")
+    line = "731 | 2026-12-25 | recap | desk-coord | desk-lander | OPEN | ev | next"
+    assert queue.ask_step_blocked("731", line, env=env_with([], tmp_path)) == ""

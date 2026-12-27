@@ -286,6 +286,14 @@ SETTINGS = {
     "sandbox.ssh.tools": ("", "Manifest of tools to install on it."),
     "sandbox.ssh.mirror": ("", "Directory on it that mirrors your repos. Empty: no mirror."),
     "sandbox.ssh.mirror_list": ("", "File that lists what to mirror. Empty: nothing is sent."),
+    # local container sandbox (Docker or rootless Podman)
+    "sandbox.docker.runtime": ("auto", "Container runtime for local sandboxes: auto (docker, else podman), docker or podman."),
+    "sandbox.docker.image": ("swarm-sandbox:latest", "Image a local container sandbox starts from (see examples/docker/Dockerfile)."),
+    "sandbox.docker.slots": (2, "Jobs at a time in local containers."),
+    "sandbox.docker.pids_limit": (512, "Most processes in one container."),
+    "sandbox.docker.memory": ("4g", "Memory limit of one container."),
+    "sandbox.docker.cpus": (2, "CPU limit of one container."),
+    "sandbox.docker.workspace": ("/workspace", "Writable work directory inside the container."),
     # Agent37 boxes
     "agent37.pool_max": (4, "Boxes at a time."),
     "agent37.max_uses": (5, "Jobs after which a box is deleted."),

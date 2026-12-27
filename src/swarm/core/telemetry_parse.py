@@ -472,6 +472,11 @@ _LATE_RULES = (
     (r"gateway timeout|timed out|request timeout", "gateway_timeout", "provider"),
     (r"\b5\d\d\b|internal server error|unexpected server error|overload|bad gateway|service unavailable|connection reset|econn", "server_5xx", "provider"),
 )
+_SANDBOX_LOG_RULES = (
+    (r"(?m)^hamster: (?:sandbox )?ask \S+ ended input_required:", "input_required", "swarm"),
+    (r"(?m)^hamster: sandbox ", "sandbox_error", "swarm"),
+    (r"(?m)^sandbox (?:agent37|ssh) \S+ rc=[1-9]\d*\s*$", "sandbox_error", "swarm"),
+)
 
 def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     """(cause class, blame) for a failed STATUS row: blame is brief | swarm | provider | host | lane | self."""
@@ -499,6 +504,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
         # a run that used its whole limit (or a box that stopped growing output) with no gateway/rate/5xx line is a model/provider stall: after 0a25acfe every swarm-side timeout surfaces as a provider line, so a bare timeout is not a swarm bug and must not spawn a fix-swarm brief
         return ("gateway_timeout", "provider") if re.search(r"\b504\b|gateway|\b429\b|\b5\d\d\b", lt) else ("job_timeout", "provider")
     if hit := _match_rules(both, _LATE_RULES): return hit
+    if hit := _match_rules(lt, _SANDBOX_LOG_RULES): return hit   # box/hamster delivery failures are not worker crashes
     if e == "quota": return "billing_402", "provider"
     if re.search(r"rc=(2|127)\b|command not found|no such file|\bconfig\b|serializ|jsondecode|json decode|invalid json|expecting value|pathspec|uv bootstrap|bad paths|snapshot|upload size|worktree add failed|already checked out|requeue race|cannot lock|lock timeout|lock held", both): return "tool_error", "swarm"
     if e.startswith("fail ") and not e.startswith("fail rc="): return "tool_error", "swarm"   # exception from run() before the tool ran, not a worker crash

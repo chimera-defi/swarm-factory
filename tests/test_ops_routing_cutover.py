@@ -6,6 +6,8 @@ insight_since. Run: python3 -m pytest tests/test_ops_routing_cutover.py -q"""
 import pathlib
 import sys
 
+import pytest
+
 REPO = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
@@ -19,6 +21,7 @@ from swarm import ops_loop  # noqa: E402
 
 sys.path.insert(0, str(REPO / "src"))
 import swarm.core.secrets as secrets  # noqa: E402
+from swarm.core import telemetry, telemetry_parse  # noqa: E402
 
 
 def test_routing_delegates_secret_value_to_core():
@@ -76,3 +79,13 @@ def test_routing_read_and_git_cache(tmp_path):
     routing.git_clear_if_write(["git", "-C", str(tmp_path), "commit", "-m", "x"])
     assert routing.git_cached("t", tmp_path, ("status", "--short"), call) == (0, "x") and len(calls) == 2, calls
     assert routing.git_writes(["git", "branch", "-D", "gone"]) and not routing.git_writes(["git", "status"])
+
+
+@pytest.mark.parametrize("flat, owner, name", [(telemetry, telemetry_parse, "ROOT"), (telemetry, telemetry_parse, "time")])
+def test_patch_reaches_owner_and_is_undone(flat, owner, name):
+    """Flat modules forward patches to the package code that moved out of them."""
+    real, fake = getattr(owner, name), object()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(flat, name, fake)
+        assert getattr(owner, name) is fake and getattr(flat, name) is fake
+    assert getattr(owner, name) is real and getattr(flat, name) is real

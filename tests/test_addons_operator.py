@@ -2,8 +2,11 @@
 import datetime as dt
 import json
 import pathlib
+from pathlib import Path
+import subprocess
 import sys
 import types
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,7 +14,10 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from swarm.addons import feedback, operator as op  # noqa: E402
+from swarm import ops_loop  # noqa: E402
+from swarm.addons import feedback, operator  # noqa: E402
+
+op = operator
 
 
 def _sw(**sections):
@@ -1131,3 +1137,51 @@ def test_todo_and_ask_rows_go_only_to_configured_files(tmp_path):
     assert op.todo("login", env=env) == "removed from steps.md" and "login" not in steps.read_text()
     op._due_ask({}, "new-row", env=env)
     assert "| 1 |" in asks.read_text() and "ops.due_duties" in asks.read_text()
+
+
+def test_an_hourly_duty_wakes_its_session_and_posts_once_per_hour():
+    row = "*\tdesk-a\tqueue-low\tcheck"
+    calls = []
+    env = SimpleNamespace(ROOT=Path("."), DRY=False, sw=SimpleNamespace(load=lambda: {"ops": {"due_duties": ["queue-low"], "due_hourly": ["queue-low"]}}),
+                          read=lambda path: row, run=lambda *a, **kw: (0, "queue low"),
+                          wake=lambda who, msg: calls.append(("wake", who)),
+                          post=lambda st, who, msg: calls.append(("post", who)))
+    st = {}
+    for minute in ("12:05", "12:35", "13:05"):
+        operator.due(st, f"2026-12-26T{minute}Z", env=env)
+    assert calls == [("wake", "desk-a"), ("post", "desk-a")] * 2
+
+
+def test_fill_loads_structured_holds_and_holds_only_live_repo_wide_ones(tmp_path):
+    hold = lambda repo, **kw: {"repo": repo, "owner": "o", "why": "w", "until": "2999-01-01T00:00:00Z", **kw}
+    code = (
+        "import sys; sys.path.insert(0, 'src')\nfrom swarm.core import config as routing\n"
+        "real = routing.load\n"
+        f"H = {[hold('/x/whole'), hold('/x/branch', branch='lane/a'), hold('/x/old', until='2000-01-01T00:00:00Z'), 'legacy']!r}\n"
+        "def load():\n"
+        "    R = dict(real()); R['landing'] = {'hold': H}; return R\n"
+        "routing.load = load\n"
+        "from swarm import fill\n"
+        "print(sorted(fill.HOLD) == sorted(['/x/whole', __import__('os').path.realpath(__import__('os').path.join(__import__('os').path.expanduser(fill.W), 'legacy'))]))\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], cwd=REPO, capture_output=True, text=True)
+    assert r.stdout.strip() == "True", r.stdout + r.stderr
+
+
+def test_auto_brief_off_via_env_and_config(monkeypatch):
+    monkeypatch.delenv("SWARM_AUTO_BRIEFS_OFF", raising=False)
+    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {}})
+    assert ops_loop._auto_brief_off("fixf") and ops_loop._auto_brief_off("selfcheck")   # opt-in
+
+    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {"self_fix": True}})
+    assert not ops_loop._auto_brief_off("fixf")
+    assert not ops_loop._auto_brief_off("selfcheck")
+
+    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {"self_fix": True, "auto_briefs_off": ["fixf"]}})
+    assert ops_loop._auto_brief_off("fixf")
+    assert not ops_loop._auto_brief_off("selfcheck")
+    assert ops_loop.failure_fixes({}) == "fixf auto-briefs off"
+
+    monkeypatch.setenv("SWARM_AUTO_BRIEFS_OFF", "selfcheck")
+    assert ops_loop._auto_brief_off("selfcheck")
+    assert ops_loop._self_improve({}) == "selfcheck auto-briefs off"

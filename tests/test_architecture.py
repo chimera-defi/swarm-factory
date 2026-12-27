@@ -3,6 +3,7 @@ import ast
 import pathlib
 import re
 import subprocess
+import sys
 
 TOP = pathlib.Path(__file__).resolve().parents[1]
 DOC = (TOP / "docs" / "ARCHITECTURE.md").read_text()
@@ -156,3 +157,38 @@ def test_flat_falls_back_to_walking_without_git(monkeypatch, tmp_path):
     for n in ("ops_loop.py", "night.sh", "swarm", "test_x.py", "notes.md"): (tmp_path / n).write_text("")
     monkeypatch.setitem(globals(), "TOP", tmp_path)
     assert set(flat()) == {"ops_loop", "night", "swarm"}
+
+ROOT = TOP
+MARK = re.compile(r"^(<{7} |>{7} )", re.M)
+
+
+def test_no_conflict_markers_in_docs_or_code():
+    names = [*ROOT.glob("*.md"), *ROOT.glob("*.py"), *ROOT.glob("docs/*.md"), *ROOT.glob("src/**/*.py")]
+    assert [str(p.relative_to(ROOT)) for p in names if MARK.search(p.read_text(errors="replace"))] == []
+    req = ROOT / "REQUIREMENTS.md"
+    if req.exists(): assert len(req.read_text().splitlines()) > 150
+
+
+def test_skill_commands_exist_and_it_stays_short():
+    text = (ROOT / "skills/swarm/SKILL.md").read_text()
+    help_ = subprocess.run([sys.executable, str(ROOT / "swarm"), "--help"], capture_output=True, text=True, check=True).stdout
+    known = set(re.search(r"\{([\w,-]+)\}", help_)[1].split(","))
+    used = set(re.findall(r"`swarm ([a-z-]+)", text))
+    assert used and used <= known, used - known
+    assert len(text.splitlines()) < 80
+
+
+REPO = TOP
+sys.path.insert(0, str(REPO / "src"))
+from swarm.hooks import unused_python as h
+
+
+def test_unused_added_and_leftover():
+    added = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n+import os, json\n+x = json.dumps({})\n"
+    assert "os" in h.check(added, "")
+    helper = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,4 @@\n+def dead():\n+    return 1\n+x = 2\n"
+    assert "dead" in h.check(helper, "")
+    leftover = "--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,2 @@\n import os\n-x = os.sep\n y = 1\n"
+    assert "os" in h.check(leftover, "")
+    clean = "--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,3 @@\n+import os\n+x = os.sep\n"
+    assert h.check(clean, "") is None

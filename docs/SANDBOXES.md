@@ -6,10 +6,12 @@ changes apart, but it is not a sandbox. Boxes give you isolation and take load o
 | Where | What it is | Isolation | You pay for | Turn it on | Limits |
 |---|---|---|---|---|---|
 | This machine | a worktree per job | none: same user, same files | nothing extra | default | `schedule.host_jobs` jobs (default: half your cores) |
-| Your own server | a throwaway Linux user per job, over SSH | user, disk, /tmp, network rules; shared kernel | your server | `sandbox.ssh.host` | `slots` (default 1) |
-| Agent37 | boxes made on demand | a separate box; reused between jobs | usage, from a prepaid balance | key file | `pool_max` (default 4), 2 CPU, 4 GB memory, 12 GB disk |
-| Devin cloud | a Devin sandbox | a separate machine, reused | your Devin plan | `devin` CLI and `host_repo` | one job at a time, 3 MB upload, no git history |
-| Hamster | a hosted model lane, not a box | the job's tools do not run on your machine | Hamster balance | a lane with `"tool": "hamster"` | text in, text or edit blocks out |
+| Local container | a detached container per job on Docker or rootless Podman (`boxes/providers/docker.py`, image from `examples/docker/Dockerfile`) | its own filesystem and PIDs, dropped capabilities, no new privileges; shares the host kernel | nothing extra | `"provider": ["docker"]` and a built `sandbox.docker.image` | `sandbox.docker.slots` (default 2), 512 PIDs, 4 GB memory, 2 CPU |
+| Your own server | a throwaway Linux user per job, over SSH (`boxes/providers/ssh.py`) | user, disk, /tmp, network rules; shared kernel | your server | `sandbox.ssh.host` | `slots` (default 1) |
+| Agent37 | boxes made on demand (`boxes/providers/agent37.py`) | a separate box; reused between jobs | usage, from a prepaid balance | key file | `pool_max` (default 4), 2 CPU, 4 GB memory, 12 GB disk |
+| Devin cloud | a Devin sandbox (`boxes/providers/devin.py`) | a separate machine, reused | your Devin plan | `devin` CLI and `host_repo` | one job at a time, 3 MB upload, no git history |
+| Hamster | a hosted model provider with its own delivery sandbox (`boxes/hamster.py`, `adapters/hamster.py`) | the job's tools run in Hamster's delivery sandbox, not on your machine | Hamster balance | a lane with `"tool": "hamster"`; `"sandbox": true` or `swarm hamster --sandbox` for builds | public repos and briefs for sandbox builds; 32,000-byte message cap; `tuning.hamster_max` review diff (26,000 bytes) |
+| Your own provider | one Python file in `sandbox.provider_dir` | whatever it provides | whatever it uses | file name in `sandbox.provider` | its own |
 
 ## Which box is picked
 
@@ -25,15 +27,19 @@ For a `where:` box job, `sandbox.provider` names the providers to try, in order 
 
 - `ssh`: if your server is reachable, the repo is allowed and the brief is not private. It costs nothing per job, so it
   is also tried first when the list names only `agent37`.
+- `docker`: a local container, when Docker or rootless Podman is installed; the configured `sandbox.docker.image` must be built.
 - `agent37`: if it has a key and balance.
 - `devin`: only for briefs of your first lane with `"tool": "devin"`.
 - the name of your own provider file, see [Add a provider](#add-a-provider).
+
+A Hamster lane is its own provider and sandbox: its builds run in Hamster's delivery sandbox when
+`lanes.<name>.sandbox` is true and the repo and brief are public; reviews and edits use the normal ask path (see [Hamster](#hamster)).
 
 A box job gets a second try on a fresh box. Once your command has started, no other provider runs it again.
 
 ## When a job moves off this machine by itself
 
-Only lanes that run through `opencode` move by themselves. The first of these that is true moves the job:
+Only lanes that can run on a box move by themselves (an `opencode`-backed lane, or a lane whose CLI the SSH box signs in). The first of these that is true moves the job:
 
 - the lane is marked `boxes_only`
 - load is above `tick.offload_load`, or above cores times `tick.offload_load_frac` (0.5)
@@ -74,6 +80,37 @@ to a box (`offload_key`), there is no git repo, the brief names files or tools t
 ## Set up each one
 
 Settings live in `~/.config/swarm/routing.json`. The example config has no box set up; add the blocks below.
+
+### Local container (Docker or rootless Podman)
+
+The container sandbox needs `docker` or `podman` on this machine and an image built from
+[examples/docker/Dockerfile](../examples/docker/Dockerfile) (or your own with `git`, the job tools and a
+writable workspace user). Build the default image with:
+
+    docker build -t swarm-sandbox:latest -f examples/docker/Dockerfile examples/docker
+
+Then list the provider:
+
+    {
+      "sandbox": {
+        "provider": ["docker"],
+        "docker": {
+          "runtime": "auto",
+          "image": "swarm-sandbox:latest",
+          "slots": 2,
+          "pids_limit": 512,
+          "memory": "4g",
+          "cpus": 2,
+          "workspace": "/workspace"
+        }
+      }
+    }
+
+`runtime` is `auto` (docker, else podman), `docker` or `podman`. Each job gets its own container, started
+with `--rm`, a PID limit, a memory limit, a CPU limit, dropped capabilities and no new privileges, and it is
+force-removed when the job ends or a command times out. Job environment variables reach the runtime only
+through a temporary 0600 `--env-file` deleted immediately. The container shares the host kernel; it is not a
+virtual machine. Its network is the runtime's default container network.
 
 ### Your own server (SSH)
 
@@ -176,21 +213,39 @@ A provider is one Python file. Set `sandbox.provider_dir` to a folder, put `mybo
 and the other optional names are described in `src/swarm/boxes/providers/__init__.py`; the shipped providers beside
 it are examples. A file that does not load is skipped, and a job that finds no provider names the reason.
 
-### Hamster
+### Hamster (provider + sandbox)
 
-Hamster is a model lane, not a box. The brief (and for reviews or edits, the diff or named files) is sent to
-the service. Add `instance.json` and `token.json` to the folder `site.hamster_secrets` names (default `~/.config/swarm/secrets/hamster`), set `site.hamster_org` and
+Hamster is a hosted model provider **and** a delivery sandbox: `boxes/hamster.py` is the service client and
+delivery-sandbox handling, and `adapters/hamster.py` is the model lane, so it can both execute models and
+deliver work from its own remote sandbox. Add `instance.json` and `token.json` to the folder
+`site.hamster_secrets` names (default `~/.config/swarm/secrets/hamster`), set `site.hamster_org` and
 `site.hamster_instance`, and add a lane with `"tool": "hamster"`. See [REFERENCE.md](REFERENCE.md) for lane fields.
-`swarm hamster --sandbox` is also used for queued build briefs when `lanes.hamster.sandbox` is true and the repo and brief are public (public-only lane rule); reviews keep using the normal ask. It is off by default (`false`) and returns the work as commits on the job branch.
+
+- Ask mode (reviews, one-shot prompts): the brief, and for a review the diff (up to `tuning.hamster_max`,
+  26,000 bytes), are sent to the service; answers are plain text or edit blocks. This never runs tools on
+  your machine.
+- Delivery sandbox (builds): `swarm hamster --sandbox` pushes the current branch of a clean, named git
+  worktree to a throwaway repository/branch, has Hamster's coding session implement the brief, run the
+  relevant tests and push the branch back, then fetches and merges the commits onto the job branch. It is
+  used for queued build briefs when `lanes.<name>.sandbox` is `true` (off by default) and the repo and brief
+  are public (public-only lane rule); reviews keep using the normal ask. If Our Git is unavailable (status
+  501, code `not_configured`) it falls back to edit mode. A matched public GitHub origin uses a throwaway
+  `swarm-<key>` branch that is deleted afterwards.
+
+Limits: the provider caps a message at 32,000 bytes, so reviews are limited by `tuning.hamster_max` and
+edit mode sends only the named tracked files that fit. The sandbox path needs a clean named branch and a
+public repo/brief, returns work as commits on the job branch, and bills the Hamster balance.
 
 ## Reuse, deletion, crashes and restarts
 
 | | After a job | After a restart or crash |
 |---|---|---|
 | This machine | worktree kept until landed or tidied | unfinished work is saved as a commit and queued again |
+| Local container | force-removed (`--rm` and `rm -f`) | the job is queued again |
 | SSH server | the job user is wiped and freed | the job is queued again; a server timer wipes the old user when its lease ends |
 | Agent37 | cleaned and kept in a pool; deleted if old, used `max_uses` times, pool full, keys were sent, or the job failed | a long job (over 500 s) keeps running; the swarm reconnects and collects it. Idle boxes are deleted |
 | Devin | kept | the job is queued again |
+| Hamster | nothing kept here; its delivery sandbox work returns as commits on the job branch | the job is queued again |
 
 When the service is stopped, unfinished work on this machine and on the SSH server is saved or queued again.
 

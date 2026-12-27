@@ -62,3 +62,13 @@ def test_receipt_names_the_branch_commit_and_its_files(tmp_path):
     run._emit_receipt("fireworks", task, "ok", "commits=1", time.time(), time.time(), "x.log", out_dir=tmp_path / "out")
     rec = json.loads(receipt_path(tmp_path / "out", "x").read_text())
     assert (rec["head_sha"], rec["files_changed"]) == (tip, ["a.txt"])
+
+
+def test_scrub_removes_whole_keys_and_keeps_words(monkeypatch):
+    """A key a job prints never reaches a log or a report; an ordinary word always does."""
+    monkeypatch.setattr(run, "pool_key", lambda L: L["key"])
+    monkeypatch.setitem(run.R, "lanes", {"a": {"key": "local"}, "b": {"key": f"zz-{'0123456789'}abcdef"}})
+    begin, end = ("-----%s RSA PRIVATE KEY-----" % w for w in ("BEGIN", "END"))
+    out = run.scrub(f"local main zz-0123456789abcdef\n{begin}\nMIIbody\nmore\n{end}\nafter\n{begin}\nMIIcut")
+    assert out.startswith("local main ***\n") and "\nafter\n" in out
+    assert "MII" not in out and "more" not in out

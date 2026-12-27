@@ -593,7 +593,7 @@ def study_lines(root=None, days=7, now=None, tele=None):
         top = {}
         for day, lane in rows(con, f"SELECT dur, lane FROM (SELECT {q} dur, j.lane lane, sum({tp}) tok, row_number() OVER (PARTITION BY {q} ORDER BY sum({tp}) DESC, j.lane) rn FROM jobs j WHERE j.ended IS NOT NULL AND {q}>=? AND j.lane IS NOT NULL GROUP BY 1,2) WHERE rn<=3 ORDER BY dur, rn", (cutoff,)):
             top.setdefault(day, []).append(lane)
-        study = {day: (com or 0, jobs or 0, code or 0) for day, com, jobs, code in rows(con, "SELECT day, commits_landed, jobs_landed, code_added FROM swarm_day WHERE day>=?", (cutoff,), default=[])}
+        study = {day: (com or 0, jobs or 0, code or 0) for day, com, jobs, code in rows(con, "SELECT day, sum(commits_landed), sum(jobs_landed), sum(code_added) FROM swarm_day WHERE day>=? GROUP BY day", (cutoff,), default=[])}
         con.close()
     except sqlite3.Error as e:
         return [] if "no such table" in str(e) else [f"-- swarm study -- {type(e).__name__}: {e}"]

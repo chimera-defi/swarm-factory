@@ -58,8 +58,9 @@ for n in $(seq 1 "$JOB_COUNT"); do
   img=/var/lib/jobfs/$u.img
   [ -e "$img" ] || { truncate -s "$JOB_DISK" "$img"; mkfs.ext4 -q -F -m 0 "$img"; }
   mkdir -p "/jobs/$u"
-  grep -q "^$img " /etc/fstab || echo "$img /jobs/$u ext4 loop,nosuid,nodev 0 0" >> /etc/fstab
-  mountpoint -q "/jobs/$u" || mount "/jobs/$u"
+  # discard: a wiped folder gives its space back to the server; without it the sparse files only ever grow
+  sed -i "\\|^$img |d" /etc/fstab; echo "$img /jobs/$u ext4 loop,nosuid,nodev,discard 0 0" >> /etc/fstab
+  if mountpoint -q "/jobs/$u"; then mount -o remount "/jobs/$u"; else mount "/jobs/$u"; fi
   chown "root:$u" "/jobs/$u"; chmod 750 "/jobs/$u"   # closed to other jobs whatever the job does to its home
   install -d -o "$u" -g "$u" -m 700 "/jobs/$u/home"
   for d in tmp-inst vartmp-inst; do

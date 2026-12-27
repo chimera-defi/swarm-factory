@@ -47,6 +47,14 @@ def test_a_bare_timeout_is_a_provider_stall_not_a_swarm_bug():
     assert P.classify("fail rc=124", "", "HTTP 504 gateway timeout", "j") == ("gateway_timeout", "provider")
 
 
+def test_box_and_hamster_sandbox_failures_are_not_worker_crashes():
+    """A failed box job and hamster delivery failures have real causes; only bare unknown rc failures stay crash."""
+    assert P.classify("fail rc=1", "", "sandbox agent37 urws12as08 rc=1\n", "j") == ("sandbox_error", "swarm")
+    assert P.classify("fail rc=1", "", 'hamster: sandbox ask started no thread: {"status": "completed"}', "j") == ("sandbox_error", "swarm")
+    assert P.classify("fail rc=1", "", 'hamster: ask 56def ended input_required: {"kind": "question"}', "j") == ("input_required", "swarm")
+    assert P.classify("fail rc=1", "", "sandbox agent37 box rc=1\nHTTP 403 Forbidden", "j") == ("forbidden_403", "provider")
+
+
 def test_parse_media_receipt_and_roots(tmp_path, monkeypatch):
     (tmp_path / "out").mkdir()
     assert P.media_receipt("x-cont", tmp_path) is None

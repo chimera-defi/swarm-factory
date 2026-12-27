@@ -62,7 +62,7 @@ def queue_counts(root, repo_of):
         print(f"{raw}\t{owner}\t{repo}\t{lane}\t{n}")
 
 
-def job_show(root, tid, place, brief_path, header, queued_block):
+def job_show(root, tid, place, brief_path, header, queued_block, host_reason=""):
     """Print one job: state, lane, branch, age, where it moved, why it is blocked and its review verdict."""
     state = {"queue": "queued", "taken": "running", "queue-parked": "queued"}.get(place)
     rows = _history.latest_rows_all(root); c = rows.get(tid)
@@ -90,6 +90,7 @@ def job_show(root, tid, place, brief_path, header, queued_block):
         try: why = queued_block(root / place / f"{tid}.md", root) if (root / place / f"{tid}.md").exists() else ""
         except Exception: why = ""
         if why: print(f"blocked: {why}")
+        if host_reason: print(host_reason)
     for name in [f"{tid}.md"] + ([] if tid.startswith("rv") else [f"rv-{tid}.md"]):
         p = root / "reports" / name
         if p.exists():

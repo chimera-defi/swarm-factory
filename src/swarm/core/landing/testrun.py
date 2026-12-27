@@ -107,7 +107,17 @@ def _run_tests_remote(cmd, wt):
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
     if not r.returncode: return True, tail
     if r.returncode == 124: return None, f"box test timeout {limit} s"
-    if r.returncode in (2, 3, 75, 126, 127) or r.returncode >= 128: raise RuntimeError(f"remote tests unavailable (rc {r.returncode})")
+    if r.returncode == 75:
+        # the box was busy or just unreachable: boxrun's own word is "run here or retry", so try once more
+        # before the host fallback burns the pass serially; a slot freed since the first call is caught here
+        try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S)
+        except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
+        lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
+        if not r.returncode: return True, tail
+        if r.returncode == 124: return None, f"box test timeout {limit} s"
+    if r.returncode in (2, 3, 75, 126, 127) or r.returncode >= 128:
+        why = (r.stderr.strip().splitlines() or [""])[-1][:160] or f"rc {r.returncode}"
+        raise RuntimeError(f"remote tests unavailable (rc {r.returncode}): {why}")
     return False, tail + _failed_lines(r.stderr + r.stdout)
 
 def _run_tests_sandbox(cmd, wt):
@@ -198,7 +208,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
     for branch, job_tid, _, _ in ready:
         if len(stack) >= limit: break   # skip branches that conflict with main or the stack; later clean ones still fill it
         v = st["branches"].get(branch, {})
-        ref = v["candidate"] if v.get("candidate") and _git(repo, "rev-parse", "--verify", "-q", v["candidate"]) else branch
+        ref = _candidate(repo, v, branch)
         if v.get("state") not in (None, "", "tested", "main-moved") or _run(repo, "merge-base", "--is-ancestor", ref, main)[0] == 0 \
                 or _LANDED_SKIP(root, repo, main, branch, job_tid) or _STALE_BASE(repo, main, ref): continue
         # A builder tree superseded by review fixes can mask a failing earlier branch.
@@ -224,6 +234,12 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         good, bad = (n, bad) if ok else (good, n); n = (good + bad) // 2
     _run(wt, "checkout", "-q", "--detach", base)
     return [b for b, _, _ in stack[:good]], {t: t in ran for _, h, _ in stack[:good] if (t := _git(repo, "rev-parse", f"{h}^{{tree}}"))}
+
+def _candidate(repo, brst, branch):
+    """The recorded resolver output, only while the parent tip is the one it was made for."""
+    c = brst.get("candidate")
+    if c and c != branch and brst.get("res_tip") == _git(repo, "rev-parse", branch) and _git(repo, "rev-parse", "--verify", "-q", c): return c
+    return branch
 
 def _tested_tids(branch, v):
     tids = []

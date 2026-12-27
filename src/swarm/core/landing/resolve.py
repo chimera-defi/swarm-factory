@@ -175,7 +175,7 @@ def _resolver_target_state(root, cwd, branches, tids):
 
 def _drop_queued_brief(root, p, why, branches):
     root = pathlib.Path(root); cwd = _brief_cwd(p.read_text(errors="replace"))
-    own = [b for b in sorted(branches) if b] or [f"lane/{p.stem}-swarm"]
+    own = [f"lane/{p.stem}-swarm"]
     ok = _VALIDATE_WHY(why, cwd or ".", own)[0]
     if not ok:
         why = f"operator: target already landed or dropped ({p.stem})"; ok = _VALIDATE_WHY(why, cwd or ".", own)[0]

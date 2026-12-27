@@ -256,8 +256,8 @@ def _wrap_cmd(cmd, tool, unit=None, mem=None):
     if not tools.of(tool).checkout: return cmd
     c = ["nice", "-n", "10", *(["ionice", "-c3"] if shutil.which("ionice") else []), *cmd]
     return ["systemd-run", "--user", "--scope", "-q", "--unit", unit, "-p", f"Slice={_run.JOB_SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", *c] if unit else c
-def _job_env(env):
-    env.update(PYTEST_XDIST_AUTO_NUM_WORKERS="2", OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", UV_CONCURRENT_BUILDS="2")
+def _job_env(env, tid):
+    env.update(SWARM_JOB=str(tid), PYTEST_XDIST_AUTO_NUM_WORKERS="2", OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", UV_CONCURRENT_BUILDS="2")
     return env
 def _record_model(lane, task, model, variant, L):
     task["model_eff"] = model or L.get("model")
@@ -386,7 +386,7 @@ def _command(lane, task, cwd, brief, limit):
             job = _tool_job(lane, task, cwd, brief, limit, env); cmd, model = kind.command(job), job.model
     except tools.Done as end: return None, (end.state, end.detail, "-")
     _record_model(lane, task, model, variant, L)
-    env = _job_env(env); mem = settings.get("limits.job_mem_max", pools.R); unit = None
+    env = _job_env(env, tid); mem = settings.get("limits.job_mem_max", pools.R); unit = None
     if kind.checkout:
         unit = job_unit(lane, task)
         for verb in ("stop", "reset-failed"): subprocess.run(["systemctl", "--user", verb, f"{unit}.scope"], capture_output=True, timeout=120)
@@ -460,7 +460,7 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
         errs = tool_errors(text, lane, model)
         if not key_leaked and rc != 0 and (ni := _execute.tier_next(tier_plans, tier_i, errs)):
             tier_i = ni; model, variant, cmd, env = _opencode_attempt(L, tier_plans[tier_i], dict(base_env or {}), task, cwd, brief)
-            env = _job_env(env); cmd = _wrap_cmd(cmd, tool, unit, mem); _record_model(lane, task, model, variant, L)
+            env = _job_env(env, tid); cmd = _wrap_cmd(cmd, tool, unit, mem); _record_model(lane, task, model, variant, L)
             attempt = 0; note(lane, tid, "tier 429, falling back", model); continue
         tail = text[seg_start:][-1500:]; m = RATE.search(tail) if kind.rate_wait and rc not in (0, 124) else None
         if m:
@@ -623,6 +623,8 @@ def _claim(lane, provider):
                 task = _run.box_take(lane)
                 if not task and host_wait <= 0 and not _lane_conf(lane).get("boxes_only") and not used_up and _run.host_hold(lane) and _run.host_floor() and not _run.host_full():
                     task = _run.take(lane, floor=True)
+                if not task and host_wait <= 0 and not _lane_conf(lane).get("boxes_only") and not used_up and not _run.host_hold(lane) and not _run.host_full():
+                    task = _run.take(lane)   # held by a restart drain only: take() gives just what a running job waits for
             elif host_wait <= 0: task = _run.take(lane)
             elif _run.offload_why(lane): task = _run.box_take(lane, _run.SPACING)
             boxed = bool(task and task.get("box_only"))

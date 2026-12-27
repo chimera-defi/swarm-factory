@@ -428,6 +428,26 @@ def test_a_job_that_ends_during_a_push_is_told_at_the_next_one(tmp_path, monkeyp
     assert len(msgs) == 2 and "a2 ok" in msgs[1], msgs
 
 
+def test_a_campaign_notice_is_not_repeated_for_a_seen_member_and_a_failed_retry_is(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a1", push=False); finish("a2", "skipped", "target already landed")
+    assert len(msgs) == 1 and "a2 state=skipped" in msgs[0], msgs
+    finish("a1-cont", "fail rc=1", "-")
+    assert len(msgs) == 2 and "a1 fail rc=1" in msgs[1], msgs
+
+
+def test_a_landed_campaign_member_outside_the_status_tail_still_reads_ok(tmp_path, monkeypatch):
+    import time
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"old": "c", "a1": "c"})
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(time.time() - 10000))
+    (tmp_path / "done" / "old.md").write_text("cwd: /tmp\nlane: any\ncampaign: c\nby: alice\nDo it.\n")
+    with open(tmp_path / "STATUS.tsv", "a") as f:
+        f.write(f"{ts}\tfree\told\tok\tcommits=1 sha=abc\t2s\told.free.log\n")
+        f.write("".join(f"{ts}\tfree\tfiller-{i}\tstart\t-\t1s\t-\n" for i in range(6000)))
+    finish("a1")
+    assert msgs and "old ok" in msgs[0] and "state=?" not in msgs[0], msgs
+
+
 def test_with_crss_unreadable_the_asking_session_is_still_tried(monkeypatch):
     monkeypatch.setattr(notify, "mailboxes", lambda: set())
     assert notify._target("ann-1221", None)["live_s"] == "ann-1221"
