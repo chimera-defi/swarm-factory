@@ -901,11 +901,13 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     wts = _tidy_worktrees_under(env.root / "work")
     discovered = _tidy_discover_repos(wts, cache, env)
     sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
-    tidy_reconcile(c, sweep_repos, dry, env, cache)
-    seen_paths = _tidy_sweep_worktrees(run, ctx, wts)
-    _tidy_sweep_deferred(run, ctx)
-    _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths)
-    _tidy_prune_repos(run, ctx)
+    from swarm.core.landing.proof import ref_pass
+    with ref_pass():   # refs stay stable until the archive hook moves them below
+        tidy_reconcile(c, sweep_repos, dry, env, cache)
+        seen_paths = _tidy_sweep_worktrees(run, ctx, wts)
+        _tidy_sweep_deferred(run, ctx)
+        _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths)
+        _tidy_prune_repos(run, ctx)
     archived = ""
     if not dry: archived = env.archive_hook(env.root)
     roots, known = _tidy_known_paths(briefs, run, conf, env)

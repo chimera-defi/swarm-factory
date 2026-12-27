@@ -96,7 +96,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/prompt.py | the text a job is given | `build(brief, lane)` | core/paths, core/config, core/settings, core/state |
 | core/claim.py | queue choice: normalize, park, take, and the block reasons show reports | `configure, take, queued_block, blocked_detail, overlapping_taken` | core/brief, core/config, core/derived, core/history, core/landing/state, core/pools, core/settings, core/tools |
 | core/worktree.py | one job's checkout: make, save, clean | `configure, worktree, prior_branch, review_rebase, stray_marker` | core/pools, core/landing/state |
-| core/clean.py | removing merged/clean worktrees, scratch files, and old out logs | `tidy, tidy_reap, tidy_repos` | core/paths, core/config, core/settings, core/state, core/history, core/tmp_scan |
+| core/clean.py | removing merged/clean worktrees, scratch files, and old out logs | `tidy, tidy_reap, tidy_repos` | core/paths, core/config, core/settings, core/state, core/history, core/tmp_scan, core/landing/proof |
 | core/tmp_scan.py | inspect temporary entries and open paths for tidy | `open_paths, inspect_entry` | - |
 | core/runner.py | the queue runner (`swarm run`): start, watch and finish jobs; the helpers still at the top of the repository arrive through `wire()` | `wire(), main()` | core/brief, core/flat, core/config, core/settings, core/quota, core/privacy, core/history, core/prompt, core/release, core/pools, core/reviews, core/gates, core/claim, core/worktree, core/execute, core/worker, boxes/pins, boxes/offload, boxes/group, core/jobproc |
 | core/landing/__init__.py | package root of landing | `archive_branch, is_blocked_undo, load_undo_blocklist, sibling_branches` | core/landing/state |

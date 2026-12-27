@@ -348,3 +348,18 @@ def test_one_dropped_job_with_fix_land_and_retry_rows_is_counted_once():
         "lane/fx-763-settings-1225-train", "lane/fx-763-settings-1225-again-swarm")]
     rows.append({"class": "LOST", "branch": "lane/fx-763b-settings-1225-swarm"})
     assert dropped.dropped_counts(rows)["LOST"] == 2
+
+
+def test_swarm_drop_accepts_plain_words_as_operator_reason(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    for tid, why, want in (
+        ("p1", "too old, replace it", "operator: too old, replace it"),
+        ("p2", "operator: keep this text", "operator: keep this text"),
+        ("p3", "operator asked to stop", "operator: operator asked to stop"),
+    ):
+        _brief(root, "queue", tid, repo)
+        r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", tid, "--why", why],
+                           capture_output=True, text=True, env=dict(os.environ))
+        assert r.returncode == 0, r.stderr
+        assert (root / "done" / f"{tid}.md").exists()
+        assert f"lane/{tid}-swarm\t{want}" in (root / "dropped.tsv").read_text()

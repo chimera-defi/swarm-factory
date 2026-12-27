@@ -1079,75 +1079,85 @@ def cmd_add(a):
         if not (a.repo and a.task): sys.exit("add: need FILE, or --repo R and --task T")
         text = with_headers(f"cwd: {a.repo}\n" + a.task.strip() + "\n", {"lane": "any", **flags})
         tid = a.id or (re.sub(r"[^a-z0-9]+", "-", a.task.lower())[:30].strip("-") or "task") + time.strftime("-%m%d%H%M")
-    if (e := id_err(tid)): sys.exit(e)
+    errs = []
+    if (e := id_err(tid)): errs.append(e)
     from swarm.core import claim as _claim
+    norm_err = None
     try: text = _claim.normalize_text(text)
     except ValueError as e:
-        why = brief_reason.named(str(e)); print(bounce(tid, [why], text), file=sys.stderr); sys.exit("add rejected:\n  " + why)
-    if a.file and flags: text = with_headers(text, flags)   # after the rewrite: a header put above frontmatter or a BOM would hide the file's own
-    text = brief_reason.repair_cwd(text, tid)
-    text, lifted = brief_reason.lift_headers(text)
-    if lifted: print(f"fixed: {', '.join(lifted)} stood below a line that is no header; moved up")
-    if (pri := getattr(a, "priority", None)) is not None:
-        try: pri = int(pri)
-        except (TypeError, ValueError): sys.exit(f"add: --priority must be an integer, got {pri!r}")
-        text = sr.with_priority(text, pri)
-    if val := (getattr(a, "by", None) or "").strip():
-        if not re.fullmatch(r"[\w.:-]+", val): sys.exit(f"add: --by {val!r} must match [A-Za-z0-9_.:-]+")
-        text = sr.with_by(text, val)
-    h, body = header(text)
-    if not h.get("by"):
-        asker = recipient.asker(text) or sr.current_session() or pane_session()
-        if asker and re.fullmatch(r"[\w.:-]+", asker): text = sr.with_by(text, asker); h, body = header(text)
-    if not (h.get("campaign") or "").strip() and (cid := _campaign.auto_campaign(tid, h, text)):
-        text = _history.with_campaign(text, cid); h, body = header(text); print(f"fixed: campaign: {cid}")
-    text = _derived.mark_derived(ROOT, tid, text, load())
+        norm_err = brief_reason.named(str(e)); errs.append(norm_err)
+    if norm_err is None:
+        if a.file and flags: text = with_headers(text, flags)   # after the rewrite: a header put above frontmatter or a BOM would hide the file's own
+        text = brief_reason.repair_cwd(text, tid)
+        text, lifted = brief_reason.lift_headers(text)
+        if lifted: print(f"fixed: {', '.join(lifted)} stood below a line that is no header; moved up")
+        if (pri := getattr(a, "priority", None)) is not None:
+            try: pri = int(pri)
+            except (TypeError, ValueError): errs.append(f"add: --priority must be an integer, got {pri!r}")
+            else: text = sr.with_priority(text, pri)
+        if val := (getattr(a, "by", None) or "").strip():
+            if not re.fullmatch(r"[\w.:-]+", val): errs.append(f"add: --by {val!r} must match [A-Za-z0-9_.:-]+")
+            else: text = sr.with_by(text, val)
+    if norm_err is None:
+        h, body = header(text)
+        if not h.get("by"):
+            asker = recipient.asker(text) or sr.current_session() or pane_session()
+            if asker and re.fullmatch(r"[\w.:-]+", asker): text = sr.with_by(text, asker); h, body = header(text)
+        if not (h.get("campaign") or "").strip() and (cid := _campaign.auto_campaign(tid, h, text)):
+            text = _history.with_campaign(text, cid); h, body = header(text); print(f"fixed: campaign: {cid}")
+        text = _derived.mark_derived(ROOT, tid, text, load())
     hits, unsafe = privacy.privacy_scan(text), privacy.privacy_unsafe(text)
+    stop = False
     if unsafe:
         src_hits = privacy.privacy_unsafe(pathlib.Path(a.file).read_text()) if a.file else []
         for ln, n in src_hits or unsafe: print(f"{a.file or tid}:{ln}: private {n} (value withheld)", file=sys.stderr)
         print("  fix: rewrite without the literal key/token; name the secret by path or env var", file=sys.stderr)
-        sys.exit("add rejected: private literal key/token in the text; rewrite without it")
-    if hits:
+        errs.append("private literal key/token in the text; rewrite without it")
+        stop = True
+    if hits and not stop:
         text = privacy.mark_private(text)
         for ln, n in dict.fromkeys(hits): print(f"private {a.file or tid}:{ln} {n} (value withheld)")
         if removed := sorted(k for k, v in load().get("lanes", {}).items() if v.get("privacy") != "any"):
             print(f"private marking removes public-only lanes: {', '.join(removed)}")
-    text, notes = brief_fix(text, tid)
+    if stop: notes = []
+    else: text, notes = brief_fix(text, tid)
     for n in notes:
         print("fixed: " + n)
         brief_note("split" if not text and n.startswith("oversized") else "auto-fixed", tid, n)
-    if not text: print(f"queued numbered parts for {tid}"); return
+    if not text:
+        if errs: print(bounce(tid, errs, text), file=sys.stderr); sys.exit("add rejected:\n  " + "\n  ".join(errs))
+        print(f"queued numbered parts for {tid}"); return
     text = brief_reason.repair_cwd(text, tid)
     if not sr.by_value(text) and (sess := sr.current_session()): text = sr.with_by(text, sess)
     h, body = header(text)
     for ln, line, why in brief_reason.findings(text):
         print(f"{a.file or tid}:{ln}: {line if not brief_reason._privacy_hit(line) else f'<private line {ln}>'}", file=sys.stderr)
         if fix := brief_reason.fix(why): print(f"  fix: {fix}", file=sys.stderr)
-    err = problems(text, tid)
-    if (held := _queue.id_holder(ROOT, tid))[0]: err.append(f"duplicate: id {tid} is already held in {held[0]} (cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
-    if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip()): err.append(why)
+    errs += problems(text, tid)
+    errs = list(dict.fromkeys(errs))
+    if (held := _queue.id_holder(ROOT, tid))[0]: errs.append(f"duplicate: id {tid} is already held in {held[0]} (cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
+    if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip()): errs.append(why)
     if tid.startswith(("rv-", "rv2-")):
         seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else "")
         sha = _brief.review_sha(text)
-        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)): err.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
-    if err: print(bounce(tid, err, text), file=sys.stderr); sys.exit("add rejected:\n  " + "\n  ".join(err))
+        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)): errs.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
     cwd0 = (h.get("cwd") or "").strip()
     if cwd0 and pathlib.Path(cwd0).is_dir():
         for w in _landing_state.input_file_warnings(cwd0, text): print(w)
-    if tid.startswith("rv") and _claim.rv_no_diff(h.get("cwd", ""), body):
+    if tid.startswith("rv") and not errs and _claim.rv_no_diff(h.get("cwd", ""), body):
         print(f"rv {tid}: no diff against its base in {h['cwd']}; nothing to review, not queued"); return
-    if twin := queued_twin(h, body, tid): sys.exit(f"add rejected: same cwd, headers and task text as queued/taken brief {twin}; not queued")
+    if twin := queued_twin(h, body, tid): errs.append(f"same cwd, headers and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
     for w in (pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), ask_warning(tid, h, text)):
         if w: print(w)
-    if getattr(a, "replace", None):
-        try: cmd_cancel(argparse.Namespace(id=a.replace, why=f"replaced by {tid}"))
-        except SystemExit as e: print(f"warning: {a.replace} not stopped ({e}); queueing {tid} anyway")
     if tid.startswith(("rv", "rv2")) and _reviews._RETRY_ROUND.search(tid):
         sibs = _reviews.running_review_siblings(tid, cwd0 or "", ROOT)
         if sibs:
-            sys.exit(f"add rejected: review still running: {', '.join(sibs[:3])}; one review per change, never paired")
+            errs.append(f"review still running: {', '.join(sibs[:3])}; one review per change, never paired")
+    if errs: print(bounce(tid, errs, text), file=sys.stderr); sys.exit("add rejected:\n  " + "\n  ".join(errs))
+    if getattr(a, "replace", None):
+        try: cmd_cancel(argparse.Namespace(id=a.replace, why=f"replaced by {tid}"))
+        except SystemExit as e: print(f"warning: {a.replace} not stopped ({e}); queueing {tid} anyway")
     (ROOT / "queue").mkdir(parents=True, exist_ok=True)   # a new state folder has none yet
     tmp = ROOT / "queue" / f".{tid}.tmp"; tmp.write_text(text); tmp.rename(ROOT / "queue" / f"{tid}.md")
     extra = queue_eta(tid)
@@ -1173,6 +1183,9 @@ def cmd_drop(a):
     if re.fullmatch(r"[\w.-]+", tid) is None or not why: sys.exit("drop: need a valid ID and --why TEXT")
     extra = [b.strip() for b in (getattr(a, "branch", None) or [])]
     if any(not b or re.search(r"\s", b) for b in extra): sys.exit("drop: --branch takes a branch name with no spaces")
+    kind, tgt = _history.parse_why(why)
+    if kind == "" or (kind == "operator" and not tgt and not re.search(r"operator\s*:", why) and why.strip() != "operator"):
+        why = "operator: " + why   # plain words: recorded as operator: <reason>
     _d, _p, text = brief_lookup(tid, "queue", "done", "queue-parked", "taken")
     _queue.drop(ROOT, tid, why, header=header(text)[0] if text else {}, place_of=brief_place,
                 db_path=lambda: _telemetry.db_path(ROOT), tidy_reap=lambda *a, **k: _ops().tidy_reap(*a, **k),

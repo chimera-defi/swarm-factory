@@ -241,3 +241,17 @@ def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_remove
     out = capsys.readouterr().out
     assert "payroll" in out and "removes public-only lanes: pub" in out
     assert "privacy: private" in (st.root / "queue" / "privatechat.md").read_text()
+
+
+def test_add_reports_every_problem_at_once(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    f = tmp_path / "multi.md"
+    f.write_text(f"cwd: {tmp_path / 'missing'}\nlane: nosuch\nDo the task and run the check.\n")
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_add(argparse.Namespace(file=str(f), id="multi", repo=None, task=None, lane=None, where=None,
+                                      run=None, model=None, by="has space", replace=None, priority="soon"))
+    msg = str(e.value)
+    for want in ("cwd is not a directory", "lane 'nosuch' unknown", "--priority must be an integer", "--by 'has space'"):
+        assert want in msg, msg
+    assert not (st.root / "queue" / "multi.md").exists()

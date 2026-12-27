@@ -126,6 +126,11 @@ def lands_backfill_ts(con, root=None):
 
 def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     """One lands row per brief lineage on positive landed_proof for a lane/<job>-swarm branch; without briefs, recent unlanded lineages."""
+    with lp.ref_pass():   # refs read once per repo for the pass: the per-lineage git proofs repeat the same lookups
+        return _credit_lands(con, root, now, briefs, cwds)
+
+
+def _credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     root = pathlib.Path(root or ROOT); now = now or dt.datetime.now(dt.timezone.utc); cwds = cwds or {}
     q = "SELECT DISTINCT brief_id FROM jobs WHERE brief_id IS NOT NULL AND brief_id NOT IN (SELECT brief_id FROM lands)"
     todo = [r[0] for r in con.execute(q + ("" if briefs is not None else " AND ended>=?"), () if briefs is not None else (iso(now - dt.timedelta(days=7)),))]
