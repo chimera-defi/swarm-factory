@@ -1,7 +1,7 @@
 import json
 import time
 
-import feed
+from swarm.addons import feed
 
 
 def _lane(pool="poolA", cap=1, gateway=None, fallback=False):
