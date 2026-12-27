@@ -102,7 +102,7 @@ def swarm_land(repo, branch, test, root, sleep=lambda s: time.sleep(0.01)):
 
     if not hasattr(swarm_land, "mod"):
         from conftest import REPO
-        ld = importlib.machinery.SourceFileLoader("swarm_land_test", str(REPO / "swarm-land"))
+        ld = importlib.machinery.SourceFileLoader("swarm_land_test", str(REPO / "scripts/swarm-land"))
         swarm_land.mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_land_test", ld))
         ld.exec_module(swarm_land.mod)
     stdout, stderr = io.StringIO(), io.StringIO()

@@ -27,6 +27,19 @@ def test_runway_flags_short_prepaid_balance():
     assert O.runway_warnings(prov, NOW + dt.timedelta(hours=4)) == []
 
 
+def test_costbench_reads_only_configured_providers(tmp_path, monkeypatch):
+    calls, keyfile = [], tmp_path / "key"
+    keyfile.write_text("k")
+    monkeypatch.setattr(O.time, "sleep", lambda s: None)
+    monkeypatch.setattr(O.urllib.request, "urlopen", lambda req, timeout: calls.append(req.full_url) or (_ for _ in ()).throw(OSError()))
+    monkeypatch.setattr(O.config, "load", lambda: {"lanes": {"mine": {"gateway": "own"}}})
+    O.read_providers(NOW.isoformat(), tmp_path / "costs.tsv")
+    assert calls == []
+    monkeypatch.setattr(O.config, "load", lambda: {"lanes": {"mine": {"gateway": "prime", "key": f"file:{keyfile}"}}})
+    O.read_providers(NOW.isoformat(), tmp_path / "costs.tsv")
+    assert calls == [O.PRIME_WALLET]
+
+
 def test_go_rows_carry_resets_at():
     rows = O.go_rows({"rolling": {"percent": 5, "resetsAt": "2026-12-20T20:00:00Z", "status": "ok"}})
     assert rows == {"go_rolling_used_pct": 5, "go_rolling_resets_at": "2026-12-20T20:00:00Z"}, rows
@@ -47,6 +60,7 @@ def test_zen_provider_without_balance_api_records_daily_spend(tmp_path):
         ("b", "deepseek", None, "payg", f"{today}T11:00Z", 1.0, "estimated"),
         ("c", "deepseek", None, "payg", f"{yesterday}T10:00Z", 4.0, "estimated"),
         ("d", "other", "opencode zen", "payg", f"{today}T10:00Z", 99.0, "unknown"),
+        ("e", "deepseek", None, "payg", f"{today}T12:00Z", None, None),
     ])
     con.commit(); con.close()
     out = root / "provider_costs.tsv"
@@ -56,3 +70,4 @@ def test_zen_provider_without_balance_api_records_daily_spend(tmp_path):
     assert "\tzen\tspend_today_usd\t3.0\ttelemetry.db\n" in text, text
     assert "\tzen\tspend_7d_usd\t7.0\ttelemetry.db\n" in text, text
     assert "\tzen\tdays_observed_7d\t2\ttelemetry.db\n" in text, text
+    assert "\tzen\tunpriced_jobs_7d\t2\ttelemetry.db\n" in text, text

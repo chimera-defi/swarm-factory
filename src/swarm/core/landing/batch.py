@@ -1,4 +1,3 @@
-"""One chunking, overlap and bundle-text path for reviews, rebases and conflict fixes."""
 """One chunking, overlap and bundle path for reviews, rebases and conflict fixes: group queued briefs, fold or publish the batch, undo it."""
 import os, pathlib, re, subprocess, tempfile, time
 from swarm.core import brief as _cbrief

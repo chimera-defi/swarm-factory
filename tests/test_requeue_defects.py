@@ -39,7 +39,7 @@ def test_a_brief_parked_stuck_is_not_put_back_in_the_queue(swarm_stack):
 
 def test_requeue_duty_skips_work_folded_into_a_bundle(swarm_stack):
     stack = swarm_stack(LANES)
-    root, o = stack.root, stack.load("ops_loop")
+    root, o = stack.root, stack.load("swarm.ops_loop")
     (root / "done" / "m.md").write_text(f"cwd: {root}\nlane: any\nTask\n")
     (root / "queue-merged").mkdir()
     (root / "queue-merged" / "INDEX.tsv").write_text("merged-sw-x\tm-retry\t2026-12-24T02:36Z\tgroom\n")

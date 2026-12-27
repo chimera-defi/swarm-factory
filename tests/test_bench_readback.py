@@ -72,7 +72,17 @@ def test_bench_view_and_cmd_bench_print_windowed_rows_and_charts(tmp_path, capsy
     assert "day\tlane\tjobs" in out and "fw" in out and "-- charts" in out
 
     from swarm import cli
-    monkeypatch.setattr(cli, "hooks", types.SimpleNamespace(telemetry=tm))
+    monkeypatch.setattr(cli, "_telemetry", tm)
     cli.cmd_bench(types.SimpleNamespace(days=7, lane=None, json=True))
     got = json.loads(capsys.readouterr().out)
     assert got["days"] == 7 and len(got["rows"]) == len(rows)
+
+
+def test_chart_bar_columns_line_up_with_the_date_header():
+    days = ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27"]
+    rows = [{"day": "2026-12-21", "lane": "fw", "jobs": 1, "cost_usd": 0.0},
+            {"day": "2026-12-27", "lane": "fw", "jobs": 2, "cost_usd": 0.0}]
+    lines = bench.bench_charts(rows, days)
+    head, jobs = lines[0], next(l for l in lines if l.startswith("fw") and " jobs " in l)
+    assert head.index("12-27") + 4 == jobs.rindex(chr(0x2588))
+    assert jobs.rindex(chr(0x2588)) != head.index("12-23")

@@ -8,7 +8,9 @@ import types
 
 
 def commit(repo, text, msg):
-    (repo / "swarm_paths.py").write_text((deploy.CODE / "swarm_paths.py").read_text())
+    (repo / "src/swarm/core").mkdir(parents=True, exist_ok=True)
+    for d in ("src/swarm", "src/swarm/core"): (repo / d / "__init__.py").touch()
+    (repo / "src/swarm/core/paths.py").write_text((deploy.CODE / "src/swarm/core/paths.py").read_text())
     (repo / "app.py").write_text(text)
     for c in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg]): subprocess.run(["git", "-C", repo, *c], check=True)
     return subprocess.check_output(["git", "-C", repo, "rev-parse", "--short=12", "HEAD"], text=True).strip()
@@ -23,7 +25,7 @@ def repo(tmp_path, monkeypatch):
 
 
 def test_deploy_back_and_state(repo):
-    shas = [commit(repo, f"from swarm_paths import CODE, ROOT\nV = {n}\n", str(n)) for n in (1, 2, 3)]
+    shas = [commit(repo, f"import sys; sys.path.insert(0, 'src')\nfrom swarm.core.paths import CODE, ROOT\nV = {n}\n", str(n)) for n in (1, 2, 3)]
     for s in shas: deploy.point(deploy.build(s, repo), "deploy", repo)
     say = lambda: subprocess.check_output([sys.executable, "-c", "import app; print(app.V, app.ROOT, app.CODE.name)"], cwd=repo / "current", text=True).split()
     assert say() == ["3", str(repo), shas[2]]   # code from the release, state from the checkout
@@ -35,7 +37,7 @@ def test_deploy_back_and_state(repo):
 
 
 def test_a_running_process_keeps_its_release(repo):
-    a = commit(repo, "import swarm_paths\nprint('ready', flush=True)\ninput()\nimport late; print(late.V)\n", "a"); (repo / "late.py").write_text("V = 'a'\n"); a = commit(repo, (repo / "app.py").read_text(), "a2")
+    a = commit(repo, "import pathlib, sys; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / 'src')); from swarm.core import paths\nprint('ready', flush=True)\ninput()\nimport late; print(late.V)\n", "a"); (repo / "late.py").write_text("V = 'a'\n"); a = commit(repo, (repo / "app.py").read_text(), "a2")
     monkey = deploy.SMOKE; deploy.SMOKE = "pass"
     try:
         deploy.point(deploy.build(a, repo), "deploy", repo)
@@ -84,7 +86,8 @@ def test_the_check_runs_like_a_timer_and_an_unverified_release_is_rebuilt(repo, 
 
 
 def test_a_quarantined_duty_gets_a_new_try_in_a_new_release(monkeypatch):
-    import ops_loop, types
+    import types
+    from swarm import ops_loop
     monkeypatch.setattr(ops_loop, "tele", lambda: types.SimpleNamespace(log_step=lambda *a: None))   # no write to the live telemetry db
     def duty(st): return "ran"
     src = duty.__code__.co_filename
@@ -97,31 +100,35 @@ def test_a_release_runs_on_its_own_pinned_environment(repo, monkeypatch):
     (repo / "pyproject.toml").write_text('[project]\nname = "app"\nversion = "0"\nrequires-python = ">=3.11"\n')
     subprocess.run(["uv", "lock", "-q", "--offline"], cwd=repo, check=True)
     monkeypatch.setattr(deploy, "SMOKE", "import sys; assert '.venv' in sys.prefix, sys.prefix")
-    (repo / "land_ready.py").write_text(""); (repo / "landed_proof.py").write_text("")
+    landing = repo / "src" / "swarm" / "core" / "landing"; landing.mkdir(parents=True); (landing / "ready.py").write_text("")
     a = commit(repo, "V = 1\n", "a"); deploy.point(deploy.build(a, repo), "deploy", repo)
     assert deploy.behind(repo) == 0
     env = repo / "releases" / a / ".venv"
     (env / "BUILT").unlink(); (env / "bin" / "python").unlink(); deploy.build(a, repo)
     assert (env / "bin" / "python").exists()   # a sync that was cut off is finished before the release is used again
     tool = env.parent / "tool.py"   # started through `current`, a process stays in the release it started from when `current` moves
-    tool.write_text(f"import sys; sys.path.insert(0, {str(deploy.CODE)!r}); from routing import reexec_uv; reexec_uv(__file__); print(sys.prefix)")
+    tool.write_text(f"import sys; sys.path.insert(0, {str(deploy.CODE / 'src')!r}); from swarm.core.config import reexec_uv; reexec_uv(__file__); print(sys.prefix)")
     r = subprocess.run([repo / "current" / ".venv" / "bin" / "python", repo / "current" / "tool.py"], capture_output=True, text=True); assert r.stdout.strip() == str(env), r.stderr
-    (repo / "land_ready.py").write_text("import nothing_like_this\n"); commit(repo, "V = 2\n", "b")
+    (landing / "ready.py").write_text("import nothing_like_this\n"); commit(repo, "V = 2\n", "b")
     with pytest.raises(SystemExit, match="outside"): deploy.build("main", repo)
     assert deploy.current(repo) == a and deploy.behind(repo) == 1
 
 
-def test_deploy_crss_records_the_running_crss_commit_as_a_live_ref(tmp_path):
-    calls = []
+def test_the_companion_repo_is_installed_only_when_named_and_its_commit_is_a_live_ref(tmp_path, configure):
+    calls, ran = [], []
 
     def git(repo, *a):
         calls.append(a)
         return "abc123\n" if a[:2] == ("rev-parse", "HEAD") else ""
 
-    env = types.SimpleNamespace(WS=tmp_path, DRY=False, CRSS="crss", git=git,
-                                run=lambda *a, **k: (0, ""), log_line=lambda *a: None)
-    assert core_state.deploy_crss(env=env) == []
-    assert ("update-ref", "refs/swarm-live/crss", "abc123") in calls
+    env = types.SimpleNamespace(WS=tmp_path, DRY=False, git=git, log_line=lambda *a: None,
+                                run=lambda *a, **k: ran.append((a, k.get("cwd"))) or (0, ""))
+    configure({"ops.companion_repo": "", "ops.companion_install": []})
+    assert core_state.deploy_companion(env=env) == [] and not calls and not ran
+    configure({"ops.companion_repo": "tools", "ops.companion_install": ["./install.sh"]})
+    assert core_state.deploy_companion(env=env) == []
+    assert ("update-ref", "refs/swarm-live/companion", "abc123") in calls
+    assert [cwd for a, cwd in ran if a == ("./install.sh",)][0].endswith("/main")
 
 
 def test_drift_swarm_records_the_running_swarm_commit_as_a_live_ref(tmp_path):
@@ -144,3 +151,28 @@ def test_drift_swarm_records_the_running_swarm_commit_as_a_live_ref(tmp_path):
                                 deploy=types.SimpleNamespace(running=lambda root: None, current=lambda root: None))
     core_state.drift_swarm({}, env=env)
     assert ("update-ref", "refs/swarm-live/swarm", "deadbeef") in calls
+
+
+def test_drift_swarm_skips_modified_due_tsv_and_names_dirty_code(tmp_path):
+    subprocess.run(["git", "init", "-qb", "main", tmp_path], check=True)
+    (tmp_path / "DUE.tsv").write_text("a\n"); (tmp_path / "code.py").write_text("x=1\n")
+    for c in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]):
+        subprocess.run(["git", "-C", str(tmp_path), *c], check=True)
+    (tmp_path / "DUE.tsv").write_text("b\n")
+
+    def git(repo, *a):
+        if a[:2] == ("status", "--porcelain"):
+            return subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True).stdout.strip()
+        return {"rev-list": "deadbeef\n", "diff": ""}.get(a[0], "")
+
+    def run(*a, **k):
+        if a[:3] == ("systemctl", "--user", "show"): return 0, "2026-12-20 00:00:00 UTC"
+        if a[0] == "date": return 0, "1700000000"
+        if a[:3] == ("systemctl", "--user", "is-active"): return 0, ""
+        return 0, ""
+
+    env = types.SimpleNamespace(ROOT=tmp_path, DRY=False, git=git, run=run, log_line=lambda *a: None,
+                                deploy=types.SimpleNamespace(running=lambda root: None, current=lambda root: None))
+    assert core_state.drift_swarm({}, env=env) == []
+    (tmp_path / "code.py").write_text("x=2\n")
+    assert core_state.drift_swarm({}, env=env) == ["swarm checkout has uncommitted code: code.py"]

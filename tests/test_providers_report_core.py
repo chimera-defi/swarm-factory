@@ -73,10 +73,15 @@ def test_verdicts_rules_never_cost_drop_flat_plan():
     assert got == {"keep": "KEEP", "slow": "DROP", "bad": "DROP", "few": "TOO-FEW-JOBS", "flat": "KEEP"}, got
 
 
-def test_payg_lanes_and_order():
+def test_lane_classes_and_names_come_from_the_lane_config():
     assert R.payg_lanes({"a": {"billing": "payg"}, "b": {"billing": "plan"}, "c": {}}) == ("a",)
     assert R.payg_lanes(None) == ()
-    assert R.order("deepseek")[0] == 0 and R.order("prime")[0] == 1 and R.order("zzz")[0] == 2
+    assert [R.flat_lane(L) for L in ({"billing": "plan"}, {"billing": "free"}, {"paid": False}, {"billing": "promo", "paid": False}, {})] == [True, True, True, False, False]
+    rows = [{"provider": "Acme Cloud (Pro)"}, {"provider": "Mongo"}, {"provider": "OpenCode Go"}]
+    assert R.quota_row(rows, {"provider": "acme cloud"}) is rows[0] and R.quota_row(rows, {"gateway": "go"}) is rows[2] and R.quota_row(rows, {}) is None
+    assert R.plan_renewal({"plan_renews": "2026-11-30"}, NOW, 30).strftime("%m-%d") == "12-30" and R.plan_renewal({}, NOW, 30) is None
+    out = R.value_lines({n: dict(lane=n, flat=n != "prime", plan_usd=u) for n, u in (("acme", 20), ("zero", None), ("prime", None))}, None)
+    assert "within plan" in out[1] and "within plan" not in out[2] and "plan free" in out[3], "a lane's name decides nothing"
 
 
 def test_quota_report_rows_new_and_old_forms(tmp_path):
@@ -166,6 +171,11 @@ def test_save_value_and_value_lines(tmp_path):
     band = {"median_used": 0.25, "band": ["planA"], "standard": 4.0}
     line = R.save_value(rows, band, tmp_path, NOW)
     assert line.startswith("value: 1 rows -> VALUE.tsv") and (tmp_path / "VALUE.tsv").read_text().splitlines()[0].split("\t") == R.VALUE_COLS
+    first = (tmp_path / "VALUE.tsv").read_text().splitlines()[1]
+    new_year = dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc)   # still ISO week 2026-W53
+    R.save_value(rows, band, tmp_path, new_year); R.save_value(rows, band, tmp_path, new_year)
+    lines = (tmp_path / "VALUE.tsv").read_text().splitlines()
+    assert lines[1] == first and len(lines) == 3 and lines[2].startswith("2026-W53\tplanA\t"), lines
     out = R.value_lines(rows, band)
     assert any("planA" in l and "*band" in l for l in out)
     assert any(l.startswith("fair band") for l in out)
@@ -263,7 +273,7 @@ def test_north_star_prints_accuracy_and_dropped_work_guards_with_coverage(tmp_pa
 def test_north_star_sweep_at_0100z_picks_finished_operator_zone_day(monkeypatch):
     import types
     from swarm.core import scheduler
-    import ops_loop
+    from swarm import ops_loop
 
     monkeypatch.setenv("SWARM_TZ", "America/New_York")
     now = dt.datetime(2026, 12, 25, 1, 0, tzinfo=dt.timezone.utc).timestamp()
@@ -368,7 +378,7 @@ def test_reports_open_telemetry_db_read_only(swarm_stack, tmp_path, monkeypatch)
     """Every report reads the live store: a read-write open could lock out or change the runner's writes."""
     from conftest import lane
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401  (loads the swarm script, which wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (loads the swarm script, which wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep, scorecard, tokens
     monkeypatch.setattr(T, "ROOT", tmp_path); T.connect().close()
@@ -446,6 +456,71 @@ def test_rework_classes_kept_fixed_later_and_reverted(tmp_path):
     assert got["reworked_pct"] == 66.7, got
 
 
+def _mkrepo(tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+    (repo / "base.txt").write_text("b\n")
+    subprocess.run(["git", "-C", str(repo), "add", "base.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    return repo
+
+
+def _land(repo, files):
+    for name, text in files.items():
+        p = repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        subprocess.run(["git", "-C", str(repo), "add", name], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "land"], check=True)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _fix(repo, files, msg):
+    for name, text in files.items():
+        p = repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        subprocess.run(["git", "-C", str(repo), "add", name], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", msg], check=True)
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def test_shared_index_rows_only_match_on_overlapping_lines(tmp_path):
+    repo = _mkrepo(tmp_path)
+    (repo / "REQUIREMENTS.md").write_text("| id | w |\n| 1 | a |\n| 2 | b |\n")
+    subprocess.run(["git", "-C", str(repo), "add", "REQUIREMENTS.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "rows"], check=True)
+    land_a = _land(repo, {"REQUIREMENTS.md": "| id | w |\n| 1 | A |\n| 2 | b |\n"})
+    _fix(repo, {"REQUIREMENTS.md": "| id | w |\n| 1 | A |\n| 2 | b |\n| 3 | c |\n"}, "fix: other row")
+    land_b = _land(repo, {"REQUIREMENTS.md": "| id | w |\n| 1 | A |\n| 2 | B |\n| 3 | c |\n"})
+    _fix(repo, {"REQUIREMENTS.md": "| id | w |\n| 1 | A |\n| 2 | z |\n| 3 | c |\n"}, "fix: same row")
+    got = R.rework_counts(str(repo), [land_a, land_b], days=3)
+    # the fix on a different row of the shared index shares no other file and no overlapping line: kept
+    # the fix on the row the landing touched overlaps its changed lines: fixed
+    assert (got["landed"], got["kept"], got["fixed"], got["reverted"]) == (2, 1, 1, 0), got
+
+
+def test_shared_index_ignored_when_no_other_file_and_no_overlap(tmp_path):
+    repo = _mkrepo(tmp_path)
+    (repo / "REQUIREMENTS.md").write_text("| id |\n| 1 | x |\n")
+    subprocess.run(["git", "-C", str(repo), "add", "REQUIREMENTS.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "rows"], check=True)
+    landed = _land(repo, {"REQUIREMENTS.md": "| id |\n| 1 | x |\n| 2 | y |\n"})
+    _fix(repo, {"REQUIREMENTS.md": "| id |\n| 1 | x |\n| 2 | y |\n| 3 | z |\n"}, "fix: append another row")
+    got = R.rework_counts(str(repo), [landed], days=3)
+    assert (got["kept"], got["fixed"]) == (1, 0), got
+
+
+def test_direct_revert_counts_without_any_shared_file(tmp_path):
+    repo = _mkrepo(tmp_path)
+    landed = _land(repo, {"a.txt": "bug\n"})
+    _fix(repo, {"other.txt": "x\n"}, f"fix: revert it\n\nThis reverts commit {landed}\n")
+    got = R.rework_counts(str(repo), [landed], days=3)
+    assert (got["reverted"], got["kept"]) == (1, 0), got
+
+
 def test_pulse_summary_answer_line_counts_queue_run_cap_and_success():
     """req-verify-8: a repeat question gets the pulse Answer line without a model call."""
     from swarm.addons import operator as op
@@ -476,9 +551,29 @@ def test_rework_line_and_study_report_reworked_share(tmp_path, monkeypatch):
     monkeypatch.setitem(R.PULSE, "telemetry", tele)
     monkeypatch.setattr(cli.views, "study_view", lambda *a, **k: None)
     monkeypatch.setattr(R, "north_star_lines", lambda **k: [])
-    monkeypatch.setitem(cli.hooks.__dict__, "telemetry", tele)
+    monkeypatch.setattr(cli, "_telemetry", tele)
     import contextlib, io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         cli.cmd_study(types.SimpleNamespace(days=3))
     assert want in buf.getvalue(), buf.getvalue()
+
+
+def test_index_match_is_by_basename_word_or_extension():
+    from swarm.addons import rework as W
+    for f in ("REQUIREMENTS.md", "docs/index.html", "a/brief-list.py", "src/x.tsv", "cfg.toml"):
+        assert W._idx(f), f
+    for f in ("stable.py", "portable.md", "playlist.py", "tables/x.py", "src/required_x.py"):
+        assert not W._idx(f), f
+
+
+def test_line_keys_use_the_plus_and_minus_header_paths(tmp_path):
+    from swarm.addons import rework as W
+    repo = _mkrepo(tmp_path)
+    sha = _land(repo, {"x b/list.md": "-- a/fake\n"})
+    subprocess.run(["git", "-C", str(repo), "rm", "-q", "x b/list.md"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "rm"], check=True)
+    gone = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    cache = {}
+    W._read_lines(str(repo), [sha, gone], cache)
+    assert set(cache[(str(repo), sha)]) == set(cache[(str(repo), gone)]) == {"x b/list.md"}

@@ -1,4 +1,5 @@
-"""Per-job and per-day dollar caps and host broker for paid media jobs."""
+"""Paid media jobs under a job and a day limit, and web search. The provider, its models and its prices are the `media` settings; the API
+shape is APIMart's (submit, poll a task, download)."""
 import base64
 import fcntl
 import hashlib
@@ -17,16 +18,11 @@ from decimal import Decimal, InvalidOperation
 from swarm.core import config as core_config
 from swarm.core import paths as _paths
 from swarm.core import secrets as core_secrets
-from swarm.core.paths import CODE, ROOT
+from swarm.core import settings
+from swarm.core.paths import ROOT
 
-_ROUTING_FILE = "routing" + ".json"
-_SOURCE_ROUTING = _ROUTING_FILE
-ROUTING_PATH = pathlib.Path(os.environ.get("SWARM_ROUTING") or pathlib.Path(os.environ.get("CRSS_HOME") or "~/.config/crss").expanduser() / _ROUTING_FILE)
-PRICES_PATH = CODE / "media_prices.tsv"
 LEDGER_HEADER = "ts\tday\tjob\tkey\tmodel\tunits\tusd\tstate\ttask"
 LEDGER_COLS = tuple(LEDGER_HEADER.split("\t"))
-BASE = os.environ.get("MEDIA_BASE_URL", "https://api.apimart.ai")
-DEFAULT_MODEL = {"music": "flowmusic", "video": "seedance-2.5"}
 DEFAULT_SECONDS = {"music": 10, "video": 5}
 EXT = {"music": ".wav", "video": ".mp4"}
 
@@ -55,67 +51,18 @@ def _lines(path, label):
     except OSError as e: raise Refused(f"{label} unreadable: {e}")
 
 
-def price_table(path=None):
-    """{model: {unit, usd, source, date}} from media_prices.tsv; UNKNOWN/blank prices are listed but not priced. Malformed rows refuse."""
-    lines = _lines(PRICES_PATH if path is None else path, "media_prices.tsv")
-    if lines is None: return {}
-    rows = {}
-    for i, line in enumerate(lines, 1):
-        if not line.strip() or line.lstrip().startswith("#"): continue
-        cols = [c.strip() for c in line.split("\t")]
-        if cols[:2] == ["model", "unit"]: continue
-        if len(cols) < 3 or not cols[0]: raise Refused(f"media_prices.tsv row {i} needs model, unit, usd")
-        model, unit, usd = cols[:3]
-        source = cols[3] if len(cols) > 3 else ""
-        date = cols[4] if len(cols) > 4 else ""
-        if usd.upper() in ("", "UNKNOWN", "-", "?"):
-            rows[model] = {"unit": unit, "usd": None, "source": source or "UNKNOWN", "date": date}
-        else:
-            rows[model] = {"unit": unit, "usd": str(_num(usd, f"media_prices.tsv row {i} usd")), "source": source or "media_prices.tsv", "date": date}
-    return rows
+def _setting(conf, key):
+    return settings.get(f"media.{key}", {"media": conf if isinstance(conf, dict) else {}})
 
 
-def _routing_load(path):
-    return core_config.load(path, strict=False)
-
-
-routing_load = _routing_load
-secret_value = core_secrets.file_value
-
-
-class _RoutingCompat:
-
-    """Compatibility facade for the old `routing` attribute: PATH and load forward to this module's hooks."""
-    PATH = property(lambda s: ROUTING_PATH, lambda s, v: globals().__setitem__("ROUTING_PATH", v))
-    load = property(lambda s: routing_load, lambda s, v: globals().__setitem__("routing_load", v))
-    secret_value = property(lambda s: secret_value, lambda s, v: globals().__setitem__("secret_value", v))
-
-
-routing = _RoutingCompat()
-
-
-def config(path=None, routing_load_fn=None):
-    loader = routing_load if routing_load_fn is None else routing_load_fn
-    p = pathlib.Path(path) if path is not None else pathlib.Path(ROUTING_PATH)
-    try: raw = loader(p)
+def config(path=None):
+    """The `media` section of the routing file."""
+    try: raw = core_config.load(path, strict=False)
     except (OSError, ValueError, SystemExit) as e: raise Refused(f"no readable routing config: {e}")
-    conf = raw.get("media") if isinstance(raw, dict) else None
-    if conf is None: conf = {}
+    conf = raw.get("media") or {}
     if not isinstance(conf, dict): raise Refused("media config is not an object")
-    conf = dict(conf)
-    table = price_table()
-    prices, sources, units = {}, {}, {}
-    for m, r in table.items():
-        sources[m] = r["source"]
-        units[m] = r["unit"]
-        if r["usd"] is not None: prices[m] = r["usd"]
-    rp = conf.get("prices")
-    if rp is not None and not isinstance(rp, dict): raise Refused("media.prices is not an object")
-    for m, v in (rp or {}).items():
-        prices[m] = v
-        sources[m] = _SOURCE_ROUTING
-    conf.update(prices=prices, price_sources=sources, price_units=units)
-    return conf
+    if not isinstance(conf.get("prices") or {}, dict): raise Refused("media.prices is not an object")
+    return dict(conf)
 
 
 class Budget:
@@ -124,14 +71,12 @@ class Budget:
     def __init__(self, max_usd=None, conf=None, spent=0, day_spent=None):
         conf = config() if conf is None else (conf or {})
         if not isinstance(conf, dict): raise Refused("media config is not an object")
-        self.cap = _num(conf.get("job_usd", 0), "media.job_usd")
+        self.cap = _num(_setting(conf, "job_usd"), "media.job_usd")
         if max_usd is not None: self.cap = min(self.cap, _num(max_usd, "max_usd"))
-        self.day_cap = _num(conf.get("day_usd", 0), "media.day_usd")
+        self.day_cap = _num(_setting(conf, "day_usd"), "media.day_usd")
         prices = conf.get("prices") or {}
         if not isinstance(prices, dict): raise Refused("media.prices is not an object")
         self.prices = prices
-        self.sources = conf.get("price_sources") or {}
-        self.units = conf.get("price_units") or {}
         self.spent = _num(spent, "job spent")
         self.day_spent = _num(day_spent, "day spent") if day_spent is not None else Decimal(0)   # both caps default to $0: an absent day_usd still caps the day
 
@@ -156,7 +101,6 @@ class Budget:
 
 def job_base(job):
     """The base job id a requeued/continuation brief shares, so a requeue does not reset its job spend."""
-    import re
     return _paths.CHAIN.sub("", str(job or ""))
 
 
@@ -221,16 +165,11 @@ def redact(text, key=None):
     return s.replace(str(key), "[KEY]") if key else s
 
 
-def key_path(conf=None):
-    p = (conf or {}).get("key") if isinstance(conf, dict) else None
-    return pathlib.Path(os.path.expanduser(str(p or os.environ.get("MEDIA_KEY_FILE") or "~/secrets/apimart_api_key")))
-
-
 def read_key(conf=None):
-    """The provider key read from its file at call time only. Its value is never returned in a record or printed."""
-    p = key_path(conf)
-    try: return secret_value(p.read_text())
-    except OSError as e: raise Refused(f"no media key file: {p}") from e
+    """The provider key, read at call time only. Its value is never returned in a record or printed."""
+    key = core_secrets.get(_setting(conf, "key"))
+    if not key: raise Refused("no media key: set media.key to env:NAME or file:PATH")
+    return key
 
 
 def validate_download_url(url):
@@ -258,9 +197,10 @@ def validate_download_url(url):
 
 class Client:
 
-    """Small APIMart HTTP client with an injectable opener for tests; the key is read at request time, never stored on the instance."""
+    """Small HTTP client with an injectable opener for tests; the key is read at request time, never stored on the instance."""
     def __init__(self, base=None, key=None, opener=None, timeout=120, conf=None):
-        self.base = (base or BASE).rstrip("/")
+        self.base = (base or _setting(conf, "base_url")).rstrip("/")
+        if not self.base: raise Refused("media jobs are off: set media.base_url")
         self._key, self._opener, self.timeout, self._conf = key, opener, timeout, conf
 
     def _key_value(self):
@@ -362,13 +302,15 @@ def parse_spec(spec):
     return d
 
 
-def music_body(prompt, model="flowmusic", title="track", seconds=10, version="lyria-3.5", bpm=None):
-    body = {"model": model, "version": version, "title": title, "sound_prompt": prompt, "length": _json_num(_positive(seconds, "seconds"))}
+def music_body(prompt, model="", title="track", seconds=10, version=None, bpm=None):
+    model, _, alias = str(model).partition("@")
+    version = version or alias
+    body = {"model": model, **({"version": version} if version else {}), "title": title, "sound_prompt": prompt, "length": _json_num(_positive(seconds, "seconds"))}
     if bpm not in (None, ""): body["bpm"] = str(_positive(bpm, "bpm"))
     return body
 
 
-def video_body(prompt, model="seedance-2.5", seconds=5, resolution=None, image_url=None):
+def video_body(prompt, model="", seconds=5, resolution=None, image_url=None):
     base, _, res_alias = str(model).partition("@")
     body = {"model": base, "prompt": prompt, "duration": _json_num(_positive(seconds, "seconds")), "resolution": resolution or res_alias or "720p"}
     if image_url:
@@ -379,7 +321,7 @@ def video_body(prompt, model="seedance-2.5", seconds=5, resolution=None, image_u
 
 def billable_units(kind, body, model, conf):
     """Units the configured price is for. A brief cannot name units: that would reprice the same provider call under its cap."""
-    unit = str((conf.get("price_units") or {}).get(model) or "").strip().lower()
+    unit = str(_setting(conf, "price_units").get(model) or "").strip().lower()
     if unit in ("track", "clip", "generation", "request", "image"): return Decimal(1)
     if unit == "second" or kind != "music":
         return _positive(body.get("duration", body.get("length")), "billable seconds")
@@ -395,14 +337,14 @@ def _task_id(reply):
     raise MediaError("provider submit reply has no task id")
 
 
-def music(client, prompt=None, *, body=None, model="flowmusic", title="track", seconds=10, version="lyria-3.5", bpm=None):
+def music(client, prompt=None, *, body=None, model="", title="track", seconds=10, version=None, bpm=None):
     """POST /v1/music/generations -> task id. Accepts a prebuilt body (so the cache key and request cannot drift)."""
     b = body if body is not None else music_body(prompt, model=model, title=title, seconds=seconds, version=version, bpm=bpm)
     if not isinstance(b, dict): raise Refused("music body must be an object")
     return _task_id(client.post("/v1/music/generations", b))
 
 
-def video(client, prompt=None, *, body=None, model="seedance-2.5", seconds=5, resolution=None, image_url=None):
+def video(client, prompt=None, *, body=None, model="", seconds=5, resolution=None, image_url=None):
     """POST /v1/videos/generations -> task id. Accepts a prebuilt body."""
     b = body if body is not None else video_body(prompt, model=model, seconds=seconds, resolution=resolution, image_url=image_url)
     if not isinstance(b, dict): raise Refused("video body must be an object")
@@ -492,27 +434,39 @@ def _resolve(cwd, raw):
     return p if p.is_absolute() else pathlib.Path(cwd) / p
 
 
+def _inside(cwd, raw, what):
+    """The real path of a file a brief names. Agents write briefs, so a path (or a link) that leaves the job's folder is refused."""
+    base = pathlib.Path(cwd).resolve()
+    p = _resolve(base, raw).resolve()
+    if p == base or not p.is_relative_to(base) or ".git" in p.relative_to(base).parts: raise Refused(f"{what} is not a file in the job's folder: {raw}")
+    return p
+
+
 def _hash_input(raw, cwd, what="media input"):
-    p = _resolve(cwd, raw)
+    p = _inside(cwd, raw, what)
     try: return _file_sha(p)
     except OSError as e: raise Refused(f"{what} unreadable: {p}: {e}") from e
 
 
-def _build_request(s, job, cwd):
+def _build_request(s, job, cwd, conf=None):
     kind, prompt = s["kind"], s.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip(): raise Refused("media spec needs a non-empty prompt")
     prompt = prompt.strip()
-    model = _safe_cell(str(s.get("model") or DEFAULT_MODEL[kind]).strip(), f"{kind} model")
+    default = str(_setting(conf, "default_models").get(kind) or "")
+    model = str(s.get("model") or default).strip()
+    if not model: raise Refused(f"no {kind} model: name one in the brief or in media.default_models")
+    if model == default.partition("@")[0]: model = default   # the bare name of the default model keeps its version
+    model = _safe_cell(model, f"{kind} model")
     seconds = _positive(s.get("seconds", s.get("duration", DEFAULT_SECONDS[kind])), "seconds")
     raw_inputs = s.get("inputs") or []   # one path string is one input, not one per character
     inputs = [_hash_input(raw, cwd) for raw in ([raw_inputs] if isinstance(raw_inputs, (str, os.PathLike)) else list(raw_inputs))]
     if kind == "music":
         body = music_body(prompt, model=model, title=str(s.get("title") or s.get("name") or "track").strip(), seconds=seconds,
-                          version=str(s.get("version") or "lyria-3.5"), bpm=s.get("bpm"))
+                          version=s.get("version"), bpm=s.get("bpm"))
         return "music", model, body, inputs
     image_url = s.get("image_url")
     if s.get("image"):
-        p = _resolve(cwd, s["image"])
+        p = _inside(cwd, s["image"], "media input image")
         try: data = p.read_bytes()
         except OSError as e: raise Refused(f"media input image unreadable: {p}: {e}") from e
         inputs.insert(0, hashlib.sha256(data).hexdigest())
@@ -532,15 +486,7 @@ def request_key(body, inputs):
 def _resolved_conf(conf):
     if conf is None: return config()
     if not isinstance(conf, dict): raise Refused("media config is not an object")
-    c = dict(conf)
-    if isinstance(c.get("prices"), dict):
-        src = dict(c.get("price_sources") or {})
-        for m in c["prices"]: src.setdefault(m, _SOURCE_ROUTING)
-        c["price_sources"] = src
-        if not isinstance(c.get("price_units"), dict):
-            try: c["price_units"] = {m: r["unit"] for m, r in price_table().items()}
-            except Refused: c["price_units"] = {}
-    return c
+    return dict(conf)
 
 
 def _price(conf, model):
@@ -599,16 +545,16 @@ def fetch(job, spec, *, client=None, dest=None, cwd=None, root=None, out_dir=Non
     root = pathlib.Path(root).resolve() if root is not None else ROOT
     out_dir = pathlib.Path(out_dir).resolve() if out_dir is not None else root / "out"
     cwd_path = pathlib.Path(cwd).resolve() if cwd is not None else root
-    kind, model, body, inputs = _build_request(s, job, cwd_path)
+    confx = _resolved_conf(conf)
+    kind, model, body, inputs = _build_request(s, job, cwd_path, confx)
     ckey = request_key(body, inputs)
     ledger = root / "media_spend.tsv"
     now = time.time() if now is None else now
     iso, day = _ts(now), ledger_day(now)
-    raw_dest = dest if dest is not None else (s.get("out") or s.get("dest") or s.get("output"))
-    dest_path = _resolve(cwd_path, raw_dest) if raw_dest is not None else out_dir / f"{job}{EXT[kind]}"
+    named = s.get("out") or s.get("dest") or s.get("output")
+    dest_path = _resolve(cwd_path, dest) if dest is not None else _inside(cwd_path, named, "media output") if named else out_dir / f"{job}{EXT[kind]}"
     receipt_path = out_dir / f"{job}.media.receipt.json"
     state_paths = _state_paths(out_dir, job)
-    confx = _resolved_conf(conf)
 
     cached = _cached(out_dir, ckey)
     if cached is not None:
@@ -683,7 +629,6 @@ def fetch(job, spec, *, client=None, dest=None, cwd=None, root=None, out_dir=Non
     receipt = {
         "job": job, "kind": kind, "model": body["model"],
         "units": _json_num(units_val), "unit_price_usd": _json_num(unit_price),
-        "price_source": (confx.get("price_sources") or {}).get(body["model"], "unknown"),
         "vendor_task_id": tid, "cache_key": ckey, "request_sha256": ckey,
         "artifact": str(dest_path), "artifact_sha256": sha,
         "settled_charge_usd": None if resp_cost is None else _json_num(resp_cost),
@@ -703,15 +648,12 @@ def fetch(job, spec, *, client=None, dest=None, cwd=None, root=None, out_dir=Non
     return receipt
 
 
-SEARCH_KEY = core_config.site_path("omp_key")
-SEARCH_URL = "https://cloud.stencil.so/v1/search"
 SEARCH_RETRY_S = 2
 
 
 def _search_key():
-    try: key = SEARCH_KEY.read_text().strip()
-    except OSError: key = ""
-    if not key: sys.exit(f"search failed: no key (missing, unreadable or empty: {SEARCH_KEY})")
+    key = core_secrets.get(settings.get("search.key"))
+    if not key: sys.exit("search failed: no key: set search.key to env:NAME or file:PATH")
     return key
 
 def _search_fetch(req):
@@ -727,10 +669,12 @@ def _search_fetch(req):
         time.sleep(SEARCH_RETRY_S)
 
 def search(words):
-    """`swarm search QUERY...`: web search billed to the OMP pass (Stencil Cloud /v1/search, Parallel's response shape). Any host swarm job may call it."""
+    """`swarm search QUERY...`: web search through the API at search.url (Parallel's request and response shape)."""
     q = " ".join(words).strip()
     if not q: sys.exit("usage: swarm search QUERY...")
-    req = urllib.request.Request(SEARCH_URL, data=json.dumps({"objective": q, "search_queries": [q], "mode": "fast"}).encode(),
+    url = settings.get("search.url")
+    if not url: sys.exit("search is not configured: set search.url and search.key")
+    req = urllib.request.Request(url, data=json.dumps({"objective": q, "search_queries": [q], "mode": "fast"}).encode(),
                                  headers={"Authorization": "Bearer " + _search_key(), "Content-Type": "application/json", "User-Agent": "swarm-websearch"})
     body = _search_fetch(req)
     for r in body.get("results", [])[:8]:

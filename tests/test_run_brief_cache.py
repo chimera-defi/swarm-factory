@@ -30,7 +30,7 @@ def _count_io(run, monkeypatch, target):
         return real_scan(text, conf)
 
     monkeypatch.setattr(pathlib.Path, "read_text", read_text)
-    monkeypatch.setattr(run.routing, "privacy_scan", scan)
+    monkeypatch.setattr("swarm.core.privacy.privacy_scan", scan)
     return reads, scans
 
 

@@ -1,7 +1,7 @@
 """Text and log parsing for telemetry: Claude session transcripts, box logs and failure classification; never opens the database."""
 import datetime as dt, json, pathlib, re, sqlite3, time
 
-from swarm.core import causes
+from swarm.core import causes, settings, tools
 from swarm.core import paths as _paths
 from swarm.core.paths import ROOT
 
@@ -82,15 +82,10 @@ _DEFAULT_HOME = pathlib.Path.home()
 _DEFAULT_CLAUDE = _DEFAULT_HOME / ".claude" / "projects"
 HOME = _DEFAULT_HOME
 CLAUDE_PROJECTS = _DEFAULT_CLAUDE
-CLAUDE_RATES = {  # USD per million tokens: input, output, cache write (1.25x), cache read (0.10x)
-    "haiku": (1.0, 5.0, 1.25, 0.10), "sonnet": (3.0, 15.0, 3.75, 0.30), "opus": (5.0, 25.0, 6.25, 0.50),
-    "opus-legacy": (15.0, 75.0, 18.75, 1.50), "default": (3.0, 15.0, 3.75, 0.30),
-}
 CLAUDE_MAX_AGE_D = 3   # ~/.claude/projects holds tens of GB; only transcripts touched in the last days are read (a full scan killed the ingest at ~200 s)
 BOX_LOG_HEADERS = ("sandbox agent37 ", "sandbox ssh ")
 BOX_TOKENS_RE = re.compile(r"^box-tokens in=(\d+) out=(\d+) cache=(\d+)(?: cr=(\d+) cw=(\d+) reason=(\d+) model=(\S+) variant=(\S+) gen_ms=(\d+) gen_tok=(\d+))? t0=(\d+)(?: tool_calls=(\d+))?\s*$", re.M)
 BOX_RES_RE = re.compile(r"^box-resources mem_kb=(\d+) cpu_s=([\d.]+) t0=(\d+)\s*$", re.M)
-SUBQ_USAGE_RE = re.compile(r"^subq: \$([\d.]+) \((\d+) in, (\d+) out, ([\d.]+)s\)\s*$", re.M)
 NOOP_MODEL_STOPPED = re.compile(r"(?i)model_reply_empty|model did not answer|ended its turn without a response|ended cancelled|model_call_unavailable|no response from|stopped responding|model stopped")
 NOOP_TESTS_FAILED = re.compile(r"(?i)\btests?\b[^\n]{0,60}\bfail|\bfail(?:ed|ing)?\b[^\n]{0,40}\btests?\b|failed: \d+|\btests? failed\b|FAILED")
 NOOP_REPORT = re.compile(r"(?i)\b(nothing (?:was |has been )?changed|no changes?(?: (?:were |was )?(?:made|needed))?|made no changes|nothing (?:to|needed to) change|nothing needed changing|could\s*not find|couldn't find|cannot find|can't find|unable to find)\b")
@@ -133,12 +128,10 @@ def _claude_projects(home=None, projects=None, root=None, path=None, claude_dir=
     return p
 
 def claude_rate(model):
-    """(input, output, cache_write, cache_read) USD per Mtok for a Claude model id."""
-    m = (model or "").lower()
-    if "haiku" in m: return CLAUDE_RATES["haiku"]
-    if "sonnet" in m: return CLAUDE_RATES["sonnet"]
-    if "opus" in m: return CLAUDE_RATES["opus-legacy" if re.search(r"opus[-_.]?(3|4(?![-_.]?[56]))", m) else "opus"]
-    return CLAUDE_RATES["default"]
+    """(input, output, cache_write, cache_read) USD per Mtok from `prices.models`: the longest listed name inside the model id; None when none is."""
+    prices, m = settings.get("prices.models"), (model or "").lower()
+    row = next((prices[k] for k in sorted(prices, key=len, reverse=True) if k.lower() in m), None)
+    return row and (row["in"], row["out"], row.get("cache_write", 1.25 * row["in"]), row.get("cache", row["in"]))
 
 def _claude_num(v):
     try: return float(v)
@@ -162,7 +155,7 @@ def _claude_records(projects=None, home=None, root=None, path=None, claude_dir=N
     pdir = _claude_projects(home=home, projects=projects, root=root, path=path, claude_dir=claude_dir)
     out, seen = [], set()
     if not pdir or not pathlib.Path(pdir).is_dir(): return out
-    rates = rates or {}; keys = [keys] if isinstance(keys, str) else (keys or []); keys = [str(k).lower() for k in keys if k]
+    rates = dict(rates or {}); keys = [keys] if isinstance(keys, str) else (keys or []); keys = [str(k).lower() for k in keys if k]
     age_cut = time.time() - (max_age_d if max_age_d is not None else CLAUDE_MAX_AGE_D) * 86400; pp = pathlib.Path(pdir)
     for f in sorted(pp.rglob("*.jsonl")):
         if keys and not any(k in str(f).lower() for k in keys): continue
@@ -196,7 +189,7 @@ def _claude_records(projects=None, home=None, root=None, path=None, claude_dir=N
                 if not cw and isinstance(usage.get(k), dict): cw = sum(_claude_num(x) for x in usage[k].values())
             cr, cw = int(_claude_num(cr)), int(_claude_num(cw))
             ri, ro, rw, rr = rates.get(model) or rates.get("default") or (None,) * 4
-            if ri is None: ri, ro, rw, rr = claude_rate(model)
+            if ri is None: ri, ro, rw, rr = rates[model] = claude_rate(model) or (0,) * 4   # no price: the cost stays 0, which reads as unknown
             est = (inp * ri + outp * ro + cw * rw + cr * rr) / 1e6
             explicit = d.get("costUSD", d.get("cost_usd"))
             try: explicit = float(explicit) if explicit is not None else 0.0
@@ -219,8 +212,9 @@ def claude_stream_totals(days, age_days, projects=None):
         b["cost"] += r["cost_usd"]; b["n"] += 1
     return list(agg.values())
 
-def claude_lane(lane, L):
-    return (L or {}).get("tool") == "claude" or lane == "haiku"
+def claude_lane(L):
+    """True when this lane's usage is in Claude Code's session files."""
+    return tools.of(L or {}).session_files
 
 def claude_job_records(recs, job, st, en, cwd=None):
     """Transcript usage rows for one job: exact time window plus the job/base id in the transcript path, cwd, project or session."""
@@ -324,20 +318,18 @@ def media_receipt(job, root=None):
     return None
 
 def settings_of(job, lane, started, tol=120, root=None):
-    """run.py's per-job record beside the log (out/<job>.<lane>.json) when it belongs to this run (start times match); else None."""
+    """The runner's per-job record beside the log (out/<job>.<lane>.json) when it belongs to this run (start times match); else None."""
     try: d = json.loads((pathlib.Path(root or ROOT) / "out" / f"{job}.{lane}.json").read_text())
     except (OSError, ValueError): return None
     try: t = float(d.get("started"))
     except (TypeError, ValueError): return None
     return d if abs(t - started.timestamp()) <= tol else None
 
-def subq_log(job, lane, root=None):
-    """(usd, input, output, seconds) from a subq job's last usage line in out/<job>.<lane>.log, else None."""
-    if lane != "subq": return None
+def log_totals(job, lane, tool, root=None):
+    """(usd, input, output, seconds) from the closing line of a tool that states them, else None."""
     try: text = (pathlib.Path(root or ROOT) / "out" / f"{job}.{lane}.log").read_text(errors="replace")
     except OSError: return None
-    ms = SUBQ_USAGE_RE.findall(text)
-    return (float(ms[-1][0]), int(ms[-1][1]) or None, int(ms[-1][2]) or None, float(ms[-1][3])) if ms else None
+    return tools.of(tool).totals(text)
 
 def _box_log(job, lane, root=None):
     """The box run's log text for this job, or None: the main log when it is the box's, else the kept .box.log, never both."""
@@ -573,48 +565,10 @@ def gen_stats(ms):
     u = [m for m in ms if m["out"] and m["gen"] >= MIN_GEN_S]
     return sum(m["out"] for m in u), sum(m["gen"] for m in u), "msg_net" if u and all(m["net"] for m in u) else "msg_incl_tool" if u else None
 
-HAMSTER_RE = re.compile(r"^hamster: wall=([\d.]+)s spent=\$([\d.]+) balance=\$([\d.]+) model=(\S+)(?: tool_calls=(\d+))?(?: tokens=in=(\d+))?(?: out=(\d+))?(?: tokens=out=(\d+))?(?: tokens~est=(\d+))?(?: prompt_bytes=(\d+) answer_bytes=(\d+))?\s*$", re.M)
-
-def hamster_line(text):
-    """Last `hamster: wall=.. spent=$.. balance=$.. model=..` line: optionally followed by a reported tool count, measured reply tokens or a brief/answer-byte estimate."""
-    ms = HAMSTER_RE.findall(text or "")
-    if not ms: return None
-    wall, spent, balance, model, calls, tin, tout, toutonly, est, pb, ab = ms[-1]
-    out = dict(wall_s=float(wall), cost_usd=float(spent), balance_usd=float(balance), model_res=model, tool_calls=int(calls) if calls else None,
-               est_in=int(pb) // 4 if pb else None, est_out=int(ab) // 4 if ab else None)
-    if tin or tout or toutonly:
-        out.update(tokens_in=int(tin) if tin else None, tokens_out=int(tout or toutonly) if (tout or toutonly) else None)
-    if est: out["tokens_est"] = int(est)
-    return out
-
-def devin_usage(text):
-    """Usage fields a devin/devinhaiku log actually prints (JSON usage object or key=value tokens/tool_calls/tps lines); {} when none."""
-    out = {}
-    for line in (text or "").splitlines():
-        s = line.strip(); pairs = ()
-        if s.startswith("{") and "usage" in s:
-            try: d = json.loads(s)
-            except ValueError: continue
-            u = d.get("usage") if isinstance(d.get("usage"), dict) else d
-            if isinstance(u, dict):
-                pairs = (("input_tokens", ("input_tokens", "prompt_tokens")), ("output_tokens", ("output_tokens", "completion_tokens")),
-                         ("cache_read", ("cache_read_input_tokens", "cache_read_tokens")), ("cache_write", ("cache_creation_input_tokens", "cache_write_tokens")),
-                         ("tool_calls", ("tool_calls",)), ("tps", ("tps", "tokens_per_s")), ("cost_usd", ("cost_usd", "costUSD")))
-                for k, names in pairs:
-                    for n in names:
-                        if isinstance(u.get(n), (int, float)) and not isinstance(u.get(n), bool):
-                            out.setdefault(k, float(u[n]) if k in ("tps", "cost_usd") else int(u[n])); break
-        if (m := re.search(r"\btokens?\s+in=(\d+)\s+out=(\d+)(?:.*?\b(?:tps|tok/s)=([\d.]+))?", s)):
-            out.setdefault("input_tokens", int(m[1])); out.setdefault("output_tokens", int(m[2]))
-            if m[3]: out.setdefault("tps", float(m[3]))
-        for key, pat in (("input_tokens", r"\b(?:input_tokens|tokens_in|tokens_in_fresh)=(\d+)"), ("output_tokens", r"\b(?:output_tokens|tokens_out)=(\d+)"),
-                         ("tool_calls", r"\btool_calls=(\d+)"), ("tps", r"\b(?:tps|tok/s)=([\d.]+)"), ("cost_usd", r"\b(?:cost_usd|spent_usd)=([\d.]+)")):
-            if (m := re.search(pat, s, re.I)): out.setdefault(key, float(m[1]) if key in ("tps", "cost_usd") else int(m[1]))
-    return out
-
 def usage_note(tool, lane=None, found=None):
     """Explicit unsupported/no-data marker for what a tool's log does not expose, and the estimated marker for brief/answer-byte token estimates; None when nothing is known missing."""
-    if tool not in ("hamster", "devin"): return None
+    adapter = tools.of(tool)
+    if not adapter.log_usage: return None
     f = found or {}
     est = f.get("tokens_est") is not None and not any(f.get(k) is not None for k in ("tokens_in", "input_tokens", "tok_in_fresh", "tokens_out"))
     label = f"{tool}/{lane}" if lane and lane != tool else tool
@@ -626,34 +580,17 @@ def usage_note(tool, lane=None, found=None):
     missing = [n for n, ok in (("tokens", measured),
                  ("tps", f.get("tps") is not None), ("tool_calls", f.get("tool_calls") is not None)) if not ok]
     if not missing: return None
-    if tool == "hamster" and f.get("tool_calls") is None and not measured: return f"unsupported: {label} log exposes cost/wall/model only; no {','.join(missing)}"
+    if adapter.log_exposes and f.get("tool_calls") is None and not measured: return f"unsupported: {label} log exposes {adapter.log_exposes} only; no {','.join(missing)}"
     if len(missing) == 3: return f"no-data: {label} log exposes no tokens/tps/tool_calls"
     return f"unsupported: {label} log exposes only some usage; no {','.join(missing)}"
 
 def tool_log_vals(tool, text, lane=None):
-    """jobs columns (and usage_note) from what a hamster/devin log actually exposes; absent fields stay None, never zero-looking."""
-    if tool == "hamster":
-        h = hamster_line(text); out = {}
-        if h:
-            if h["cost_usd"] > 0: out.update(cost_usd=h["cost_usd"], cost_source="reported")
-            if h["model_res"]: out["model_res"] = h["model_res"]
-            if h["tool_calls"] is not None: out["tool_calls"] = h["tool_calls"]
-            if h.get("tokens_in") is not None or h.get("tokens_out") is not None:
-                out.update(tokens_in=h.get("tokens_in"), tokens_out=h.get("tokens_out"))
-            elif h.get("tokens_est") is not None: out["tokens_est"] = h["tokens_est"]
-        out["usage_note"] = usage_note(tool, lane, out)
-        if h and h["est_in"] is not None:   # never in the token columns: its own steps are hidden, so this is far below what it used
-            out["usage_note"] = f"{out['usage_note'] or ''}; estimated text only in={h['est_in']} out={h['est_out']}".lstrip("; ")
-        return out
-    if tool == "devin":
-        u = devin_usage(text); out = {}
-        if u.get("input_tokens") is not None: out.update(tokens_in=u["input_tokens"], tok_in_fresh=u["input_tokens"])
-        if u.get("output_tokens") is not None: out.update(tokens_out=u["output_tokens"], tok_output=u["output_tokens"])
-        if u.get("cache_read") is not None: out["tok_cache_read"] = u["cache_read"]
-        if u.get("cache_write") is not None: out["tok_cache_write"] = u["cache_write"]
-        if u.get("tool_calls") is not None: out["tool_calls"] = u["tool_calls"]
-        if u.get("tps") is not None: out["tps"] = u["tps"]
-        if u.get("cost_usd"): out.update(cost_usd=u["cost_usd"], cost_source="reported")
-        out["usage_note"] = usage_note(tool, lane, u)
-        return out
-    return {}
+    """jobs columns (and usage_note) from what a tool's log actually exposes; absent fields stay None, never zero-looking."""
+    adapter = tools.of(tool)
+    if not adapter.log_usage: return {}
+    out = adapter.usage(text); extra = out.pop("note", "")
+    if out.get("cost_usd"): out["cost_source"] = "reported"
+    else: out.pop("cost_usd", None)
+    out["usage_note"] = usage_note(tool, lane, out)
+    if extra: out["usage_note"] = f"{out['usage_note'] or ''}; {extra}".lstrip("; ")
+    return out

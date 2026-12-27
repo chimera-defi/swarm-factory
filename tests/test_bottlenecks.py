@@ -13,6 +13,16 @@ def test_unreadable_is_never_shown_as_zero_or_as_met(tmp_path, monkeypatch):
     assert all(l.startswith("?  ") for l in B.bottleneck_lines(m)[1:])
 
 
+
+def test_figures_stand_alone_until_the_config_holds_targets(monkeypatch):
+    cfg = {}
+    monkeypatch.setattr(B.settings, "get", lambda key, *a: cfg.get(key, {}))
+    first = lambda: [l for l in B.bottleneck_lines({"unmerged": 9, "ok_pct": 90}) if "BOTTLENECKS" in l or "unmerged" in l or "ended ok" in l]
+    assert first() == ["-- BOTTLENECKS (now) --", "   unmerged lane branches: 9", "   jobs that ended ok, 24 h: 90%"]
+    cfg.update({"pulse.targets": {"unmerged": 5, "ok_pct": 85}, "pulse.baselines": {"unmerged": 20}})
+    assert first() == ["-- BOTTLENECKS (now | baseline | target) --", "-> unmerged lane branches: 9 | 20 | 5", "ok jobs that ended ok, 24 h: 90% | - | 85%"]
+
+
 def test_shares_and_restacks(tmp_path, monkeypatch):
     monkeypatch.setattr(B, "_sh", lambda *a: "a: Consumed 1min 30s CPU time.\nb: Consumed 1h 500ms CPU time, 2G memory peak.\n" if a[0] == "journalctl" else "")
     con = sqlite3.connect(":memory:")
@@ -47,6 +57,6 @@ def test_landing_times_and_own_claude_use():
     con.executescript("""CREATE TABLE jobs (id, queued, ended, landed); CREATE TABLE lands (job_row_id, ts); CREATE TABLE claude_usage_proj (day, project, cost_usd);
         INSERT INTO jobs VALUES ('a','2026-12-23T01:00Z','2026-12-23T02:00Z',0),('b','2026-12-23T01:00Z','2026-12-23T02:00Z',0),('c','2026-12-22T01:00Z','2026-12-22T02:00Z',1);
         INSERT INTO lands VALUES ('a','2026-12-23T03:00Z'),('b','2026-12-23T11:00Z');
-        INSERT INTO claude_usage_proj VALUES ('2026-12-22','x-swarm-rearch',2),('2026-12-22','x-swarm-work-job',50);""")
+        INSERT INTO claude_usage_proj VALUES ('2026-12-22','x-swarm-rework',2),('2026-12-22','x-swarm-work-job',50);""")
     within, wait, finished, cents = B.landing_times(con, NOW, "2026-12-22T12:00Z")
     assert within == 50 and abs(wait - 6) < .01 and abs(finished - 5) < .01 and cents == 200

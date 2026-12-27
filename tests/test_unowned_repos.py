@@ -6,6 +6,7 @@ import time
 from conftest import commit, git, lane, mkrepo, point_root
 from fixtures_land import add_worktree, land_cfg, make_branch, ready, train_state
 from swarm.core import queue
+from swarm.core.landing import branch
 
 
 def test_unowned_repos_get_no_sweeps():
@@ -15,8 +16,8 @@ def test_unowned_repos_get_no_sweeps():
 
 def test_the_train_neither_lists_nor_merges_an_unowned_repo(swarm_stack, tmp_path):
     st = swarm_stack({"plain": lane()}, repos={"unowned": ["old"]})
-    import land_ready
-    import merge_train as M
+    from swarm.core.landing import ready as land_ready
+    from swarm.core.landing import train as M
     point_root(st.root, M)
     point_root(st.root, land_ready)
     old, kept = mkrepo(tmp_path / "old"), mkrepo(tmp_path / "kept")
@@ -33,12 +34,12 @@ def test_the_train_neither_lists_nor_merges_an_unowned_repo(swarm_stack, tmp_pat
 
 def test_the_status_line_counts_owner_prs_as_the_landing_pass_does(swarm_stack, tmp_path):
     st = swarm_stack({"plain": lane()}, repos={"unowned": ["old"]})
-    import merge_train as M
+    from swarm.core.landing import train as M
     point_root(st.root, M)
     row = lambda tid, repo: {"state": "tested", "repo": str(tmp_path / repo), "tid": tid}
     (st.root / "train.json").write_text(json.dumps({"branches": {f"lane/{t}-swarm": row(t, r) for t, r in (("a", "app"), ("b", "app"), ("c", "app"), ("d", "old"))}}))
     for t in "abcd": ready(st.root, t)
-    line = lambda: M.status_line(st.root, 0, {"auto": []})
+    line = lambda: branch.status_line(st.root, 0, {"auto": []})
     assert "awaiting owner PR 3)" in line()
     (st.root / "LAND_SHARE.md").write_text("# Landing\n\nTested owner-PR rows: owner needed 1, already merged 1, land_skip 1\n")
     assert "tested 1 " in line() and "awaiting owner PR 1), nothing to land 2" in line()
@@ -46,7 +47,7 @@ def test_the_status_line_counts_owner_prs_as_the_landing_pass_does(swarm_stack, 
 
 def test_done_but_not_landed_counts_only_open_builds_in_owned_repos(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()}, repos={"unowned": ["old"]})
-    import ops_loop  # noqa: F401  (wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "live"
@@ -82,7 +83,7 @@ def test_fill_skips_unowned_repos(swarm_stack, tmp_path):
     env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root),
            "SWARM_ROUTING": str(st.routing)}
     env.pop("SWARM_SWEEP_DUE", None)
-    p = subprocess.run([sys.executable, str(REPO / "fill.py"), "r1", "hunt"],
+    p = subprocess.run([sys.executable, str(REPO / "src/swarm/fill.py"), "r1", "hunt"],
                        cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stderr
     queued = sorted(f.name for f in (st.root / "queue").glob("hunt-*.md"))
@@ -92,7 +93,8 @@ def test_fill_skips_unowned_repos(swarm_stack, tmp_path):
 def test_reviews_on_unowned_repo_are_not_queued_or_started(swarm_stack, tmp_path, monkeypatch):
     from swarm.core import config
     st = swarm_stack({"any": lane()}, repos={"unowned": ["old"]})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     monkeypatch.setattr(config, "unowned", lambda: {"old"})
     r = mkrepo(tmp_path / "old")
@@ -107,19 +109,19 @@ def test_reviews_on_unowned_repo_are_not_queued_or_started(swarm_stack, tmp_path
 
 
 def test_a_flat_guard_duty_patch_does_not_outlive_its_test(monkeypatch):
-    import ops_loop
+    from swarm import ops_loop
     fake = lambda st, duty, day=None: "patched"
     monkeypatch.setattr(ops_loop, "guard_duty", fake)
     assert ops_loop.guard_duty({}, lambda st: "") == "patched"
 
 
 def test_a_fresh_ops_loop_import_after_a_flat_patch_wires_the_owner_guard_duty():
-    saved = sys.modules.pop("ops_loop", None)
+    saved = sys.modules.pop("swarm.ops_loop", None)
     try:
-        import ops_loop
+        from swarm import ops_loop
         from swarm.addons import operator as op
         assert callable(ops_loop.guard_duty) and callable(op.guard_duty) and op.guard_duty.__module__ == op.__name__
     finally:
-        sys.modules.pop("ops_loop", None)
+        sys.modules.pop("swarm.ops_loop", None)
         if saved is not None:
-            sys.modules["ops_loop"] = saved
+            sys.modules["swarm.ops_loop"] = saved

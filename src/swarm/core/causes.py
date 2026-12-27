@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-# Error wording absorbed from run.py and telemetry.py.
+# Error wording absorbed from the runner and telemetry.
 QUOTA = re.compile(
     r"(?:http|status|status code|error)\W{0,8}(?:402|403|429)\b|"
     r"freeusagelimit|gousagelimit|hit your usage limit|usage limit (?:has been )?(?:reached|exceeded)|"

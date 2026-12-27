@@ -12,7 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from swarm.core import config as _config, paths as _paths, secrets as _secrets
+from swarm.core import config as _config, paths as _paths, secrets as _secrets, settings, tools
 
 _DB = "telemetry" + ".db"   # the meter table's file name; the composition root overrides it, so this file never names its state
 
@@ -80,24 +80,24 @@ def _fresh_usage(lane, L, root, ts, vals, now):
     """A POOL_USAGE row older than GO_STALE_S stays valid under a planned skip."""
     if now - ts <= GO_STALE_S: return True
     if _hold_until(root, L, now): return True
-    if lane == "fireworks" or L.get("gateway") == "fireworks":
+    if settings.lane(L, "meter") == "browser":
         if not all(k in vals for k in ("monthly", "session")) or not boost_line(L, now): return False
         return now - ts <= (2 if vals["session"] >= 0.60 or vals["monthly"] >= 0.80 else 6) * 3600 + 3600
     return any(v >= 0.98 and k != "balance" for k, v in vals.items()) and any(reading_reset(w, ts) > now for w in quota_windows(L, lane))
 
 def due(lane, root=None, cfg=None, now=None, held=None, reset=None):
-    """(due, reason) for a plan meter read: Fireworks skips while Ultra Fast is on (6 h / 2 h high use), hourly after; other plan meters skip while spent/held with a future reset."""
+    """(due, reason) for a plan meter read: a browser meter skips while a timed boost is on (6 h / 2 h high use), hourly after; other plan meters skip while spent/held with a future reset."""
     root = pathlib.Path(root or "."); now = _now(now)
     cfg = cfg or _load(); L = (cfg.get("lanes") or {}).get(lane)
     if not isinstance(L, dict): return True, "no lane config"
     gw = L.get("gateway") or lane; hold = _hold_until(root, L, now)
-    if lane == "fireworks" or gw == "fireworks":
+    if settings.lane(L, "meter") == "browser":
         r = max(hold, reset if reset and reset > now else 0)
         if held or r: return (False, f"held until {iso_ts(r)}") if r else (True, "held with unknown or past reset")
-        row = _usage_row(root, "fireworks", ("monthly", "session"))
-        if row is None: return True, "no good fireworks row"
+        row = _usage_row(root, gw, ("monthly", "session"))
+        if row is None: return True, f"no good {gw} row"
         ts, vals = row; age = now - ts
-        if age < -300: return True, "fireworks row in the future"
+        if age < -300: return True, f"{gw} row in the future"
         if boost_line(L, now):
             high = vals["session"] >= 0.60 or vals["monthly"] >= 0.80
             return age >= (2 if high else 6) * 3600, f"Ultra Fast on; last row {age / 3600:.1f}h old" + (" (high use)" if high else "")
@@ -123,13 +123,13 @@ def due(lane, root=None, cfg=None, now=None, held=None, reset=None):
         return (False, f"{state} until {iso_ts(r)}") if r else (True, f"{state} with unknown or past reset")
     return True, "read due"
 
-NO_API_URLS = {
+NO_API_URLS = {   # gateway -> where a person reads the quota
     "opendesign": ("https://open-design.ai/cloud/dashboard", "Cloud Console -> Plan & balance / Usage (5h + 7d windows)"),
     "devin": ("https://app.devin.ai/settings/usage", "Settings > Usage & limits (daily + weekly; no 5h window on Pro)"),
 }
 
-def no_api_lanes(root):
-    """[(lane, url, note)] from NO_API.md, else the built-in list (lanes whose quota must be read in Chrome)."""
+def no_api_lanes(root, cfg=None):
+    """[(lane, url, note)] from NO_API.md, else the lanes of cfg whose provider has no quota API (read its page in a browser)."""
     try: text = (pathlib.Path(root or ".") / "NO_API.md").read_text()
     except OSError: text = ""
     out = []
@@ -137,14 +137,14 @@ def no_api_lanes(root):
         c = [x.strip() for x in line.strip().strip("|").split("|")]
         if len(c) >= 2 and c[0] and c[0].lower() not in ("lane", "---") and "://" in c[1]:
             out.append((c[0], c[1], c[2] if len(c) > 2 else ""))
-    return out or [(lane, url, note) for lane, (url, note) in NO_API_URLS.items()]
+    return out or [(lane, *NO_API_URLS[L["gateway"]]) for lane, L in ((cfg or _load()).get("lanes") or {}).items() if L.get("gateway") in NO_API_URLS]
 
 def _report_rows(root, lanes, now):
     """Newest QUOTA_CHROME report mapped to configured lanes: (file, [(lane, row)])."""
     f, rows = _providers().quota_report_rows(root, now) if _providers else (None, [])
     provider = {}
     if rows:
-        for ln, pv in _providers().PROVIDER_OF.items(): provider.setdefault(pv.lower(), ln)
+        for ln, L in lanes.items(): provider.setdefault(_providers().provider_name(L), ln)
         provider = sorted(provider.items(), key=lambda kv: -len(kv[0]))
     out = []
     for row in rows:
@@ -196,11 +196,8 @@ def _lane_aliases(cfg):
     pairs = [(str(x or "").strip().lower(), name) for name, L in lanes.items()
              for x in (name, L.get("gateway"), str(L.get("model") or "").split("/")[0])]
     aliases = {token: name for token, name in pairs if token}
-    for alias, lane in (("command code", "commandcode"), ("open design", "opendesign")):
-        aliases[alias] = lane if lane in lanes else aliases.get(lane, "")
-    go_lanes = [n for n, L in lanes.items() if str(L.get("gateway", "")).lower() == "go"]
-    if go_lanes: aliases["go"] = "godeepseek" if "godeepseek" in go_lanes else go_lanes[0]
-    else: aliases["go"] = next((c for c in ("godeepseek", "go") if c in lanes), aliases.get("go", ""))
+    for words, gateway in (("command code", "commandcode"), ("open design", "opendesign"), ("go", "go")):
+        aliases[words] = next((n for n, L in lanes.items() if str(L.get("gateway", "")).lower() == gateway), aliases.get(gateway, ""))
     aliases.update({name.strip().lower(): name for name in lanes})  # Explicit lane names outrank shared gateways and model prefixes.
     return {k: v for k, v in aliases.items() if k and v}
 
@@ -391,7 +388,7 @@ def quota_pulse_lines(R, root=None, now=None):
     for q in rows:
         tp = f" target {q['target_pct']:.0f}%" if q.get("target_pct") is not None else ""
         lines.append(f"{q['lane']:12} {quota_window_cell(q)}{tp} ({q['source']})")
-    for lane, url, note in no_api_lanes(root):
+    for lane, url, note in no_api_lanes(root, R):
         if lane in (R.get("lanes") or {}): lines.append(f"no API: {lane} read {url} in Chrome ({note})")
     return lines
 
@@ -429,7 +426,7 @@ def operator_meter(root, conf, lane, action):
     wins = _quota.lane_windows(lane, conf["lanes"][lane])
     if action == "reset":
         vals, extra = {w["kind"]: 0 for w in wins}, " (operator reset)"
-        if lane == "devin" or conf["lanes"][lane].get("gateway") == "devin": (pathlib.Path(root) / "devin_quota.json").unlink(missing_ok=True)
+        if marker := tools.of(conf["lanes"][lane]).quota_marker(conf["lanes"][lane], ""): (pathlib.Path(root) / marker).unlink(missing_ok=True)
     else:
         if not (mm := re.fullmatch(r"used=(\d+(?:\.\d+)?)", action)): sys.exit("meter: action must be reset or used=NN")
         vals, extra = {("daily" if any(w["kind"] == "daily" for w in wins) else wins[0]["kind"]): float(mm[1])}, " (operator read)"
@@ -439,7 +436,7 @@ def operator_meter(root, conf, lane, action):
 
 
 # --- Hourly plan-lane API probes -> METERS.md / NO_API.md ---
-PROBE_SLEEP, PROBE_LANES = 1.5, ("vercel", "omp", "godeepseek", "commandcode", "prime", "primepaid")
+PROBE_SLEEP = 1.5
 class Stopped(Exception): pass
 def _probe_key(path): return _secrets.file_value(pathlib.Path(os.path.expanduser(path)).read_text())
 def _probe_get(url, key, opener=urllib.request.urlopen, timeout=20):
@@ -459,17 +456,16 @@ def _dig(d, path):
     for k in path.split("."):
         d = d.get(k) if isinstance(d, dict) else None
     return d
-# lane -> (url, windows, extra): window = (kind, path, used, cap, reset, scale, need_cap); cap None = already a percent/fraction.
+# probe name -> (url, windows, extra): window = (kind, path, used, cap, reset, scale, need_cap); cap None = already a percent/fraction.
 PROBES = {
     "prime": ("https://api.primeintellect.ai/api/v1/billing/wallet?limit=1&offset=0", (), "balance"),
-    "primepaid": ("https://api.primeintellect.ai/api/v1/billing/wallet?limit=1&offset=0", (), "balance"),
     "vercel": ("https://ai-gateway.vercel.sh/v1/credits",
         (("5h", "token_pass.window", "used", "limit", "resets_at", 100, 0),
          ("monthly", "token_pass", "remaining", "granted", "resets_at", -100, 1)), "vercel"),
-    "omp": ("https://cloud.stencil.so/v1/usage",
+    "stencil": ("https://cloud.stencil.so/v1/usage",
         (("5h", "windows.rolling5h", "usedFraction", None, "resetsAt", 100, 0),
-         ("weekly", "windows.weekly7d", "usedFraction", None, "resetsAt", 100, 0)), "omp"),
-    "godeepseek": ("https://opencode.ai/inference/go/v1/usage",
+         ("weekly", "windows.weekly7d", "usedFraction", None, "resetsAt", 100, 0)), "plan"),
+    "go": ("https://opencode.ai/inference/go/v1/usage",
         (("5h", "usage.rolling", "percent", None, "resetsAt", 1, 0),
          ("weekly", "usage.weekly", "percent", None, "resetsAt", 1, 0),
          ("monthly", "usage.monthly", "percent", None, "resetsAt", 1, 0)), "go"),
@@ -477,8 +473,12 @@ PROBES = {
         (("5h", "windowLimits.fiveHour", "used", "cap", "resetAt", 100, 0),
          ("weekly", "windowLimits.weekly", "used", "cap", "resetAt", 100, 0)), "cc"),
 }
-def _probe_reply(lane, b, now):
-    _, wins, extra = PROBES[lane]
+def probe_name(L):
+    """Which entry of PROBES reads this lane's quota: its `meter`, else its gateway; empty when neither names one."""
+    name = settings.lane(L, "meter") or L.get("gateway")
+    return name if name in PROBES else ""
+def _probe_reply(name, b, now):
+    _, wins, extra = PROBES[name]
     vals, resets = {}, {}
     for kind, path, uk, ck, rk, scale, need_cap in wins:
         o = _dig(b, path)
@@ -492,14 +492,14 @@ def _probe_reply(lane, b, now):
         resets[kind] = _probe_ts(o.get(rk), now)
     if extra == "balance": return vals, resets, {"balance": f"{float(b.get('balance_usd') or 0):.2f}USD"}, False
     if extra == "vercel": tp = b.get("token_pass") or {}; return vals, {**resets, "monthly": resets.get("monthly")}, {"balance": f"{b.get('balance')}USD", "total_used": f"{b.get('total_used')}USD", "granted": tp.get("granted"), "remaining": tp.get("remaining")}, False
-    if extra == "omp": return vals, resets, {"plan": str((b.get("plan") or {}).get("name") or "n/a")}, False
+    if extra == "plan": return vals, resets, {"plan": str((b.get("plan") or {}).get("name") or "n/a")}, False
     if extra == "go": return vals, resets, {"plan": "go"}, False
     c = b.get("credits") or {}
     return vals, resets, {"credits": f"{sum(float(c.get(k) or 0) for k in ('monthlyCredits', 'purchasedCredits', 'freeCredits')):.2f}USD"}, any(bool(((b.get("windowLimits") or {}).get(k) or {}).get("exceeded")) for k in ("fiveHour", "weekly"))
-def _probe_lane(lane, L, key, opener, cache, sleep, now):
-    url = PROBES[lane][0]
-    if url not in cache: cache[url] = _probe_get(url, key, opener)
-    return _probe_reply(lane, cache[url], now)
+def _probe_lane(name, key, opener, cache, now):
+    url = PROBES[name][0]
+    if (url, key) not in cache: cache[url, key] = _probe_get(url, key, opener)   # two accounts of one provider give two answers
+    return _probe_reply(name, cache[url, key], now)
 def _probe_last(root, lane, now):
     try: lines = (root / "METERS.md").read_text().splitlines()
     except OSError: return None
@@ -514,7 +514,7 @@ def probe_due(root, lane, L, now):
     return now - m["at"] >= _quota.recheck_s(_quota.lane_windows(lane, L), now)
 def write_no_api(root, cfg):
     root = pathlib.Path(root); lanes = cfg.get("lanes") or {}
-    rows = [f"| {lane} | {url} | {note} |" for lane, (url, note) in NO_API_URLS.items() if lane in lanes]
+    rows = [f"| {lane} | {url} | {note} |" for gateway, (url, note) in NO_API_URLS.items() for lane, L in lanes.items() if L.get("gateway") == gateway]
     if not rows: return
     text = "# Lanes with no quota API — read these in Chrome\n\n| lane | url | what to read |\n|---|---|---|\n" + "\n".join(rows) + "\n"
     p = root / "NO_API.md"; root.mkdir(parents=True, exist_ok=True)
@@ -522,9 +522,10 @@ def write_no_api(root, cfg):
         tmp = p.with_suffix(".tmp"); tmp.write_text(text); tmp.replace(p)
 def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep):
     root = pathlib.Path(_paths.ROOT if root is None else root); cfg = cfg or _load(); lanes = cfg.get("lanes") or {}
-    now = _now(now); cache, done, stop = {}, [], ""
-    for lane in sorted(l for l in (*PROBE_LANES, *NO_API_URLS) if l in lanes):
-        if lane in NO_API_URLS:
+    now = _now(now); cache, done, stopped = {}, [], {}
+    for lane in sorted(lanes):
+        L = lanes[lane]; name = probe_name(L)
+        if not name and L.get("gateway") in NO_API_URLS:
             rec = quota_chrome_readings(root, cfg, now).get(lane)
             if rec and rec.get("vals") and now - rec["at"] <= 86400:
                 last = _probe_last(root, lane, now)
@@ -532,22 +533,23 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
                 _quota.write_meter_line(root, lane, rec["vals"], rec["resets"], now, at=rec["at"], note=f" (QUOTA_CHROME {rec['source']})")
                 done.append(lane)
             continue
-        L = lanes[lane]
-        if not probe_due(root, lane, L, now): continue
-        keypath = L.get("key") or ("~/secrets/opencode_api.key" if lane == "godeepseek" else "")
+        if not name or not probe_due(root, lane, L, now): continue
+        host = PROBES[name][0].split("/")[2]
+        if host in stopped: done.append(f"{lane}:stopped"); continue   # it refused this round's call: no second one, but other providers are read
+        keypath = L.get("key") or (str(_config.site_path("opencode_key") or "") if L.get("gateway") == "go" else "")   # OpenCode's own provider: one key for all its gateways
         if not keypath: continue
-        try: vals, resets, extra, held = _probe_lane(lane, L, _probe_key(keypath), opener, cache, sleep, now)
-        except Stopped as e: stop = str(e); break
+        try: vals, resets, extra, held = _probe_lane(name, _probe_key(keypath), opener, cache, now)
+        except Stopped as e: stopped[host] = str(e); done.append(f"{lane}:stopped"); continue
         except Exception as e: done.append(f"{lane}:{type(e).__name__}"); continue
         if vals or extra: _quota.write_meter_line(root, lane, vals, resets, now, extra, held); done.append(lane)
         sleep(PROBE_SLEEP)
     write_no_api(root, cfg)
-    return ", ".join(done) + (f"; stopped on {stop}" if stop else "") or "up to date"
+    return ", ".join(done) + (f"; stopped on {', '.join(stopped.values())}" if stopped else "") or "up to date"
 def probe_run(root=None, cfg=None, now=None, dry=False): return "dry: would probe quota" if dry else probe_all(root, cfg, now)
 
 
-def apply_ultrafast(d, now=None):
-    """Set fireworks.boost from a meter read when active and valid; return the end ISO only when a new window starts."""
+def apply_ultrafast(name, d, now=None):
+    """Set the lane's boost from a meter read when active and valid; return the end ISO only when a new window starts."""
     try:
         now = time.time() if now is None else now
         model, end = d.get("ultrafastModel"), d.get("ultrafast_end")
@@ -559,7 +561,7 @@ def apply_ultrafast(d, now=None):
         if e is None or not 0 < e - now <= 48 * 3600: return None
         new = []
         def mut(r):
-            lane = (r.get("lanes") or {}).get("fireworks")
+            lane = (r.get("lanes") or {}).get(name)
             if isinstance(lane, dict):
                 if (gone := lane.get("boost_cleared") or {}).get("until") == end: return   # errors cleared this window's boost: wait for the next one
                 lane.pop("boost_cleared", None)
@@ -605,14 +607,14 @@ def parse_reply(stdout):
     return {"error": "bad numbers: " + " ".join(f"{k}={v!r}" for k, v in bad.items())} if bad else d
 
 
-def append_row(root, d, now=None):
+def append_row(root, d, now=None, gateway="fireworks"):
     now = time.time() if now is None else now
     with open(pathlib.Path(root) / "POOL_USAGE.tsv", "a") as fh:
-        fh.write(f"{int(now)}\tfireworks\t0\tmonthly={float(d['monthly'])/100:.4f} session={float(d['session'])/100:.4f}\n")
+        fh.write(f"{int(now)}\t{gateway}\t0\tmonthly={float(d['monthly'])/100:.4f} session={float(d['session'])/100:.4f}\n")
 
 
-def refresh_fw_meters(root, d, now=None):
-    """Refresh the hand-written fireworks METERS.md line from one Chrome read (monthly + session->daily windows),
+def refresh_fw_meters(root, d, now=None, lane="fireworks"):
+    """Refresh the lane's METERS.md line from one dashboard read (monthly + session->daily windows),
     replacing the older lane lines so a stale suspend= reading cannot stand in for a real meter."""
     now = time.time() if now is None else now
     resets = {}
@@ -623,54 +625,59 @@ def refresh_fw_meters(root, d, now=None):
             ms = 0
         if ms > 0: resets[kind] = ms / 1000.0
     vals = {"monthly": float(d.get("monthly") or 0), "daily": float(d.get("session") or 0)}
-    _quota.write_meter_line(root, "fireworks", vals, resets, now, replace=True)
+    _quota.write_meter_line(root, lane, vals, resets, now, replace=True)
 
 
-def handle_reply(stdout, root=None, now=None):
+def handle_reply(stdout, root=None, now=None, lane="fireworks", gateway="fireworks"):
     """Parse one child reply; append exactly one POOL_USAGE row on success, nothing on error."""
     d = parse_reply(stdout)
     if "error" in d: print("fw_meter: signed out" if d["error"] == "signed out" else f"fw_meter: {d}"); return 1
-    append_row(pathlib.Path(root or _paths.ROOT), d, now)
-    refresh_fw_meters(pathlib.Path(root or _paths.ROOT), d, now)
-    if end := apply_ultrafast(d, now): print(f"fw_meter Ultra Fast until {end}")
+    append_row(pathlib.Path(root or _paths.ROOT), d, now, gateway)
+    refresh_fw_meters(pathlib.Path(root or _paths.ROOT), d, now, lane)
+    if end := apply_ultrafast(lane, d, now): print(f"fw_meter Ultra Fast until {end}")
     print("fw_meter ok", d)
     return 0
 
 
 def fw_meter(argv=None, run=None):
-    """`swarm fw-meter [--root DIR]`: the Fireworks Nexus plan meter -> POOL_USAGE.tsv. The numbers exist only in the signed-in
-    dashboard (no API-key endpoint), so one read-only Chrome child reads them."""
+    """`swarm fw-meter [--root DIR]`: the plan meter of the lane with `meter: "browser"` -> POOL_USAGE.tsv. Off unless a lane asks for it:
+    Fireworks shows these numbers only in its signed-in dashboard, so this starts a Claude session that opens the page in your own browser."""
     argv = argv or []
     root = pathlib.Path(argv[argv.index("--root") + 1]) if "--root" in argv and argv.index("--root") + 1 < len(argv) else _paths.ROOT
-    ok, why = due("fireworks", root)
+    cfg = _load(); lane = next(iter(settings.lanes_with("meter", cfg, "browser")), None)
+    if not lane: print('fw_meter: no lane has "meter": "browser"'); return 1
+    ok, why = due(lane, root, cfg)
     if not ok: print(f"fw_meter skip: {why}"); return 0
-    run = run or (lambda: subprocess.run(["timeout", "400", "claude", "-p", "--chrome", "--permission-mode", "bypassPermissions", "--model", "haiku"],
-                                         input=FW_PROMPT, capture_output=True, text=True))
-    return handle_reply(getattr(run(), "stdout", "") or "", root=root)
+    run = run or (lambda: subprocess.run(["timeout", "400", "claude", "-p", "--chrome", *(x for flag, key in (("--permission-mode", "meter.browser_permission_mode"), ("--model", "meter.browser_model"))
+                                                                                       if (v := settings.get(key, cfg)) for x in (flag, v))], input=FW_PROMPT, capture_output=True, text=True))
+    return handle_reply(getattr(run(), "stdout", "") or "", root=root, lane=lane, gateway=cfg["lanes"][lane].get("gateway") or lane)
 
 
-def _flyrouter_get(path):
-    key = _secrets.get("file:~/secrets/flyrouter_api.key")
+def _flyrouter_get(path, key):
     req = urllib.request.Request("https://api.flyrouter.ai" + path, headers={"Authorization": "Bearer " + key, "User-Agent": "swarm-client/1.0"})
     with urllib.request.urlopen(req, timeout=30) as f:
         return json.load(f)
 
 
 def flyrouter_guard():
-    """FlyRouter is used for its free model only: on any recorded charge, cap the lane to 0 and tell the operator."""
-    used = float(_flyrouter_get("/v1/dashboard/billing/usage").get("total_usage") or 0)
+    """FlyRouter is used for its free model only: on any recorded charge, cap its lanes to 0 and send an alert."""
+    lanes = {n: L for n, L in (_load().get("lanes") or {}).items() if L.get("gateway") == "flyrouter"}
+    key = next((L["key"] for L in lanes.values() if L.get("key")), None)
+    if not key: print('flyrouter_guard: no lane with gateway "flyrouter" and a key'); return 1
+    try: used = float(_flyrouter_get("/v1/dashboard/billing/usage", _probe_key(key)).get("total_usage") or 0)
+    except (OSError, ValueError) as e: print(f"flyrouter_guard: usage not read: {type(e).__name__}"); return 1
     if used <= 0:
         return 0
     changed = [False]
     def _cap(data):
-        lane = data["lanes"]["flyrouter"]
-        if not lane["cap"]:
-            return
-        lane["cap"] = 0
-        data["bounds"]["flyrouter"] = [0, 0]
-        changed[0] = True
+        for name in lanes:
+            if not data["lanes"][name].get("cap"): continue
+            data["lanes"][name]["cap"] = 0
+            data.setdefault("bounds", {})[name] = [0, 0]
+            changed[0] = True
     _config.save_routing(_cap)
     if not changed[0]:
         return 0
-    subprocess.run([str(_config.site_path("notify_op")), f"FlyRouter charged (usage {used}); the swarm lane is off."])
+    text = f"FlyRouter charged (usage {used}); its swarm lane is off."; print(text)
+    if cmd := settings.alert_cmd("swarm", text): subprocess.run(cmd)
     return 1

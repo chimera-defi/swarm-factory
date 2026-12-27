@@ -1,8 +1,8 @@
 #!/bin/bash
-# Record the README's worked example on a clean install: record.sh OUT.cast [MODEL]
+# Record the README's worked example on a clean install: record.sh OUT.cast MODEL (or MODEL=... in the environment), a model your opencode can use, such as a free one from `opencode models`
 # Everything happens in a temporary home, with no keys and nothing from yours. Waits longer than 2 s are shortened in the recording.
 set -eu
-src=$(cd "$(dirname "$0")/../.." && pwd); out=$(realpath -m "$1"); model=${2:-opencode/deepseek-v4.1-flash-free}
+src=$(cd "$(dirname "$0")/../.." && pwd); out=$(realpath -m "${1:?usage: record.sh OUT.cast MODEL}"); model=${2:-${MODEL:?usage: record.sh OUT.cast MODEL}}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 home=$tmp/home; mkdir -p "$home/bin" "$home/.config/crss" "$home/workspace"
 exec 3>&1; log() { echo "record: $*" >&3; }

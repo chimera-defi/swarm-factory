@@ -5,7 +5,7 @@ from conftest import commit, git, lane, mkrepo
 
 def test_done_but_not_landed_reads_the_status_sha_when_telemetry_has_no_head(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()}, repos={"unowned": ["old"]})
-    import ops_loop  # noqa: F401  (wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "live"

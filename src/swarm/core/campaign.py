@@ -1,11 +1,11 @@
 """Campaign view over briefs carrying `campaign: ID` (or an ASKS row id): report, landing plan and reconcile.
-The flat modules it reads arrive in _CAMPAIGN_HOOKS, wired by the campaign.py shim."""
+What it may not import arrives in _CAMPAIGN_HOOKS, set by swarm.cli."""
 import json, os, pathlib, re, shutil, subprocess, tempfile
 
-from swarm.core.paths import ROOT  # noqa: F401 (the campaign.py shim and its tests set it here)
-from swarm.core.queue import CHAIN, _asks_cells, base  # noqa: F401 (CHAIN is read through the shim)
+from swarm.core.paths import ROOT  # noqa: F401 (swarm.cli and the tests set it here)
+from swarm.core.queue import CHAIN, _asks_cells, base  # noqa: F401 (CHAIN is read by its callers)
 
-_CAMPAIGN_HOOKS = {}   # {lp, routing, sr, brief, history, land_ready, merge_train}: wired by the campaign.py shim
+_CAMPAIGN_HOOKS = {}   # {lp, routing, sr, brief, history, land_ready, merge_train}: set by swarm.cli
 
 
 class _HookLookup:

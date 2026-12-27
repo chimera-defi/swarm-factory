@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""box/parity.sh --compare: a version mismatch or a missing tool fails, a warn row does not."""
+import json
+import pathlib
+import subprocess
+import tempfile
+
+BOX = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "box"
+
+
+def run(host, box):
+    with tempfile.TemporaryDirectory() as d:
+        d = pathlib.Path(d)
+        (d / "m").write_text("# c\na|1.0|apt|a|a --version\nc|2.0|warn|-|c --version\ns|-|absent|why|-\n")
+        (d / "h").write_text(host)
+        (d / "b").write_text(box)
+        return subprocess.run([str(BOX / "parity.sh"), "--compare", str(d / "h"), str(d / "b")],
+                              env={"MANIFEST": str(d / "m"), "PATH": "/usr/bin:/bin"}, capture_output=True).returncode
+
+
+def test_parity_exit_codes():
+    assert run("a\t1.0\nc\t2.0\n", "a\t1.0\nc\t3.0\n") == 0
+    assert run("a\t1.0\nc\t2.0\n", "a\t1.1\nc\t2.0\n") == 1
+    assert run("a\t1.0\nc\t2.0\n", "c\t2.0\n") == 1
+    assert run("a\tmissing\nc\t2.0\n", "a\tmissing\nc\t2.0\n") == 1
+
+
+def _fake_box(tmp_path, manifest):
+    """A config with a documentation address, and an ssh and rsync that act on this machine; only the pool "second" has a free user."""
+    fake = tmp_path / "bin"; fake.mkdir()
+    (fake / "ssh").write_text('#!/bin/bash\necho "$*" >> "$LOG"\ncase "${@: -1}" in *"acquire second"*) echo job1 ;; *acquire*) exit 3 ;; "bash -s") exec bash -s ;; esac\n')
+    (fake / "rsync").write_text('#!/bin/bash\ncp -r "${@: -2:1}" "$SENT"\n')
+    (fake / "mytool").write_text("#!/bin/bash\necho mytool 1.2.3\n")
+    for f in fake.iterdir(): f.chmod(0o755)
+    (tmp_path / "tools").write_text(manifest)
+    (tmp_path / "routing.json").write_text(json.dumps({"lanes": {}, "sandbox": {"ssh": {
+        "host": "192.0.2.10", "admin": "boss", "pools": ["first", "second"], "tools": str(tmp_path / "tools")}}}))
+    return {"PATH": f"{fake}:/usr/bin:/bin", "HOME": str(tmp_path), "SWARM_ROUTING": str(tmp_path / "routing.json"),
+            "SWARM_ROOT": str(tmp_path), "LOG": str(tmp_path / "log"), "SENT": str(tmp_path / "sent")}
+
+
+def test_the_scripts_take_the_box_from_the_swarm_config(tmp_path):
+    env = _fake_box(tmp_path, "mytool|-|copy|-|mytool --version\n")
+    r = subprocess.run([str(BOX / "push.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "mytool" in r.stdout and "1.2.3" in r.stdout, r.stdout + r.stderr
+    sent = (tmp_path / "sent" / "tools.manifest").read_text().split("|")
+    assert sent[1] == "1.2.3" and len(sent[3]) == 64, "version and sha256 come from this host"
+    log = (tmp_path / "log").read_text()
+    assert "boss@192.0.2.10" in log and "acquire first" in log and "jobctl release job1" in log
+
+
+def test_without_a_server_the_scripts_say_what_to_set(tmp_path):
+    env = _fake_box(tmp_path, "")
+    (tmp_path / "routing.json").write_text('{"lanes": {}}')
+    r = subprocess.run([str(BOX / "parity.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 2 and "sandbox.ssh.host" in r.stderr
+
+
+if __name__ == "__main__":
+    test_parity_exit_codes()
+    print("ok")

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Forced SSH command for job users.
-# During rollout a first word that is exactly a lease token (16 hex digits, as sandbox_ssh generates)
+# During rollout a first word that is exactly a lease token (16 hex digits, as src/swarm/boxes/ssh.py generates)
 # is checked with jobctl before the rest runs; any other command runs unchanged.
 # Set JOBRUN_STRICT=1 in /etc/jobctl.conf (root-owned) to require a lease token for every command.
 set -u

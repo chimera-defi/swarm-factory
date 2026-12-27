@@ -2,7 +2,7 @@
 
 Everything Swarm Factory does, by area. "On" means it works with no extra setup. "Optional" means you add a header, run a command or set a config key.
 
-Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swarm ...`) from your copy. Config keys are in `~/.config/crss/routing.json`. Headers are `name: value` lines at the top of a brief. `swarm <command> --help` lists every flag.
+Commands are written as `swarm ...`. Run them as `current/swarm ...` (or `./swarm ...`) from your copy. Config keys are in `~/.config/swarm/routing.json`. Headers are `name: value` lines at the top of a brief. `swarm <command> --help` lists every flag.
 
 ## Queue and briefs
 
@@ -68,7 +68,7 @@ A lane is one tool plus one model plus one plan.
 | Review fixes | Commits made by a reviewer that says land are taken into the branch, if they only touch files the build touched. | automatic | on |
 | Stale verdicts | If the branch changed after a review, only reviews of the new content count. | header `commit: SHA` on review briefs | on |
 | Skip review | The branch is treated as approved. | header `review: none` | optional |
-| Second review | Two reviews per branch. Both must say land. | `review.count: 2` | optional |
+| Second review | Two reviews per branch. Both must say land; after a change, one land on the current content. | `review.count: 2` | optional |
 | Another model reviews | A reviewer does not use the model that built the branch. | `review.other_model: true` | optional |
 | One off question | Asks one lane a read only question. | `swarm ask FILE --lane scan\|review\|plan` | optional |
 
@@ -224,7 +224,7 @@ A lock stops two passes running together.
 | Jobs in total | `schedule.total` | from your config |
 | Jobs per lane | `lanes.<name>.cap` | from your config |
 | Jobs on the host | `schedule.host_jobs` | half the CPU cores |
-| Stop and resume on load | `schedule.load_stop`, `load_resume` | core count, 3/4 of it |
+| Stop and resume on load | `schedule.load_stop`, `load_resume` | core count, 3/4 of it. Held jobs show as `start hold: high load` |
 | Time per job | `lanes.<name>.time_limit_s`, header `timeout:` | per lane |
 | Longest time | `schedule.hard_limit_s` | from your config |
 | Memory per job | `limits.job_mem_max` | from your config |

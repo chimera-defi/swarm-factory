@@ -1,15 +1,20 @@
-"""Lever 5 (ASKS 974): the DeepSeek build context pack is built from the job's cwd, armed by a salted job-id hash, capped and off by config."""
+"""The DeepSeek build context pack is built from the job's cwd, goes to half the job ids when it is on, and is off by default."""
 import pathlib
 import subprocess
 
 from swarm.core import prompt as P
 
 DEEP = {"model": "opencode/deepseek-v4.1-flash"}
+ON = {"frames": {"context_pack": True}}
 NON_DEEP = {"model": "opencode/hy4-flash-free"}
 
 
+def validate_errors(over):
+    return [e for e in P._config.validate(over) if e.startswith("frames")]
+
+
 def _tid(share):
-    return next(f"job-{i}" for i in range(1000) if P._hash_arm(f"job-{i}", 0.5, P.PACK_SALT) is share)
+    return next(f"job-{i}" for i in range(1000) if P.trial_arm(f"job-{i}", "context-pack") is share)
 
 
 def _repo(tmp_path):
@@ -39,7 +44,7 @@ def test_context_pack_names_layout_test_symbols_and_commits(tmp_path):
 
 def test_context_pack_is_empty_without_a_usable_cwd():
     assert P.context_pack("cwd: x\nlane: deepseek\nFix it.\n", None) == ""
-    assert P.context_pack("cwd: x\nlane: deepseek\nFix it.\n", "/no/such/dir-974") == ""
+    assert P.context_pack("cwd: x\nlane: deepseek\nFix it.\n", "/no/such/dir") == ""
 
 
 def test_context_pack_never_reads_outside_the_job_repo(tmp_path):
@@ -51,16 +56,20 @@ def test_context_pack_never_reads_outside_the_job_repo(tmp_path):
     assert "leaked" not in pack and "outside.py" not in pack
 
 
-def test_arm_is_deterministic_and_survives_retries():
+def test_arm_survives_retries_and_a_configured_salt_replaces_the_name(monkeypatch):
+    monkeypatch.setattr(P._config, "load", lambda: {})
     on, off = _tid(True), _tid(False)
-    assert P._hash_arm(on, 0.5, P.PACK_SALT) and not P._hash_arm(off, 0.5, P.PACK_SALT)
     for suffix in ("-cont", "-retry", "-rq"):
-        assert P._hash_arm(on + suffix, 0.5, P.PACK_SALT) == P._hash_arm(on, 0.5, P.PACK_SALT)
-    assert P.PACK_SALT == ":974-pack"
+        assert P.trial_arm(on + suffix, "context-pack") and not P.trial_arm(off + suffix, "context-pack")
+    ids = [f"job-{i}" for i in range(40)]
+    salted = {"frames": {"salts": {"context-pack": ":earlier"}}}
+    assert not validate_errors(salted)
+    monkeypatch.setattr(P._config, "load", lambda: salted)
+    assert [P.trial_arm(t, "context-pack") for t in ids] == [P._hash_arm(t, 0.5, ":earlier") for t in ids]
 
 
 def test_wrap_appends_the_pack_only_to_an_armed_deepseek_build(tmp_path, monkeypatch):
-    monkeypatch.setattr(P._config, "load", lambda: {})
+    monkeypatch.setattr(P._config, "load", lambda: ON)
     r = _repo(tmp_path)
     brief = f"cwd: {r}\nlane: deepseek\nFix src/mod.py.\n"
     on, off = _tid(True), _tid(False)
@@ -73,11 +82,11 @@ def test_wrap_appends_the_pack_only_to_an_armed_deepseek_build(tmp_path, monkeyp
     assert "REPO CONTEXT" not in P.wrap(on, brief, "build", "free", NON_DEEP, cwd=str(r))[0]
 
 
-def test_config_key_turns_the_pack_off(tmp_path, monkeypatch):
+def test_the_pack_is_off_unless_config_turns_it_on(tmp_path, monkeypatch):
     r = _repo(tmp_path)
     brief = f"cwd: {r}\nlane: deepseek\nFix src/mod.py.\n"
     on = _tid(True)
-    monkeypatch.setattr(P._config, "load", lambda: {"frames": {"context_pack": False}})
-    assert "REPO CONTEXT" not in P.wrap(on, brief, "build", "deepseek", DEEP, cwd=str(r))[0]
     monkeypatch.setattr(P._config, "load", lambda: {})
+    assert "REPO CONTEXT" not in P.wrap(on, brief, "build", "deepseek", DEEP, cwd=str(r))[0]
+    monkeypatch.setattr(P._config, "load", lambda: ON)
     assert "REPO CONTEXT" in P.wrap(on, brief, "build", "deepseek", DEEP, cwd=str(r))[0]

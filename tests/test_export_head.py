@@ -7,16 +7,15 @@ import subprocess
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+GATE = bool(os.environ.get("SWARM_REQUIRE_EXPORT_GATE") or os.environ.get("CI"))   # there a missing tool is a failure, not a skip
 
 
-@pytest.mark.skipif(shutil.which("git") is None or shutil.which("gitleaks") is None,
-                    reason="export.sh needs git and gitleaks")
+@pytest.mark.skipif(not GATE and not (shutil.which("gitleaks") and (REPO / ".git").exists()), reason="the export needs gitleaks and a git checkout")
 def test_export_head_is_clean(tmp_path):
     out = tmp_path / "out"
-    host = pathlib.Path.home() / ".config" / "crss" / "routing.json"
-    routing = host if host.is_file() else REPO / "examples" / "routing.example.json"
-    env = {**os.environ, "SWARM_EXPORT_REF": "HEAD", "SWARM_EXPORT_REPO": str(REPO),
-           "SWARM_ROUTING": str(routing)}
-    r = subprocess.run(["bash", str(REPO / "export.sh"), str(out)], cwd=REPO, env=env,
-                       capture_output=True, text=True)
+    own = pathlib.Path.home() / ".config" / "crss" / "routing.json"   # with it every private value is compared; without it only the look of things
+    env = {**os.environ, "SWARM_EXPORT_REF": "HEAD", "SWARM_EXPORT_REPO": str(REPO), "SWARM_EXPORT_STRICT": "1" if own.is_file() else "",
+           "SWARM_ROUTING": str(own if own.is_file() else REPO / "examples" / "routing.example.json")}
+    r = subprocess.run(["bash", str(REPO / "scripts/export.sh"), str(out)], cwd=REPO, env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+    assert (out / "README.md").exists() and not list(out.rglob("*.env")) and not (out / "scripts/export.private").exists()

@@ -7,10 +7,10 @@ import time
 import pytest
 
 from conftest import git, lane, mkrepo, point_root
-import merge_train as M
-import swarm_cli
+from swarm.core.landing import resolve, train as M
+from swarm import cli as swarm_cli
 
-campaign = swarm_cli.script().camp
+campaign = swarm_cli._campaign
 
 
 def _root(tmp_path):
@@ -54,7 +54,7 @@ def test_queued_resolver_expires_and_a_landed_target_is_dropped(tmp_path):
     assert M._resolver_live(root, repo, repo.name) is False
     assert M._resolver_live(root, repo, repo.name, queued=True) is True
     # Once past the 10-min grace window without starting, unstarted queued resolvers stop blocking even with queued=True
-    future = rb.stat().st_mtime + M.RESOLVER_QUEUE_GRACE_S + 10
+    future = rb.stat().st_mtime + resolve.RESOLVER_QUEUE_GRACE_S + 10
     assert M._resolver_live(root, repo, repo.name, queued=True, now=future) is False
     assert rb.exists() and res.exists(), "an unstarted resolver for an open target stays queued"
     # Batched resolver with 1 landed + 1 open branch must NOT be dropped
@@ -108,7 +108,8 @@ def test_plan_without_a_configured_test_command_does_not_raise(tmp_path, tests):
 
 def test_overlapping_write_sets_never_run_at_once(swarm_stack, tmp_path):
     st = swarm_stack({"one": lane(), "two": lane(gateway="other")}, repos={"parallel": True})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     repo = _repo_with_branch(tmp_path)
     for i, (tid, paths) in enumerate((("o1", "a.py"), ("o2", "a.py"), ("o3", "b.py"))):

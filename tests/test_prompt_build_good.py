@@ -5,12 +5,13 @@ import pathlib
 from swarm.core import prompt as P
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-FRAMES = json.loads((REPO / "frames.json").read_text())
+FRAMES = json.loads((REPO / "src/swarm/core/frames.json").read_text())
 
 
 def _defaults(monkeypatch, over=None):
-    monkeypatch.setattr(P, "PATH", REPO / "frames.json")
-    monkeypatch.setattr(P._config, "load", lambda: over or {})
+    monkeypatch.setattr(P, "PATH", REPO / "src/swarm/core/frames.json")
+    over = over or {}
+    monkeypatch.setattr(P._config, "load", lambda: {**over, "frames": {"build_good": True, **over.get("frames", {})}})
 
 
 def _ids():

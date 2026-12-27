@@ -1,26 +1,35 @@
 """Which reviews run: one review per change, and the checks that enforce it.
 
 The runner asks here whether a finished branch already has its review (or verdict), whether a fixed branch is
-due a re-review, and why a review brief must not start; run.py reaches it through configure()."""
+due a re-review, and why a review brief must not start; the runner reaches it through configure()."""
 from __future__ import annotations
 
 import functools, hashlib, json, os, pathlib, re, subprocess, time
 
 from swarm.core import brief as _brief, derived as _derived
-from swarm.core import history as _history, config as _config
+from swarm.core import history as _history, config as _config, settings
+from swarm.core.privacy import host_literals
 
-_run = None   # the runner module, injected by run.py: this module may not import a flat module
-HEADER_KEYS = _brief.KEYS   # one header-key list (routing.HEADER_KEYS); run.py re-exports it
+_run = None   # the runner module, set by configure: this module may not import it
+HEADER_KEYS = _brief.KEYS   # one header-key list (routing.HEADER_KEYS); the runner re-exports it
 
 
 def configure(run_module=None):
-    """Wire the runner module; called once by run.py at import."""
+    """Wire the runner module; called once by the runner at import."""
     global _run
     if run_module is not None: _run = run_module
 
 
 def brief_key(cwd, body, root=None):
     return hashlib.sha1(f"{root or repo_root(cwd)}\n{body}".encode()).hexdigest()[:16]
+
+
+NOT_THE_WORK = {"cwd", "lane", "by", "pri", "priority", "speed", "campaign", "campaign_from"}   # who asked, where it stands in the queue, which lane
+
+def job_key(headers, body):
+    """Two briefs with one key ask for the same work: same repo, same text and the same headers that say what is run."""
+    more = sorted((k, str(v).strip()) for k, v in headers.items() if k not in NOT_THE_WORK)
+    return brief_key(headers.get("cwd", ""), f"{more}\n{body}")
 
 
 BRANCH_ROW = re.compile(r"(?im)^\s*-\s+(\S+)\s+([0-9a-f]{7,40})(?:\s|$)")
@@ -185,19 +194,7 @@ def train_tested(branch, repo, st=None):
     return bool(sha and main and src) and (src == sha or (patch_id(repo, main, sha) or "") == patch_id(repo, main, src))
 
 
-SENSITIVE_PATHS = frozenset({
-    "src/swarm/core/privacy.py", "src/swarm/core/secrets.py", "src/swarm/core/telemetry_export.py", "export.sh",
-})
-SENSITIVE_SYMBOLS = re.compile(
-    r"(?:\.export\b|(?:==|,)\s*[\"']export[\"']|(?<![\w-])export(?![\w-])(?!\s+(?:const|let|var|default|function|class|async|type|interface|enum)\b|\s+[A-Za-z_]\w*=)|(?<![\w-])(?:PRIVACY_MARKERS|PRIVACY_UNSAFE|PRIVACY_REDACT|privacy_scan|privacy_unsafe|privacy_redact_markers|redact|"
-    r"mark_private|private_repo_names|private_repo_paths|file_value|scrub|key_in_tree|priv_report_in_tree|PRIV_REPORT_PATH|"
-    r"report_commit_line|output_line|public_brief|public_reason|brief_private|def\s+export\b|export(?=\s*\()|import\s+export\b|_export_cost|_summarize_export|"
-    r"_export_provider|_safe_label|paid_halted|paid_guard|paid_stops|is_paid|is_promo|under_floor|daily_spend|"
-    r"NEVER_QUARANTINE|Budget|daily_usd|floor_usd|promo_usd|money-figure|money-word|PAID_STOP))(?![\w-])")
 ADVERSARIAL_QUESTION = "What input does the new check now let through that the old one stopped?"
-REVIEW_SHRINK_SALT = ":974-review"
-HOLDOUT_SHARE = 0.25
-TINY_MAX_LINES = 15
 _DOC_DIR = re.compile(r"(?i)(?:^|/)(?:docs?|documentation|man|guides?)(?:/|$)")
 _PROTECTED_DOC = re.compile(
     r"(?i)(?:^|/)(?:agents\.md|claude\.md|frames\.json|routing\.json|config(?:\.[^/]*)?)(?:/|$)"
@@ -212,13 +209,20 @@ def _git_read(repo, *args):
     except (OSError, subprocess.SubprocessError): return ""
 
 
+@functools.lru_cache(maxsize=8)
+def _sensitive(patterns):
+    return re.compile("|".join(f"(?:{p})" for p in patterns)) if patterns else None
+
+
 def sensitive_diff(repo, base, ref):
-    """True when base...ref touches an existing leak, export or money check path or symbol."""
+    """True when base...ref adds a host address, or changes a path or line that matches review.sensitive."""
     if not repo or not base or not ref: return False
     names = _git_read(repo, "diff", "--no-renames", "--name-only", f"{base}...{ref}").splitlines()
-    if any(n in SENSITIVE_PATHS for n in names): return True
+    marked = _sensitive(tuple(settings.get("review.sensitive")))
+    if marked and any(map(marked.search, names)): return True
     diff = _git_read(repo, "diff", "--no-renames", "-U0", f"{base}...{ref}")
-    return any(SENSITIVE_SYMBOLS.search(ln[1:]) for ln in diff.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---")))
+    if any(host_literals(ln[1:]) for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")): return True
+    return bool(marked) and any(marked.search(ln[1:]) for ln in diff.splitlines() if ln[:1] in "+-" and not ln.startswith(("+++", "---")))
 
 
 def _prose(f):
@@ -245,22 +249,22 @@ def changed_lines(repo, base, ref):
 
 
 def _shrink_arm(tid):
-    """True when ASKS 974 low-risk review shrinking applies to tid: config switch on and not in the 25% holdout."""
+    """True when low-risk review shrinking applies to tid: switched on, and tid is not in the share that keeps the full review."""
     if not tid: return False
     from swarm.core import config, prompt
-    return config.review_shrink() and not prompt._hash_arm(tid, HOLDOUT_SHARE, REVIEW_SHRINK_SALT)
+    return config.review_shrink() and not prompt.trial_arm(tid, "review", settings.get("review.holdout"))
 
 
 def docs_review_skip(repo, base, ref, tid):
-    """True when base...ref is prose docs only, never sensitive, and the 974 arm skips its review."""
+    """True when base...ref is prose docs only, never sensitive, and shrinking applies to tid."""
     return _shrink_arm(tid) and docs_only_diff(repo, base, ref) and not sensitive_diff(repo, base, ref)
 
 
 def tiny_review(repo, base, ref, tid):
-    """True when base...ref is a tiny non-sensitive code diff under the 974 arm: one review, fast speed, never a second."""
+    """True when base...ref is a tiny non-sensitive code diff and shrinking applies to tid: one review, fast speed, never a second."""
     if not _shrink_arm(tid) or sensitive_diff(repo, base, ref) or docs_only_diff(repo, base, ref): return False
     n = changed_lines(repo, base, ref)
-    return n is not None and 0 < n <= TINY_MAX_LINES
+    return n is not None and 0 < n <= settings.get("review.tiny_lines")
 
 
 def _prefix_seen(prefix, tid):
@@ -435,6 +439,29 @@ def branch_landed(tid, repo, main=None):
     return False
 
 
+def record_reviewed(task):
+    """Write down the commit a review starts on (its header's, else what its brief or the review it continues names, else the branch tip), so landing need not guess from prose."""
+    tid, cwd = task["id"], task["cwd"]
+    if not tid.startswith(("rv-", "rv2-")): return
+    lr, up = _run.land_ready, re.sub(r"-(cont|retry|nodiff)$", "", tid)
+    said = (task.get("opts") or {}).get("commit") or _brief.review_sha(task.get("brief", "")) or (lr._reads(_run.ROOT, up) if up != tid else "")
+    ref = said or reviewed_branch(tid, cwd)
+    if not ref or not (sha := _run.git(cwd, "rev-parse", "-q", "--verify", ref + "^{commit}")): return
+    p = lr.recorded_file(_run.ROOT, tid)
+    try: p.parent.mkdir(exist_ok=True); p.write_text(sha + "\n")
+    except OSError: pass
+
+
+def lands_only_prose(cwd, tid, body):
+    """True when the diff this review covers is documents and reports only; unreadable counts as code."""
+    ref = _brief.review_sha(body) or reviewed_branch(tid, cwd)
+    try: ref = _run.land_ready.recorded_file(_run.ROOT, tid).read_text().strip()
+    except OSError: pass
+    base = (m := re.search(r"commits (\w+)\.\.", body)) and m[1] or (ref and _run.git(cwd, "merge-base", _run.land_ready.base_of(cwd), ref))
+    files = _git_read(cwd, "diff", "--no-renames", "--name-only", f"{base}...{ref}").splitlines() if base and ref else []
+    return bool(files) and all(f.startswith("reports/") or (_prose(f) and not _PROTECTED_DOC.search(f)) for f in files if f)
+
+
 def re_review_due(tid, cwd, body):
     """A re-review whose reviewed sha differs from the branch head: a fixed branch is re-reviewed under any rv/rv2 id."""
     if not tid.startswith("rv"): return False
@@ -571,22 +598,22 @@ def _superseded_review(tid, target, branch):
     return False
 
 
-def skip_reason(tid, cwd, body, fresh=True):
-    """Why this brief must not start (the work is done or queued elsewhere), else None. fresh asks now; not fresh reuses the scan answer for up to a minute while HEAD, main and the ledgers are unchanged."""
+def skip_reason(tid, cwd, body, fresh=True, commit=""):
+    """Why this brief must not start (the work is done or queued elsewhere), else None. commit: what its header says it reviews. fresh asks now; not fresh reuses the scan answer for up to a minute while HEAD, main and the ledgers are unchanged."""
     if not fresh:
-        key = _skip_key(tid, cwd, body)
+        key = _skip_key(tid, cwd, f"{commit}\n{body}")
         if key in _SKIP: return _SKIP[key]
-        with _run.lp.ref_pass(): why = _skip_reason(tid, cwd, body)
+        with _run.lp.ref_pass(): why = _skip_reason(tid, cwd, body, commit)
         if len(_SKIP) > 4000: _SKIP.clear()
         _SKIP[key] = why; return why
-    with _run.lp.ref_pass(): return _skip_reason(tid, cwd, body)
+    with _run.lp.ref_pass(): return _skip_reason(tid, cwd, body, commit)
 def _skip_key(tid, cwd, body):
     root = pathlib.Path(_run.ROOT); st = []
     for p in (root / "dropped.tsv", _history.status_file(root), root / "preflight.json"):
         try: s = p.stat(); st.append((s.st_mtime_ns, s.st_size))
         except OSError: st.append(None)
     return (_config.tuning(_run.pools.R, "skip_superseded_reviews"), tid, cwd, hash(body), _run.git(cwd, "rev-parse", "HEAD", _run.rebase.default_branch(repo_root(cwd))), int(time.time() // 60), tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
-def _skip_reason(tid, cwd, body):
+def _skip_reason(tid, cwd, body, commit=""):
     if tid.startswith("rv") and repo_unowned(cwd): return "unowned repo"
     if tid.startswith("rv") and _run.rv_no_diff(cwd, body, reviewed_branch(tid, cwd) or "HEAD"):
         return "no diff against its base"
@@ -625,7 +652,7 @@ def _skip_reason(tid, cwd, body):
             return "reviewed branch has no commits ahead"
         own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's
         done = _run.land_ready.verdict(tid.split("-")[0], target, _run.ROOT, dir_names(_run.OUT)) != "none" if own else target and review_verdict_seen(target, cwd, branch)
-        if target and done and not re_review_due(tid, cwd, body):
+        if target and done and not re_review_due(tid, cwd, f"commit: {commit}\n{body}" if commit else body):
             return "review verdict already exists"
     seen, head = nochange_seen(), _run.git(cwd, "rev-parse", "HEAD")
     if head and any(seen.get(key) == head for key in nochange_keys(cwd, body)):

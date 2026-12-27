@@ -25,7 +25,7 @@ _NEGATED = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)|n['’]t)(?:\s+\w+){0,2
 def _brief_id(n):
     x = _branch_name(n)
     parts = x.split("/")
-    if len(parts) > 1 and parts[0] in ("lane", "duet", "land", "train"):
+    if len(parts) > 1 and parts[0] in ("lane", "land", "train"):
         x = "/".join(parts[1:])
     return _SNIP.sub("", x)
 

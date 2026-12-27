@@ -3,15 +3,15 @@ from __future__ import annotations
 
 import hashlib, json, os, pathlib, re, subprocess, time
 
-from swarm.core import config as _config
+from swarm.core import config as _config, settings
 from swarm.core.landing import state as _landing_state
 from .base import http
 
 SEC = _config.site_path("hamster_secrets")
 URL, ACCOUNT = "https://workbench.tryhamster.com/mcp", "https://tryhamster.com/mcp"
 INSTANCE = _config.site("hamster_instance")   # Micro: Chief is hosted, the instance size does not limit a job
-COLD_S = 360   # an ask with no step done after this long is stuck on a cold workspace (three sat 20 min, 12-18)
-ORG, FLOOR = _config.site("hamster_org"), 0.001   # run credit down to 0.1 cent; no card, never top up
+COLD_S = 360   # an ask with no step done after this long is stuck on a cold workspace
+ORG = _config.site("hamster_org")
 GIT_TIMEOUT = 300
 
 
@@ -39,12 +39,16 @@ REPO_PATH = "source/our-git/repositories?key=swarm-{key}"
 DISCOVERY_PATH = "discovery?key=swarm-{key}"
 SOURCE_READ = "source"
 THREAD_READ = "threads/{tid}"
-SANDBOX_NOTE = """Work in the repository already attached to this delivery sandbox. Read the brief, make the change on the given branch, run the relevant tests, commit, and push the branch back. Do not publish anything or start other threads.
-BRIEF:
+SANDBOX_NOTE = """Chief, start exactly one delivery thread for the repository and branch below and begin delivery now.
+Repository: {repo} ({url})
+Branch: {branch}
+Base commit: {base}
+Have the coding session check out {branch} in its delivery sandbox, implement the brief, run the relevant tests, commit and push branch {branch} back to this repository.
 """
 URL_KEYS = ("pushurl", "push_url", "remote", "remoteurl", "cloneurl", "clone_url", "repositoryurl", "repo_url", "url", "html_url")
 BRANCH_KEYS = ("branch", "headref", "head_ref", "branch_name", "branchname")
 STATE_KEYS = ("status", "state")
+THREAD_KEYS = ("threadid", "thread_id", "id")
 EDIT = """You have no repo access and cannot run anything: the files the brief names follow in full. Make the change it asks for (someone else tests and commits it).
 Reply with edit blocks only, one per change, in exactly this form:
 @@FILE path
@@ -241,6 +245,42 @@ def _repo_public(full_name):
     except (OSError, subprocess.SubprocessError, ValueError): return False
 
 
+_CONNECTED = {}
+CONNECTED_TTL = 60
+
+
+def connected(cwd, call_fn=None):
+    """(fullName, url) of cwd's repository when it is in Hamster's connected source repos and owned, else None."""
+    fn = call_fn or call
+    try: top = git_run(cwd, "rev-parse", "--show-toplevel", check=False) or cwd
+    except (Exception, SystemExit): top = cwd
+    key = (os.path.realpath(top), id(fn))
+    now = time.time()
+    if (hit := _CONNECTED.get(key)) and now - hit[0] < CONNECTED_TTL: return hit[1]
+    out = None
+    try:
+        slug, origin = _github_origin(cwd)
+        origin = (origin or git_run(cwd, "config", "--get", "remote.origin.url", check=False) or "").rstrip("/")
+        src = _read(fn, SOURCE_READ, tries=0)
+        repos = [r for r in (src.get("repositories") or []) if isinstance(r, dict)] if isinstance(src, dict) else []
+        unowned = {str(x).casefold() for x in _config.unowned()}
+        base = os.path.basename(os.path.realpath(top)).removesuffix(".git").casefold()
+        for r in repos:
+            full = str(r.get("fullName") or "")
+            short = full.split("/")[-1].casefold() if full else ""
+            urls = [str(r.get(k) or "").rstrip("/") for k in URL_KEYS if r.get(k)]
+            matched = bool(slug or origin) and ((slug and full.casefold() == slug.casefold()) or (origin and origin in urls))
+            if not (slug or origin): matched = bool(short and short == base)
+            if not matched: continue
+            if full.casefold() in unowned or short in unowned or base in unowned: continue
+            out = (full, next((str(r.get(k)) for k in URL_KEYS if r.get(k)), ""))
+            break
+    except (Exception, SystemExit):
+        out = None
+    _CONNECTED[key] = (now, out)
+    return out
+
+
 def _github_match(call, cwd):
     """Connected public owned GitHub repo for this worktree's origin, else None."""
     slug, url = _github_origin(cwd)
@@ -279,11 +319,21 @@ def _edit_fallback(call, brief, cwd, limit, usage):
 def _deliver(call, brief, cwd, url, repo_name, branch, base, k, limit, pause, usage, t0, push_note=""):
     setup_s, agent0, end = time.time() - t0, time.time(), time.time() + limit
     public_url = f"https://github.com/{repo_name}.git" if push_note else url
-    prompt = SANDBOX_NOTE + push_note + brief + f"\n\nRepository: {repo_name} ({public_url})\nBranch: {branch}\nBase commit: {base}\n"
+    # frame_context names the host checkout and branch, which can differ from both delivery targets.
+    frame = re.search(r"(?m)^You are in a fresh git worktree of (/.+?) on branch \S+; work and commit here\. Do not merge or push unless the brief says so\.", brief)
+    roots = {os.path.abspath(cwd)}
+    if frame:
+        roots.add(frame[1])
+        brief = brief[:frame.start()] + brief[frame.end():]
+    for root in sorted(roots, key=len, reverse=True):
+        brief = re.sub(re.escape(root) + r"(?![\w.-])", ".", brief)
+    prompt = SANDBOX_NOTE.format(repo=repo_name, url=public_url, branch=branch, base=base) + push_note + "BRIEF:\n" + brief
     try:
         d = call("create", {"path": DISCOVERY_PATH.format(key=k + "d"), "body": prompt}); iid = d.get("invocationId")
+        tid = field(d.get("startedThreads") or [], THREAD_KEYS)
         while iid and time.time() < end and d.get("status") == "working":
             time.sleep(min(pause, max(0, end - time.time()))); d = _read(call, f"discovery/{iid}")
+            tid = tid or field(d.get("startedThreads") or [], THREAD_KEYS)
     except SystemExit as e: return 1, str(e)
     state = d.get("status")
     _record_calls(usage, d)
@@ -291,7 +341,6 @@ def _deliver(call, brief, cwd, url, repo_name, branch, base, k, limit, pause, us
         try: call("update", {"path": f"discovery/{iid}/cancellation"})
         except SystemExit: pass
     if state != "completed": return (124 if state == "working" else 1), f"hamster: sandbox ask {iid} ended {state}: {json.dumps(d.get('error') or d.get('inputRequests') or d)[:800]}"
-    tid = field(d.get("startedThreads") or [], ("threadid", "thread_id", "id"))
     if not tid: return 1, f"hamster: sandbox ask started no thread: {json.dumps(d)[:400]}"
     th = {"threadId": tid}
     while time.time() < end:
@@ -329,6 +378,18 @@ def _deliver(call, brief, cwd, url, repo_name, branch, base, k, limit, pause, us
     return 0, (answer + "\n" + note).strip()
 
 
+def _our_git_unavailable(message):
+    prefix = "hamster: create failed: "
+    if not message.startswith(prefix):
+        return message.startswith("hamster: HTTP 501 on create: ") and "not_configured" in message
+    try:
+        body = json.loads(message[len(prefix):])
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and error.get("code") == "not_configured" and error.get("status") == 501
+
+
 def sandbox(call, brief, limit=1140, pause=10, cwd=None, usage=None):
     """Push the current branch to a throwaway repo/branch, run Chief's delivery sandbox on it and fetch the result."""
     cwd = cwd or os.getcwd()
@@ -359,7 +420,7 @@ def sandbox(call, brief, limit=1140, pause=10, cwd=None, usage=None):
         return rc, text
     try: d = call("create", {"path": REPO_PATH.format(key=k), "body": name}); url, repo_name = clone_of(call, d, name)
     except SystemExit as e:
-        if "HTTP 501" in str(e) and "not_configured" in str(e):
+        if _our_git_unavailable(str(e)):
             print("hamster: Our Git unavailable (501 not_configured); falling back to --edit")
             return _edit_fallback(call, brief, cwd, limit, usage)
         return 1, str(e)
@@ -373,11 +434,12 @@ def main(argv):
     if argv[:1] == ["--limit"]: limit, argv = int(argv[1]), argv[2:]
     if argv[:1] == ["--edit"]: edit, argv = True, argv[1:]
     if argv[:1] == ["--sandbox"]: use_sandbox, argv = True, argv[1:]
-    before = balance(call)
-    if before <= FLOOR:   # the instance bills while it sits idle: stop it too (resume_instance brings it back)
+    lane = next((L for L in (_config._block("lanes")).values() if L.get("tool") == "hamster"), {}); model = lane.get("model") or "hamster"
+    before, floor = balance(call), settings.lane(lane, "floor_usd")
+    if before <= floor:   # the instance bills while it sits idle: stop it too (resume_instance brings it back)
         try: call("suspend_instance", {"instanceId": INSTANCE}, ACCOUNT, "token.json")
         except SystemExit as e: print(e)
-        raise SystemExit(f"hamster: refused: balance is empty (${before:.2f} <= ${FLOOR} floor)")
+        raise SystemExit(f"hamster: refused: balance is empty (${before:.2f} <= ${floor} floor)")
     t0 = time.time(); prompt = argv[0]
     if edit and use_sandbox: raise SystemExit("hamster: use either --edit or --sandbox, not both")
     usage = {}
@@ -403,5 +465,5 @@ def main(argv):
     else:
         est = round((len(brief.encode()) + len(text.encode())) / 4) if text and not text.startswith("hamster:") else None
         tokens = f" tokens~est={est}" if est else ""
-    print(f"hamster: wall={time.time() - t0:.0f}s spent=${before - after:.4f} balance=${after:.4f} model=particle-ai/particle-1{suffix}{tokens} prompt_bytes={len(prompt.encode())} answer_bytes={len(text.encode())}")
+    print(f"hamster: wall={time.time() - t0:.0f}s spent=${before - after:.4f} balance=${after:.4f} model={model}{suffix}{tokens} prompt_bytes={len(prompt.encode())} answer_bytes={len(text.encode())}")
     return rc

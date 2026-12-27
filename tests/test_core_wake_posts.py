@@ -6,6 +6,7 @@ import types
 
 import swarm.core.queue as queue
 import swarm.core.notify as notify
+from swarm.core import settings
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -13,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def test_reconcile_names_only_new_rows_and_gathers_them(tmp_path, monkeypatch):
     rows, posts, clock = ["1"], [], [1_800_000_000.0]
     monkeypatch.setattr(queue.time, "time", lambda: clock[0])
+    monkeypatch.setitem(settings.SETTINGS, "site.asks_file", ("ASKS.md", ""))
     monkeypatch.setattr(queue._config, "site", lambda key: "coordinator" if key == "coordinator" else "")
     monkeypatch.setattr(queue._config, "site_path", lambda key: None)
     env = types.SimpleNamespace(ROOT=tmp_path, LEDGER=tmp_path, landed_file=lambda root: root / "landed.txt", read=lambda p: "",
@@ -38,7 +40,7 @@ def test_reconcile_names_only_new_rows_and_gathers_them(tmp_path, monkeypatch):
 
 
 def test_a_refused_add_is_not_echoed_to_the_session_that_ran_it(tmp_path, monkeypatch):
-    loader = importlib.machinery.SourceFileLoader("swarm_flat", str(ROOT / "swarm"))
+    loader = importlib.machinery.SourceFileLoader("swarm_flat", str(ROOT / "src/swarm/cli.py"))
     flat = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_flat", loader))
     loader.exec_module(flat)
     (tmp_path / "queue").mkdir()
@@ -70,8 +72,7 @@ def test_a_watch_stays_silent_where_the_completion_push_already_tells_that_sessi
                                 status_file=lambda root: root / "STATUS.tsv", sr=types.SimpleNamespace(raw_cells=lambda p: [["t", "free", t, "ok", "-"] for t in asker]),
                                 _landed_info=lambda tid, cells: {"id": tid, "lane": "free", "verdict": "ok", "detail": "-", "branch": ""},
                                 done_push=types.SimpleNamespace(asker_of=lambda tid, base: asker[tid], _base=lambda tid: tid),
-                                land_ready=types.SimpleNamespace(post_bus=lambda text, key, **kw: posts.append(text) or True),
-                                recipient=types.SimpleNamespace(resolve=lambda who, text, fallback: who, mailbox_of=notify.mailbox_of))
+                                recipient=types.SimpleNamespace(post_bus=lambda text, key, **kw: posts.append(text) or True, resolve=lambda who, text, fallback: who, mailbox_of=notify.mailbox_of))
     state.landed_notify({}, env=env)
     said = "\n".join(posts)
     assert "w-2" in said and "w-1" not in said, posts

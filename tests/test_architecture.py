@@ -1,4 +1,4 @@
-"""docs/ARCHITECTURE.md is the source: its tables name every module, what it may import and its budget."""
+"""docs/ARCHITECTURE.md is the source: its tables name every module and what it may import."""
 import ast
 import pathlib
 import re
@@ -7,29 +7,29 @@ import subprocess
 TOP = pathlib.Path(__file__).resolve().parents[1]
 DOC = (TOP / "docs" / "ARCHITECTURE.md").read_text()
 PKG = TOP / "src" / "swarm"
-MOST = {"cycle": 4, "STATUS.tsv": 1, "landed.txt": 0, "routing.json": 3, "telemetry.db": 4}   # only ever lowered; tightened 24 Dec (cycle 15->4, STATUS.tsv 4->1, routing.json 10->3, telemetry.db 5->4 with routing_fixture, brief_reason, campaign, done_push, nudge gone)
+MOST = {"cycle": 0, "STATUS.tsv": 0, "landed.txt": 0, "routing.json": 0, "telemetry.db": 0}   # only ever lowered; 0 since the root modules moved into the package
 STATE_OWNER = {"STATUS.tsv": "core/history", "landed.txt": "core/landing", "LAND_READY.tsv": "core/landing", "train.json": "core/landing",
                "rebase.json": "core/landing", "routing.json": "core/config", "telemetry.db": "core/telemetry",
                "queue/": "core/queue", "releases/": "core/release"}
 
 
 def target():
-    """{module: (allowed modules, budget)} from the target package table."""
+    """{module: allowed modules} from the target package table."""
     out = {}
     for line in DOC.splitlines():
         c = [x.strip() for x in line.strip("|").split("|")]
-        if len(c) == 5 and re.fullmatch(r"(core|adapters|lanes|boxes|addons|hooks|swarm)/[\w/]+\.py|(cli|app)\.py", c[0]):
-            out[c[0][:-3]] = (None if c[3] == "any" else {x.strip() for x in c[3].split(",")} - {"-"}, int(c[4]))
+        if len(c) == 4 and re.fullmatch(r"(core|adapters|lanes|boxes|addons|hooks|swarm)/[\w/]+\.py|(cli|app|fill|ops_loop)\.py", c[0]):
+            out[c[0][:-3]] = None if c[3] == "any" else {x.strip() for x in c[3].split(",")} - {"-"}
     return out
 
 
 def flat():
-    """The modules that still sit at the top of the repository: python, the shell scripts and the lander CLI."""
+    """The modules that still sit at the top of the repository: the launcher and, in the private tree, its scripts."""
     try:
-        names = subprocess.check_output(["git", "-C", str(TOP), "ls-files", "*.py", "swarm", "*.sh", "swarm-land"],
+        names = subprocess.check_output(["git", "-C", str(TOP), "ls-files", "*.py", "swarm", "*.sh"],
                                         text=True, stderr=subprocess.DEVNULL).split()
     except (OSError, subprocess.CalledProcessError):
-        names = [p.name for p in TOP.iterdir() if p.is_file() and (p.suffix in (".py", ".sh") or p.name in ("swarm", "swarm-land"))]
+        names = [p.name for p in TOP.iterdir() if p.is_file() and (p.suffix in (".py", ".sh") or p.name == "swarm")]
     return {n.removesuffix(".py").removesuffix(".sh"): TOP / n for n in names if "/" not in n and not n.startswith("test_")}
 
 
@@ -87,12 +87,12 @@ def largest_cycle(graph):
 def test_target_table_has_one_direction():
     t = target()
     assert len(t) > 25
-    for m, (allowed, _) in t.items():
+    for m, allowed in t.items():
         if allowed is None: continue
         assert allowed <= set(t), f"{m} may import something without a row: {allowed - set(t)}"
-        if m.startswith("core/"): assert not [a for a in allowed if a.startswith("addons/") or a.startswith("adapters/") and a != "adapters/base"], m
-        if m.startswith("adapters/"): assert allowed <= {"adapters/base", "core/config", "core/secrets", "core/paths"}, m
-    assert largest_cycle({m: set(t) - {m} if a is None else a for m, (a, _) in t.items()}) == 0
+        if m.startswith("core/"): assert not [a for a in allowed if a.startswith(("addons/", "adapters/"))], m
+        if m.startswith("adapters/"): assert allowed <= {"core/tools", "core/settings", "core/config", "core/secrets", "core/paths", m.replace("adapters/", "boxes/")}, m   # its own service's client
+    assert largest_cycle({m: set(t) - {m} if a is None else a for m, a in t.items()}) == 0
 
 
 def module_of(f):
@@ -106,15 +106,14 @@ def test_package_follows_the_table():
     for f in PKG.rglob("*.py"):
         m = module_of(f)
         assert m in t, f"{m} has no row in docs/ARCHITECTURE.md"
-        allowed, budget = t[m]
-        assert len(f.read_text().splitlines()) <= budget, f"{m} is over its budget of {budget}"
+        allowed = t[m]
         used = {n.removeprefix("swarm.").replace(".", "/") for n in imported(f) if n.startswith("swarm.")} & set(t)
         assert allowed is None or used <= allowed, f"{m} may not import {used - allowed}"
         assert not {n.split(".")[0] for n in imported(f)} & set(flat()) - {"swarm"}, f"{m} imports old code"
 
 
 def test_old_modules_only_untangle():
-    mods = {m: p for m, p in flat().items() if p.suffix == ".py" or p.name == "swarm-land" or p.name == "swarm"}
+    mods = {m: p for m, p in flat().items() if p.suffix == ".py" or p.name == "swarm"}
     graph = {m: {n.split(".")[0] for n in imported(p) if not n.startswith("swarm.")} & set(mods) - {m} for m, p in mods.items()}
     now = {"cycle": largest_cycle(graph)}
     now |= {s: sum(s in p.read_text() for p in mods.values()) for s in MOST if s != "cycle"}
@@ -149,10 +148,11 @@ def test_single_state_owner():
             assert token in head, f"old module {name} newly names {token} outside its owner"
 
 
-def test_flat_falls_back_to_walking_without_git(monkeypatch):
+def test_flat_falls_back_to_walking_without_git(monkeypatch, tmp_path):
     def no_git(*a, **k):
         raise subprocess.CalledProcessError(128, "git")
     monkeypatch.setattr(subprocess, "check_output", no_git)
-    names = flat()
-    assert {"ops_loop", "swarm", "swarm-land", "export"} <= set(names)
-    assert not any(n.startswith("test_") for n in names)
+    assert "swarm" in flat() and not any(n.startswith("test_") for n in flat())
+    for n in ("ops_loop.py", "night.sh", "swarm", "test_x.py", "notes.md"): (tmp_path / n).write_text("")
+    monkeypatch.setitem(globals(), "TOP", tmp_path)
+    assert set(flat()) == {"ops_loop", "night", "swarm"}

@@ -25,7 +25,6 @@ class Receipt:
     base_sha: str = ""
     head_sha: str = ""
     files_changed: list = field(default_factory=list)
-    tests_run: list = field(default_factory=list)
     verdict: str = ""
     mem_kb: int | None = None
     cpu_s: float | None = None

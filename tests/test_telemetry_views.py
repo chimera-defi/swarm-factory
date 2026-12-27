@@ -18,15 +18,14 @@ from swarm.core import telemetry_views as V
 def test_pure_helpers():
     assert V.success_sql() == "coalesce(jobs.success,jobs.ok)"
     assert V.success_sql("j") == "coalesce(j.success,j.ok)"
-    assert V.provider_of("haiku") == "claude cli"
-    assert V.provider_of("api-sonnet") == "anthropic api"
+    assert V.provider_of("mine", {"provider": "acme", "gateway": "opencode"}) == "acme"   # what the config says first
+    assert V.provider_of("mine", {"gateway": "opencode"}) == "opencode zen" and V.provider_of("mine", {"gateway": "acme"}) == "acme"
+    assert V.provider_of("api-openai", {}) == "api-openai" and V.provider_of("-") == "unknown"   # a lane's name says nothing about who serves it
     assert V.model_key("prov/DeepSeek-V4.1-Flash") == "deepseek-v4.1-flash"
     assert V.model_key("") is None
     assert V.lineage_of("deepseek-v4.1-flash") == "family=deepseek-v4.1-flash"
     assert V.lineage_of("mystery-model") == "unconfirmed"
     assert V.model_of("haiku-model", "haiku") == "haiku-model"
-    assert V._lane_cfg("prime", {})["billing"] == "free"          # the ruled default
-    assert V._lane_cfg("fw", {"billing": "payg"})["billing"] == "payg"
     assert V._eff_ok(1, 1, "build", None) is True
     assert V._eff_ok(0, 1, "build", "noop") is False               # ok no-change build is not a success
     assert V._eff_ok(1, 1, "build", "restart") is False

@@ -35,7 +35,7 @@ def test_share_zero_command_and_config_are_unchanged(monkeypatch):
     a = worker._opencode_attempt(off, None, {}, {"id": "job-1", "opts": {}}, "/w", "brief")
     b = worker._opencode_attempt(L, None, {}, {"id": "job-1", "opts": {}}, "/w", "brief")
     assert a == b
-    assert execute.opencode_argv("m/flex", None, "/w", "brief", None) == ["opencode", *agent37.opencode_args("m/flex", None), "--dir", "/w", "brief"]
+    assert b[2] == ["opencode", *agent37.opencode_args("m/flex", None), "--dir", "/w", "brief"]
     assert pools.pool_env_attempt(L)["OPENCODE_CONFIG_CONTENT"] == pools.pool_env_attempt(L, None, False)["OPENCODE_CONFIG_CONTENT"]
     assert "experimental" not in json.loads(pools.pool_env_attempt(L)["OPENCODE_CONFIG_CONTENT"])
 
@@ -57,7 +57,7 @@ def test_share_one_host_uses_oc2_codemode_and_keeps_1x_settings(monkeypatch):
     assert two["tool_output"]["max_bytes"] == 16000 and two["provider"]["fireworks"]["models"]["accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex"] == {"options": {"reasoningEffort": "low"}}
     box_task = {"id": "job-1", "opts": {}, "box_only": True}
     _, _, box_cmd, box_env = worker._opencode_attempt(L, None, {}, box_task, "/w", "do it")
-    assert box_cmd == execute.opencode_argv(L["model"], None, "/w", "do it", None) and box_task["codemode"] == 0
+    assert box_cmd == ["opencode", *agent37.opencode_args(L["model"], None), "--dir", "/w", "do it"] and box_task["codemode"] == 0
     assert "experimental" not in json.loads(box_env["OPENCODE_CONFIG_CONTENT"])
 
 

@@ -4,10 +4,10 @@ import datetime as dt
 import pytest
 from conftest import lane, point_root
 
-AUDIT = ("Open ask 904. Do its next step.\nStatus so far: " + "earlier notes on this ask, " * 40 + "\n"
+AUDIT = ("Open ask 94. Do its next step.\nStatus so far: " + "earlier notes on this ask, " * 40 + "\n"
          "First check the claimed receipts against git/files (read-only outside this worktree). If the next step is a code or test change "
          "in this swarm repo, make it. Otherwise change nothing and end with a verdict of at most 15 lines: receipts that hold or fail.\n")
-RECHECK = ("Regression check for X ask 897. " + "What the ask said, " * 60 + "\nVerify the receipt is still on main and the behaviour still holds. "
+RECHECK = ("Regression check for X ask 97. " + "What the ask said, " * 60 + "\nVerify the receipt is still on main and the behaviour still holds. "
            "Verdict at most 12 lines: holds / regressed, with the command. No new files.\n")
 TOOLS = "$ cat ask.md\nverdict of at most 15 lines\n\x1b[0m"   # tool output that quotes the brief is not an answer
 CASES = {
@@ -29,7 +29,7 @@ def test_only_a_given_verdict_answers_a_verdict_brief(swarm_stack, case):
     from swarm import hooks
     from swarm.core import telemetry as T
     point_root(root, run); point_root(root, T)
-    jid = "ffq-ask904-1226"
+    jid = "ffq-ask94-1226"
     (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
     (root / "out" / f"{jid}.free.log").write_text(log)
     assert T.brief_type(jid, brief) == "build"

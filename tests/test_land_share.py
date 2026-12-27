@@ -1,8 +1,8 @@
 """Land owners: who gets an automatic job that may merge a repo."""
-import time
+import os, time
 
 from conftest import git, mkrepo
-import land_share as L
+from swarm.addons import land_share as L
 
 
 def _tested(tmp_path, monkeypatch, cfg):
@@ -27,6 +27,12 @@ def test_one_land_owner_per_ruled_repo(tmp_path, monkeypatch):
     owners, made = _tested(tmp_path, monkeypatch, lambda repo: {"landing": {"pr_only": [str(repo)]}, "repos": {"public": [repo.name]}})
     assert len(owners()) == 1 and not owners(60)   # the queued owner holds the repo slot
     assert "lane/w-swarm" in made[0]
+
+
+def test_a_repo_whose_remote_is_listed_is_never_merged(tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo"); git(repo, "remote", "add", "origin", "https://git.example/Their-Org/repo.git")
+    rule = lambda landing: L.policy(str(repo), landing, {}, time.time())
+    assert rule({"auto": [str(repo)]}) == "auto" and rule({"auto": [str(repo)], "no_merge": ["their-org"]}) == "no-merge"
 
 
 def test_no_land_owner_for_a_repo_without_a_landing_rule(tmp_path, monkeypatch):
@@ -146,7 +152,7 @@ def _auto_root(tmp_path, monkeypatch):
 
 def _finish(root, bid, state="ok"):
     (root / "queue" / f"{bid}.md").rename(root / "done" / f"{bid}.md")
-    with open(root / "STATUS.tsv", "a") as fh: fh.write(f"2026-12-26T10:00Z\tcommandcode\t{bid}\t{state}\tcommits=1 sha=abc1234\n")
+    with open(root / "STATUS.tsv", "a") as fh: fh.write(f"2026-12-26T10:00Z\tplain\t{bid}\t{state}\tcommits=1 sha=abc1234\n")
 
 
 def test_prep_brief_has_no_host_words_and_no_where_header(tmp_path, monkeypatch):
@@ -174,3 +180,38 @@ def test_failed_prep_falls_back_to_the_full_host_landing(tmp_path, monkeypatch):
     assert L.owners(root, table, {str(repo): "main"}, now + 7200, add) == [made[1]] and made[1].startswith("landhost-")
     assert "where: host" in (root / "queue" / f"{made[1]}.md").read_text() and "Prep job" not in (root / "queue" / f"{made[1]}.md").read_text()
     assert "rebase on current" in (root / "queue" / f"{made[1]}.md").read_text()
+
+
+def test_year_rollover_advances_from_december_host_phase_to_january_host(tmp_path, monkeypatch):
+    import datetime as dt
+    repo, root, _, made, add, table = _auto_root(tmp_path, monkeypatch)
+    now = dt.datetime(2027, 1, 1, 0, 30, tzinfo=dt.timezone.utc).timestamp()
+    table[0]["wait"][0]["at"] = now - 8 * 3600
+    old = root / "done" / f"landhost-{repo.name}-12312300.md"
+    old.write_text("old host brief\n")
+    (root / "queue" / f"landprep-{repo.name}-01010000.md").write_text("prep\n")
+    _finish(root, f"landprep-{repo.name}-01010000")
+    host_stamp = dt.datetime(2026, 12, 31, 23, 0, tzinfo=dt.timezone.utc).timestamp()
+    os.utime(old, (host_stamp, host_stamp))
+    prep = root / "done" / f"landprep-{repo.name}-01010000.md"
+    os.utime(prep, (now, now))
+    assert L.owners(root, table, {str(repo): "main"}, now, add) == [made[0]] and made[0].startswith("landhost-")
+
+
+def test_cycle_orders_legacy_8_digit_and_new_12_digit_stamps_by_time(tmp_path):
+    import datetime as dt
+    root = tmp_path / "swarm"
+    (root / "done").mkdir(parents=True)
+    old = root / "done" / "landprep-repo-12312300.md"
+    old.write_text("old\n")
+    old_t = dt.datetime(2026, 12, 31, 23, 0, tzinfo=dt.timezone.utc).timestamp()
+    os.utime(old, (old_t, old_t))
+    new = root / "done" / "landhost-repo-202701010030.md"
+    new.write_text("new\n")
+    new_t = dt.datetime(2027, 1, 1, 0, 30, tzinfo=dt.timezone.utc).timestamp()
+    os.utime(new, (new_t, new_t))
+    assert [kind for _, kind, _ in L._cycle(root, "repo")] == ["landprep", "landhost"]
+    later8 = root / "done" / "landprep-repo-01010130.md"
+    later8.write_text("newer 8\n")
+    os.utime(later8, (new_t + 3600, new_t + 3600))
+    assert [pid for _, _, pid in L._cycle(root, "repo")] == ["landprep-repo-12312300", "landhost-repo-202701010030", "landprep-repo-01010130"]

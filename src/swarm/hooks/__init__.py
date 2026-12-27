@@ -34,6 +34,9 @@ def run(job_id, kind, diff, final_text, brief="", checks=None):
             continue
         if kinds and kind and kind not in kinds:
             continue
+        prefixes = getattr(c.get("module"), "JOB_PREFIXES", ())
+        if prefixes and not base.startswith(tuple(prefixes)):
+            continue
         if name == "empty_done" and (_config.noop_expected(base) or _config.report_only(base, brief) or _config.report_only(base, final_text) or _config.verdict_answer(brief, final_text)):
             continue
         try:

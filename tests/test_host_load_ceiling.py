@@ -10,6 +10,7 @@ def test_host_busy_gate_holds_on_load_and_low_memory_and_releases(monkeypatch):
     r.load_limits = lambda: (2.0, 1.0)
     r.note = lambda lane, tid, event, detail="": notes.append(event)
     monkeypatch.setattr(offload, "_run", r)
+    monkeypatch.setattr(offload, "mem_floor_kb", lambda: 4_000_000)
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (0.5, 0.5, 0.5))
     assert offload.host_busy() is False and r.busy[0] is False
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (5.0, 5.0, 5.0))
@@ -20,7 +21,10 @@ def test_host_busy_gate_holds_on_load_and_low_memory_and_releases(monkeypatch):
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (0.5, 0.5, 0.5))
     r.mem_avail = lambda: 3_000_000
     assert offload.host_busy() is True, "low memory holds even below the load stop"
-    r.mem_avail = lambda: 8_000_000
+    assert notes[-1] == "start hold: low memory"
+    r.busy[0] = False; r.mem_avail = lambda: None
+    assert offload.host_busy() is False and offload.mem_ok(), "a host that cannot tell its free memory is not held"
+    r.busy[0] = True; r.mem_avail = lambda: 8_000_000
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (0.5, 0.5, 0.5))
     assert offload.host_busy() is False and r.busy[0] is False and notes[-1] == "load ok, starts resumed"
 

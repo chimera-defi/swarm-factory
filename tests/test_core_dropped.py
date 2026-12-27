@@ -39,7 +39,7 @@ def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
         f"lane/notyet-swarm\trejected: not yet merged at {sha}\t\n"
         "lane/rvb-b-swarm\trejected: tests failed\t\n")   # a review is never bought again
     (root / "STATUS.tsv").write_text("2026-01-01T00:00Z\tplain\tfail2\tfail rc=1\tboom\n")
-    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
     from swarm.core.dropped import classify_dropped
     got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
     assert got == {"old": "replaced-landed", "fail": "LOST", "op": "operator", "notyet": "LOST", "rvb-b": "closed"}
@@ -47,7 +47,7 @@ def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
 
 def test_lost_work_is_requeued_once_and_a_vetoed_drop_never(swarm_stack, tmp_path, monkeypatch):
     root, repo = _root(swarm_stack, tmp_path)
-    import ops_loop as o
+    from swarm import ops_loop as o
     rows = []
     for tid, why in [*((f"lost{i}", "rejected: tests failed") for i in range(4)),
                      ("veto", "operator: do not build"), ("void", "void")]:
@@ -86,7 +86,7 @@ def test_a_job_its_own_asker_rejects_is_not_redone(swarm_stack, tmp_path):
     (root / "STATUS.tsv").write_text(status)
     (root / "dropped.tsv").write_text("".join(f"lane/{t}-swarm\trejected:{why}\t\n" for t, why in (
         ("mine", "incomplete"), ("theirs", "incomplete"), ("nobody", "incomplete"), ("tool", "incomplete"), ("later", "wrong"))))
-    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
     from swarm.core.dropped import classify_dropped
     got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
     assert got == {"mine": "closed", "theirs": "LOST", "nobody": "LOST", "tool": "closed", "later": "LOST"}   # later: the status row is about another drop
@@ -124,12 +124,12 @@ def test_dropping_an_ended_job_takes_its_waiting_continuation_along(swarm_stack,
 def test_rejecting_an_ended_job_drops_its_lane_and_rv_branches(swarm_stack, tmp_path):
     """swarm drop <id> --why rejected:... closes lane/<id>-swarm and its rv-/rv2- review branches."""
     root, repo = _root(swarm_stack, tmp_path)
-    (root / "STATUS.tsv").write_text("2026-12-24T13:14Z\tplain\tcf2-lane-1226\tfail rc=124\tcommits=5\t2026-12-24T13:14Z\n")
-    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "cf2-lane-1226", "--why", "rejected:tests-fail"],
+    (root / "STATUS.tsv").write_text("2026-12-24T13:14Z\tplain\tstrat-lane-1226\tfail rc=124\tcommits=5\t2026-12-24T13:14Z\n")
+    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "strat-lane-1226", "--why", "rejected:tests-fail"],
                        capture_output=True, text=True, env=dict(os.environ))
     assert r.returncode == 0, r.stderr
     rows = (root / "dropped.tsv").read_text().splitlines()
-    for name in ("lane/cf2-lane-1226-swarm", "lane/rv-cf2-lane-1226-swarm", "lane/rv2-cf2-lane-1226-swarm"):
+    for name in ("lane/strat-lane-1226-swarm", "lane/rv-strat-lane-1226-swarm", "lane/rv2-strat-lane-1226-swarm"):
         assert any(row.split("\t")[0] == name for row in rows), (name, rows)
 
 
@@ -161,7 +161,7 @@ def test_a_half_ported_branch_is_still_lost_work(swarm_stack, tmp_path, monkeypa
     git(repo, "branch", "-qD", "lane/part-swarm")
     _brief(root, "done", "part", repo)
     (root / "dropped.tsv").write_text("lane/part-swarm\trejected: leftover\t\n")
-    import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
     from swarm.core.dropped import classify_dropped
     assert [r["class"] for r in classify_dropped(root, cache={})] == ["LOST"]
 
@@ -182,7 +182,7 @@ def _redo_env(o, root, monkeypatch):
 
 def test_five_lost_branch_rows_with_the_same_redo_base_queue_one(swarm_stack, tmp_path, monkeypatch):
     root, repo = _root(swarm_stack, tmp_path)
-    import ops_loop as o
+    from swarm import ops_loop as o
     _brief(root, "done", "fx-763-settings-1225", repo)
     (root / "dropped.tsv").write_text("".join(
         f"lane/fx-763-settings-1225-{s}-swarm\trejected: tests failed\t\n" for s in ("fix", "land", "rs", "swarm", "train")))
@@ -198,7 +198,7 @@ def test_five_lost_branch_rows_with_the_same_redo_base_queue_one(swarm_stack, tm
 
 def test_reason_named_replacement_active_blocks_redo_and_failed_replacement_allows_it(swarm_stack, tmp_path, monkeypatch):
     root, repo = _root(swarm_stack, tmp_path)
-    import ops_loop as o
+    from swarm import ops_loop as o
     _brief(root, "done", "fx-763-settings-1225", repo)
     _brief(root, "done", "fx-763b-settings-1225", repo)
     (root / "dropped.tsv").write_text("lane/fx-763-settings-1225-swarm\trejected: tests failed (only fx-763b-settings-1225 lands)\t\n")
@@ -214,7 +214,7 @@ def test_reason_named_replacement_active_blocks_redo_and_failed_replacement_allo
 
 def test_replacement_in_queue_or_merged_briefs_blocks_redo(swarm_stack, tmp_path, monkeypatch):
     root, repo = _root(swarm_stack, tmp_path)
-    import ops_loop as o
+    from swarm import ops_loop as o
     _brief(root, "done", "fx-763-settings-1225", repo)
     _brief(root, "queue", "fx-763b-settings-1225", repo)
     (root / "dropped.tsv").write_text("lane/fx-763-settings-1225-swarm\trejected: tests failed (only fx-763b-settings-1225 lands)\t\n")
@@ -238,7 +238,7 @@ def test_replacement_in_queue_or_merged_briefs_blocks_redo(swarm_stack, tmp_path
 ])
 def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stack, tmp_path, monkeypatch, reason, other, state, redo):
     root, repo = _root(swarm_stack, tmp_path)
-    import ops_loop as o
+    from swarm import ops_loop as o
     _brief(root, "done", "fx-foo-1225", repo)
     _brief(root, "done", other, repo)
     (root / "dropped.tsv").write_text(f"lane/fx-foo-1225-swarm\trejected:{reason}\t\n")

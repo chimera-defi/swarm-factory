@@ -43,19 +43,34 @@ def test_ledger_skips_a_header_after_blank_lines(tmp_path):
     assert media.ledger_totals(path, job="j")[1] == media.Decimal("0.2")
 
 
-def test_routing_hooks(tmp_path, monkeypatch):
+def test_config_is_the_media_section(tmp_path):
     route = write_routing(tmp_path / "route.json", {"a": lane()}, media={"job_usd": 0.3, "day_usd": 1, "prices": {"img": 0.1}})
-    monkeypatch.setattr(media.routing, "PATH", route)
-    conf = media.config()
+    conf = media.config(route)
     assert conf["job_usd"] == 0.3 and conf["prices"]["img"] == 0.1
-    monkeypatch.setattr(media.routing, "load", lambda path: {"media": {"job_usd": 0.5}})
-    assert media.config()["job_usd"] == 0.5
 
 
-def test_job_helpers_and_bundled_prices():
+def test_media_and_search_are_off_until_configured(tmp_path):
+    spec = {"kind": "music", "prompt": "p"}
+    with pytest.raises(media.Refused, match="media.default_models"):
+        media.fetch("j", spec, root=tmp_path, conf={})
+    with pytest.raises(media.Refused, match="media.base_url"):
+        media.fetch("j", spec, root=tmp_path, conf={"default_models": {"music": "song@v2"}})
+    with pytest.raises(media.Refused, match="no media.prices entry"):
+        media.fetch("j", spec, client=_Provider(), root=tmp_path, conf={"default_models": {"music": "song@v2"}, "job_usd": 1, "day_usd": 1})
+    with pytest.raises(SystemExit, match="search.url"):
+        media.search(["words"])
+
+
+def test_the_default_model_carries_its_version(tmp_path):
+    conf = {"default_models": {"music": "song@v2"}}
+    for spec, version in (({}, "v2"), ({"model": "song"}, "v2"), ({"model": "other"}, None), ({"version": "v3"}, "v3")):
+        body = media._build_request({"kind": "music", "prompt": "p", **spec}, "j", tmp_path, conf)[2]
+        assert body.get("version") == version and "@" not in body["model"]
+
+
+def test_job_helpers():
     assert media.parse_spec("music calm song") == {"kind": "music", "prompt": "calm song"}
     assert media.music_body("p", seconds=5)["length"] == 5
-    assert media.price_table()["flowmusic"]["usd"] == "0.06"
     assert media.job_base("job-cont-retry") == "job"
 
 
@@ -68,9 +83,9 @@ def test_build_request_accepts_str_path_and_list_inputs(tmp_path):
     b.write_bytes(b"beta")
     sha_a = hashlib.sha256(b"alpha").hexdigest()
     sha_b = hashlib.sha256(b"beta").hexdigest()
-    _, _, _, from_str = media._build_request({"kind": "music", "prompt": "calm", "inputs": str(a)}, "j", tmp_path)
-    _, _, _, from_path = media._build_request({"kind": "music", "prompt": "calm", "inputs": a}, "j", tmp_path)
-    _, _, _, from_list = media._build_request({"kind": "music", "prompt": "calm", "inputs": [str(a), b]}, "j", tmp_path)
+    _, _, _, from_str = media._build_request({"kind": "music", "prompt": "calm", "model": "m", "inputs": str(a)}, "j", tmp_path)
+    _, _, _, from_path = media._build_request({"kind": "music", "prompt": "calm", "model": "m", "inputs": a}, "j", tmp_path)
+    _, _, _, from_list = media._build_request({"kind": "music", "prompt": "calm", "model": "m", "inputs": [str(a), b]}, "j", tmp_path)
     assert from_str == [sha_a]
     assert from_path == [sha_a]
     assert from_list == [sha_a, sha_b]
@@ -95,7 +110,7 @@ class _Provider:
 
 def test_a_rerun_after_a_failed_poll_never_buys_the_media_again(tmp_path):
     conf = {"job_usd": 1, "day_usd": 1, "prices": {"flowmusic": 0.3}}
-    spec = {"kind": "music", "prompt": "a calm instrumental"}
+    spec = {"kind": "music", "prompt": "a calm instrumental", "model": "flowmusic"}
     with pytest.raises(RuntimeError, match="boom"):
         media.fetch("j1", spec, client=_Provider(fail_poll=True), root=tmp_path, conf=conf)
     again = _Provider()
@@ -103,14 +118,28 @@ def test_a_rerun_after_a_failed_poll_never_buys_the_media_again(tmp_path):
     assert again.posts == 0 and media.ledger_totals(tmp_path / "media_spend.tsv", job="j1")[0] == media.Decimal("0.06")
 
 
+def test_a_brief_names_only_files_inside_the_job_folder(tmp_path):
+    """The media header is written by agents: it may neither send a host file to the provider nor write one."""
+    job, conf = tmp_path / "job", {"job_usd": 1, "day_usd": 1, "prices": {"m": 0.1}, "price_units": {"m": "clip"}}
+    job.mkdir()
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"private")
+    (job / "link.png").symlink_to(outside)
+    (job / "up").symlink_to(tmp_path)
+    (job / "own.png").write_bytes(b"own")
+    for bad in ({"image": str(outside)}, {"image": "../outside.png"}, {"image": "link.png"}, {"image": "~/x.png"}, {"inputs": [str(outside)]},
+                {"out": str(outside)}, {"dest": "up/outside.png"}, {"output": "link.png"}, {"out": ".git/hooks/pre-commit"}):
+        client = _Provider()
+        with pytest.raises(media.Refused, match="job's folder"):
+            media.fetch("j1", {"kind": "video", "prompt": "p", "model": "m", **bad}, client=client, root=tmp_path / "root", cwd=job, conf=conf)
+        assert client.posts == 0 and outside.read_bytes() == b"private"
+    got = media.fetch("j2", {"kind": "music", "prompt": "p", "model": "m", "inputs": "own.png", "out": "sub/a.wav"},
+                      client=_Provider(), root=tmp_path / "root", cwd=job, conf=conf)
+    assert got["artifact"] == str(job / "sub/a.wav") and (job / "sub/a.wav").read_bytes() == b"WAV"
+
+
 def test_download_refuses_local_and_private_addresses():
-    for url in ("http://127.0.0.1/a", "http://169.254.169.254/latest/meta-data", "http://10.0.0.1/a",
+    for url in ("http://127.0.0.1/a", "http://169.254.169.254/latest/meta-data", f"http://10.0.0.{1}/a",
                 "http://localhost/a", "file:///etc/passwd"):
         with pytest.raises(media.MediaError):
             media.validate_download_url(url)
-
-
-def test_price_table_skips_a_header_after_comments(tmp_path):
-    p = tmp_path / "prices.tsv"
-    p.write_text("# comment\nmodel\tunit\tusd\nsong\ttrack\t0.25\n")
-    assert media.price_table(p)["song"]["usd"] == "0.25"

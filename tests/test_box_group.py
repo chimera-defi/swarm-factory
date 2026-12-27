@@ -1,5 +1,7 @@
 """Grouped box runs: same-project briefs share one prepared box but finish as independent jobs."""
+import base64
 import hashlib
+import json
 import re
 import pytest
 import os
@@ -134,6 +136,38 @@ def _drive(st, r, worker, first_id):
     return state, detail
 
 
+def test_a_box_gets_only_its_own_lane_of_the_config(swarm_stack, tmp_path, monkeypatch):
+    """No command or uploaded file carries a server address, a key path, a repo list or another lane."""
+    repo = mkrepo(tmp_path / "repo")
+    st = swarm_stack({"free": lane(), "otherlane": lane(model="secret/othermodel", base_url="http://192.0.2.9:1/v1")}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "ssh": {"host": "u@192.0.2.7", "key": "/srv/u/hostkey", "deny": ["denied-repo"]}},
+                     repos={"private": ["/srv/private-repo"]}, site={"box_host": "u@192.0.2.8", "box_key": "/srv/u/boxkey"})
+    r = st.load("run"); worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, ssh
+    monkeypatch.setattr(ssh, "available", lambda: False)
+    put_brief(st.root / "queue", "cf-one", repo, "Make one.txt.", extra="review: none\n", age=120)
+    sent, seen = [], []
+
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        sent.append(cmd)
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+
+    _fake_group_box(monkeypatch, r, worker, agent37, lambda *a, **k: "cp $SWARM_ROUTING seen.json; echo VERDICT-one", drs=drs)
+    put = agent37.put
+    def spy_put(did, path, data):
+        if str(path).endswith(".routing"): seen.append(data)
+        return put(did, path, data)
+    monkeypatch.setattr(agent37, "put", spy_put)
+    state, detail = _drive(st, r, worker, "cf-one")
+    assert state == "ok", (state, detail)
+    (cfg,) = seen
+    plain = "\n".join(sent) + cfg.decode() + "".join(base64.b64decode(x).decode(errors="replace") for x in re.findall(r"(?:%s|echo) '?([A-Za-z0-9+/=]{200,})", "\n".join(sent)))
+    for private in ("192.0.2.", "hostkey", "boxkey", "denied-repo", "private-repo", "otherlane", "othermodel"): assert private not in plain, private
+    (tmp_path / "r.json").write_bytes(cfg)
+    assert list(r.routing.load(tmp_path / "r.json", strict=True)["lanes"]) == ["free"], "the file is a valid config"
+
+
 def test_group_member_result_lands_before_the_next_job_starts(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
@@ -205,6 +239,8 @@ def test_group_members_record_their_sandbox_provider_and_box(swarm_stack, tmp_pa
         sandbox = [c for c in rows_for(r, tid) if len(c) > 5 and c[3] == "sandbox"]
         assert sandbox, (tid, rows_for(r, tid))
         assert sandbox[0][4] == "agent37" and sandbox[0][5] == "box-1", (tid, sandbox)
+        rec = json.loads((st.root / "out" / f"{tid}.free.json").read_text())
+        assert rec["group_id"] == "sb-one" and rec["setup_s"] >= 0, (tid, rec)
 
 
 def test_group_raise_during_last_job_keeps_delivered_members_finished_and_releases_the_rest(swarm_stack, tmp_path, monkeypatch):
@@ -246,7 +282,8 @@ def test_group_raise_during_last_job_keeps_delivered_members_finished_and_releas
 
 
 @pytest.mark.parametrize("leak", ["echo longsecretvalue12345 > leak.txt",
-                                  "echo fine > leak.txt; git add -A; git -c user.name=t -c user.email=t@t commit -qm longsecretvalue12345"], ids=["file", "commit message"])
+                                  "echo fine > leak.txt; git add -A; git -c user.name=t -c user.email=t@t commit -qm longsecretvalue12345",
+                                  "printf 'longsecretvalue12345\\0\\1' > leak.bin"], ids=["file", "commit message", "binary file"])
 def test_group_member_result_holding_a_key_is_refused_and_not_written(swarm_stack, tmp_path, monkeypatch, leak):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
@@ -345,6 +382,43 @@ def test_group_claim_respects_repo_and_privacy(swarm_stack, tmp_path, monkeypatc
     assert (st.root / "taken" / "same.md").exists()
     assert (st.root / "queue" / "other.md").exists() and (st.root / "queue" / "private.md").exists()
     assert (st.root / "queue" / "pinned-model.md").exists()
+
+
+def test_group_claim_refuses_a_job_that_reads_a_private_one(swarm_stack, tmp_path):
+    """A public-only lane may not take a follow-up of a private job, alone or as a group member."""
+    repo = mkrepo(tmp_path / "repo")
+    st = swarm_stack({"free": lane(public_only=True)}, sandbox={"group_max": 4}, repos={"public": [str(repo)]})
+    r = st.load("run")
+    (st.root / "done").mkdir(exist_ok=True)
+    put_brief(st.root / "done", "secretjob", repo, "the source", extra="privacy: private\n")
+    put_brief(st.root / "queue", "fx-secretjob", repo, "fix it")
+    put_brief(st.root / "queue", "plain", repo, "same project")
+    primary = {"id": "lead", "cwd": str(repo), "brief": "lead", "opts": {}}
+    assert [t["id"] for t in r.group_claim("free", primary, most=4)] == ["plain"]
+
+
+@pytest.mark.parametrize("theirs", ["base\nother\n", "base\n"])
+def test_group_patch_that_does_not_apply_leaves_no_commit(swarm_stack, tmp_path, theirs):
+    """No .rej file and no conflict marker reaches the member's branch; the patch is kept for a retry."""
+    st = swarm_stack({"free": lane()})
+    r = st.load("run"); st.load("swarm.core.worker")
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "b.txt").write_text("base\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b")
+    (repo / "b.txt").write_text("base\nboxes\n"); (repo / "new.txt").write_text("new\n"); git(repo, "add", "-A")
+    patch = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--binary"], capture_output=True).stdout
+    if theirs == "base\n": patch = patch.replace(b" base", b" gone")
+    git(repo, "reset", "-q", "--hard")
+    (repo / "b.txt").write_text(theirs); (repo / "c.txt").write_text("c\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "moved on")
+    put_brief(st.root / "taken", "gq-two", repo, "Do it.")
+    head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    task = {"id": "gq-two", "cwd": str(repo), "brief": "Do it.", "opts": {}, "file": st.root / "taken" / "gq-two.md",
+            "tree": (str(repo), str(repo), "main", head), "start": head, "t_start": time.time(), "key": str(repo)}
+    r.group_finish("free", [{"id": "lead"}, {"id": "gq-two", "task": task}], [{"id": "gq-two", "rc": 0, "log": "done", "patch": patch}], "agent37", "box-1")
+    now = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    assert now == head and (repo / "b.txt").read_text() == theirs
+    assert not list(repo.glob("*.rej")) and not (repo / "new.txt").exists()
+    assert (st.root / "out" / "gq-two.patch").read_bytes() == patch
+    assert any("fail box-patch" in c for c in rows_for(r, "gq-two"))
 
 
 def test_group_claim_skips_overlapping_write_sets(swarm_stack, tmp_path):
@@ -460,7 +534,7 @@ def _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make_inputs, lane_cf
 def test_shared_inputs_nested_private_refused_on_a_public_lane(swarm_stack, tmp_path, monkeypatch):
     def make(tmp):
         d = tmp / "in"; (d / "nested").mkdir(parents=True)
-        (d / "nested" / "priv.txt").write_text("the telegram channel is private\n")
+        (d / "nested" / "priv.txt").write_text("write to someone@example.com\n")
         (d / "ok.txt").write_text("fine\n")
         return [str(d)]
     state, log = _shared_refusal_run(swarm_stack, tmp_path, monkeypatch, make, lane_cfg=lane(privacy="safe"))

@@ -195,6 +195,31 @@ def test_no_move_without_a_saved_old_tip(tmp_path):
     assert git(repo, "rev-parse", "lane/snack-swarm") == old
 
 
+@pytest.mark.parametrize("adopt", [False, True])
+def test_a_commit_put_on_the_branch_meanwhile_is_not_lost(tmp_path, monkeypatch, adopt):
+    """Another process moves only the ref (a push, a second rebase) after the old tip was read."""
+    repo = mkrepo(tmp_path)
+    lane(repo, "x", "x.txt", "x\n")
+    branches = {"lane/x-swarm": ""}
+    if adopt:
+        branches["lane/x-rs"] = lane(repo, "fix", "fix.txt", "fix\n")
+        git(repo, "branch", "-m", "lane/fix-swarm", "lane/x-rs")
+    main, real, late = _moved_main(repo), restack._g, []
+
+    def racing(d, *a, timeout=600):
+        got = real(d, *a, timeout=timeout)
+        if a[:2] == ("update-ref", "refs/swarm-rebased/x") and not late:
+            tip = git(repo, "rev-parse", "lane/x-swarm")
+            late.append(git(repo, "commit-tree", tip + "^{tree}", "-p", tip, "-m", "late"))
+            git(repo, "update-ref", "refs/heads/lane/x-swarm", late[0], tip)
+        return got
+
+    monkeypatch.setattr(restack, "_g", racing)
+    if adopt: assert restack._adopt_resolution(repo, "lane/x-swarm", main, tmp_path, branches) is False
+    else: assert restack.rebase_branch(repo, "lane/x-swarm", main)[0] == "skip"
+    assert git(repo, "rev-parse", "lane/x-swarm") == late[0]
+
+
 @pytest.mark.parametrize("broken,state", [(("status", "--porcelain"), "dirty"), (("rebase", "--abort"), "conflict")])
 def test_a_failing_git_command_leaves_the_worktree_as_it_was(tmp_path, monkeypatch, broken, state):
     repo = mkrepo(tmp_path)

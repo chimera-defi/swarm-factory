@@ -1,17 +1,19 @@
 """Prompt frames: short front/end text wrapped around each brief by kind, so cheap models do better work.
 
 Config: frames.json (defaults, read at start) merged with the config's `frames` key ({kind: {head, tail, name, version, measure, next}},
-master switch `frames.enabled`, `frames.ab`). A brief header `frame: none` opts out, `frame: NAME` picks a frame by name or kind.
-Optional `next` is an A/B candidate ({head, tail, version, share}); jobs split by a salted job-id hash and the arm name carries the
-version. Top-level `templates` holds the same shape for non-frame prompt slots (job_tail, RV_ASK, rebuild_move). Injection happens
+master switch `frames.enabled`, `frames.ab`, evidence check `frames.eval_gate`). A brief header `frame: none` opts out, `frame: NAME` picks a
+frame by name or kind. Optional `next` is an A/B candidate ({head, tail, version, share, salt}); jobs split by a salted job-id hash and the arm name
+carries the version. Top-level `templates` holds the same shape for
+other prompt text: `job_tail` for the closing rules, any other name for the brief of the jobs its lanes, kinds, ids and `requires` pick. Injection happens
 at prompt-build time only; the queued brief file is never rewritten."""
 import ast, hashlib, json, os, pathlib, re, subprocess
 
 from swarm.core import config as _config
+from swarm.core import settings
 from swarm.core.paths import CHAIN, CODE, ROOT  # noqa: F401
 from swarm.core.config import _tier_entries
 
-PATH = pathlib.Path(os.environ.get("SWARM_FRAMES") or CODE / "frames.json")
+PATH = pathlib.Path(os.environ.get("SWARM_FRAMES") or pathlib.Path(__file__).with_name("frames.json"))
 KIND_OF = {"review": "rv", "scan": "scan", "plan": "plan", "build": "build"}   # telemetry.brief_type -> frame kind
 
 
@@ -34,26 +36,157 @@ def conf():
         whole = {}
     whole = whole if isinstance(whole, dict) else {}
     rt = whole.get("frames") if isinstance(whole.get("frames"), dict) else {}
-    kinds = lambda d: d.get("frames") if isinstance(d.get("frames"), dict) else {k: v for k, v in d.items() if isinstance(v, dict) and k != "templates"}
+    kinds = lambda d: d.get("frames") if isinstance(d.get("frames"), dict) else {k: v for k, v in d.items() if isinstance(v, dict) and k not in ("templates", "salts")}
     kb, kr = kinds(base), kinds(rt)
     tb = base.get("templates") if isinstance(base.get("templates"), dict) else {}
     tr = _merge(rt.get("templates") if isinstance(rt.get("templates"), dict) else {},
                 whole.get("templates") if isinstance(whole.get("templates"), dict) else {})
     dl = rt.get("deepseek_line", base.get("deepseek_line"))
     if isinstance(dl, dict): dl = dl.get("text", "") if dl.get("enabled", True) else ""
-    return {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
-            "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
-            "build_good": rt.get("build_good", base.get("build_good", True)),
-            "context_pack": rt.get("context_pack", base.get("context_pack", True)),
-            "deepseek_line": str(dl or "") if dl is not False and dl is not None else "",
-            "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
+    out = {"enabled": rt.get("enabled", base.get("enabled", True)), "ab": rt.get("ab", base.get("ab")),
+           "off_lanes": rt.get("off_lanes", base.get("off_lanes")) or [],
+           "build_good": rt.get("build_good", base.get("build_good", False)),
+           "context_pack": rt.get("context_pack", base.get("context_pack", False)),
+           "salts": rt.get("salts") if isinstance(rt.get("salts"), dict) else {},
+           "deepseek_line": str(dl or "") if dl is not False and dl is not None else "",
+           "eval_gate": rt.get("eval_gate", base.get("eval_gate", False)),
+           "frames": _merge(kb, kr), "templates": _merge(tb, tr)}
+    if out["eval_gate"]:
+        problems = eval_gate_problems({"frames": out["frames"], "templates": out["templates"]}, _load_rows())
+        if problems:
+            out["enabled"] = False
+            out["frames"], out["templates"] = {}, {}
+            out["eval_gate_problems"] = problems
+    return out
+
+
+def _evals_path():
+    """frame_evals.json beside the active frames config, or the SWARM_FRAME_EVALS override."""
+    return pathlib.Path(os.environ.get("SWARM_FRAME_EVALS") or (PATH.parent / "frame_evals.json"))
+
+
+def _load_rows():
+    """The frame_evals rows for the active frames config; [] when the ledger is absent or unreadable."""
+    p = _evals_path()
+    try:
+        return json.loads(p.read_text()) if p.exists() else []
+    except (OSError, ValueError):
+        return []
 
 
 SALT = ":frame-version"
-PACK_SALT = ":974-pack"          # lever 5: salted arm for the DeepSeek build context pack
-PACK_SHARE = 0.5                 # half the DeepSeek build jobs get the pack
 PACK_TOKENS = 1500               # cap, at the usual ~4 characters per token
 PACK_CHARS = PACK_TOKENS * 4
+RESULT_PREFIXES = ("eval:", "ab:", "a/b:", "result:")
+
+
+def text_sha(entry):
+    """sha256 of an entry's effective head/tail pair; a change to either half changes the digest."""
+    blob = json.dumps([entry.get("head") or "", entry.get("tail") or ""], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def arm_salt(entry):
+    """The salted arm key of an entry: config `salt: x` hashes with `:x`; absent keeps the frame-version salt."""
+    raw = entry.get("salt", SALT) if isinstance(entry, dict) else SALT
+    raw = str(raw or SALT).lstrip(":")
+    return ":" + raw
+
+
+def _version(entry):
+    """Provenance version of a text; unversioned legacy entries are version 1."""
+    return entry.get("version", 1)
+
+
+def _trial(evidence):
+    text = str(evidence or "").strip()
+    if not text.startswith("trial:"):
+        return None
+    parts = [p.strip() for p in text[len("trial:"):].split(",")]
+    if len(parts) != 2 or not parts[0] or parts[0].startswith(":"):
+        return None, None
+    try:
+        share = float(parts[1])
+    except ValueError:
+        return None, None
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", parts[0]) or not 0 <= share <= 1:
+        return None, None
+    return parts[0], share
+
+
+def _result(evidence):
+    text = str(evidence or "").strip()
+    return text == "grandfathered" or text.lower().startswith(RESULT_PREFIXES)
+
+
+def _frame_entries(raw):
+    if isinstance(raw.get("frames"), dict):
+        frames = raw["frames"]
+    else:
+        frames = {k: v for k, v in raw.items() if isinstance(v, dict) and k != "templates"}
+    for key, entry in frames.items():
+        if isinstance(entry, dict):
+            yield "frame", key, entry
+    templates = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
+    for key, entry in templates.items():
+        if isinstance(entry, dict):
+            yield "template", key, entry
+
+
+def eval_gate_problems(raw, rows, enabled=True):
+    """Provenance problems for every frame/template text in a frames config; empty when the gate is off or all rows match."""
+    if not enabled:
+        return []
+    rows = rows.get("rows") if isinstance(rows, dict) else rows
+    problems, index = [], {}
+    for i, row in enumerate(rows or []):
+        if not isinstance(row, dict) or not all(k in row for k in ("name", "version", "sha256", "evidence")):
+            problems.append(f"frame_evals row {i} lacks name, version, sha256 or evidence")
+            continue
+        key = (row.get("name"), row.get("version"), row.get("sha256"))
+        if key in index:
+            problems.append(f"frame_evals row {i} duplicates {key[0]}@{key[1]}")
+        index[key] = row
+
+    def check(name, version, text_entry, label, candidate=False, arm_entry=None, share=0.5):
+        sha = text_sha(text_entry)
+        row = index.get((name, version, sha))
+        where = f"{label} {name}@{version}"
+        if row is None:
+            problems.append(f"{where} sha {sha[:12]} lacks a matching frame_evals row")
+            return
+        evidence = str(row.get("evidence") or "").strip()
+        if evidence.startswith("trial:"):
+            trial = _trial(evidence)
+            if trial is None or trial[0] is None:
+                problems.append(f"{where} has a malformed trial record")
+            elif not candidate:
+                problems.append(f"{where} is promoted but has only trial evidence")
+            else:
+                if ":" + trial[0] != arm_salt(arm_entry or text_entry):
+                    problems.append(f"{where} trial salt does not match its arm salt")
+                try:
+                    want_share = float(share)
+                except (TypeError, ValueError):
+                    problems.append(f"{where} share {share!r} is not numeric")
+                    return
+                if abs(trial[1] - want_share) > 1e-9:
+                    problems.append(f"{where} trial share does not match its configured share")
+        elif evidence == "grandfathered" and (candidate or str(version) != "1"):
+            problems.append(f"{where} grandfathered evidence is only for a seeded version-1 base text")
+        elif not _result(evidence):
+            problems.append(f"{where} evidence is not an eval/A-B result")
+
+    for section, key, entry in _frame_entries(raw):
+        name = entry.get("name") or key
+        check(name, _version(entry), entry, f"{section}.{key}")
+        nxt = entry.get("next")
+        if isinstance(nxt, dict):
+            effective = {k: nxt.get(k, entry.get(k)) for k in ("head", "tail")}
+            check(name, _version(nxt) if "version" in nxt else _version(entry), effective,
+                  f"{section}.{key}.next", candidate=True, arm_entry=nxt,
+                  share=nxt.get("share", entry.get("share", 0.5)))
+    return problems
 
 
 def _versioned(name, version):
@@ -79,7 +212,7 @@ def _pick_next(task_id, frame, lane=None, kind=None, brief="", opts=None):
     if not isinstance(nxt, dict) or not _eligible(nxt, lane, kind, task_id, brief):
         return frame
     share = nxt.get("share", frame.get("share", 0.5))
-    if not _hash_arm(task_id, share, SALT):
+    if not _hash_arm(task_id, share, arm_salt(nxt)):
         return frame
     cand = {**frame, **{k: v for k, v in nxt.items() if k in ("head", "tail", "version")}}
     return cand
@@ -97,7 +230,7 @@ def template(task_id, slot, base_text, lane=None, kind=None):
         base_text = apply(base_text, t)
     name = t.get("name") or slot
     nxt = t.get("next") if isinstance(t.get("next"), dict) else None
-    if nxt and _eligible(nxt, lane, kind, task_id, base_text) and _hash_arm(task_id, nxt.get("share", t.get("share", 0.5)), SALT):
+    if nxt and _eligible(nxt, lane, kind, task_id, base_text) and _hash_arm(task_id, nxt.get("share", t.get("share", 0.5)), arm_salt(nxt)):
         cand = nxt.get("tail") or nxt.get("head") or ""
         blob = " ".join(str(base_text or "").split())
         if cand and " ".join(cand.split()) not in blob:
@@ -141,6 +274,11 @@ def _hash_arm(tid, share, salt=""):
     return h < float(share)
 
 
+def trial_arm(tid, name, share=0.5):
+    """True for the share of job ids that take part in the named trial; frames.salts.<name> replaces the salt, so a renamed trial keeps its arms."""
+    return _hash_arm(tid, share, str(conf()["salts"].get(name) or f":{name}"))
+
+
 def ab_on(tid, ab=None):
     """True when job id hash lands in the frames ab share (0.5 = half the jobs, by id so retries keep their arm)."""
     if ab is None:
@@ -156,9 +294,6 @@ def already(brief, frame):
         if t and t in b:
             return True
     return False
-
-
-DS41 = re.compile(r"v4(\.|-|p)1")
 
 
 def _lane_models(L):
@@ -182,11 +317,6 @@ def _lane_models(L):
         if s and s != "auto":
             out.append(s)
     return out
-
-
-def ds_flash(L):
-    """True when the lane serves DeepSeek V4.1 Flash: its model, fast model, models list or boost router names it (astra counts)."""
-    return any("deepseek" in s and DS41.search(s) and "flash" in s for s in _lane_models(L))
 
 
 def deepseek(L):
@@ -274,7 +404,7 @@ def _pack_subjects(cwd, rels):
 
 
 def context_pack(brief, cwd):
-    """Lever 5: a bounded repo context pack for a DeepSeek build job, built from cwd with no model call: the top-level
+    """A bounded repo context pack for a DeepSeek build job, built from cwd with no model call: the top-level
     layout, the repo's test command, files the brief names with their main symbols, and the last five commit subjects
     touching them. '' when cwd is unusable; content never leaves the job's own repo."""
     if not cwd or not os.path.isdir(cwd):
@@ -296,7 +426,7 @@ def context_pack(brief, cwd):
 
 def good_arm(tid):
     """True when this job id hash puts a framed build job in the build-good arm; half and half, stable across -cont/-retry/-rq chains."""
-    return _hash_arm(tid, 0.5, ":build-good")
+    return trial_arm(tid, "build-good")
 
 
 def build_good_frame(c):
@@ -337,11 +467,11 @@ def _deepseek_line(c, text):
     return line + "\n\n" + str(text)
 
 
-REQ_UPDATE = "If this repo has REQUIREMENTS.md, update it in the same branch: add or change the row for this change (where, proof and state)."
+REQ_UPDATE = "If this repo has {file}, update it in the same branch: add or change the row for this change (where, proof and state)."
 
 
-def _has_requirements(cwd):
-    """True when cwd, its worktree top or the owning checkout keeps REQUIREMENTS.md (a worktree may lack a doc main has)."""
+def _has_requirements(cwd, name):
+    """True when cwd, its worktree top or the owning checkout keeps the requirements file (a worktree may lack a doc main has)."""
     if not cwd or not os.path.isdir(cwd): return False
     seen = set()
     def has(d):
@@ -349,7 +479,7 @@ def _has_requirements(cwd):
         d = os.path.abspath(os.path.expanduser(str(d)))
         if d in seen: return False
         seen.add(d)
-        return os.path.isfile(os.path.join(d, "REQUIREMENTS.md"))
+        return os.path.isfile(os.path.join(d, name))
     if has(cwd): return True
     try:
         run = lambda *a: subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout.strip()
@@ -361,12 +491,15 @@ def _has_requirements(cwd):
 
 
 def requirements_note(brief, cwd=None):
-    """The update-in-same-branch line for a build brief whose repo keeps REQUIREMENTS.md, else ''."""
+    """The update-in-same-branch line for a build brief whose repo keeps landing.requirements_file, else ''."""
+    try: name = settings.get("landing.requirements_file", _config.load())
+    except (Exception, SystemExit): name = ""
+    if not name: return ""
     if cwd is None:
         m = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t]*$", brief or "")
         if not m: return ""
         cwd = os.path.expanduser(m[1].strip())
-    return REQ_UPDATE if _has_requirements(cwd) else ""
+    return REQ_UPDATE.format(file=name) if _has_requirements(cwd, name) else ""
 
 
 def _with_requirements(out, brief, kind, cwd=None):
@@ -384,7 +517,7 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
     if fr:
         k = KIND_OF.get(kind, kind)
-        if not over and k == "build" and c.get("build_good", True):
+        if not over and k == "build" and c.get("build_good"):
             good = build_good_frame(c)
             if good and good_arm(task_id) and not already(brief, (c.get("frames") or {}).get("build") or {}):
                 fr = (good, good.get("name") or "build-good")
@@ -397,7 +530,7 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     out = _with_requirements(out, brief, kind, cwd)
     if deepseek(L):
         out = _deepseek_line(c, out)
-    if kind == "build" and c.get("context_pack", True) and deepseek(L) and _hash_arm(task_id, PACK_SHARE, PACK_SALT):
+    if kind == "build" and c.get("context_pack") and deepseek(L) and trial_arm(task_id, "context-pack"):
         pack = context_pack(brief, cwd)
         if pack and pack not in out:
             out = out.rstrip("\n") + "\n\n" + pack + "\n"   # after the brief, so the cached prefix stays stable

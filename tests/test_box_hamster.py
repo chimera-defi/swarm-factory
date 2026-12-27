@@ -72,14 +72,22 @@ def test_hamster_build_uses_sandbox_only_when_the_flag_is_on_and_the_repo_is_pub
     assert "--sandbox" in on and "--edit" not in on
     rv, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "rv", True, "rv-on", "Independent review.\n")
     assert "--sandbox" not in rv and "--edit" not in rv
+    feed, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "feed", True, "hamster-rv-repo-abcdef12", "Review this small landed commit.\n")
+    assert "--sandbox" not in feed and "--edit" not in feed
+    plan, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "plan", True, "plan-x", "Outline a plan for testing.\n")
+    assert "--sandbox" not in plan and "--edit" not in plan
+    ask, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "ask", True, "ask-x", "How does this work?\n")
+    assert "--sandbox" not in ask and "--edit" not in ask
+    build, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "build", True, "fix-x", body)
+    assert "--sandbox" in build
     private_repo, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privrepo", True, "fix-priv-repo", body, repos={"private": [str(tmp_path / "privrepo")]})
     assert "--sandbox" not in private_repo
-    private_marker, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privbody", True, "fix-priv-body", "Send wallet 0x" + "a" * 40 + ".\n")
+    private_marker, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privbody", True, "fix-priv-body", "Write to someone@example.com.\n")
     assert "--sandbox" not in private_marker
 
 
 def test_main_prints_the_token_estimate_and_measured_reply_tokens(capsys, monkeypatch):
-    monkeypatch.setattr(hamster, "balance", lambda call: hamster.FLOOR + 2)
+    monkeypatch.setattr(hamster, "balance", lambda call: 2.0)
     monkeypatch.setattr(hamster, "call", lambda *args: {"status": "completed", "result": {"text": "done", "usage": {"toolCalls": 0}}})
     assert hamster.main(["fix it"]) == 0
     out = capsys.readouterr().out

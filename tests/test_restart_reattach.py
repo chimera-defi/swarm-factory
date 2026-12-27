@@ -25,7 +25,7 @@ class Rig:
 
     def __init__(self, stack, fake_bin, tmp, mp):
         self.tmp, self.mp, self.root = tmp, mp, stack.root
-        self.run = stack.load("run"); point_root(self.root, self.run); fake_bin.add_runner_fakes("touch %s" % (tmp / "host-run"))
+        self.run = stack.load("run"); point_root(self.root, self.run, stack.load("swarm.core.landing.proof")); fake_bin.add_runner_fakes("touch %s" % (tmp / "host-run"))
         self.a37 = a = self.run.sandbox_a37
         self.dead, self.deleted, self.released, self.created = set(), [], [], []
         self.ran, self.go = tmp / "ran", tmp / "go"
@@ -39,9 +39,9 @@ class Rig:
                          opencode_cmd=lambda *a, **k: self.job(),
                          _exec_response=lambda *a, **k: {"stdout": self.exec(*a, **k), "exit_code": 0}).items(): mp.setattr(a, k, v)
         for k, v in dict(offload_why=lambda *a, **k: "load", api_key=lambda *a, **k: "testkey", only_installed=lambda *a: None, job_slice=lambda: None, a37_sweeper=lambda: None,
-                         serve=lambda: None, claude_meter=lambda: 0).items(): mp.setattr(self.run, k, v)
+                         serve=lambda: None, plan_used=lambda lane: 0).items(): mp.setattr(self.run, k, v)
         mp.setattr(self.run.deploy, "mark_running", lambda *a, **k: None)
-        mp.setattr(self.run.signal, "signal", lambda *a: None)
+        mp.setattr(self.run.signal, "signal", lambda *a: None); mp.setattr(self.run._execute, "stop_watch", lambda: None)
         self.repo = mkrepo(tmp / "repo")
 
     def job(self):
@@ -75,9 +75,9 @@ class Rig:
         assert wait_for(self.committed.exists, secs=5), "the job never made its first commit"
 
     def stop(self):
-        """SIGTERM: on_term runs to its os._exit, then nothing of the old process acts any more."""
+        """SIGTERM: the stop runs to its os._exit, then nothing of the old process acts any more."""
         self.dead.add(self.old); self.mp.setattr(self.run._execute.os, "_exit", lambda c: None)
-        self.run.on_term(None, None)
+        self.run.on_term(None, None); self.run._execute.stop_all()
         if threading.current_thread() is not self.old:   # still awake at teardown, it would run on into the next tests
             assert wait_for(lambda: self.frozen.is_set() or not self.old.is_alive(), secs=15), "the stopped runner still acts"
 
@@ -131,7 +131,7 @@ def test_work_of_a_job_the_box_lost_is_collected_before_it_is_queued_again(rig):
     subprocess.run(["pkill", "-9", "-s", (rig.tmp / "job.pid").read_text().strip()], check=True)
     rig.start()
     assert wait_for((rig.root / "done" / "work.md").exists), rows_for(rig.run, "work")
-    assert (rig.root / "queue" / "work-cont.md").exists(), rows_for(rig.run, "work")
+    assert wait_for((rig.root / "queue" / "work-cont.md").exists), rows_for(rig.run, "work")   # queued just after the brief moves to done/
     assert git(rig.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\n"
 
 

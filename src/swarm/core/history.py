@@ -8,11 +8,13 @@ import fcntl
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
 
-from . import brief as _brief
+from . import brief as _brief, settings
+from . import config as _config
 from .config import OPTIONAL_KEYS
 from .landing import state as landing_state
 from .paths import json_load
@@ -165,9 +167,9 @@ def _cell(value):
     return re.sub(r"[\t\r\n]+", " ", str(value)).strip()
 
 
-def append(path, ts, job_id, lane, status, detail) -> str:
-    """Append one sanitized row under an exclusive lock; returns the line."""
-    line = "\t".join(_cell(x) for x in (ts, lane, job_id, status, detail))
+def append(path, ts, job_id, lane, status, detail, *more) -> str:
+    """Append one sanitized row (more: extra columns) under an exclusive lock; returns the line."""
+    line = "\t".join(_cell(x) for x in (ts, lane, job_id, status, detail, *more))
     parent = os.path.dirname(os.path.abspath(path))
     if parent: os.makedirs(parent, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
@@ -248,8 +250,9 @@ RV_ASK = ("First answer: was the asked thing done? "
           "If it claims to fix a bug, also run its new tests on the base code: when they pass there, show the bug on the base another way, or say drop: no bug shown. "
           "If the diff changes a check, limit or validator, run the old and the new version on the same generated grid of cases and explain every case whose answer changed. "
           "A missing report file is a note, not a reason to drop: the verdict is land (also when you fixed the defect here), fix (a defect you leave) or drop on the logic the diff shows, under 20 lines, naming branch and sha. "
+          "Name any address, host, user or key file name the diff adds to code. "
           + VERDICT_LINE)
-REQ_FLAG = "REQUIRED (refuse until fixed): this diff changes behaviour and leaves REQUIREMENTS.md untouched; name the row it needs and VERDICT: drop until the branch updates it. "
+REQ_FLAG = "Note: this diff changes behaviour and leaves the requirements file untouched; name the row it needs. This is not a reason to refuse or drop. "
 
 
 def _run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
@@ -258,19 +261,21 @@ def _run_git(cwd, args, *, timeout=30, run=None, errors="strict"):
     return runner(["git", "-C", str(cwd), *args], capture_output=True, text=True, errors=errors, stdin=subprocess.DEVNULL, timeout=timeout)
 
 
-def requirements_stale(repo, base, ref, *, run_git=None, run=None, not_code=None):
-    """True when base...ref changes code and not REQUIREMENTS.md, and the repo keeps REQUIREMENTS.md."""
+def requirements_stale(repo, base, ref, *, run_git=None, run=None, not_code=None, name=None):
+    """True when base...ref changes code and not the requirements file (name, else landing.requirements_file), and the repo keeps one."""
+    name = name or settings.get("landing.requirements_file")
+    if not name: return False
     run_git, not_code = run_git or _run_git, not_code or _NOT_CODE
     def git(*a): return run_git(repo, a, timeout=10, run=run, errors="replace")
     try:
         files = git("diff", "--name-only", f"{base}...{ref}").stdout.splitlines()
-        if "REQUIREMENTS.md" in files or not any(not not_code.search(f) for f in files): return False
-        return any(git("cat-file", "-e", f"{r}:REQUIREMENTS.md").returncode == 0 for r in (ref, base, "main", "master"))
+        if name in files or not any(not not_code.search(f) for f in files): return False
+        return any(git("cat-file", "-e", f"{r}:{name}").returncode == 0 for r in (ref, base, "main", "master"))
     except (OSError, subprocess.SubprocessError): return False
 
 
 def requirements_flag(repo, base, ref, *, run_git=None, run=None, not_code=None):
-    """REQ_FLAG when base...ref changes code and not REQUIREMENTS.md, else ''."""
+    """REQ_FLAG when base...ref changes code and not the requirements file, else ''."""
     return REQ_FLAG if requirements_stale(repo, base, ref, run_git=run_git, run=run, not_code=not_code) else ""
 
 
@@ -341,7 +346,7 @@ def current_session(run=None):
 
 
 def status_file(root):
-    """Path of a state root's STATUS.tsv ledger (the one filename flat modules get from here)."""
+    """Path of a state root's STATUS.tsv ledger (callers get the filename from here)."""
     return pathlib.Path(root) / "STATUS.tsv"
 
 
@@ -371,7 +376,7 @@ def status_rows(root, hours=2, since_restart=False, at=None):
     now = time.time() if at is None else at
     if since_restart:
         try:
-            ts = subprocess.run(["systemctl", "--user", "show", "swarm.service", "-p", "ActiveEnterTimestamp", "--timestamp=utc"], capture_output=True, text=True).stdout.strip().split("=", 1)[-1]
+            ts = subprocess.run(["systemctl", "--user", "show", settings.get("ops.service_unit"), "-p", "ActiveEnterTimestamp", "--timestamp=utc"], capture_output=True, text=True).stdout.strip().split("=", 1)[-1]
             ep = subprocess.run(["date", "-u", "-d", ts, "+%s"], capture_output=True, text=True).stdout.split()
             if ep: hours = min(hours, max(0.0, (now - int(ep[0])) / 3600))
         except (OSError, ValueError, IndexError, subprocess.SubprocessError): pass
@@ -567,11 +572,7 @@ def _brief_cwd(root, name):
 def work_disk_line(root, conf=None, top_origins=3, top_users=3, *, git_text=None):
     """One status line: work/ size vs cap and top disk-using worktrees by origin."""
     git_text = git_text or HOOKS.get("git_text")
-    root, work, cap = pathlib.Path(root), pathlib.Path(root) / "work", 150.0
-    try:
-        tidy = (conf or {}).get("tidy") if isinstance(conf, dict) else {}
-        if isinstance(tidy, dict) and tidy.get("work_max_gb") is not None: cap = float(tidy["work_max_gb"])
-    except (TypeError, ValueError): pass
+    root, work, cap = pathlib.Path(root), pathlib.Path(root) / "work", float(settings.get("tidy.work_max_gb", conf if isinstance(conf, dict) else {}))
     head = f"work {_fmt_bytes(0)} (cap {cap:g} GB, hold at {cap * 1.2:g} GB): no worktrees"
     if not work.is_dir() or work.is_symlink(): return head
     try: paths = sorted((p for p in work.iterdir() if p.is_dir() and not p.is_symlink()), key=lambda p: p.name)
@@ -623,8 +624,20 @@ def save_work_disk(root, conf=None):
 
 
 def saved_work_disk(root):
-    try: return (pathlib.Path(root) / "work_disk.txt").read_text(errors="replace").strip()
-    except OSError: return "work: not measured yet (the next tidy step does)"
+    try: line = (pathlib.Path(root) / "work_disk.txt").read_text(errors="replace").strip()
+    except OSError: line = "work: not measured yet (the next tidy step does)"
+    hold = disk_hold(root, _config._parsed(_config.active_path()).get("tidy"))
+    return f"{line}\nheld: {hold}; no job starts" if hold else line
+
+
+def disk_hold(root, tidy=None):
+    """Why the disk holds new jobs, else ''. Both limits must be passed: a small share of a big disk is still plenty of room."""
+    tidy, work = tidy or {}, pathlib.Path(root) / "work"
+    try: u = shutil.disk_usage(str(work if work.exists() else root))
+    except OSError: return ""
+    pct, gb = 100.0 * u.free / u.total if u.total else 100.0, u.free / 1024 ** 3
+    low, low_gb = float(tidy.get("min_free_pct", 15)), float(tidy.get("min_free_gb", 20))
+    return f"disk has {gb:.0f} GB free ({pct:.0f}%), under tidy.min_free_pct {low:g}% and tidy.min_free_gb {low_gb:g}" if pct < low and gb < low_gb else ""
 
 
 def news_display(root=".", n=10):

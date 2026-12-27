@@ -35,7 +35,7 @@ def test_status_skips_a_vanished_queue_brief(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "feed", SimpleNamespace(status_line=lambda R, ROOT: ""), raising=False)
     monkeypatch.setattr(cli, "fb", SimpleNamespace(feedback_line=lambda ROOT: ""), raising=False)
     monkeypatch.setattr(cli, "routing", SimpleNamespace(boost_line=lambda v: "", lane_held=lambda *a: False), raising=False)
-    monkeypatch.setattr(cli, "hooks", SimpleNamespace(merge_train=SimpleNamespace(status_line=lambda *a: "")), raising=False)
+    monkeypatch.setattr(cli, "_branch", SimpleNamespace(status_line=lambda *a: ""), raising=False)
     cli.cmd_status(SimpleNamespace(ids=None, json=False, all=False))
     out = capsys.readouterr().out
     assert out.startswith("queue 1 (free 1)  load ")

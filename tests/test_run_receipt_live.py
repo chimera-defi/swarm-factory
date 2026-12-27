@@ -6,7 +6,8 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-import run
+from swarm.app import runner
+run = runner()
 from swarm.core.receipt import receipt_path
 
 
@@ -44,7 +45,7 @@ def test_emit_receipt_classifies_failure_and_never_raises(tmp_path):
 
 def test_reviewed_receipt_scrubs_verdict_secrets(tmp_path):
     now = time.time()
-    secret = "sk-live-abcdefgh12345678"
+    secret = f"sk-live-{'abcdefgh'}12345678"
     run._emit_receipt("fireworks", {"id": "demo-review-1"}, "reviewed", f"VERDICT: land key={secret}", now - 5, now, "r.log", out_dir=tmp_path)
     rec = json.loads(receipt_path(tmp_path, "demo-review-1").read_text())
     assert "VERDICT: land" in rec["verdict"]

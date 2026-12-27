@@ -1,6 +1,7 @@
 """Schema-validated config loader and read-only SQLite reports."""
 import datetime as dt
 import json
+import os
 import pathlib
 import re
 import sqlite3
@@ -9,7 +10,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from swarm.core import config
+from swarm.core import config, settings
 from swarm.addons import reports
 
 
@@ -53,7 +54,7 @@ def _config_key_strings():
             skip = {id(c) for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("SITE_NEUTRAL", "TUNING_DEFAULTS") for t in n.targets) for c in ast.walk(n)}
             out |= {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in skip}
         else:
-            out |= set(re.findall(r'["\']([A-Za-z0-9_]+)["\']', path.read_text()))
+            text = path.read_text(); out |= set(re.findall(r'["\']([A-Za-z0-9_]+)["\']', text)) | set(re.findall(r'\b(?:get|own)\(["\'][a-z0-9_]+\.([a-z0-9_]+)["\']', text))
     return out
 
 
@@ -68,19 +69,55 @@ def test_every_example_and_default_key_is_read_by_a_module():
     assert not missing, f"config keys read by no module: {missing}"
 
 
-def test_validate_rejects_schedule_total_over_30():
-    cfg = valid_cfg()
-    cfg["schedule"]["total"] = 31
-    errors = config.validate(cfg)
-    assert any("schedule.total" in e and "30" in e for e in errors)
+def test_validate_accepts_prompt_templates_beside_the_frames():
+    text = {"tail": "x", "lanes": ["build"], "requires": "y"}
+    assert not [e for e in config.validate({"frames": {"templates": {"mine": text}, "salts": {"a": "b"}}}) if "keys" in e]
+    assert "frames.templates.mine keys" in config.validate({"frames": {"templates": {"mine": {"tial": "x"}}}})
 
 
-def test_validate_rejects_lane_max_cap_over_8():
+def test_validate_accepts_any_fleet_size_and_no_quota_block():
     cfg = valid_cfg()
-    cfg["lanes"]["alpha"]["max_cap"] = 9
-    cfg["lanes"]["alpha"]["cap"] = 3
-    errors = config.validate(cfg)
-    assert any("max_cap" in e and "8" in e for e in errors)
+    cfg["schedule"]["total"] = 200
+    cfg["lanes"]["alpha"].update(cap=40, max_cap=60); cfg.pop("quota", None)
+    assert config.validate(cfg) == []
+    cfg["schedule"]["total"] = -1
+    assert any("schedule.total" in e for e in config.validate(cfg))
+
+
+def test_config_folder_is_our_own_name_and_the_older_one_still_works(tmp_path, monkeypatch):
+    for k in ("SWARM_ROUTING", "CRSS_HOME"): monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    new, old = (tmp_path / ".config" / d / "routing.json" for d in ("swarm", "crss"))
+    assert config._env_path() == new
+    old.parent.mkdir(parents=True); old.write_text("{}")
+    assert config._env_path() == old
+    new.parent.mkdir(); new.write_text("{}")
+    assert config._env_path() == new
+    monkeypatch.setenv("SWARM_ROUTING", "/x/r.json")
+    assert str(config._env_path()) == "/x/r.json"
+
+
+def test_load_expands_the_workspace_and_every_site_key_is_explained(tmp_path):
+    cfg = valid_cfg(); cfg["repos"]["workspace"] = "~/code"
+    p = tmp_path / "routing.json"; p.write_text(json.dumps(cfg))
+    assert config.load(p)["repos"]["workspace"] == os.path.expanduser("~/code")
+    assert set(config.SITE_NEUTRAL) == set(settings._SITE)
+
+
+def test_only_generated_ids_and_configured_prefixes_may_end_without_a_change(tmp_path, monkeypatch):
+    p = tmp_path / "routing.json"; monkeypatch.setattr(config, "PATH", p)
+    p.write_text(json.dumps({"site": {}}))
+    assert config.noop_expected("res-x-1") and not config.noop_expected("probe-login") and not config.report_only("land-page")
+    p.write_text(json.dumps({"site": {"noop_ok_prefixes": ["probe-", "land-"]}}))
+    assert config.noop_expected("probe-login") and config.report_only("land-page")
+
+
+def test_retry_takes_a_lane_marked_strong_first():
+    conf = {"lanes": {"a": {}, "b": {}, "c": {"strong": True}}, "kinds": {"build": ["a", "b", "c"]}}
+    assert config.retry_lane(conf, "a") == "c" and config.retry_lane(conf, "a", {"c"}) == "b"
+
+
+def test_validate_rejects_a_cap_over_the_lane_maximum():
     cfg = valid_cfg()
     cfg["lanes"]["alpha"]["cap"] = 5
     cfg["landing"]["hold"] = [{"repo": "workspace", "owner": "ops", "until": "2030-01-01T00:00:00Z"}]
@@ -105,7 +142,7 @@ def test_validate_rejects_malformed_holds():
 def test_validate_accepts_branch_hold_and_rejects_bad_branch():
     cfg = valid_cfg()
     cfg["landing"]["hold"] = [{"repo": "workspace", "owner": "ops", "until": "2030-01-01T00:00:00Z", "why": "no land",
-                               "branch": "lane/cf2-driftband-1226-swarm"}]
+                               "branch": "lane/strat-driftband-1226-swarm"}]
     assert config.validate(cfg) == []
     for bad in ("", "   ", 42):
         cfg["landing"]["hold"][0]["branch"] = bad
@@ -133,7 +170,7 @@ def test_save_and_load_round_trip(tmp_path):
 
 
 def test_routing_config_has_one_source_path(monkeypatch):
-    """One per-user file is the single source of task routing: $SWARM_ROUTING, else $CRSS_HOME/routing.json, else ~/.config/crss/routing.json."""
+    """One per-user file is the single source of task routing: $SWARM_ROUTING, else ~/.config/swarm, else the older folder when only that one has it."""
     monkeypatch.setenv("SWARM_ROUTING", "/tmp/one/routing.json")
     assert config._env_path() == pathlib.Path("/tmp/one/routing.json")
     monkeypatch.delenv("SWARM_ROUTING")
@@ -141,7 +178,7 @@ def test_routing_config_has_one_source_path(monkeypatch):
     assert config._env_path() == pathlib.Path("/tmp/crsshome/routing.json")
     monkeypatch.delenv("CRSS_HOME")
     monkeypatch.setenv("HOME", "/tmp/user")
-    assert config._env_path() == pathlib.Path("/tmp/user/.config/crss/routing.json")
+    assert config._env_path() == pathlib.Path("/tmp/user/.config/swarm/routing.json")
 
 
 def test_save_rejects_invalid_config_and_keeps_old_file(tmp_path):
@@ -150,7 +187,7 @@ def test_save_rejects_invalid_config_and_keeps_old_file(tmp_path):
     config.save(path, cfg)
     before = path.read_text()
     bad = valid_cfg()
-    bad["schedule"]["total"] = 99
+    bad["schedule"]["total"] = -1
     try:
         config.save(path, bad)
         assert False, "save should validate"

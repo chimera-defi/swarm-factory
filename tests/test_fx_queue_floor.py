@@ -1,4 +1,4 @@
-"""Queue floor (ASKS 920): below ~2 h of work with an idle lane (free/public included), retake passed modules sooner, then let backed-off sweeps run, and log why when neither reaches the floor."""
+"""Queue floor: below ~2 h of work with an idle lane (free/public included), retake passed modules sooner, then let backed-off sweeps run, and log why when neither reaches the floor."""
 import importlib.util, os, subprocess, time, types
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,7 +35,7 @@ def _fake_env(repo):
 
 
 def _fill_module():
-    spec = importlib.util.spec_from_file_location("fillmod_queue_floor", os.path.join(REPO, "fill.py"))
+    spec = importlib.util.spec_from_file_location("fillmod_queue_floor", os.path.join(REPO, "src/swarm/fill.py"))
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     return m
 
@@ -190,7 +190,8 @@ def test_idle_floor_fills_to_sixty_in_one_tick(tmp_path):
     supply.supply({}, now, env=env)
     assert len(ids) + env.queued_count() == 60
     config["fill"]["surge_max"] = 0
-    assert "want=" in supply.supply({}, now, env=env)
+    ids.clear()
+    assert supply.supply({}, now, env=env) == "" and not ids, "off unless fill.surge_max is set"
 
 
 def test_floor_fills_past_repo_open_limit_without_retaking_live_path(tmp_path):

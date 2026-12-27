@@ -4,6 +4,7 @@ from swarm.core.landing.state import REPORT_FILE
 
 NAME = "oversized_review_diff"
 KINDS = ("review",)
+JOB_PREFIXES = ("rv", "hamster-rv", "ulrv-", "sec-", "hunt-")
 MEASURE = "should predict later rework of merges whose reviews rewrote the branch"
 LIMIT = 40
 

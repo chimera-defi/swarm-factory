@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 from swarm.boxes import agent37
+from swarm.core import settings
 
 
 @pytest.fixture
@@ -22,7 +23,7 @@ def iso(monkeypatch, tmp_path):
         ("POOL", []), ("USES", {}), ("BORN", {}), ("BTYPE", {}), ("REPOS", {}), ("TAINT", set()),
         ("_gone", set()), ("_sweep_sched", {"misses": 0, "next": 0.0, "failed": []}),
         ("HERE", tmp_path), ("_BOXES", tmp_path / ".a37_boxes.json"),
-        ("cfg", lambda k: agent37.DEFAULTS[k]),
+        ("cfg", lambda k: settings.SETTINGS["agent37." + k][0]),
     ):
         monkeypatch.setattr(agent37, name, value)
     return tmp_path
@@ -133,10 +134,10 @@ def _repo_with(tmp_path, size):
 
 
 def test_box_type_ships_a_tree_over_the_threshold_on_a_vm_whatever_the_kind(iso, monkeypatch, tmp_path):
-    monkeypatch.setattr(agent37, "cfg", lambda k: 1024 if k == "big_tree_bytes" else agent37.DEFAULTS[k])
+    monkeypatch.setattr(agent37, "cfg", lambda k: 1024 if k == "big_tree_bytes" else settings.SETTINGS["agent37." + k][0])
     big = _repo_with(tmp_path, 2048)
     small = _repo_with(tmp_path / "s", 10)
-    for job_id, brief in (("rv-1", "review only"), ("hunt-1", "scan it"), ("doc-1", "docs"), ("job-1", "build")):
+    for job_id, brief in (("rv-1", "review only"), ("hunt-repo-20260101", "scan it"), ("doc-1", "docs"), ("job-1", "build")):
         assert agent37.box_type(job_id, brief, "", big) == "vm", job_id
     assert agent37.box_type("rv-1", "review only", "", small) == "default"
     assert agent37.box_type("job-1", "build", "", small) == "vm"
@@ -179,3 +180,11 @@ def test_opencode_watchdog_kills_a_live_but_idle_child(monkeypatch, tmp_path):
     assert r.returncode == 124, (r.returncode, r.stdout, r.stderr)
     assert "stalled-no-output" in r.stdout and "> build · fake" in r.stdout, (r.stdout, r.stderr)
     assert dt < 15, f"waited {dt:.1f}s instead of killing the idle-child stall"
+
+
+def test_pin_only_boot_keeps_the_interpreters_site_packages(tmp_path):
+    (tmp_path / ".python-version").write_text(sys._base_executable)
+    boot = agent37.manifest_boot(".").replace("/tmp/manifest.log", "manifest.log")
+    subprocess.run(["bash", "-c", boot], cwd=tmp_path, check=True)
+    probe = "import site, sys; assert sys.prefix != sys.base_prefix; assert sys.base_prefix in site.PREFIXES"
+    subprocess.run([".venv/bin/python3", "-c", probe], cwd=tmp_path, check=True)

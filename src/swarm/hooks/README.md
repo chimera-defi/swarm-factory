@@ -17,11 +17,13 @@ no-diff ending is their answer (`config.noop_expected` / `config.report_only`) a
 
 ## Try a template version
 Frames in `frames.json` (and entries under top-level `templates` for non-frame slots) can carry `version`,
-`measure` and `next` (`head`/`tail`/`version`, optional `share`, `append`, `lanes`, `kinds`, `ids`, `requires`).
-Jobs split 50/50 by a salted stable job-id hash (independent of `frames.ab`); the arm recorded on the job (its
+`measure` and `next` (`head`/`tail`/`version`, optional `share`, `salt`, `append`, `lanes`, `kinds`, `ids`, `requires`).
+Jobs split by the configured share (default 50/50) and a salted stable job-id hash (independent of `frames.ab`); the arm recorded on the job (its
 `frame` name or `templates` map in the receipt) includes the version, e.g. `build-frame@2` or `job_tail@2`.
 Use `append: true` for slots that add a sentence to existing text (job_tail, RV_ASK, rebuild_move). Today's
 build/rv/scan/plan frames keep their text and have no `next` while the live frame A/B runs.
+Every head/tail text needs a matching `frame_evals.json` row (name, version (an unversioned legacy text is version 1), `swarm.core.prompt.text_sha` of the effective head/tail, and evidence): a `next` candidate may carry
+`trial: <salt>, <share>` (`<salt>` without its leading colon; the job hash uses `:<salt>`); a promoted/base text needs an eval or A/B result (`grandfathered` only marks the seeded version-1 base texts). `frames.eval_gate: false` switches the gate off.
 
 ## How it is judged
 `swarm stats` prints `checks` and `templates` sections from recent job receipts joined to telemetry: jobs,

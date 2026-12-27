@@ -1,4 +1,4 @@
-"""ASKS 974: the OpenCode canary stops at a step boundary without restarting work."""
+"""The OpenCode token cap stops at a step boundary without restarting work."""
 import json
 import sys
 import time
@@ -15,16 +15,23 @@ def event():
 
 def test_cap_arm_and_json_argv(swarm_stack, monkeypatch):
     stack = swarm_stack({"plain": lane()})
-    import run
-    from swarm.core import worker, prompt
+    from swarm.app import runner
+    run = runner()
+    from swarm.core import worker, prompt, tools
     point_root(stack.root, run, worker)
-    monkeypatch.setattr(run, "API_TOOLS", {"opencode"})
+    monkeypatch.setattr(tools.of("opencode"), "checkout", False)
     arms = {}
     for i in range(12):
         tid = f"build-{i}"
-        on = prompt._hash_arm(tid, .5, ":974-cap")
+        assert worker._token_cap(tid) == 0, "no cap unless one is configured"
+        monkeypatch.setitem(run.pools.R, "tuning", {"job_token_cap": 900})
+        assert worker._token_cap(tid) == 900
+        monkeypatch.setitem(run.pools.R, "tuning", {"job_token_cap": 900, "token_cap_arm": True})
+        on = prompt.trial_arm(tid, "token-cap")
         arms[on] = tid
-        assert worker._token_cap(tid + "-retry-cont-rq") == (54_000_000 if on else 0)
+        assert worker._token_cap(tid + "-retry-cont-rq") == (900 if on else 0)
+        monkeypatch.setitem(run.pools.R, "tuning", {})
+    monkeypatch.setitem(run.pools.R, "tuning", {"job_token_cap": 900, "token_cap_arm": True})
     assert set(arms) == {True, False}
     for on, tid in arms.items():
         spec, err = worker._command("plain", {"id": tid, "opts": {}}, str(stack.root), "brief", 10)
@@ -49,7 +56,8 @@ def test_partial_event_counted_once(tmp_path):
 @pytest.mark.parametrize("private", [False, True])
 def test_running_cap_preserves_wip_and_parks(swarm_stack, tmp_path, monkeypatch, private):
     stack = swarm_stack({"plain": lane()})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.core import worker, execute
     root = stack.root
     point_root(root, run, worker, execute)

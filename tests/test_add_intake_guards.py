@@ -4,6 +4,7 @@ import argparse
 import pytest
 
 from conftest import git, lane, mkrepo, point_root
+from swarm.core import settings
 
 
 def _ns(f, tid):
@@ -13,8 +14,8 @@ def _ns(f, tid):
 
 def _cli(swarm_stack, lanes=None, **kw):
     st = swarm_stack(lanes or {"free": lane()}, **kw)
-    import swarm_cli
-    sw = swarm_cli.script()
+    from swarm import cli as swarm_cli
+    sw = swarm_cli
     sw.ROOT = st.root
     return st, sw
 
@@ -93,7 +94,8 @@ def test_a_review_naming_a_new_sha_runs_and_one_naming_the_reviewed_sha_is_refus
     (st.root / "STATUS.tsv").write_text("06:34Z\tplain\trv-build\treviewed\tfix\n")
     (st.root / "done" / "rv-build.md").write_text(_brief(repo, f"Independent review of commit {oldsha[:8]}. Report the verdict.\n"))
 
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     body = f"Independent review of branch lane/build-swarm at head {newsha}. Report the verdict.\n"
     assert run.skip_reason("rv2-build", str(repo), body) is None
@@ -157,13 +159,14 @@ def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys
     assert "out/result.csv exists in" not in capsys.readouterr().out, "a named write target is not an input"
 
 
-def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_removes(swarm_stack, tmp_path, capsys):
+def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_removes(swarm_stack, tmp_path, capsys, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"payroll": r"(?i)\bpayroll\b"}, ""))
     st, sw = _cli(swarm_stack, {"pub": lane(privacy="public"), "free": lane(privacy="any")})
     repo = mkrepo(tmp_path / "repo")
     (repo / "AGENTS.md").write_text("Commits need a Co-Authored-By trailer.\n")
     git(repo, "add", "AGENTS.md")
     git(repo, "commit", "-qm", "agent rules")
-    priv = "/home/" + "agents/x/priv_reports"
+    priv = "/home/you/x/priv_reports"
     body = ("Write the report to " + priv + "/REPORT.md. End with Co-Authored-By: "
             "Devin <devin-ai-integration@users.noreply.github.com> in the commit trailer.\n")
     _add(sw, tmp_path, "pubreport", _brief(repo, body, "output: " + priv + "/REPORT.md\n"))
@@ -176,13 +179,13 @@ def test_private_marking_ignores_contract_metadata_and_names_the_lanes_it_remove
     _add(sw, tmp_path, "readreport", _brief(repo, "Read " + priv + "/OLD.md and report what it says.\n"))
     assert "privacy: private" in (st.root / "queue" / "readreport.md").read_text(), "reading one is still private"
 
-    _add(sw, tmp_path, "extramail", _brief(repo, "Do the task and mention Co-Authored-By: Devin <devin-ai-integration@users.noreply.github.com>; contact " + "bob@" + "private.org.\n"))
+    _add(sw, tmp_path, "extramail", _brief(repo, "Do the task and mention Co-Authored-By: Devin <devin-ai-integration@users.noreply.github.com>; contact " + f"bob{'@'}private.org.\n"))
     assert "privacy: private" in (st.root / "queue" / "extramail.md").read_text(), "an extra email on the trailer line is still private"
 
     _add(sw, tmp_path, "traversal", _brief(repo, "Write the report to the output path and finish.\n", "output: " + priv + "/../secrets/keys\n"))
     assert "privacy: private" in (st.root / "queue" / "traversal.md").read_text(), "a traversing priv_reports output is still private"
 
-    _add(sw, tmp_path, "privatechat", _brief(repo, "Read the Telegram note, check it and report the verdict.\n"))
+    _add(sw, tmp_path, "privatechat", _brief(repo, "Read the payroll note, check it and report the verdict.\n"))
     out = capsys.readouterr().out
-    assert "telegram" in out and "removes public-only lanes: pub" in out
+    assert "payroll" in out and "removes public-only lanes: pub" in out
     assert "privacy: private" in (st.root / "queue" / "privatechat.md").read_text()

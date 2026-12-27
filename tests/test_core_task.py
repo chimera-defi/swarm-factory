@@ -57,14 +57,6 @@ def test_full_lifecycle(tmp_path):
     assert core.find_tasks(db, project="proj", state="open") == []
 
 
-def test_record_message_idempotent(tmp_path):
-    db = tmp_path / "telemetry.db"
-    assert core.record_message(db, "t-9", "operator", "digest", sent_at="2026-12-23T10:00Z") is True
-    assert core.record_message(db, "t-9", "operator", "digest", sent_at="2026-12-23T11:00Z") is False
-    assert cells(db, "SELECT task, recipient, kind, sent_at FROM message") == [("t-9", "operator", "digest", "2026-12-23T10:00Z")]
-    assert core.record_message(db, "t-9", "operator", "nudge") is True
-
-
 def test_coexists_with_telemetry_db(tmp_path):
     db = tmp_path / "telemetry.db"
     conn = sqlite3.connect(db)
@@ -103,7 +95,6 @@ def test_a_groomed_brief_is_alive_while_its_batch_is(tmp_path):
 def test_telemetry_tick_names_a_job_that_ended_without_a_result(tmp_path, monkeypatch):
     import time, types
     from swarm.core import state, telemetry
-    monkeypatch.setattr(state.importlib, "reload", lambda m: m)
     db = tmp_path / "telemetry.db"; core.open_task(db, "lost", project="p"); core.set_step(db, "lost", "running")
     con = sqlite3.connect(db); con.execute("UPDATE task SET changed='2000-01-01T00:00Z' WHERE id='lost'"); con.commit(); con.close()
     class C:

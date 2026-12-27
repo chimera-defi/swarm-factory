@@ -2,9 +2,9 @@
 import bisect, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT   # noqa: F401  (land_ready's callers read CODE)
+from swarm.core.paths import CODE, ROOT   # noqa: F401  (callers read CODE here)
 
-_TIDY_REAP = None   # ops_loop.tidy_reap, set by the flat land_ready module
+_TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 
 
 RX = re.compile(r"VERDICT\s*:", re.I)
@@ -83,6 +83,9 @@ def starting(names, stem):
         yield ordered[i]
 
 
+NOTE_ONLY = ".nocheckout"   # out/<job>.<lane>.nocheckout: that log's verdict is a note, not a review
+
+
 def _verdict_logs(prefix, tid, root, names=None, only=None):
     """(log name, job, lane) of this job's review logs that ended ok, in name order."""
     cand, root = [], pathlib.Path(root or ROOT)
@@ -91,6 +94,7 @@ def _verdict_logs(prefix, tid, root, names=None, only=None):
     for n in sorted(starting(names, f"{prefix}-{tid}")):
         if n.endswith(".box.log") or not name.match(n): continue   # a box log quotes older verdicts
         if only is not None and n.split(".")[0] not in only: continue
+        if n[:-4] + NOTE_ONLY in names: continue   # a land from a lane that could not run the code (gates.report_review)
         job, _, lane = (n[:-4] if n.endswith(".log") else n).partition(".")
         cand.append((n, job, lane))
     states = _log_states(root)
@@ -136,25 +140,42 @@ def _lockfile_only(repo, base, br):
 def _reviews_in(d, stamp):
     """Names of the review briefs in a brief directory; done/ holds thousands of files, so it is read once per change."""
     return tuple(n for n in os.listdir(d) if n.startswith("rv") and n.endswith(".md"))
+def recorded_file(root, stem):
+    """Where the runner writes the commit a review started on."""
+    return pathlib.Path(root) / "out" / f"{stem}.reviewed"
+
+
 def _reads(root, stem):
-    """The commit a review brief names; a continuation or retry without one reads what the brief before it named."""
+    """The commit a review read: what the runner recorded at its start, else what its brief names; a continuation or retry without either reads what the one before it did."""
     while True:
+        try: return recorded_file(root, stem).read_text().split()[0]
+        except (OSError, IndexError): pass
         for d in ("done", "queue-merged"):
             text = landing_state.brief_text(root, stem, dirs=(d,), limit=4000)
             if sha := _brief.review_sha(text): return sha
         if (up := re.sub(r"-(cont|retry|nodiff)$", "", stem)) == stem: return ""
         stem = up
+def _review_end(root, stem):
+    """When this review's verdict was written (its newest log with one), 0 when it has none."""
+    logs = (root / "out" / n for n in starting(listing(root / "out"), stem + ".") if n.endswith(".log") and not n.endswith(".box.log"))
+    return max((os.stat(f).st_mtime for f in logs if parse_verdict(_log_text(f))), default=0)
+
+
 def reviewed_as_is(repo, main, br, tid, root=None):
-    """Review briefs of this job (stems) that read what br holds now, and those that read something else; one that names no commit, itself or in the brief it continues, is in neither."""
+    """Review briefs of this job (stems) that read what br holds now, and those that read something else. One with no commit, recorded or named, is in neither unless br's tip is newer than its verdict."""
     root, now, other = pathlib.Path(root or ROOT), [], []
+    after, old = [], []   # reviews with no commit: verdict written since br's tip, or before it
     stem = re.compile(rf"rv2?-{re.escape(tid)}(?:-cont|-retry|-rq|-nodiff)*")
     if not (tree := git(repo, "rev-parse", "-q", "--verify", br + "^{tree}")): return now, other   # unreadable is unknown, not changed
     tip, forks = git(repo, "rev-parse", br), ()
     for f in sorted(d / n for d in (root / "done", root / "queue-merged") if d.is_dir() for n in _reviews_in(str(d), d.stat().st_mtime_ns) if stem.fullmatch(n[:-3])):
-        if not (sha := _reads(root, f.stem)): continue
+        if not (sha := _reads(root, f.stem)):
+            if end := _review_end(root, f.stem): (old if int(git(repo, "log", "-1", "--format=%ct", br) or 0) > end else after).append(f.stem)
+            continue
         if len(sha) < 40: sha = git(repo, "rev-parse", "-q", "--verify", sha + "^{commit}") or sha
         if sha != tip and not forks: forks = {git(repo, "merge-base", b, br) for b in (main, restack.default_branch(repo))} - {"", tip}   # a restack goes onto origin's main when local main is behind it; no fork point is the branch itself
         (now if sha == tip or any(lp.matches_tree(repo, fork, sha, tree) for fork in forks) else other).append(f.stem)
+    if old: now, other = now + after, other + old   # an older one went stale: those written since the tip still cover it
     return now, other
 def standing(repo, main, br, tid, root=None, names=None):
     """The review verdicts that count for what br holds now, and whether it changed after a review: then only reviews of its present content count."""

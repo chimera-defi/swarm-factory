@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime, fcntl, hashlib, itertools, os, pathlib, re, statistics, subprocess, sys, time
 
 from swarm.boxes.hamster import git
-from swarm.core import config, derived as _derived, history, secrets, telemetry_parse as _tp
+from swarm.core import config, derived as _derived, history, secrets, settings, telemetry_parse as _tp
 from swarm.core import paths as _paths
 from swarm.core.landing import proof
 from swarm.core.paths import ROOT as _ROOT   # private: ops_loop forwards this module, and a public ROOT would shadow its own
@@ -322,15 +322,15 @@ def fb_watch_drop(root, key, *, env):
 
 
 def fb_human_post(key, text, *, env):
-    """One swarm-coordinator mailbox message per feedback row key (bus idempotency key per key); never OPERATOR_TODO."""
+    """One message per feedback row key to the coordinator's mailbox (bus idempotency key per key)."""
     if getattr(env, "DRY", False): return False
     to = config.role("coordinator")
     if not to: return False
-    return bool(env.land_ready.post_bus(text, f"fb-human-{key}", to=to, sender="swarm-feedback"))
+    return bool(env.recipient.post_bus(text, f"fb-human-{key}", to=to, sender="swarm-feedback"))
 
 
 def fb_draft_text(listing, *, env):
-    return (f"cwd: {env.DRAFTS}\nlane: deepseek\nRead {listing}: swarm feedback rows. Group near-duplicates; for each key that is bounded code work "
+    return (f"cwd: {env.DRAFTS}\nlane: {settings.get("feedback.lane")}\nRead {listing}: swarm feedback rows. Group near-duplicates; for each key that is bounded code work "
             f"(under 20 min) in a repo you can find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/fb-<key>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', "
             "then under 1200 bytes: the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup; list unclear or non-code keys as human: <key> <reason>.\n"
@@ -372,7 +372,7 @@ def feedback(st, *, env):
                 (root / "queue" / f"{bid}.md").write_text(text.encode()[:2000].decode("utf-8", "ignore"))
                 to = DRAFTS / "queued"; to.mkdir(exist_ok=True); f.rename(to / f.name)
             briefs[key] = bid
-    # (1) new bug rows, loudest and oldest first, one deepseek draft job
+    # (1) new bug rows, loudest and oldest first, one draft job
     pick = env.fb_pick_rows(root, briefs)
     if pick and not env.draft_slot():
         name = "draft-rows-fb-" + time.strftime("%m%d%H%M")
@@ -389,7 +389,7 @@ def feedback(st, *, env):
     humans = {}
     alarm_rows = {r[0] for r in env.fb.read_rows(root) if "swarm-ops" in r[2].split(", ") and r[3] == "bug" and re.fullmatch(r"[a-z0-9_]+ (?:swarm|host|lane|self|provider|restart)", r[8] or "")}
     for stem in final:
-        log = _tp.oc2_plain(read(root / "out" / f"{stem}.deepseek.log"))
+        log = "\n".join(_tp.oc2_plain(read(p)) for p in sorted((root / "out").glob(f"{stem}.*.log")) if not p.name.endswith(".box.log"))   # on whatever lane it ran
         for m in re.finditer(r"human:\s*([0-9a-f]{6})\b([^\n]*)", log):
             if m.group(1) not in alarm_rows: humans.setdefault(m.group(1), m.group(2).strip()[:80])
         listed = read(DRAFTS / f"rows-{stem}.md")
@@ -425,7 +425,7 @@ def feedback(st, *, env):
                     if not env.DRY:   # tell the submitter once (idempotency key per row)
                         who = fb.fb_mailbox(r[2].split(", ")[0])
                         if who and (to := env.recipient.resolve(who, "", who)):
-                            env.land_ready.post_bus(f"fb-{key} landed in {str(merge_sha)[:12]}: {r[8][:80]}", f"fb-reply-{key}",
+                            env.recipient.post_bus(f"fb-{key} landed in {str(merge_sha)[:12]}: {r[8][:80]}", f"fb-reply-{key}",
                                                     to=to, sender="swarm-feedback")
                     landed_now += 1
             elif key in drop_keys:
@@ -500,9 +500,9 @@ def _fixf_log_lines(job, lane, bid="", *, env):
     return []
 
 def _fixf_code_paths(cause, *, env):
-    """Grep the cause in run.py, the box modules and the core owner modules (literal cause first, then mapped/word hints); file:line: text rows."""
+    """Grep the cause in the box modules and the core owner modules (literal cause first, then mapped/word hints); file:line: text rows."""
     code = pathlib.Path(env.CODE).resolve()
-    names = ("run.py", "src/swarm/core/brief.py", "src/swarm/core/claim.py", "src/swarm/core/execute.py", "src/swarm/core/pools.py", "src/swarm/core/runner.py", "src/swarm/core/worker.py", "src/swarm/boxes/offload.py", "src/swarm/boxes/agent37.py")
+    names = ("src/swarm/core/brief.py", "src/swarm/core/claim.py", "src/swarm/core/execute.py", "src/swarm/core/pools.py", "src/swarm/core/runner.py", "src/swarm/core/worker.py", "src/swarm/boxes/offload.py", "src/swarm/boxes/agent37.py")
     files, seen_p = [], set()
     for base in (env.ROOT, code):
         for n in names:
@@ -586,8 +586,8 @@ def _fixf_brief(cause, info, pri=8, prior=None, *, env):
             f"Counts by lane: {lanes}\n")
     if prior:
         text += f"Prior fix `{prior.get('id') or 'unknown'}` did not hold: 24 h count {prior.get('recur_count', info['count'])}, was {prior.get('baseline', info['count'])}. Read what it changed first, then find what it missed; new evidence below.\n"
-    text += ("Code path that raises it (grep the cause string in run.py, the box modules and the core owner modules):\n"
-             + "".join(f"  {h}\n" for h in (hits or ["no literal match in run.py, the box modules or the core owner modules"]))
+    text += ("Code path that raises it (grep the cause string in the box modules and the core owner modules):\n"
+             + "".join(f"  {h}\n" for h in (hits or ["no literal match in the box modules or the core owner modules"]))
              + "3 newest example brief ids with the last 15 log lines of each:\n"
              + "\n".join(ev) + "\n"
              + "find the root cause, fix it in code with one test, no workaround config\n")
@@ -766,9 +766,9 @@ def _lane_off(L):
 def _lane_recovered(con, lane, kind, opened):
     if kind == "build":
         try:
-            if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND l.ts>=? LIMIT 1", (lane, opened)).fetchone(): return True
+            if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND j.brief_type='build' AND l.ts>=? LIMIT 1", (lane, opened)).fetchone(): return True
         except Exception: pass
-        return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
+        return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='build' AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
     return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='review' AND coalesce(success,0)=1 AND ended>=? LIMIT 1", (lane, opened)).fetchone())
 
 def lane_silent(st, now=None, *, env):
@@ -787,7 +787,7 @@ def lane_silent(st, now=None, *, env):
         for lane, n, lands in con.execute("SELECT lane, count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='build' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
             build[lane] = (n, lands)
         try:
-            for lane, n in con.execute("SELECT j.lane, count(DISTINCT l.brief_id) FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.ts>=? GROUP BY j.lane", (since,)):
+            for lane, n in con.execute("SELECT j.lane, count(DISTINCT l.brief_id) FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.brief_type='build' AND l.ts>=? GROUP BY j.lane", (since,)):
                 landed_now[lane] = n
         except Exception: pass
         for lane, n, ok in con.execute("SELECT lane, count(*), coalesce(sum(success),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='review' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
@@ -824,27 +824,27 @@ def lane_silent(st, now=None, *, env):
 
 
 # ---- hamster lane feed: up to 6 small text-only review briefs per run into the queue (none when 6 hamster-* are queued),
-# each a recent landed commit with its diff pasted in, defects only. Seen keys: hamster_seen.txt; makes no model call.
+# for a lane whose tool or gateway is hamster; each a recent landed commit with its diff pasted in, defects only. Seen keys: hamster_seen.txt; makes no model call.
 HAMSTER_MAX_LINES, HAMSTER_MAX_DIFF, HAMSTER_CAP = 300, 12000, 6
 HAMSTER_END = "\nEnd with one line: REPORT: <findings or none>\n"
 
 
-def hamster_reviews(seen, root):
+def hamster_reviews(seen, root, lane):
     """Newest landed branch first; the branch tip must be one plain commit whose diff fits the prompt."""
     conf = config.load()["repos"]
-    ws = pathlib.Path(conf["workspace"])
+    ws = pathlib.Path(conf.get("workspace") or "~/workspace").expanduser()
     lf = proof.landed_file(root)
     names = dict.fromkeys(reversed(lf.read_text().split())) if lf.exists() else {}
     for br in names:
         if not br.startswith("lane/"): continue
-        for repo in conf["public"] + conf["safe"]:   # hamster may see public and safe repos only
+        for repo in conf.get("public", []) + conf.get("safe", []):   # hamster may see public and safe repos only
             d = ws / repo
             if not (sha := git(d, "rev-parse", "--verify", "-q", f"refs/heads/{br}").strip()): continue
             parents = git(d, "rev-list", "--parents", "-n1", sha).split()
             diff = git(d, "diff", f"{sha}~1", sha) if len(parents) == 2 else ""
             if not diff or len(diff.splitlines()) > HAMSTER_MAX_LINES or len(diff) > HAMSTER_MAX_DIFF or f"rev:{sha}" in seen: break
             subject = git(d, "log", "-1", "--format=%s", sha).strip()
-            body = (f"cwd: {d}\nlane: hamster\nReview this small landed commit from {repo} ({br}, {sha[:10]}): {subject}.\n"
+            body = (f"cwd: {d}\nlane: {lane}\nReview this small landed commit from {repo} ({br}, {sha[:10]}): {subject}.\n"
                     "Answer with real defects only (wrong logic, data loss, leaks, broken error paths): file, line, why, and how to show it fails. "
                     "Skip style. You cannot run code; reason from the diff.\n\nDIFF:\n" + diff + HAMSTER_END)
             tid = br.removeprefix("lane/").removesuffix("-swarm"); src = ""
@@ -855,20 +855,21 @@ def hamster_reviews(seen, root):
                     except OSError: pass
             stem = f"hamster-rv-{pathlib.Path(repo).name}-{sha[:8]}"
             text = _derived.mark_derived(root, stem, history.with_by(body, f"hamster_feed:{history.brief_owner(tid, src)}"), config.load())
-            if "privacy: private" in text[:400]: text = text.replace("lane: hamster\n", "lane: any\n", 1)   # a private review must not pin itself onto a public-only lane
+            if "privacy: private" in text[:400]: text = text.replace(f"lane: {lane}\n", "lane: any\n", 1)   # a private review must not pin itself onto a public-only lane
             yield f"rev:{sha}", stem, text
             break
 
 
 def hamster_feed(root=_ROOT):
-    if not config.load()["lanes"].get("hamster", {}).get("cap"):
-        print("hamster-feed: lane parked (cap 0), none added"); return 0
+    lane = next((n for n, L in config.load()["lanes"].items() if "hamster" in (L.get("tool"), L.get("gateway")) and L.get("cap")), None)
+    if not lane:
+        print("hamster-feed: no hamster lane with a cap, none added"); return 0
     queued = len(list((root / "queue").glob("hamster-*.md")))
     if (room := HAMSTER_CAP - queued) <= 0:
         print(f"hamster-feed: {queued} hamster briefs queued, none added"); return 0
     seen_file = root / "hamster_seen.txt"
     seen = set(seen_file.read_text().split()) if seen_file.exists() else set()
-    picks = list(itertools.islice(hamster_reviews(seen, root), room))  # no doc briefs
+    picks = list(itertools.islice(hamster_reviews(seen, root, lane), room))  # no doc briefs
     with seen_file.open("a") as f:
         for key, stem, body in picks:
             (root / "queue" / f"{stem}.md").write_text(body); f.write(key + "\n"); print(f"hamster-feed: queued {stem}")

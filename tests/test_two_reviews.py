@@ -5,6 +5,7 @@ import pytest
 
 import swarm.core.config as config
 from conftest import git, lane, mkrepo, point_root
+from swarm.core import settings
 from test_reviewed_commit import repo   # noqa: F401  (fixture: a reviewed branch and its verdict logs)
 
 
@@ -28,7 +29,8 @@ def test_with_two_reviews_both_must_say_land(repo, monkeypatch):   # noqa: F811
 @pytest.fixture
 def runner(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"a": lane(model="p/one"), "b": lane(model="p/two"), "c": lane(model="p/two")})
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(st.root, run)
     r = mkrepo(tmp_path / "repo")
     git(r, "checkout", "-q", "-b", "lane/x-swarm"); (r / "n.py").write_text("n = 1\n"); git(r, "add", "n.py"); git(r, "commit", "-qm", "n")   # stays on the branch, as a job's worktree does
@@ -81,8 +83,9 @@ def test_a_claim_gives_the_review_to_the_other_model(runner, monkeypatch):
     assert run.take("b")["id"] == "rv-x"
 
 
-def test_a_leak_export_or_money_diff_gets_one_adversarial_review(runner):
+def test_a_leak_export_or_money_diff_gets_one_adversarial_review(runner, monkeypatch):
     run, root, r = runner
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", (["privacy_scan"], ""))
     assert run.queue_branch_review("x", str(r), "lane/x-swarm", str(r))
     assert sorted(p.name for p in (root / "queue").glob("*.md")) == ["rv-x.md"], "ordinary diff: one review"
     for p in (root / "queue").glob("*.md"): p.unlink()
@@ -98,8 +101,8 @@ def test_a_leak_export_or_money_diff_gets_one_adversarial_review(runner):
     assert run.skip_reason("rv2-x", str(r), body) is None, "the adversarial review still runs after the first says land"
     assert not run.queue_branch_review("x", str(r), "lane/x-swarm", str(r)), "an existing adversarial brief is not queued twice"
     git(r, "checkout", "-q", "-b", "lane/y-swarm")
-    (r / "export.sh").write_text("#!/bin/bash\n")
-    git(r, "add", "export.sh"); git(r, "commit", "-qm", "touch export")
+    (r / "scripts").mkdir(); (r / "scripts/export.sh").write_text("#!/bin/bash\n")
+    git(r, "add", "scripts/export.sh"); git(r, "commit", "-qm", "touch export")
     assert run.queue_branch_review("y", str(r), "lane/y-swarm", str(r))
     assert "Adversarial review" in (root / "queue" / "rv2-y.md").read_text(), "a check path triggers too"
 

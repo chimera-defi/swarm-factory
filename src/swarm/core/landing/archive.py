@@ -1,26 +1,25 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
-train after a merge and by the tidy sweep. `python3 archive_land.py [--root DIR]` is a dry run."""
-import argparse, collections, fcntl, functools, os, pathlib, re, sqlite3, time
+train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
+import argparse, collections, functools, os, pathlib, re, sqlite3, time
 
-from swarm.core import brief, config, derived as _derived, history, task as task_store
+from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
 from swarm.core.landing import proof as lp, ready, restack as rebase, state as landing_state
 from swarm.core.paths import CHAIN, ROOT
 
-# Injected by archive_land.py; each default keeps this module importable and testable on its own.
+# Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
 _REPORT_ONLY = lambda job, text: False                                # routing.report_only
 _CHAIN = re.compile(r"$^")                                            # land_share.CHAIN
-_APPEND_LANDED = lambda *a, **k: None                                 # merge_train._append_landed
-_REPORT_FILE = re.compile(r"$^")                                      # merge_train.REPORT_FILE
+_APPEND_LANDED = lambda *a, **k: None                                 # branch._append_landed
+_REPORT_FILE = re.compile(r"$^")                                      # branch.REPORT_FILE
 _TIDY_CHANGES = lambda path: (False, False, None)                     # ops_loop.tidy_changes
 _TIDY_REAP = lambda *a, **k: None                                     # ops_loop.tidy_reap
 _TIDY_GATHER = lambda root: {"cwds": []}                              # ops_loop.gather
 _TIDY_READ = lambda p: ""                                             # ops_loop.read
 _TIDY_BUSY = lambda *a, **k: False                                    # ops_loop.tidy_busy
 CAP = 40
-KEEP = ("sw-blocked-not-ok-1222", "rb-session-flag-1221", "eth2-2")
 _UNFINISHED = ("start", "starting", "claimed", "offload", "offloaded", "relaned", "requeued")
 _FINISHED = ("dropped", "no-change", "noop", "no_work", "stuck", "landed", "split-done", "skipped", "bad")
 
@@ -39,7 +38,7 @@ def conf(root, R=None):
     c = c if isinstance(c, dict) else {}
     # another root (a test, a copy) never inherits the configured repos: the config names live checkouts
     more = c.get("repos") if pathlib.Path(root).resolve() == ROOT else None   # another root never inherits live configured repos
-    return [os.path.realpath(os.path.expanduser(str(x))) for x in more or [root]], int(c.get("cap", CAP)), {*KEEP, *map(str, c.get("keep") or [])}
+    return [os.path.realpath(os.path.expanduser(str(x))) for x in more or [root]], int(c.get("cap", CAP)), set(map(str, settings.get("archive.keep", R)))
 
 
 def job_of(name):
@@ -158,7 +157,7 @@ def _verdict_saved(root, job):
 
 
 def _report_only(root, job, files):
-    if "OPERATOR_ASKS.md" in files: return False   # a ledger edit has to land, not be archived
+    if set(settings.get("archive.ledger_files")) & set(files): return False   # a ledger edit has to land, not be archived
     if files: return all(_non_code(f) for f in files)
     return bool(_REPORT_ONLY(job, landing_state.brief_text(root, job, dirs=("done", "queue-merged", "queue", "taken", "queue-parked"))))
 
@@ -200,7 +199,7 @@ def _source_state(root, repo, main, src, dropped, last, key):
     return "", ""
 
 
-def plan(root, repo, trains=True, keep=KEEP, only=None, lists=None):
+def plan(root, repo, trains=True, keep=(), only=None, lists=None):
     """(items, skip counts). Reads only. only: look at these branch names and no others. An item: repo, name, sha, how, landing ('' = finished, nothing landed), job.
     Also retires, with reason and no landing claimed, a finished dropped branch, a finished review/report-only branch with no code once its verdict is saved,
     and a -train/-rs/rb-/res- copy whose source landed or dropped. Finished review branches carrying code go to lists['review_code'] instead."""
@@ -311,7 +310,7 @@ def _review_of_job(name, job):
 def mark_siblings(root, item):
     """The rest of a landed or dropped job's family is recorded superseded and archived in the same step: build, rv/rvb, rb/res,
     -cont/-again and -train copies. Each one is proved (its landing, a recorded train state, or the supersede written here),
-    never taken by name; a waiting brief, a checkout, dirty work or KEEP leaves it alone. Returns the names archived."""
+    never taken by name; a waiting brief, a checkout, dirty work or archive.keep leaves it alone. Returns the names archived."""
     root, repo, job, src = pathlib.Path(root), item["repo"], item["job"], item["sha"]
     if not job: return []
     landed = bool(item.get("landing"))
@@ -485,7 +484,7 @@ def _move(root, repo, item):
     ref, have = _target(repo, item)
     train = None
     if name.endswith("-train"):   # a train run may be using it; held for the one transaction, so a landing tick is not skipped
-        train = _lock(root / ".train.lock")
+        train = landing_state.try_lock(root / ".train.lock")
         if not train: return "train-running"
     try: done = landing_state.archive_branch(repo, name, reason=item["how"], archive_ref=ref, expected_sha=sha)
     finally:
@@ -513,14 +512,6 @@ def _linked(repo):
     return a is None or a != _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
 
 
-def _lock(path):
-    f = open(path, "a+")
-    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close(); return None
-    return f
-
-
 def sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
     """{"items": planned within the cap, "moved", "deferred", "skips"}. dry writes nothing."""
     root = pathlib.Path(root)
@@ -529,7 +520,7 @@ def sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
     lock = None
     try:
         if not dry:
-            lock = _lock(root / ".archive.lock")
+            lock = landing_state.try_lock(root / ".archive.lock")
             if not lock: res["skips"]["sweep-running"] += 1; return res
         lists, stayed = {}, collections.Counter()
         for repo in repos:

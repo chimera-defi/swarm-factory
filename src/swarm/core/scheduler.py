@@ -1,11 +1,11 @@
 """Sweep line, insights and batching for ops_loop; env is ops_loop's live view."""
-from swarm.core import config as _config, derived as _derived
+from swarm.core import config as _config, derived as _derived, settings, tools
 from swarm.core import paths as _paths
 import datetime, os, re, time
 SWEEP_INTERVAL_S = 15 * 60
 SWEEP_WORK_CACHE_S = 3600
-SWEEP_WORK_FLAG_BYTES = 150 * 1024 ** 3
 INSIGHTS = "INSIGHTS.tsv"
+QUEUE_LOW_N, QUEUE_LOW_S = 10, 600   # under 10 queued briefs for 10 min wakes the ops.queue_low_wake sessions once; re-armed when the queue is back at 10
 
 
 def _num(v, cast=float):
@@ -22,7 +22,7 @@ def sweep_queue_counts(*, env):
     return out
 
 def sweep_restart(*, env):
-    rc, up = env.run("systemctl", "--user", "show", "swarm.service", "-p", "ActiveEnterTimestamp", "--value")
+    rc, up = env.run("systemctl", "--user", "show", settings.get("ops.service_unit"), "-p", "ActiveEnterTimestamp", "--value")
     if rc or not up or up == "n/a": return "-"
     rc, stamp = env.run("date", "-u", "-d", up, "+%Y-%m-%dT%H:%MZ")
     return stamp if rc == 0 and stamp else "-"
@@ -76,7 +76,7 @@ def sweep_public(cwd, cfg, cache, *, env):
     if cwd in cache: return cache[cwd]
     common = env.git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     repo = os.path.realpath(common.removesuffix("/.git")) if common else ""
-    repos = cfg.get("repos") or {}; W = repos.get("workspace", "")
+    repos = cfg.get("repos") or {}; W = os.path.expanduser(repos.get("workspace") or "")
     allowed = {os.path.realpath(r if os.path.isabs(r) else os.path.join(W, r)) for r in list(repos.get("public") or []) + list(repos.get("safe") or [])}
     private = {os.path.realpath(p) for p in env.routing.private_repo_paths(cfg)}   # a repo listed private is never public
     cache[cwd] = bool(repo and repo in allowed and not any(repo == p or repo.startswith(p + "/") for p in private))
@@ -84,22 +84,19 @@ def sweep_public(cwd, cfg, cache, *, env):
 
 def sweep_lane_match(lane, L, brief, cfg, is_public, *, env):
     want, rv = brief["want"], brief["rv"]
-    if want in ("hamster", "haiku") and lane != want: return False
-    if L.get("pinned_only") and want != lane: return False
-    lanes = cfg.get("lanes", {})
-    if lane == "subq": mine = rv
-    elif lane == "grok": mine = not rv and want in (lane, "any")
-    elif lane in ("hamster", "haiku"): mine = want == lane
+    lanes, tool = cfg.get("lanes", {}), tools.of(L); keeps = settings.lane(lanes.get(want) or {}, "keep_pins"); only = settings.lane(L, "only")
+    if want != lane and (keeps == "wait" or L.get("pinned_only")): return False
+    if only and rv != (only == "rv"): return False
+    if not tool.checkout: mine = want == lane if tool.builds else rv
+    elif settings.lane(L, "reserve"): mine = want == lane
     else:
         same_pool = want in lanes and L.get("pool") and lanes[want].get("pool") == L.get("pool")
-        oc = L.get("tool") == "opencode" and bool(L.get("model"))
-        mine = want == lane or bool(same_pool) or (lane == "savantgo" and want == "savant") or (want == "any" and lane not in ("savant", "savantgo", "subq")) or (rv and oc) or (want != "devin" and oc)
-    return bool(mine and (L.get("privacy") == "any" or (is_public(brief["cwd"]) and not brief.get("priv"))))
+        mine = want == lane or bool(same_pool) or want in settings.lane(L, "also_takes") or (want == "any" and settings.lane(L, "any")) or (tool.any_review and (rv or keeps != "always"))
+    return bool(mine and (rv or tool.builds) and (L.get("privacy") == "any" or (is_public(brief["cwd"]) and not brief.get("priv"))))
 
 def sweep_idle_lane(cfg, run_counts, paid_lanes, now, load, *, env):
     if (env.ROOT / "STOP").exists() or (env.ROOT / "DRAIN").exists(): return ""
-    _stop = float((cfg.get("schedule") or {}).get("load_stop", 10))
-    if load >= _stop: return ""
+    if load >= settings.load_stop(cfg): return ""
     if not (briefs := env.sweep_queue_briefs()): return ""
     holds, pubcache = env.jload(env.ROOT / "pauses.json", {}).get("holds", {}), {}
     def is_public(cwd): return env.sweep_public(cwd, cfg, pubcache)
@@ -165,14 +162,30 @@ def sweep_line(st, now=None, *, env):
     idle = env.sweep_idle_lane(cfg, run_counts, paid_lanes, now, load) if stalled else ""
     if stalled and idle: env.sweep_flag(st, "sweep: queue depth unchanged 30 min with an idle lane that could take a brief")
     if paid_present: env.sweep_flag(st, "sweep: PAID_STOP.json is present")
-    if work_b > env.SWEEP_WORK_FLAG_BYTES: env.sweep_flag(st, "sweep: work/ is over 150 GB")
-    if ready > 20: env.sweep_flag(st, "sweep: READY is over 20")
+    if work_b > (cap := settings.get("tidy.work_max_gb", cfg)) * 1024 ** 3: env.sweep_flag(st, f"sweep: work/ is over {cap:g} GB")
+    if 0 < (most := settings.get("ops.ready_max", cfg)) < ready: env.sweep_flag(st, f"sweep: READY is over {most}")
     rises = env.archive.backlog_rises(env.archive.backlog_daily(env.ROOT, now=now, R=cfg, write=not env.DRY))
     if rises: env.sweep_flag(st, "sweep: unmerged up %d to %d in %s" % (rises[0][3], rises[0][1], rises[0][0]))
     if not env.DRY:
         with open(env.ROOT / "OVERNIGHT.md", "a") as fh: fh.write(line + "\n")
     rec["at"] = now
     return f"appended OVERNIGHT sweep: queue {q['total']}, READY {ready}"
+
+def queue_low_wake(st, now=None, *, env):
+    """One wake each to the sessions of ops.queue_low_wake once the queue has stayed under QUEUE_LOW_N for QUEUE_LOW_S; re-armed at QUEUE_LOW_N."""
+    now = time.time() if now is None else now
+    if not (sessions := settings.get("ops.queue_low_wake")): return ""
+    n = sweep_queue_counts(env=env)["total"]
+    if n >= QUEUE_LOW_N:
+        st.pop("queue_low_since", None); st.pop("queue_low_woke", None)
+        return ""
+    since, woke = st.setdefault("queue_low_since", now), st.setdefault("queue_low_woke", [])
+    if now - since < QUEUE_LOW_S or env.DRY: return ""
+    msg = f"swarm: the queue has {n} briefs, under {QUEUE_LOW_N} for {int((now - since) // 60)} min; refill it or check why it is not filling"
+    sent = [s for s in sessions if s not in woke and env.wake(s, msg)]
+    woke += sent
+    return f"woke {', '.join(sent)}: queue {n} under {QUEUE_LOW_N}" if sent else ""
+
 
 def insight_since(now, hours=24, *, env=None):
     return datetime.datetime.fromtimestamp(now - hours * 3600, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
@@ -276,7 +289,7 @@ def claude_finding(now, *, env):
                 c = line.split("\t")
                 if len(c) >= 3 and c[1].startswith("claude") and c[2] == day: return []
         except OSError: pass
-        kw = {} if env.ROOT == env.swarm_paths.ROOT else {"projects": env.ROOT / ".claude" / "projects"}
+        kw = {} if env.ROOT == env.paths.ROOT else {"projects": env.ROOT / ".claude" / "projects"}
         rows = [r for r in env.tele().claude_usage(days=1, now=now, **kw) if r["day"] == day]
         if not rows: return []
         cost = sum(r["cost_usd"] for r in rows); tok = sum(r["tokens_in"] + r["tokens_out"] for r in rows)

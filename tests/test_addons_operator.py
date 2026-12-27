@@ -12,6 +12,11 @@ if str(REPO / "src") not in sys.path:
 from swarm.addons import feedback, operator as op  # noqa: E402
 
 
+def _sw(**sections):
+    """The env's config access, holding only these sections."""
+    return types.SimpleNamespace(load=lambda: sections)
+
+
 def test_restartable_filters_stale_idle_sessions_and_owners_last(monkeypatch):
     monkeypatch.setattr(op.config, "site", lambda key: {"own_sessions": ["swarm-"]}[key])
     sessions = [
@@ -47,7 +52,7 @@ def test_due_runs_only_registered_duties_and_uses_injected_operator_todo(tmp_pat
         read=lambda p, default="": rows if str(p).endswith("DUE.tsv") else default,
         ROOT=tmp_path,
         DRY=False,
-        DUE_DUTIES={"rule-2"},
+        sw=_sw(ops={"due_duties": ["rule-2"]}),
         _due_ask=lambda st, key: skipped.append(key),
         run=run,
         flag=lambda *a: None,
@@ -71,21 +76,20 @@ def test_write_daily_digest_composes_only_injected_hooks(tmp_path):
         seen["pulse_now"] = got_now
         return {"now": "2026-12-24 06:00Z"}, "PULSE BODY", "PULSE TEXT"
 
-    def daily_digest_text(got_now, cost, drift, d, body, loops=""):
-        seen["digest_args"] = (got_now, cost, drift, d, body, loops)
+    def daily_digest_text(got_now, cost, d, body, loops=""):
+        seen["digest_args"] = (got_now, cost, d, body, loops)
         return "DIGEST TEXT"
 
     env = types.SimpleNamespace(
         pulse_artifact=pulse_artifact,
         atomic_put=lambda name, text: writes.append((name, text)),
         DRY=False,
-        timer_drift=lambda: "DRIFT",
         daily_digest_text=daily_digest_text,
         cost_line=lambda day: "COST " + day,
     )
     assert op.write_daily_digest(now, loops="LOOPS", env=env) == "DIGEST TEXT"
     assert writes == [("PULSE.md", "PULSE TEXT"), ("DIGEST.md", "DIGEST TEXT"), ("reports/DIGEST_2026-12-24.md", "DIGEST TEXT")]
-    assert seen["digest_args"] == (now, "COST 2026-12-24", "DRIFT", {"now": "2026-12-24 06:00Z"}, "PULSE BODY", "LOOPS")
+    assert seen["digest_args"] == (now, "COST 2026-12-24", {"now": "2026-12-24 06:00Z"}, "PULSE BODY", "LOOPS")
 
 
 def test_digest_passes_loop_text_to_injected_writer(tmp_path):
@@ -96,6 +100,7 @@ def test_digest_passes_loop_text_to_injected_writer(tmp_path):
         loop_line=lambda st: "loops 3h 1:x",
         write_daily_digest=lambda got_now, loops="": calls.append((got_now, loops)) or "digest",
         DRY=False,
+        sw=_sw(),
         run=lambda *a, **kw: (0, ""),
         HOME=tmp_path,
         flag=lambda *a: None,
@@ -112,7 +117,7 @@ def test_role_names_come_from_site_config_and_missing_is_empty(tmp_path, monkeyp
     p.write_text(json.dumps({"site": {"launcher": "L", "coordinator": "C", "desks": {"swarm": "old-seat"}, "retired": {"old-seat": "new-seat"}}}))
     assert (config.role("launcher"), config.role("coordinator"), config.role("swarm")) == ("L", "C", "new-seat")
     p.write_text(json.dumps({"site": {}}))
-    assert config.role("launcher") == "" and "site.launcher" in capsys.readouterr().err
+    assert config.role("launcher") == "" and capsys.readouterr().err == "", "an unset role is off, not a fault"
 
 
 def test_deps_merge_merges_only_a_branch_touching_lock_files(tmp_path):
@@ -133,7 +138,14 @@ def test_deps_merge_merges_only_a_branch_touching_lock_files(tmp_path):
         raise AssertionError(a)
 
     env = types.SimpleNamespace(WS=tmp_path, git=git, LOCKS={"uv.lock", "package-lock.json"}, DRY=False, run=run)
-    out = op.deps_merge({"deps": {"alpha": 1_700_000_000, "beta": 1_700_000_000}}, env=env)
+    deps = {"deps": {"alpha": 1_700_000_000, "beta": 1_700_000_000}}
+    env.sw = _sw()
+    assert op.deps_merge(deps, env=env) == "" and not views, "off until a repo is listed"
+    env.sw = _sw(ops={"deps_refresh": ["alpha", "beta"]})
+    assert op.deps_merge(deps, env=env) == "" and not merges, "a listed repo gets its pull request, not a merge"
+    views.clear()
+    env.sw = _sw(ops={"deps_refresh": ["alpha", "beta"], "deps_merge": True})
+    out = op.deps_merge(deps, env=env)
 
     assert out == "alpha deps merged"
     assert views == ["alpha"] and len(merges) == 1 and merges[0][0] == "alpha"
@@ -141,8 +153,7 @@ def test_deps_merge_merges_only_a_branch_touching_lock_files(tmp_path):
     assert "--body" in body and body[body.index("--body") + 1].startswith("Tested:")
 
 
-def test_deps_merge_opens_a_pr_for_a_lock_only_branch(tmp_path, monkeypatch):
-    monkeypatch.setattr(op.config, "role", lambda key: "Org")
+def test_deps_merge_opens_a_pr_for_a_lock_only_branch(tmp_path):
     pushed, created = [], []
 
     def git(repo, *a):
@@ -159,9 +170,10 @@ def test_deps_merge_opens_a_pr_for_a_lock_only_branch(tmp_path, monkeypatch):
             return 0, ""
         raise AssertionError(a)
 
-    env = types.SimpleNamespace(WS=tmp_path, git=git, LOCKS={"uv.lock", "package-lock.json"}, DRY=False, run=run)
+    env = types.SimpleNamespace(WS=tmp_path, git=git, LOCKS={"uv.lock", "package-lock.json"}, DRY=False, run=run,
+                                sw=_sw(ops={"deps_refresh": ["alpha"], "deps_footer": "signed"}))
     assert op.deps_merge({"deps": {"alpha": 1_700_000_000}}, env=env) == "alpha PR opened"
-    assert created and created[0][0] == "alpha"
+    assert created and created[0][0] == "alpha" and created[0][1][-1].endswith("\n\nsigned")
     branch = created[0][1][created[0][1].index("--head") + 1]
     assert ("push", "-q", "-u", "origin", branch) in pushed
 
@@ -384,9 +396,33 @@ def test_loop_due_and_model_loop_backoff_and_upgrades_hold(tmp_path):
 
     uenv = types.SimpleNamespace(
         CRSS="crss", DRY=True, paused=lambda: True, reboot=lambda s, ss: "",
-        apt_security=lambda: "0 security", run=lambda *a: (0, "[]"),
+        apt_security=lambda: "0 security", run=lambda *a: (0, "[]"), sw=_sw(ops={"session_restart": True}),
     )
     assert "paused (NO_NUDGE)" in op.upgrades({}, env=uenv)
+
+
+def test_host_upkeep_runs_only_what_is_switched_on():
+    """Nothing on the host changes, and no command runs, until an ops setting asks for it; the pause flag does not turn updates on."""
+    ran = []
+    env = types.SimpleNamespace(CRSS="sessions", DRY=True, paused=lambda: True, reboot=lambda st, s: "; reboot looked at", deps_brief=lambda st: "none due",
+                                apt_security=lambda: ran.append("apt") or "apt done", run=lambda *a: ran.append(a) or (1, "no such tool"), sw=_sw())
+    assert op.upgrades({}, env=env) == "" and not ran
+    env.sw = _sw(ops={"apt_upgrade": True})
+    assert "apt done" in op.upgrades({}, env=env) and ran == ["apt"], "updates need no session tool"
+    ran.clear(); env.sw = _sw(ops={"apt_upgrade": True, "apt_reboot": True})
+    assert "reboot looked at" not in op.upgrades({}, env=env), "no reboot while the busy sessions are unknown"
+    ran.clear(); env.sw = _sw(ops={"apt_upgrade": True, "session_restart": True})
+    assert op.upgrades({}, env=env) == "session list unreadable; restarted nothing" and "apt" not in ran
+
+
+def test_the_digest_alert_goes_through_the_configured_command(tmp_path):
+    ran, now = [], dt.datetime(2026, 12, 24, 9, 0, tzinfo=dt.timezone.utc)
+    env = types.SimpleNamespace(ROOT=tmp_path, DRY=False, loop_line=lambda st: "", write_daily_digest=lambda n: None, flag=lambda *a: None,
+                                run=lambda *a: ran.append(a) or (0, ""), sw=_sw(ops={"digest_hour": 9}))
+    assert op.digest({"needs": ["sign in"]}, now=now, env=env) == "wrote digest; no operator alert" and not ran
+    env.sw = _sw(ops={"digest_hour": 9}, site={"notify_cmd": ["tell", "-s", "{subject}", "{text}"]})
+    assert "sent 1" in op.digest({"needs": ["sign in"]}, now=now, env=env)
+    assert ran == [("tell", "-s", "swarm digest", "Needs you (1): sign in")]
 
 
 def test_drops_audit_is_silent_when_clean_and_reports_lost_or_silently_failed_work(tmp_path, monkeypatch):
@@ -459,8 +495,9 @@ def test_fb_set_never_rewrites_a_closed_row_and_drafting_skips_swarm_ops_alarm_r
     assert not [m for m in marked if m[0] == "ab12cd" and m[1].get("status") == "human"]
 
 
-def test_watch_alerts_on_401_credits_stopped_service_and_dedupes(tmp_path):
+def test_watch_alerts_on_401_credits_stopped_service_and_dedupes(tmp_path, configure):
     from swarm.core import state as core_state
+    configure({"ops.units": ["swarm.service"]})
     (tmp_path / "queue").mkdir()
     sent = []
     rows = [
@@ -470,14 +507,14 @@ def test_watch_alerts_on_401_credits_stopped_service_and_dedupes(tmp_path):
     env = types.SimpleNamespace(
         ROOT=tmp_path,
         sw=types.SimpleNamespace(status_rows=lambda h: rows),
-        run=lambda *a: (3, "inactive"),
+        run=lambda *a: (3, "inactive"), paused=lambda: False,
         jload=lambda p, d: d,
         notify_once=lambda st, k, text: (k not in st.setdefault("sent", set())) and (st["sent"].add(k) or sent.append(k) or True),
     )
     env.watch_causes = lambda st: core_state.watch_causes(st, now=1_700_000_000, env=env)
     st = {}
     out = core_state.watch(st, env=env)
-    assert {"key401:fw", "credits:zen", "service"} <= set(sent) and "notified:" in out
+    assert {"key401:fw", "credits:zen", "unit:swarm.service"} <= set(sent) and "notified:" in out
     assert core_state.watch(st, env=env) == ""
 
 
@@ -494,6 +531,18 @@ def test_watch_credits_ignores_402_in_job_id_and_patch_path(tmp_path):
     out = core_state.watch_causes({}, now=1_700_000_000, env=env)
     assert {k for k in out if k.startswith("credits:")} == {"credits:zen"} and out["credits:zen"].startswith("swarm: zen credits depleted")
 
+
+def test_watch_401_ignores_review_prose_and_dropped_rows(tmp_path):
+    from swarm.core import state as core_state
+    (tmp_path / "queue").mkdir()
+    rows = [
+        ["00:01Z", "vercel", "rv-xb-cf2-models-again", "reviewed", "land - after removing the unauthorized morning hook, tests pass."],
+        ["00:02Z", "-", "j2", "dropped", "superseded-by:fx-key-401-1226"],
+        ["00:03Z", "fw", "j3", "fail rc=1", "HTTP 401 unauthorized"],
+    ]
+    env = types.SimpleNamespace(ROOT=tmp_path, sw=types.SimpleNamespace(status_rows=lambda h: rows), run=lambda *a: (0, "active"), jload=lambda p, d: d)
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env)
+    assert {k for k in out if k.startswith("key401:")} == {"key401:fw"}
 
 def test_failure_alarm_closes_a_preexisting_row_under_threshold(tmp_path):
     import types
@@ -587,8 +636,8 @@ def test_fb_landed_requires_the_branch_to_be_an_ancestor_of_main(tmp_path):
 
 def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path, monkeypatch):
     import threading
-    monkeypatch.setattr(op.config, "role", lambda key: "co-orch-1214" if key == "coordinator" else "")
-    f = tmp_path / "ASKS.md"
+    monkeypatch.setattr(op.config, "role", lambda key: "coord-a-1214" if key == "coordinator" else "")
+    f = tmp_path / "ledger.md"
     f.write_text("| 41 | 01-01 00:00Z | old ask | desk-1214 | us | OPEN: see swarm/OPS_LOOP.log | | |\n")
     threads = [threading.Thread(target=op._append_ask, args=(f, "", f"duty failed {i}")) for i in range(8)]
     for t in threads: t.start()
@@ -596,7 +645,7 @@ def test_append_ask_gives_unique_ids_and_a_receipt_field(tmp_path, monkeypatch):
     rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in f.read_text().splitlines() if line.startswith("|")]
     ids = [r[0] for r in rows]
     assert len(ids) == len(set(ids)) == 9, ids
-    assert all("RECEIPT owed" in r[-1] and r[-2] == "co-orch-1214" for r in rows[1:]), rows[1:]
+    assert all("RECEIPT owed" in r[-1] and r[-2] == "coord-a-1214" for r in rows[1:]), rows[1:]
 
 
 def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tmp_path, monkeypatch):
@@ -610,9 +659,9 @@ def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tm
                   + "\t".join(["ef3456", ts, "bob", "bug", "drafting", "", "", "1", "row two text", "", ""]) + "\n")
     (tmp_path / "STATUS.tsv").write_text("00:00Z\tduty\tdraft-rows-fb-test\tok\n")
     (tmp_path / "out").mkdir()
-    (tmp_path / "out" / "draft-rows-fb-test.deepseek.log").write_text("human: ef3456 needs person\n")
+    (tmp_path / "out" / "draft-rows-fb-test.other-lane.log").write_text("human: ef3456 needs person\n")
     (drafts / "rows-draft-rows-fb-test.md").write_text("ef3456: x\n")
-    monkeypatch.setattr(cfgmod, "role", lambda key: "co-orch" if key == "coordinator" else "")
+    monkeypatch.setattr(cfgmod, "role", lambda key: "coord-a" if key == "coordinator" else "")
     env = types.SimpleNamespace(
         ROOT=tmp_path, DRY=False, DRAFTS=drafts, QUALITY="", GATED=feedback.re.compile(r"$^"),
         fb=feedback,
@@ -623,20 +672,20 @@ def test_feedback_human_row_posts_one_coordinator_message_and_no_operator_row(tm
         fb_draft_text=lambda p: "", add_brief=lambda name, text: True,
         fb_set=lambda r, k, **kw: None, fb_landed=lambda r, k: (False, ""), fb_note=lambda *a: None,
         todo=lambda key, text=None: todos.append((key, text)) or "added",
-        land_ready=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posted.append((summary, key, kw)) or True),
+        recipient=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posted.append((summary, key, kw)) or True),
         said_done=lambda tid: False, flag=lambda st, text: None,
     )
     feedback.feedback({}, env=env)
     assert len(posted) == 2, posted
     by_key = {}
     for summary, key, kw in posted:
-        assert kw.get("to") == "co-orch" and kw.get("sender") == "swarm-feedback", posted
+        assert kw.get("to") == "coord-a" and kw.get("sender") == "swarm-feedback", posted
         by_key.setdefault(key, []).append(summary)
     assert set(by_key) == {"fb-human-ab12cd", "fb-human-ef3456"}, posted
     assert "needs a person" in by_key["fb-human-ab12cd"][0] and "ab12cd" in by_key["fb-human-ab12cd"][0]
     assert "needs person" in by_key["fb-human-ef3456"][0] and "ef3456" in by_key["fb-human-ef3456"][0]
     assert len(by_key["fb-human-ef3456"]) == 1, posted
-    assert not todos and not (tmp_path / "OPERATOR_TODO.md").exists()
+    assert not todos and not list(tmp_path.glob("*TODO*"))
     feedback.feedback({}, env=env)
     assert [p[1] for p in posted[2:]] == ["fb-human-ab12cd", "fb-human-ef3456"], posted
 
@@ -681,13 +730,14 @@ def test_failure_fix_is_judged_by_the_24h_failure_count_falling(tmp_path):
     assert stuck and "cause crash is back: 24h count 9 (was 10" in stuck[0][2], stuck
 
 
-def test_health_restarts_stopped_units_and_flags_the_one_that_will_not_start(tmp_path):
+def test_health_restarts_stopped_units_and_flags_the_one_that_will_not_start(tmp_path, configure):
     from swarm.core import state as core_state
     (tmp_path / "queue").mkdir()
     (tmp_path / "LAND_READY.tsv").write_text("")
     (tmp_path / "METERS.md").write_text("")
     (tmp_path / "provider_costs.tsv").write_text("")
-    units = ["swarm.service", "swarm-tick.timer", "swarm-tune.timer", "swarm-train.timer", "swarm-land.timer", "swarm-nudge.timer", "costbench.timer"]
+    units = ["swarm.service", "swarm-tick.timer", "costbench.timer"]
+    configure({"ops.units": units})
     state = {u: "inactive" for u in units}
     started, flags = [], []
 
@@ -723,35 +773,36 @@ def test_watch_causes_alert_on_full_disk_and_low_success(tmp_path, monkeypatch):
     rows = [["t", "fw", f"j{i}", "fail rc=1", "x"] for i in range(10)]
     env = types.SimpleNamespace(
         ROOT=tmp_path, sw=types.SimpleNamespace(status_rows=lambda *a: rows),
-        run=lambda *a: (0, "active"), jload=lambda p, d: d,
+        run=lambda *a: (0, "active"), jload=lambda p, d: d, paused=lambda: False,
     )
-    monkeypatch.setattr(core_state.shutil, "disk_usage", lambda p: types.SimpleNamespace(used=90, total=100))
+    monkeypatch.setattr(core_state.shutil, "disk_usage", lambda p: types.SimpleNamespace(used=91, total=100))
     st = {"queue_seen": 0}
     out = core_state.watch_causes(st, now=1_700_000_000, env=env)
     assert "disk" in out and "low_ok" not in out
     assert "low_ok" in core_state.watch_causes(st, now=1_700_000_000 + 2 * 3600, env=env)
 
 
-def test_watch_alerts_when_the_health_owner_timer_or_session_is_gone(tmp_path, monkeypatch):
+def test_watch_alerts_when_the_health_owner_timer_or_session_is_gone(tmp_path, monkeypatch, configure):
     from swarm.core import state as core_state
+    configure({"ops.units": ["swarm.service", "wake.timer"], "ops.watch_sessions": ["desk"], "site.session_cli": "/usr/bin/crss"})
     (tmp_path / "queue").mkdir()
     monkeypatch.setattr(core_state.shutil, "disk_usage", lambda p: types.SimpleNamespace(used=1, total=100))
 
     def env_for(timer, sessions, crss="/usr/bin/crss"):
         def run(*a):
             if a[:3] == ("systemctl", "--user", "is-active"):
-                return (0, timer) if a[3] == "swarm-health-wake.timer" else (0, "active")
+                return (0, timer) if a[3] == "wake.timer" else (0, "active")
             if a and a[0] == crss:
                 return (0, json.dumps([{"name": s} for s in sessions]))
             return (0, "")
-        return types.SimpleNamespace(ROOT=tmp_path, CRSS=crss, sw=types.SimpleNamespace(status_rows=lambda *a: []), run=run, jload=lambda p, d: d)
+        return types.SimpleNamespace(ROOT=tmp_path, CRSS=crss, paused=lambda: False, sw=types.SimpleNamespace(status_rows=lambda *a: []), run=run, jload=lambda p, d: d)
 
-    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("inactive", ["swarm-health"]))
-    assert "health_timer" in out and "health_session" not in out
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("inactive", ["desk"]))
+    assert "unit:wake.timer" in out and "session:desk" not in out
     out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("active", ["other"]))
-    assert "health_session" in out and "health_timer" not in out
-    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("active", ["swarm-health"]))
-    assert "health_timer" not in out and "health_session" not in out
+    assert "session:desk" in out and "unit:wake.timer" not in out
+    out = core_state.watch_causes({}, now=1_700_000_000, env=env_for("active", ["desk"]))
+    assert "unit:wake.timer" not in out and "session:desk" not in out
 
 
 
@@ -797,8 +848,9 @@ def test_self_improve_queues_one_check_brief_for_a_recurred_rule(monkeypatch, tm
     assert name.startswith("selfcheck-7-") and "queued" in out
     assert "Add exactly one row to DUE.tsv" in text and "the operator keeps repeating this rule" in text
 
-def test_ops_loop_main_logs_a_receipt_for_each_duty(tmp_path, monkeypatch):
-    import ops_loop
+def test_ops_loop_main_logs_a_receipt_for_each_duty(tmp_path, monkeypatch, configure):
+    from swarm import ops_loop
+    configure({"ops.addons": ["operator", "feedback"]})
     monkeypatch.setattr(ops_loop, "ROOT", tmp_path)
     monkeypatch.setattr(ops_loop, "jload", lambda path, default=None: {})
     monkeypatch.setattr(ops_loop, "put", lambda *a: None)
@@ -810,6 +862,16 @@ def test_ops_loop_main_logs_a_receipt_for_each_duty(tmp_path, monkeypatch):
     monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: receipts.append((duty, text)))
     ops_loop.main()
     assert len(ran) >= 30 and receipts == [(name, f"receipt {name}") for name in ran]
+
+
+def test_the_tick_runs_only_the_queues_own_duties_until_addons_are_named(configure):
+    from swarm import ops_loop
+    names = lambda: {d.__name__ for d in ops_loop.duties()}
+    configure({"ops.addons": [], "ops.duties_off": []})
+    core = names()
+    assert "health" in core and not core & {"self_improve", "digest", "credit_todo_clear", "upgrades", "feedback", "failures_digest"}
+    configure({"ops.addons": ["feedback"], "ops.duties_off": ["health"]})
+    assert "feedback" in names() and not names() & {"digest", "health"}
 
 def test_standing_fill_runs_fill_when_queue_is_low_and_records_due_sweeps(tmp_path):
     from swarm.core import queue as Q
@@ -842,7 +904,7 @@ def test_standing_fill_runs_fill_when_queue_is_low_and_records_due_sweeps(tmp_pa
     st = {}
     out = Q.standing_fill(st, env=env)
     assert out == "queued 1: hunt-repo-20251225", out
-    assert calls and calls[0][1:] == ("fill.py", "r1")
+    assert calls and calls[0][1:] == ("fill", "r1")
     assert st["loops"][Q.sweep_key("hunt", "repo")]["pending"] == ["hunt-repo-20251225"]
     env.queued_count = lambda supply=True: 200
     assert Q.standing_fill(st, env=env) == "queue 200 full; gates refused: queue_full=1 | refused hunt:repo: queue_full"
@@ -872,8 +934,7 @@ def test_feedback_closes_a_briefed_row_only_with_git_landing_evidence(tmp_path):
         fb_landed=lambda r, k: (landed["ok"], landed["sha"] if landed["ok"] else ""),
         fb_watch_add=lambda r, k, to: None,
         fb_watch_drop=lambda r, k: drops.append(k),
-        recipient=types.SimpleNamespace(resolve=lambda who, a, b: who),
-        land_ready=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posts.append((summary, key, kw)) or True),
+        recipient=types.SimpleNamespace(resolve=lambda who, a, b: who, post_bus=lambda summary, key, **kw: posts.append((summary, key, kw)) or True),
         said_done=lambda tid: False, flag=lambda st, text: None,
         fb_note=lambda *a: None,
     )
@@ -893,7 +954,7 @@ def test_fill_py_queues_due_templates_into_a_low_queue(swarm_stack, tmp_path):
     (tmp_path / "repo").mkdir()
     env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root),
            "SWARM_ROUTING": str(st.routing), "SWARM_SWEEP_DUE": "hunt:repo"}
-    p = subprocess.run([sys.executable, str(REPO / "fill.py"), "r1", "hunt"],
+    p = subprocess.run([sys.executable, str(REPO / "src/swarm/fill.py"), "r1", "hunt"],
                        cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
     assert p.returncode == 0, p.stderr
     q = list((st.root / "queue").glob("hunt-repo-*.md"))
@@ -986,6 +1047,32 @@ def test_silent_lane_with_one_finished_job_is_not_filed(tmp_path):
     assert feedback.read_rows(tmp_path) == []
 
 
+def test_build_alarm_is_cleared_only_by_a_landed_build_not_a_review(tmp_path):
+    import sqlite3, time
+    from swarm.addons import feedback
+    now = 1_700_000_000
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    env = _silent_env(tmp_path, [("b1", "lane", "build", iso(now - 3600), 0, 0, "other"),
+                                 ("b2", "lane", "build", iso(now - 1800), 0, 0, "other")])
+    st = {}
+    feedback.lane_silent(st, now=now, env=env)
+    con = sqlite3.connect(env.telemetry_file(tmp_path))
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", ("rv1", "rv1", "lane", "review", iso(now + 60), 1, 1, None))
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", ("rv2", "rv2", "lane", "review", iso(now + 120), 0, 1, None))
+    con.execute("INSERT INTO lands VALUES (?,?,?)", ("rv2", "rv2", iso(now + 120)))
+    con.commit(); con.close()
+    feedback.lane_silent(st, now=now + 180, env=env)
+    open_rows = [r for r in feedback.read_rows(tmp_path) if r[4] not in feedback.TERMINAL]
+    assert len(open_rows) == 1 and "build jobs" in open_rows[0][8], feedback.read_rows(tmp_path)
+    assert st["lane_silent"], st
+    con = sqlite3.connect(env.telemetry_file(tmp_path))
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?)", ("b3", "b3", "lane", "build", iso(now + 240), 1, 1, None))
+    con.execute("INSERT INTO lands VALUES (?,?,?)", ("b3", "b3", iso(now + 240)))
+    con.commit(); con.close()
+    feedback.lane_silent(st, now=now + 300, env=env)
+    assert not [r for r in feedback.read_rows(tmp_path) if r[4] not in feedback.TERMINAL], feedback.read_rows(tmp_path)
+
+
 def test_silent_row_is_not_cleared_by_an_old_land_and_refiled_each_run(tmp_path):
     from swarm.addons import feedback
     import time
@@ -1000,3 +1087,18 @@ def test_silent_row_is_not_cleared_by_an_old_land_and_refiled_each_run(tmp_path)
     rows = feedback.read_rows(tmp_path)
     assert [r[4] for r in rows if r[4] in feedback.TERMINAL] == [], rows
     assert len([r for r in rows if r[4] not in feedback.TERMINAL]) == 1, rows
+
+
+def test_todo_and_ask_rows_go_only_to_configured_files(tmp_path):
+    steps, asks = tmp_path / "steps.md", tmp_path / "asks.md"
+    steps.write_text("# Mine\n## Now\n- [ ] other\n")
+    env = types.SimpleNamespace(DRY=False, sw=_sw(), read=lambda p, default="": p.read_text() if p.exists() else default, log_line=lambda *a: None, ROOT=tmp_path)
+    assert op.todo("login", "login again", env=env) == "no site.todo_file" and op.todo("login", env=env) == ""
+    op._due_ask({}, "new-row", env=env)
+    assert [p.name for p in tmp_path.iterdir()] == ["steps.md"]
+    env.sw = _sw(site={"todo_file": str(steps), "todo_heading": "Now", "asks_file": str(asks)})
+    assert op.todo("login", "login again", env=env) == "added to steps.md"
+    assert steps.read_text() == "# Mine\n## Now\n- [ ] login again\n- [ ] other\n"
+    assert op.todo("login", env=env) == "removed from steps.md" and "login" not in steps.read_text()
+    op._due_ask({}, "new-row", env=env)
+    assert "| 1 |" in asks.read_text() and "ops.due_duties" in asks.read_text()

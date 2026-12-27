@@ -1,20 +1,15 @@
-"""Read-only telemetry views and reports: scorecard and digest SELECTs; connections and `_cfg_lanes` are passed by the flat module."""
+"""Read-only telemetry views and reports: scorecard and digest SELECTs; connections and `_cfg_lanes` are passed by the caller."""
 import collections, datetime as dt, re, sqlite3, statistics
 
+from swarm.core import settings as _settings
 from swarm.core.config import noop_expected
 from swarm.core.telemetry_parse import iso
 
 _cfg_lanes = lambda: {}
 
-PROVIDER_KEYS = {"deepseek": "opencode zen", "free": "opencode zen", "hy4free": "opencode zen", "mimofree": "opencode zen", "savant": "opencode zen",
-    "zen": "opencode zen", "zen-free": "opencode zen", "opencode": "opencode zen", "godeepseek": "opencode go", "savantgo": "opencode go", "opencode-go": "opencode go", "go": "opencode go",
-    "gofree": "opencode go", "omp": "omp", "stencil": "omp", "prime": "prime", "primepaid": "prime", "haiku": "claude cli", "claude": "claude cli",
-    "claudeapi": "anthropic api", "particle-ai": "hamster", "flyrouter": "flyrouter", **{k: k for k in ("fireworks", "commandcode", "vercel", "opendesign", "devin", "hamster", "subq", "antseed", "grok", "duet-thread")}}
+GATEWAY_PROVIDERS = {"zen": "opencode zen", "opencode": "opencode zen", "opencode-go": "opencode go", "claudeapi": "anthropic api"}   # gateways whose provider has another name
 
-LANE_DEFAULTS = {"prime": {"billing": "free"}, "primepaid": {"billing": "payg"},
-                 "subq": {"billing": "payg", "model": "subq-plain"}}
-
-LINEAGE_RULES = (   # (what the model key contains, lineage); PLANS.md "Model lineage", keep in sync
+LINEAGE_RULES = (   # (what the model key contains, lineage)
     ("deepseek-v4.1-flash-astra", "unconfirmed"),
     ("deepseek-v4.1-flash", "family=deepseek-v4.1-flash"),
     ("particle-1", "post-trained on DeepSeek V4.1 Flash (Vercel listing)"),
@@ -37,21 +32,14 @@ def success_sql(a="jobs"):
     """SQL expression for the shared success definition (success column, or legacy ok rows in direct inserts)."""
     return f"coalesce({a}.success,{a}.ok)"
 
-def _default(lane, key): return (LANE_DEFAULTS.get(lane) or {}).get(key)
-
-def _lane_cfg(lane, L):
-    """Routing lane plus the ruled defaults for lanes that omit billing/model (prime free, prime paid, subq direct)."""
-    return {**dict(L or {}), **{k: v for k in ("billing", "model") if not (L or {}).get(k) and (v := _default(lane, k))}}
-
 def _gw(lane, L):
     g = (L or {}).get("gateway"); return f"gw-{lane}" if g is True else g
 
-def provider_of(lane, L=None, raw_provider=None, raw_model=None):
-    """Who serves and bills: the lane name first (most specific), then its gateway, then the model prefix."""
-    if (lane or "").startswith("api"): return "anthropic api"
-    for k in (lane, _gw(lane, L), raw_provider, (raw_model or "").split("/")[0]):
-        if p := PROVIDER_KEYS.get(str(k or "").lower()): return p
-    return lane if lane not in (None, "", "-") else "unknown"
+def provider_of(lane, L=None, raw_provider=None):
+    """Who serves and bills: the lane's provider setting, else its gateway, else the provider the job recorded, else the lane's own name."""
+    if name := _settings.lane(L or lane or "", "provider"): return name
+    served = _gw(lane, L) or raw_provider
+    return GATEWAY_PROVIDERS.get(served, served) or (lane if lane not in (None, "", "-") else "unknown")
 
 def model_key(raw):
     """Canonical model name, None for an empty one; a router alias stays 'alias:auto'."""
@@ -71,9 +59,8 @@ def lineage_of(model):
     return "unconfirmed"
 
 def model_of(raw, lane=None, L=None):
-    """Canonical model for a job: its raw model, else the lane's configured one, else the lane's ruled default."""
-    s = (raw or "").strip() or ((L or {}).get("model") or "").strip() or _default(lane, "model") or ""
-    return model_key(s) or "unknown"
+    """Canonical model for a job: its raw model, else the lane's configured one."""
+    return model_key((raw or "").strip() or (L or {}).get("model")) or "unknown"
 
 def _nochange(ok, success, brief_type, fail_cause):
     return brief_type == "build" and (fail_cause == "noop" or (ok == 1 and success == 0))
@@ -89,7 +76,7 @@ def _job_keys(con, lanes):
     try: rows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model) FROM jobs").fetchall()
     except sqlite3.Error: return out
     for job, lane, prov, model in rows:
-        p = prov or provider_of(lane, (lanes or {}).get(lane), raw_model=model)
+        p = prov or provider_of(lane, (lanes or {}).get(lane))
         out.setdefault(job, (p, model_of(model, lane, (lanes or {}).get(lane))))
     return out
 
@@ -256,7 +243,7 @@ def failure_rows(con, now=None, hours=168, lanes=None, since=None):
     try: jrows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model), ended, ok, success, fail_cause, brief_type FROM jobs WHERE ended>=?", (cut,)).fetchall()
     except sqlite3.Error: jrows = []
     for job, lane, prov, model, ended, ok, success, fc, bt in jrows:
-        p, m = key_by_job.get(job) or (prov or provider_of(lane, lanes.get(lane), raw_model=model), model_of(model, lane, lanes.get(lane)))
+        p, m = key_by_job.get(job) or (prov or provider_of(lane, lanes.get(lane)), model_of(model, lane, lanes.get(lane)))
         if fc == "restart": continue
         provider_base[p] += 1
         if not _eff_ok(success, ok, bt, fc):
@@ -268,7 +255,7 @@ def failure_rows(con, now=None, hours=168, lanes=None, since=None):
     except sqlite3.Error: frows = []
     for job, lane, model, ts, cause, blame in frows:
         if blame == "restart": continue
-        p, m = key_by_job.get(job) or (provider_of(lane, lanes.get(lane), raw_model=model), model_of(model, lane, lanes.get(lane)))
+        p, m = key_by_job.get(job) or (provider_of(lane, lanes.get(lane)), model_of(model, lane, lanes.get(lane)))
         fail_rows.append((p, m, cause or "other", blame or "other", ts, job)); seen.add((job, lane))
     fail_rows += [(p, m, cause, blame, ts, job) for job, lane, p, m, ts, cause, blame in synthetic if (job, lane) not in seen]
     grouped = {}
@@ -292,7 +279,7 @@ def model_provider_rows(con, now=None, hours=168, lanes=None, since=None):
     try: rows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model), dur_s, ok, success, fail_cause, brief_type, tps, cost_usd FROM jobs WHERE ended>=?", (cut,)).fetchall()
     except sqlite3.Error: rows = []
     for job, lane, prov, model, dur, ok, success, fc, bt, tps, cost in rows:
-        p = prov or provider_of(lane, lanes.get(lane), raw_model=model); m = model_of(model, lane, lanes.get(lane))
+        p = prov or provider_of(lane, lanes.get(lane)); m = model_of(model, lane, lanes.get(lane))
         g = groups.setdefault((m, p), dict(jobs=0, real=0, succ=0, durs=[], tps=[], cost=0.0)); g["jobs"] += 1
         if fc == "restart": continue
         g["real"] += 1; g["cost"] += cost or 0.0

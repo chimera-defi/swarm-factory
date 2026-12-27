@@ -3,7 +3,7 @@ import os, pathlib, shutil, subprocess
 
 import pytest
 
-import merge_train
+from swarm.core.landing import train as merge_train
 from swarm.boxes import job as sandbox
 from swarm.core import groom
 

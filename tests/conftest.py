@@ -5,6 +5,7 @@ and test_reliability_1220.py (fresh module import against a temporary routing fi
 state or real crss/bus/systemctl/notify calls.
 """
 import atexit
+import importlib
 import json
 import os
 import pathlib
@@ -25,10 +26,12 @@ for p in (REPO / "src", REPO):
 if "SWARM_ROUTING" not in os.environ:   # never the machine's own config; a copy, since a test may write it
     _cfg = pathlib.Path(tempfile.mkdtemp(prefix="swarm-test-routing-")) / "routing.json"
     _r = json.loads((REPO / "examples/routing.example.json").read_text())
-    _r["site"].update(launcher="claude-launcher", coordinator="coordinator-a", fallback="status-desk")   # the example leaves the seats empty
+    _r["site"] = {k: v for k, v in _r["site"].items() if v}   # an empty value in the example would hide a default a test sets
+    _r["site"].update(launcher="launcher-a", coordinator="coordinator-a", fallback="status-desk", session_prefix="mux_")   # the example leaves the seats empty
     _cfg.write_text(json.dumps(_r))
     os.environ["SWARM_ROUTING"] = str(_cfg)
     atexit.register(shutil.rmtree, _cfg.parent, True)
+import swarm.cli  # noqa: E402,F401  (it and swarm.app set the hooks between the modules, as every entry point does)
 for _k, _v in (("NAME", "t"), ("EMAIL", "t@t")):   # a clean machine has no git identity
     os.environ.setdefault("GIT_AUTHOR_" + _k, _v); os.environ.setdefault("GIT_COMMITTER_" + _k, _v)
 
@@ -59,7 +62,7 @@ def write_routing(path, lanes, schedule=None, kinds=None, fill=None, repos=None,
         "tick": {"offload_load": 1e9, "offload_jobs": 99, "daily_usd": 10},
         "limits": {"job_mem_max": "4G"},
         "agent37": {"pool_max": 0},
-        "site": {"launcher": "claude-launcher", "coordinator": "coordinator-a", "fallback": "status-desk",
+        "site": {"launcher": "launcher-a", "coordinator": "coordinator-a", "fallback": "status-desk", "session_prefix": "mux_",
                  "first_repos": ["repo-a", "repo-b"], "first_jobs": ["desk-a", "desk-b"]},
     }
     if fill is not None:
@@ -69,6 +72,22 @@ def write_routing(path, lanes, schedule=None, kinds=None, fill=None, repos=None,
     r.update(extra)
     path.write_text(json.dumps(r))
     return path
+
+
+@pytest.fixture
+def configure(tmp_path, monkeypatch):
+    """configure({"ops.units": ["a.service"]}): this test's config is the current one with these keys set."""
+    def set_keys(keys):
+        r = json.loads(pathlib.Path(os.environ["SWARM_ROUTING"]).read_text())
+        for key, value in keys.items():
+            *parents, last = key.split(".")
+            at = r
+            for p in parents: at = at.setdefault(p, {})
+            at[last] = value
+        p = tmp_path / "configured.json"
+        p.write_text(json.dumps(r))
+        monkeypatch.setenv("SWARM_ROUTING", str(p))
+    return set_keys
 
 
 def isolate(lanes, **kw):
@@ -201,11 +220,12 @@ def _own_box_tmp():
 @pytest.fixture(autouse=True)
 def _roots_restored():
     """point_root sets SWARM_ROOT and module globals by hand; put them back so no test leaks a temp dir into the next."""
-    old = os.environ.get("SWARM_ROOT")
+    from swarm.core import paths as _paths, telemetry_parse as _tp
+    old, root, home = os.environ.get("SWARM_ROOT"), getattr(sys.modules.get("swarm.cli"), "ROOT", None), _paths.ROOT
     yield
     while _UNDO: setattr(*_UNDO.pop())
-    from swarm.core import paths as _paths, telemetry_parse as _tp
-    _tp.ROOT = _paths.ROOT   # a fresh telemetry module loaded mid-test points the shared owner at its temp ROOT
+    if root and (cli := sys.modules.get("swarm.cli")): cli.ROOT = root   # the groom and fill point the command at their own ROOT
+    _tp.ROOT = home   # a fresh telemetry module loaded mid-test points the shared owner at its temp ROOT
     if old is None: os.environ.pop("SWARM_ROOT", None)
     else: os.environ["SWARM_ROOT"] = old
 
@@ -256,20 +276,24 @@ class Stack:
         return write_routing(self.routing, lanes, **kw)
 
     def load(self, name):
-        import importlib
+        if name == "run":   # the wired queue runner; the CLI starts it, and sets the hooks notify reads
+            importlib.import_module("swarm.cli")
+            return importlib.import_module("swarm.app").runner()
         return importlib.import_module(name)
 
 
 def _drop_runner_state():
     """Drop the package modules that hold runner state (pools, reviews, gates) and their attributes on the package, so a
-    re-imported run.py reloads the test routing into them and re-points each module's configure() at the fresh runner."""
-    for mod in ("core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
+    new runner reloads the test routing into them and re-points each module's configure() at itself."""
+    sys.modules.pop("run", None)   # the wired runner answers to this name
+    for mod in ("app", "cli", "ops_loop", "fill", "addons.feed", "addons.land_share", "addons.sync_public", "boxes.ssh",
+                "core.pools", "core.reviews", "core.gates", "core.notify", "core.groom", "core.queue", "core.campaign", "addons.reports",
                 "core.telemetry", "core.telemetry_boxes", "core.telemetry_host", "core.telemetry_export", "core.telemetry_ingest",
                 "core.claim", "core.worktree", "core.execute", "core.worker", "core.runner", "boxes.offload", "boxes.group", "boxes.pins",
-                "boxes.mirror", "boxes.shared"):
-        pkg, name = mod.split(".")
+                "boxes.mirror", "boxes.shared", "boxes.providers"):
+        parent, _, name = f"swarm.{mod}".rpartition(".")
         sys.modules.pop(f"swarm.{mod}", None)
-        parent = sys.modules.get(f"swarm.{pkg}")
+        parent = sys.modules.get(parent)
         if parent is not None and name in vars(parent):
             delattr(parent, name)
 
@@ -277,6 +301,7 @@ def _drop_runner_state():
 @pytest.fixture
 def swarm_stack(tmp_path, monkeypatch):
     """Factory: make(lanes, **routing_kw) -> Stack with fresh project modules when imported."""
+    from swarm.core import paths
     made = []
     before = dict(sys.modules)
 
@@ -291,16 +316,8 @@ def swarm_stack(tmp_path, monkeypatch):
         routing = write_routing(cfg_dir / "routing.json", lanes, **kw)
         monkeypatch.setenv("SWARM_ROUTING", str(routing))
         monkeypatch.setenv("SWARM_ROOT", str(root))
-        for name, mod in list(sys.modules.items()):
-            f = getattr(mod, "__file__", None)
-            if not f:
-                continue
-            try:
-                p = pathlib.Path(f).resolve()
-            except OSError:
-                continue
-            if p.parent == REPO or name == "run":   # `run` is the wired runner, whose file is in the package
-                del sys.modules[name]
+        monkeypatch.setattr(paths, "ROOT", paths.state_root())
+        monkeypatch.setattr(paths, "CRSS", os.environ.get("CRSS") or shutil.which("crss") or os.path.expanduser("~/.local/bin/crss"))
         _drop_runner_state()
         st = Stack(root, routing, cfg_dir, tmp_path)
         monkeypatch.setattr(st.load("swarm.boxes.agent37"), "available", lambda: False)   # no key read, no lookup: every brief runs on the host
@@ -310,9 +327,9 @@ def swarm_stack(tmp_path, monkeypatch):
         return st
 
     yield make
-    for name in [n for n, m in sys.modules.items() if before.get(n) is not m and (n == "run" or pathlib.Path(getattr(m, "__file__", None) or "/").parent == REPO)]: del sys.modules[name]
     _drop_runner_state()
     sys.modules.update({n: m for n, m in before.items() if n not in sys.modules})   # other files keep the modules they imported
+    if made: sys.modules["swarm.app"].wire()   # and the hooks point at those again
 
 
 class FakeBin:

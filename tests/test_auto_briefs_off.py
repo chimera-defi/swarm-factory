@@ -3,16 +3,19 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-import ops_loop
+from swarm import ops_loop
 
 
 def test_auto_brief_off_via_env_and_config(monkeypatch):
     monkeypatch.delenv("SWARM_AUTO_BRIEFS_OFF", raising=False)
     monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {}})
+    assert ops_loop._auto_brief_off("fixf") and ops_loop._auto_brief_off("selfcheck")   # opt-in
+
+    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {"self_fix": True}})
     assert not ops_loop._auto_brief_off("fixf")
     assert not ops_loop._auto_brief_off("selfcheck")
 
-    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {"auto_briefs_off": ["fixf"]}})
+    monkeypatch.setattr(ops_loop.routing, "load", lambda: {"tick": {"self_fix": True, "auto_briefs_off": ["fixf"]}})
     assert ops_loop._auto_brief_off("fixf")
     assert not ops_loop._auto_brief_off("selfcheck")
     assert ops_loop.failure_fixes({}) == "fixf auto-briefs off"

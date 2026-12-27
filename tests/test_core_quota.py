@@ -74,23 +74,33 @@ def test_next_window_reset_fixed_times_weekday_and_month_day():
     assert Q.next_window_reset({"kind": "daily", "resets": "13:00Z"}, NOW) == calendar.timegm((2026, 12, 23, 13, 0, 0))
 
 
-def test_lane_windows_explicit_defaults_and_reset_fallback():
+def test_lane_windows_come_from_its_keys_or_its_reset_never_from_its_name():
     explicit = {"windows": [{"kind": "weekly", "resets": "mon 09:00Z"},
                             {"days": "mon-fri", "utc": "01:00-04:00", "price_mult": 2.0}]}
     assert Q.lane_windows("other", explicit) == [{"kind": "weekly", "resets": "mon 09:00Z"}]
-    assert Q.lane_windows("devin") == [{"kind": "daily", "resets": "09:00Z"}, {"kind": "weekly", "resets": "rolling"}]
-    assert [w["kind"] for w in Q.lane_windows("omp")] == ["5h", "weekly"]
-    assert [w["kind"] for w in Q.lane_windows("go")] == ["rolling", "weekly", "monthly"]
+    two = {"quota_windows": [{"kind": "daily", "resets": "09:00Z"}, {"kind": "weekly"}]}
+    assert Q.lane_windows("x", two) == [{"kind": "daily", "resets": "09:00Z"}, {"kind": "weekly", "resets": "rolling"}]
     assert Q.lane_windows("x", {"reset": "rolling:18000"}) == [{"kind": "5h", "resets": "rolling"}]
     assert Q.lane_windows("x", {"reset": "weekly:mon"}) == [{"kind": "weekly", "resets": "rolling"}]
     assert Q.lane_windows("x", {}) == [{"kind": "daily", "resets": "rolling"}]
-    assert Q.lane_windows("omp", {"windows": [{"kind": "daily"}]}) == [{"kind": "daily", "resets": "rolling"}]
+    assert Q.lane_windows("x", {"windows": [{"kind": "daily"}]}) == [{"kind": "daily", "resets": "rolling"}]
 
 
 def test_quota_windows():
-    assert Q.quota_windows({"model": "x/m"}, "commandcode") == [
+    ws = lambda *kinds: {"model": "x/m", "quota_windows": [{"kind": k, "resets": "rolling"} for k in kinds]}
+    assert Q.quota_windows(ws("5h", "monthly"), "x") == [
         {"kind": "5h", "resets": "rolling"}, {"kind": "monthly", "resets": "rolling"}]
-    assert [w["kind"] for w in Q.quota_windows({"model": "go/m"}, "go")] == ["5h", "weekly", "monthly"]
+    assert [w["kind"] for w in Q.quota_windows(ws("rolling", "weekly", "monthly"), "x")] == ["5h", "weekly", "monthly"]
+    assert Q.quota_windows({"plan_usd": 20}) == [{"kind": "daily", "resets": "fixed 00:00Z"}], "a plan that names no window has a daily one"
+
+
+@pytest.mark.parametrize("lane, kind, paid", [
+    ({"billing": "free"}, "free", False), ({"billing": "payg"}, "payg", True), ({"billing": "plan"}, "flat", False),
+    ({"free": True}, "free", False), ({"paid": True}, "payg", True), ({"fallback": True}, "payg", True), ({}, "other", False),
+    ({"gateway": "freeway", "billing": "payg"}, "payg", True)])
+def test_what_a_lane_costs_is_read_from_its_keys_never_from_its_name(lane, kind, paid):
+    for name in ("free", "prime", "x"):
+        assert (Q.lane_kind(lane, name), Q.lane_is_paid(lane, name)) == (kind, paid)
 
 
 def test_go_meter_fresh_stale_held_and_relative_resets():

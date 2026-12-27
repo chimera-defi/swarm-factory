@@ -8,7 +8,7 @@ import types
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-import sync_public  # noqa: E402
+from swarm.addons import sync_public  # noqa: E402
 
 
 def git(repo, *a, check=True):
@@ -128,6 +128,90 @@ def test_a_push_error_still_retries_each_tick(tmp_path, monkeypatch):
     sha = "deadbee"
     (state / "mirror.json").write_text(json.dumps({"main_sha": sha, "error": "push: rejected"}))
     record = []
+    monkeypatch.setattr(sync_public.shutil, "which", lambda name: name)
     monkeypatch.setattr(sync_public.subprocess, "run", _fake_run(record, sha))
     assert sync_public._run(state) == 1
     assert any("export.sh" in x for x in record)
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """A repository with an export script, an empty public copy, and stand-ins for the token scanner and the bus."""
+    main, public, state, bins = mkrepo(tmp_path / "main"), tmp_path / "public.git", tmp_path / "state", tmp_path / "bin"
+    git(main, "checkout", "-q", "-b", "main", check=False)
+    (main / "scripts").mkdir()
+    (main / "scripts/export.sh").write_text('echo export >> "$ORDER"; [ -z "$EXPORT_FAILS" ] || { echo "export: email in a.txt:1" >&2; exit 1; }\n'
+                                            'mkdir -p "$1" && git -C "$SWARM_EXPORT_REPO" archive "$SWARM_EXPORT_REF" | tar xf - -C "$1"\n')
+    (main / "a.txt").write_text("first\n")
+    commit_all(main, "one")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(public)], check=True)
+    state.mkdir(); bins.mkdir()
+    (bins / "gitleaks").write_text('#!/bin/sh\necho scan >> "$ORDER"\n')
+    (bins / "gitleaks").chmod(0o755)
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"site": {"launcher": "seat-launcher-77"}, "export": {
+        "remote": str(public), "alert": "", "test_cmd": 'echo tests >> "$ORDER"; [ -z "$TESTS_FAIL" ]'}}))
+    monkeypatch.setattr(sync_public.settings.config, "PATH", routing)
+    for name, value in {"ORDER": tmp_path / "order", "SWARM_MIRROR_REPO": main, "SWARM_ROUTING": routing, "PATH": f"{bins}:/usr/bin:/bin"}.items():
+        monkeypatch.setenv(name, str(value))
+    published = lambda: subprocess.run(["git", "-C", str(public), "log", "--format=%s", "main"], capture_output=True, text=True).stdout.splitlines()
+    result = lambda: json.loads((state / "mirror.json").read_text())
+    order = lambda: (tmp_path / "order").read_text().split()
+    return types.SimpleNamespace(main=main, public=public, state=state, bins=bins, routing=routing, published=published, result=result, order=order)
+
+
+def test_a_sync_checks_then_tests_then_publishes_and_reports_what_is_new(world):
+    assert sync_public._run(world.state) == 0, world.result()
+    assert len(world.published()) == 1 and world.order() == ["export", "scan", "tests"]
+    (world.main / "a.txt").write_text("first\nsecond\n")
+    (world.main / "b.txt").write_text("++ odd\n")
+    commit_all(world.main, "two")
+    assert sync_public._run(world.state) == 0, world.result()
+    report = (world.state / "mirror/changes.md").read_text()
+    assert len(world.published()) == 2 and "- a.txt: 1 lines added" in report and "+second" in report and "+++ odd" in report and "+first" not in report
+
+
+def test_a_new_remote_gets_the_copy_and_the_former_one_nothing_more(world, tmp_path):
+    who = lambda bare: subprocess.run(["git", "-C", str(bare), "log", "--format=%an %ae %cn %ce", "main"], capture_output=True, text=True).stdout.splitlines()
+    assert sync_public._run(world.state) == 0, world.result()
+    assert who(world.public) == ["swarm-mirror swarm-mirror@localhost swarm-mirror swarm-mirror@localhost"]
+    other, cfg = tmp_path / "other.git", json.loads(world.routing.read_text())
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(other)], check=True)
+    cfg["export"] |= {"remote": str(other), "author": "Public Name <public@example.com>"}
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 0, world.result()   # main has not moved, the destination has
+    assert who(other) == ["Public Name public@example.com Public Name public@example.com"] and len(world.published()) == 1
+
+
+@pytest.mark.parametrize("broken,error", [("EXPORT_FAILS", "export: "), ("TESTS_FAIL", "tests: ")])
+def test_a_failed_export_or_suite_publishes_nothing(world, monkeypatch, broken, error):
+    monkeypatch.setenv(broken, "1")
+    assert sync_public._run(world.state) == 1
+    assert world.result()["error"].startswith(error) and world.published() == []
+
+
+def test_the_second_check_refuses_what_a_weakened_export_let_through(world):
+    (world.main / "a.txt").write_text("ask seat-launcher-77\n")
+    commit_all(world.main, "leak")
+    assert sync_public._run(world.state) == 1
+    error = world.result()["error"]
+    assert error == "check: private value (site.launcher) in a.txt" and world.published() == [] and "tests" not in world.order()
+
+
+def test_a_review_command_can_refuse_what_is_new(world):
+    cfg = json.loads(world.routing.read_text())
+    cfg["export"]["review_cmd"] = ["sh", "-c", 'grep -q "+first" "$0" && echo "not this" && exit 1', "{file}"]
+    world.routing.write_text(json.dumps(cfg))
+    assert sync_public._run(world.state) == 1
+    assert world.result()["error"] == "review: not this" and world.published() == []
+
+
+def test_nothing_is_published_without_the_scanner_or_while_held(world, monkeypatch):
+    (world.state / "mirror").mkdir()
+    (world.state / "mirror/HOLD").write_text("")
+    assert sync_public._run(world.state) == 0 and world.published() == [] and not (world.state / "mirror.json").exists()
+    (world.state / "mirror/HOLD").unlink()
+    (world.bins / "gitleaks").unlink()
+    monkeypatch.setattr(sync_public.shutil, "which", lambda name: None)
+    assert sync_public._run(world.state) == 1
+    assert "gitleaks not found" in world.result()["error"] and world.published() == []

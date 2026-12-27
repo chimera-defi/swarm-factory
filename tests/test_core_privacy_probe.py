@@ -20,6 +20,7 @@ if str(SRC) not in sys.path:
 from swarm.core import privacy as P          # noqa: E402
 from swarm.core import quota as Q            # noqa: E402
 from swarm.core import secrets as S          # noqa: E402
+from swarm.core import settings               # noqa: E402
 from swarm.adapters import probe as PR       # noqa: E402
 
 
@@ -47,7 +48,8 @@ def test_privacy_scan_flags_markers_and_private_repos_without_values():
     assert all(isinstance(ln, int) and isinstance(name, str) for ln, name in hits)
 
 
-def test_a_pasted_ledger_row_marks_a_brief_private():
+def test_the_configs_own_markers_mark_a_brief_private(monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"ledger-row": r"\|\s*\d{1,4}\s*\|\s*\d{2}-\d{2}\b"}, ""))
     brief = "cwd: /tmp\nlane: any\nRow: | 889 | 12-24 23:46Z | Operator: keep history |\n"
     assert P.privacy_scan(brief, {}) == [(3, "ledger-row")]
     assert "privacy: private" in P.mark_private(brief)
@@ -155,8 +157,8 @@ def test_probe_boost_line_and_no_api_lanes(tmp_path):
     assert PR.boost_line({"boost": {"model": "m", "until": time.time() + 3600}}).startswith("Ultra Fast until ")
     assert PR.boost_line({"boost": {"model": "m", "until": time.time() - 1}}) is None
     assert PR.boost_line({}) is None
-    lanes = PR.no_api_lanes(tmp_path)   # no NO_API.md: the built-in list
-    assert any(lane == "devin" for lane, _url, _note in lanes)
+    lanes = PR.no_api_lanes(tmp_path, {"lanes": {"mine": {"gateway": "devin"}, "x": {"gateway": "y"}}})   # no NO_API.md: by provider
+    assert [lane for lane, _url, _note in lanes] == ["mine"]
 
 
 def test_probe_boost_line_shows_date_only_when_not_today():
@@ -167,16 +169,16 @@ def test_probe_boost_line_shows_date_only_when_not_today():
     assert PR.boost_line({"boost": {"model": "m", "until": now + 3600}}, now).endswith("13:00Z")
 
 
-def test_probe_due_fireworks_uses_pool_usage(tmp_path):
+def test_probe_due_browser_meter_uses_pool_usage(tmp_path):
     now = time.time()
-    cfg = {"lanes": {"fireworks": {"model": "fireworks/auto", "gateway": "fireworks",
-                                   "boost": {"model": "ultra", "until": now + 3600}}}}
+    cfg = {"lanes": {"fw": {"model": "fireworks/auto", "gateway": "fireworks", "meter": "browser",
+                            "boost": {"model": "ultra", "until": now + 3600}}}}
     _configure_probe(cfg)
-    assert PR.due("fireworks", tmp_path, cfg, now)[0] is True   # no row
+    assert PR.due("fw", tmp_path, cfg, now)[0] is True   # no row
     (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(now - 3600)}\tfireworks\t0\tmonthly=0.10 session=0.05\n")
-    assert PR.due("fireworks", tmp_path, cfg, now)[0] is False  # fresh under Ultra Fast
+    assert PR.due("fw", tmp_path, cfg, now)[0] is False  # fresh under Ultra Fast
     (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(now - 8 * 3600)}\tfireworks\t0\tmonthly=0.10 session=0.05\n")
-    assert PR.due("fireworks", tmp_path, cfg, now)[0] is True   # stale row
+    assert PR.due("fw", tmp_path, cfg, now)[0] is True   # stale row
 
 
 def test_probe_due_far_reset_does_not_freeze_a_reading(tmp_path):
@@ -216,9 +218,9 @@ def test_apply_ultrafast_boosts_only_a_free_source(tmp_path, monkeypatch):
     base = {"monthly": 10, "session": 5, "ultrafast_active": True, "ultrafast_end": end,
             "ultrafastModel": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast"}
     for d in ({**base, "ultrafast_source": "paid"}, {**base, "ultrafast_source": "unknown"}, base):
-        assert PR.apply_ultrafast(d, now) is None
+        assert PR.apply_ultrafast("fireworks", d, now) is None
         assert "boost" not in json.loads(rp.read_text())["lanes"]["fireworks"]
-    assert PR.apply_ultrafast({**base, "ultrafast_source": "free"}, now) == end
+    assert PR.apply_ultrafast("fireworks", {**base, "ultrafast_source": "free"}, now) == end
     assert json.loads(rp.read_text())["lanes"]["fireworks"]["boost"] == {"model": base["ultrafastModel"], "until": end, "cap": 1}
 
 
@@ -251,9 +253,13 @@ def test_fw_meter_parse_handle_and_main(tmp_path):
     class R:
         stdout = '{"monthly":10,"session":5,"monthly_reset_ms":1,"session_reset_ms":2}'
 
-    rc3 = probe.fw_meter(argv=["--root", str(tmp_path)], run=lambda: R())
-    assert rc3 == 0
-    assert len((tmp_path / "POOL_USAGE.tsv").read_text().splitlines()) == 2
+    launched = []
+    argv, run = ["--root", str(tmp_path)], lambda: launched.append(1) or R()
+    _configure_probe({"lanes": {"fireworks": {"gateway": "fireworks"}}})
+    assert probe.fw_meter(argv, run) == 1 and not launched, "no browser starts for a lane that did not ask for it"
+    _configure_probe({"lanes": {"mine": {"gateway": "fireworks", "meter": "browser"}}})
+    assert probe.fw_meter(argv, run) == 0 and launched
+    assert len((tmp_path / "POOL_USAGE.tsv").read_text().splitlines()) == 2 and "mine monthly=10" in (tmp_path / "METERS.md").read_text()
 
 
 def test_redact_removes_a_whole_pem_block_even_when_truncated():
@@ -263,22 +269,34 @@ def test_redact_removes_a_whole_pem_block_even_when_truncated():
         assert "YWJjZGVm" not in P.redact(text)
 
 
-def test_probe_makes_no_further_provider_call_after_a_429(tmp_path):
-    key = tmp_path / "k.key"
-    key.write_text("test-key\n")
-    cfg = {"lanes": {name: {"key": str(key)} for name in PR.PROBE_LANES}}
-    calls = []
+def _probe_lanes(tmp_path, **lanes):
+    """{lane: gateway} with a key of its own each, under names the code does not know."""
+    for n in lanes: (tmp_path / f"{n}.key").write_text(f"key-{n}\n")
+    return {"lanes": {n: {"key": str(tmp_path / f"{n}.key"), "gateway": gw} for n, gw in lanes.items()}}
+
+
+def test_a_provider_that_refuses_is_not_asked_again_and_the_others_are_still_read(tmp_path):
+    cfg, calls = _probe_lanes(tmp_path, a1="prime", a2="prime", b="vercel"), []
 
     def opener(req, timeout=None):
-        calls.append(req.full_url)
-        raise urllib.error.HTTPError(req.full_url, 429, "slow down", {}, io.BytesIO(b""))
+        calls.append(req.host)
+        if "prime" in req.host: raise urllib.error.HTTPError(req.full_url, 429, "slow down", {}, io.BytesIO(b""))
+        return {"token_pass": {"remaining": "2", "granted": "4", "window": None}}
 
     out = PR.probe_all(tmp_path, cfg, opener=opener, sleep=lambda s: None)
-    assert len(calls) == 1 and "stopped on" in out
+    assert len(calls) == 2 and "a1:stopped, a2:stopped, b;" in out and "stopped on HTTP 429" in out
+    assert "b monthly=50" in (tmp_path / "METERS.md").read_text()
+
+
+def test_two_accounts_of_one_provider_are_read_with_their_own_keys(tmp_path):
+    cfg = _probe_lanes(tmp_path, a1="prime", a2="prime")
+    PR.probe_all(tmp_path, cfg, opener=lambda req, timeout=None: {"balance_usd": 7 if req.headers["Authorization"].endswith("a1") else 99}, sleep=lambda s: None)
+    text = (tmp_path / "METERS.md").read_text()
+    assert "balance=7.00USD" in text and "balance=99.00USD" in text
 
 
 def test_operator_meter_records_reading_and_reset_clears_devin_block(tmp_path):
-    cfg = {"lanes": {"devin": {"model": "devin/m", "gateway": "devin", "reset": "daily", "budget_jobs": 10}}}
+    cfg = {"lanes": {"devin": {"tool": "devin", "model": "devin/m", "gateway": "devin", "reset": "daily", "budget_jobs": 10}}}
     _configure_probe(cfg)
     (tmp_path / "devin_quota.json").write_text('{"at": 1700000000}')
     out_set = PR.operator_meter(tmp_path, cfg, "devin", "used=42")
@@ -287,26 +305,35 @@ def test_operator_meter_records_reading_and_reset_clears_devin_block(tmp_path):
     assert "block cleared" in out_rst and not (tmp_path / "devin_quota.json").exists()
 
 
-def test_flyrouter_guard_caps_the_lane_and_pages_on_any_charge(monkeypatch):
-    saved, notified = {}, []
-    monkeypatch.setattr(PR, "_flyrouter_get", lambda path: {"total_usage": 3.5})
-    monkeypatch.setattr(PR._config, "save_routing",
-                        lambda mut, path=None: mut(saved.setdefault("data", {"lanes": {"flyrouter": {"cap": 5}}, "bounds": {"flyrouter": [0, 10]}})))
-    monkeypatch.setattr(PR.subprocess, "run", lambda a, **k: notified.append(a))
+def _guarded(monkeypatch, tmp_path, usage):
+    (tmp_path / "k").write_text("test-key\n")
+    data = {"lanes": {"mine": {"gateway": "flyrouter", "cap": 5, "key": str(tmp_path / "k")}, "other": {"gateway": "x", "cap": 2}},
+            "site": {"notify_cmd": ["pager", "{text}"]}}
+    _configure_probe(data); sent = []
+    monkeypatch.setattr(PR, "_flyrouter_get", lambda path, key: {"total_usage": usage})
+    monkeypatch.setattr(PR._config, "save_routing", lambda mut, path=None: mut(data))
+    monkeypatch.setattr(PR._config, "_parsed", lambda *a, **k: data)
+    monkeypatch.setattr(PR.subprocess, "run", lambda a, **k: sent.append(a))
+    return data, sent
+
+
+def test_flyrouter_guard_caps_the_lane_and_pages_on_any_charge(monkeypatch, tmp_path):
+    data, sent = _guarded(monkeypatch, tmp_path, 3.5)
     assert PR.flyrouter_guard() == 1
-    assert saved["data"]["lanes"]["flyrouter"]["cap"] == 0 and saved["data"]["bounds"]["flyrouter"] == [0, 0]
-    assert notified and "FlyRouter charged" in notified[0][-1]
+    assert data["lanes"]["mine"]["cap"] == 0 and data["bounds"] == {"mine": [0, 0]} and data["lanes"]["other"]["cap"] == 2
+    assert sent[0][0] == "pager" and "FlyRouter charged" in sent[0][1]
 
 
-def test_flyrouter_guard_does_nothing_when_usage_is_zero(monkeypatch):
-    monkeypatch.setattr(PR, "_flyrouter_get", lambda path: {"total_usage": 0})
-    monkeypatch.setattr(PR._config, "save_routing", lambda *a, **k: pytest.fail("no routing edit without a charge"))
-    assert PR.flyrouter_guard() == 0
+def test_flyrouter_guard_does_nothing_without_a_charge_or_a_lane(monkeypatch, tmp_path, capsys):
+    data, sent = _guarded(monkeypatch, tmp_path, 0)
+    assert PR.flyrouter_guard() == 0 and data["lanes"]["mine"]["cap"] == 5 and not sent
+    _configure_probe({})
+    assert PR.flyrouter_guard() == 1 and capsys.readouterr().out.count("\n") == 1, "one line, no traceback"
 
 
 def test_fw_chrome_read_refreshes_the_meters_line_over_a_stale_suspend_line(tmp_path):
     (tmp_path / "METERS.md").write_text(
-        "# h\nfireworks monthly=0 account=example-account suspend=CREDIT_DEPLETED at=2026-12-23 13:07Z\n")
+        "# h\nfireworks monthly=0 account=acct-example suspend=CREDIT_DEPLETED at=2026-12-23 13:07Z\n")
     PR.refresh_fw_meters(tmp_path, {"monthly": 4.0, "session": 21.0,
                                     "monthly_reset_ms": 1800489600000.0, "session_reset_ms": 1798251540000.0},
                          now=1700000000)

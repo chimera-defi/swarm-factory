@@ -1,5 +1,5 @@
-"""One job's execution and the lane worker loop: sessions, media, prompt/framing, host and box runs, receipts, closing; runner helpers and moved finish code arrive through configure(); never imports a flat module."""
-import datetime as dt, itertools, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time
+"""One job's execution and the lane worker loop: sessions, media, prompt/framing, host and box runs, receipts, closing; runner helpers and moved finish code arrive through configure(); never imports the runner."""
+import datetime as dt, functools, itertools, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from swarm.core import brief as _brief_mod
 from swarm.core import causes as _causes
 from swarm.core import clean as _clean
@@ -9,9 +9,12 @@ from swarm.core.jobproc import ResSampler, _proc_stat, cgroup_dir, cgroup_stats,
 from swarm.core import paths as _paths
 from swarm.core import pools, prompt
 from swarm.core import receipt as _receipt_mod
+from swarm.core import settings
 from swarm.core import telemetry_parse as _tp
+from swarm.core import tools
 from swarm.core.landing import state as _landing_state
 GIT_TIMEOUT = 120
+WORKTREE_ADD_TIMEOUT = 600  # Large checkouts can exceed two minutes with Git's initializing lock held.
 _run = None
 def configure(run_module=None):
     global _run, ROOT, OUT, QUEUE, DONE
@@ -23,7 +26,7 @@ def _lane_conf(lane):
 def write_settings(lane, task, model=None, variant=None, where_run="local"):
     try:
         L = pools.R["lanes"].get(lane, {}); now = time.time(); opts = task.get("opts") or {}
-        b = pools.boost_of(L, now) if L.get("tool") == "opencode" else None; pin = opts.get("model") or None
+        b = pools.boost_of(L, now) if tools.of(L).any_model else None; pin = opts.get("model") or None
         rec = {"job": task["id"], "lane": lane, "started": task.get("t_start") or now, "model_eff": model,
                "boost": int(bool(b) and model == b.get("model")), "variant": variant,
                "speed": opts.get("speed") or None, "model_pin": pin if pin == model else None,
@@ -33,6 +36,7 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
                "cap": pools.eff_cap(lane), "running": pools.active.get(lane, 0),
                "price_mult": _run.window_of(L, now)["price_mult"], "load": round(os.getloadavg()[0], 2), "where_run": where_run,
                "host_reason": (task.get("host_reason") or "other") if where_run == "local" else None,
+               "group_id": (task.get("group_id") or "") if where_run != "local" else None, "setup_s": task.get("setup_s") if where_run != "local" else None,
                "campaign": opts.get("campaign") or None}
         try:   # who bills this run and at what settings, as sent (telemetry.fill prefers these over today's routing)
             tm = _run.telemetry
@@ -92,7 +96,7 @@ def _receipt_facts(lane, task, start, end, out_dir, log):
         tokens = _tokens(rec.get("fresh", rec.get("tok_in_fresh", rec.get("input_tokens"))), rec.get("cached", rec.get("tok_cache_read")),
                          rec.get("output", rec.get("tok_output", rec.get("output_tokens"))), rec.get("reasoning", rec.get("tok_reasoning")))
     d = _tp.box_line(job, lane, sd, ed, root=ROOT) if job else None
-    sq = _tp.subq_log(job, lane, root=ROOT) if job else None
+    sq = _tp.log_totals(job, lane, _lane_conf(lane).get("tool"), root=ROOT) if job else None
     lname = log or f"{job}.{lane}.log"
     try: u = _tp.oc2_usage((pathlib.Path(out_dir or OUT) / lname).read_text(errors="replace")) if job and d is None else None
     except OSError: u = None
@@ -223,7 +227,8 @@ def media_step(lane, task, tree, cwd):
     return None
 def job_fixed(public_only=False):
     """The job-independent prompt rules, placed before job-specific text so prompts share a cache prefix."""
-    t = ("\nPython: use uv (`uv run`, `uv add`, `uv sync --frozen`, `uvx` for tools), commit uv.lock, never raw pip or a hand-made venv. Keep Node tests on Node; Bun only where the repo already uses it. Run the narrowest test that proves your change, not the whole suite. Name the test files on the command line (a bare pytest collects everything)."
+    rules = str(settings.get("site.job_rules", pools.R) or "").strip()
+    t = ("\n" + (rules + " " if rules else "") + "Run the narrowest test that proves your change, not the whole suite. Name the test files on the command line (a bare pytest collects everything)."
          "\nIn your final result name the commit sha, the exact test command you ran and what you did not run.")
     line = _run.routing.public_only_line(public_only)
     return t + (f"\n{line}" if line else "")
@@ -239,11 +244,10 @@ def job_prompt(framed, cwd, tree, limit, public_only, brief, fixed_tail=None, ou
     fixed = _run.search_hygiene() + (job_fixed(public_only) if fixed_tail is None else fixed_tail)
     return _run.routing.redact(fixed + framed + _run.frame_context(cwd, tree) + job_local(limit, tree, brief, output), pools.R)
 def _wrap_cmd(cmd, tool, unit=None, mem=None):
-    if tool in _run.API_TOOLS: return cmd
+    if not tools.of(tool).checkout: return cmd
     c = ["nice", "-n", "10", *(["ionice", "-c3"] if shutil.which("ionice") else []), *cmd]
     return ["systemd-run", "--user", "--scope", "-q", "--unit", unit, "-p", f"Slice={_run.JOB_SLICE}", "-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", *c] if unit else c
-def _job_env(env, opencode=False):
-    if opencode: env.update(OPENCODE_PRINT_LOGS="1", OPENCODE_LOG_LEVEL="ERROR")
+def _job_env(env):
     env.update(PYTEST_XDIST_AUTO_NUM_WORKERS="2", OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2", UV_CONCURRENT_BUILDS="2")
     return env
 def _record_model(lane, task, model, variant, L):
@@ -259,11 +263,13 @@ def _job_type(tid, brief):
 
 def _spotlight_env(cwd):
     """Env of an armed spotlight job: the OpenCode 1.x plugin by absolute path (only this job's process loads it), the clone as ROOT,
-    the log and STOP under the swarm directory; SPOTLIGHT_ALL/SPOTLIGHT_URL stay unset."""
+    the log and STOP under the swarm directory; the service from spotlight.url and spotlight.key; SPOTLIGHT_ALL stays unset."""
     clone = str(pathlib.Path(cwd).resolve())
     swarm_dir = _run.ROOT if (_run is not None and getattr(_run, "ROOT", None)) else _paths.ROOT
     env = {"SPOTLIGHT_ROOT": clone, "SPOTLIGHT_LOG": str(pathlib.Path(swarm_dir) / "spotlight.jsonl"),
            "SPOTLIGHT_STOP": str(pathlib.Path(swarm_dir) / "spotlight.STOP")}
+    for name, key in (("SPOTLIGHT_URL", "spotlight.url"), ("SPOTLIGHT_KEY_FILE", "spotlight.key")):
+        if value := settings.get(key): env[name] = value
     return env
 
 
@@ -299,7 +305,7 @@ def _opencode_attempt(L, ta, env, task, cwd, brief):
     sp = None if cm else pools.spotlight_arm(L, task.get("id"), repo, jtype, box=box)
     task["spotlight"] = 1 if sp else 0
     if "key" in L: env.pop("OPENCODE_API_KEY", None); env.setdefault("XDG_CONFIG_HOME", _paths.job_config_home())   # public-only jobs keep their clean one
-    env.update(pools.pool_env_attempt(L, ta, codemode=bool(cm)), OPENCODE_DISABLE_CLAUDE_CODE="1")   # the orchestrators' own rules and skills are not a worker's: 11k tokens on every step
+    env.update(pools.pool_env_attempt(L, ta, codemode=bool(cm)))
     if not (task.get("box_only") or task.get("box_id") or opts.get("where") in ("box", "sandbox", "agent37")): _job_pair_dedupe(env, task, cwd)   # an identical CLAUDE.md/AGENTS.md pair loads once, never twice; an Agent37 box cannot see host paths
     if sp:
         env.update(_spotlight_env(cwd))
@@ -309,10 +315,22 @@ def _opencode_attempt(L, ta, env, task, cwd, brief):
                 cfg["plugin"] = [str(pools.SPOTLIGHT_PLUGIN)]
                 env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
         except (ValueError, TypeError): pass
-    cmd = _execute.opencode_argv(model, variant, cwd, brief, codemode=cm)
-    if task.get("token_cap") and "--format" not in cmd:
-        cmd[2:2] = ["--format", "json"]
-    return model, variant, cmd, env
+    job = tools.Job(tools.of(L), L, brief, id=task.get("id"), cwd=cwd, brief=task.get("brief") or brief, opts=opts, env=env, model=model, variant=variant, json_log=bool(task.get("token_cap")),
+                    batch={"bin": cm["bin"], "prompt": cm.get("batch") or pools.CODEMODE_BATCH} if cm else None)
+    return model, variant, tools.of(L).command(job), env
+def _tool_job(lane, task, cwd, prompt, limit, env):
+    """What an adapter of a tool that runs its own model may use (docs/ADAPTERS.md)."""
+    L = _lane_conf(lane); tool = tools.of(L); tid, body, opts = task["id"], task["brief"], task.get("opts") or {}
+    def skip():
+        why = _run.skip_reason(tid, task["cwd"], body, commit=opts.get("commit", ""))
+        if why: note("-", tid, "skipped", why)
+        return why
+    build = _run.telemetry.brief_type(base(tid), body) == "build" and bool(opts.get("edit") or not (base(tid).startswith(("plan-", "ask-")) or body.rstrip().endswith("?")))
+    return tools.Job(tool, L, prompt, id=tid, cwd=cwd, brief=body, opts=opts, env=env, limit=limit, review=base(tid).startswith("rv"), build=build, skip=skip,
+                     diff=lambda: _run.subq_diff(task["cwd"], body, _run.diff_limit(tool)), diff_over=lambda: _run.subq_diff_over(task["cwd"], body, _run.diff_limit(tool)),
+                     no_diff=lambda: _run.rv_no_diff(task["cwd"], body), public=lambda: _run.public_brief(cwd, body, opts, tid),
+                     framed=lambda text: _run.frames.apply(text, task["frame_name"]), review_rules=_run.REVIEW,
+                     review_flag=_run.sr.REQ_FLAG if _run.sr.REQ_FLAG in body else "", swarm=str(_run.tool("swarm")))
 def _job_tmp(task):
     d = task.get("_job_tmp")
     if d and os.path.isdir(d): return d
@@ -321,7 +339,7 @@ def _job_tmp(task):
 def _token_cap(tid):
     cap = _config.tuning(pools.R, "job_token_cap")
     if tid.startswith("rv2-") or type(cap) is not int or cap <= 0: return 0
-    return cap if prompt._hash_arm(tid, 0.5, ":974-cap") else 0
+    return cap if not settings.get("tuning.token_cap_arm", pools.R) or prompt.trial_arm(tid, "token-cap") else 0
 
 
 def _step_tokens(log, offset):
@@ -338,59 +356,45 @@ def _step_tokens(log, offset):
 
 
 def _command(lane, task, cwd, brief, limit):
-    env = dict(os.environ, DEVIN_DELEGATE_TIMEOUT=str(limit)); model, _, public_only, _ = pools.LANES[lane]; L = _lane_conf(lane); tool = L["tool"]; tid = task["id"]; opts = task.get("opts") or {}
+    env = dict(os.environ); public_only = pools.LANES[lane][2]; L = _lane_conf(lane); tool = L["tool"]; kind = tools.of(L); tid = task["id"]
     tmpdir = _job_tmp(task); env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)
     try: pools.zdr_guard(L)
     except RuntimeError as e:
         note(lane, tid, "refused", pools.scrub(str(e))[:160]); return None, ("fail zdr_refused", "-", "-")
-    variant = None; base_env = None; tier_plans = pools.tier_plan(L, task) if tool == "opencode" else []
+    variant = None; base_env = None; tier_plans = pools.tier_plan(L, task) if kind.any_model else []
     brief += _execute.search_hint(L)
-    if tool == "opencode":
-        task["token_cap"] = _token_cap(tid)
-        ta0 = tier_plans[0] if tier_plans else None
-        if public_only: env = _run.clean_env(); env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)   # clean_env drops the job tmp; keep it for a public-only host job
-        base_env = dict(env)
-        model, variant, cmd, env = _opencode_attempt(L, ta0, env, task, cwd, brief)
-    elif tool == "subq":
-        if (why := _run.skip_reason(tid, task["cwd"], task["brief"])): note("-", tid, "skipped", why); return None, ("ok", "no-change", "-")
-        diff = _run.subq_diff(task["cwd"], task["brief"])
-        if diff is None: return (None, ("subq_over", str(over), "-")) if (over := _run.subq_diff_over(task["cwd"], task["brief"])) else (None, ("ok", "no-change", "-"))
-        prompt = f"Independent review of a swarm branch; the diff follows. {(_run.sr.REQ_FLAG if _run.sr.REQ_FLAG in task['brief'] else '')}\n\nDIFF:\n" + diff
-        cmd = ["subq", "--timeout", "540", _run.frames.apply(prompt, task["frame_name"]) + _run.REVIEW]
-    elif tool == "hamster":
-        diff = _run.subq_diff(task["cwd"], task["brief"], _run.HAMSTER_MAX) if base(tid).startswith("rv") else None
-        if diff is None and base(tid).startswith("rv"):   # the range may have changed since the claim; without a diff this lane can only answer "no checkout"
-            if over := _run.subq_diff_over(task["cwd"], task["brief"], _run.HAMSTER_MAX): return None, ("subq_over", str(over), "-")
-            if _run.rv_no_diff(task["cwd"], task["brief"]): return None, ("ok", "no-change", "-")
-        text = brief if diff is None else "Independent review of a swarm branch; the diff follows. You have no checkout, git or test runner: do not look for them, judge from the diff.\n\n" + brief + "\n\nDIFF:\n" + diff + _run.REVIEW
-        sbx = bool(L.get("sandbox")) and not base(tid).startswith("rv") and _run.public_brief(cwd, task["brief"], opts, tid)
-        cmd = [sys.executable, str(_run.CODE / "swarm"), "hamster", "--limit", str(limit - 60), *(["--sandbox"] if sbx else ["--edit"] if opts.get("edit") else []), text]
-    elif tool == "claude": cmd = ["/usr/bin/claude", "-p", "--model", L["model"], "--dangerously-skip-permissions", brief]
-    elif tool == "grok": cmd = ["grok", "-p", brief, "--cwd", cwd, "--always-approve", "--no-subagents"]
-    elif tool == "codex": cmd = _execute.codex_argv(L, brief)
-    else: model, cmd = _execute.devin_argv(L, opts, base(tid).startswith("rv"), brief)
+    try:
+        if kind.any_model:
+            task["token_cap"] = _token_cap(tid)
+            if public_only: env = _run.clean_env(); env.update(TMPDIR=tmpdir, TEMP=tmpdir, TMP=tmpdir)   # clean_env drops the job tmp; keep it for a public-only host job
+            base_env = dict(env)
+            model, variant, cmd, env = _opencode_attempt(L, tier_plans[0] if tier_plans else None, env, task, cwd, brief)
+        else:
+            job = _tool_job(lane, task, cwd, brief, limit, env); cmd, model = kind.command(job), job.model
+    except tools.Done as end: return None, (end.state, end.detail, "-")
     _record_model(lane, task, model, variant, L)
-    env = _job_env(env, tool == "opencode"); mem = pools.R["limits"]["job_mem_max"]; unit = None
-    if tool not in _run.API_TOOLS:
-        unit = scope_name(tid)
+    env = _job_env(env); mem = settings.get("limits.job_mem_max", pools.R); unit = None
+    if kind.checkout:
+        unit = job_unit(lane, task)
         for verb in ("stop", "reset-failed"): subprocess.run(["systemctl", "--user", verb, f"{unit}.scope"], capture_output=True, timeout=120)
     cmd = _wrap_cmd(cmd, tool, unit, mem); log = OUT / f"{tid}.{lane}.log"; _run.keep_box_log(log)
     return dict(env=env, model=model, variant=variant, tool=tool, L=L, cmd=cmd, unit=unit, mem=mem, tier_plans=tier_plans, base_env=base_env, log=log), None
 def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
-    env, model, variant, tool, L = spec["env"], spec["model"], spec["variant"], spec["tool"], spec["L"]
+    env, model, variant, tool, L = spec["env"], spec["model"], spec["variant"], spec["tool"], spec["L"]; kind = tools.of(tool)
     cmd, unit, mem, tier_plans, base_env, log = spec["cmd"], spec["unit"], spec["mem"], spec["tier_plans"], spec["base_env"], spec["log"]
     tid = task["id"]; tpath = tree[1] if tree else None; base = tree[3] if tree else None; provider = pools.LANES[lane][1]
     key_leaked = rate_waited = priv_reported = False; attempt = tier_i = 0; text = ""; errs = ""
-    cap = task.get("token_cap") if tool == "opencode" else 0
+    cap = task.get("token_cap") if kind.any_model else 0
     offset = used = 0
     while attempt < _run.RATE_ATTEMPTS:
         if cancel_requested(tid): return None, ("cancelled", "-", log.name)
+        if pools.STOPPING[0]: return None, ("stopped", "-", log.name)   # no second start while the runner goes down
         start = time.time(); deadline, hard = start + limit, start + _run.HARD_LIMIT
         last_progress, snap, rc = None, _execute.activity(tpath) if tpath else None, None
         last_sz, last_grow, last_cost_sz, cost_cap = -1, start, -1, False
         seg_start = len(log.read_text(errors="replace")) if (attempt or tier_i) and log.exists() else 0
         with open(log, "a" if (attempt or tier_i) else "w") as fh:
-            p = job_popen(cmd, cwd=cwd, env=env, stdout=fh); rs = ResSampler(p.pid); rs.start(); live.append((p, lane, task, tree))
+            p = job_popen(cmd, cwd=cwd, env=env, stdout=fh, start_new_session=not unit and kind.checkout); rs = ResSampler(p.pid); rs.start(); track((p, lane, task, tree))
             while rc is None:
                 if cancel_requested(tid): kill_job(p, unit); rc = 124; break
                 remaining = deadline - time.time()
@@ -408,11 +412,11 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                     if used >= cap:
                         note(lane, tid, "token_cap", f"{used} >= {cap} tokens")
                         rc = 1; break
-                if tool == "opencode" and _run.stream_error(log, lsz, model, last_grow): rc = 1; break
+                if kind.any_model and _run.stream_error(log, lsz, model, last_grow): rc = 1; break
                 if lsz != last_cost_sz and (over := pools.job_over_cap(lane, log)):
                     cost_cap = True; note(lane, tid, "cost_cap", f"${over[0]:.2f} > job_usd ${over[1]:g}"); rc = 1; break
-                last_cost_sz = lsz; lim = stall_s(tid, tool)
-                if lim and tool not in _run.API_TOOLS and lsz <= 400 and now - max(last_grow, last_progress or 0) > lim:
+                last_cost_sz = lsz; lim = stall_s(tid, tool, lane)
+                if lim and kind.checkout and lsz <= 400 and now - max(last_grow, last_progress or 0) > lim:
                     note(lane, tid, stall_note(lim), f"log {lsz} B"); rc = 124; break
                 if now >= deadline:
                     if last_progress is not None and now - last_progress <= _run.PROGRESS_WINDOW and now < hard:
@@ -420,7 +424,7 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                     else: rc = p.poll() if p.poll() is not None else 124
             kill_job(p, unit); p.wait(); rs.stop(); note_resources(tid, lane, rs.mem_kb, rs.cpu_s, cwd)
             if rs.oom: note(lane, tid, "oom child", f"{rs.oom} process(es) killed at the {mem} memory cap; the job went on")
-            live[:] = [x for x in live if x[0] is not p]; rc = scope_rc(rc, unit)
+            untrack(p); rc = scope_rc(rc, unit)
             if unit: subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.scope"], capture_output=True)
         raw = log.read_text(errors="replace")
         if (clean := pools.scrub(raw)) != raw: raw = clean; log.write_text(raw)
@@ -443,9 +447,9 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
         errs = tool_errors(text, lane, model)
         if not key_leaked and rc != 0 and (ni := _execute.tier_next(tier_plans, tier_i, errs)):
             tier_i = ni; model, variant, cmd, env = _opencode_attempt(L, tier_plans[tier_i], dict(base_env or {}), task, cwd, brief)
-            env = _job_env(env, True); cmd = _wrap_cmd(cmd, tool, unit, mem); _record_model(lane, task, model, variant, L)
+            env = _job_env(env); cmd = _wrap_cmd(cmd, tool, unit, mem); _record_model(lane, task, model, variant, L)
             attempt = 0; note(lane, tid, "tier 429, falling back", model); continue
-        tail = text[seg_start:][-1500:]; m = RATE.search(tail) if tool in ("devin", "grok") and rc not in (0, 124) else None
+        tail = text[seg_start:][-1500:]; m = RATE.search(tail) if kind.rate_wait and rc not in (0, 124) else None
         if m:
             rs = reset_s(tail); wait = (rs if rs is not None else 60) + 10
             if wait > 600 or attempt == _run.RATE_ATTEMPTS - 1:
@@ -468,12 +472,8 @@ def run(lane, task):
     if opts.get("media") and (done := media_step(lane, task, tree, cwd)): return done
     if (done := _run.sandbox_run(lane, task, tree, cwd)): return done
     brief = task["brief"]; kind = _run.telemetry.brief_type(tid, brief); arms = {}
-    for slot in ("RV_ASK", "rebuild_move"):
-        brief, arm = _run.frames.template(tid, slot, brief, lane, kind)
-        if arm: arms[slot] = arm
-    if str(tid).startswith("resq-"):
-        base_tid = _paths.CHAIN.sub("", str(tid))
-        slot = "research_referee" if base_tid.endswith("-referee") else "research_arm" if "-arm-" in base_tid else "research_relay"
+    for slot in _run.frames.conf()["templates"]:
+        if slot == "job_tail": continue   # wraps the closing rules, below
         brief, arm = _run.frames.template(tid, slot, brief, lane, kind)
         if arm: arms[slot] = arm
     framed, frame_name = _run.frames.wrap(tid, brief, kind, lane, cfg, opts, cwd=cwd)
@@ -487,14 +487,14 @@ def run(lane, task):
     name = opts.get("session")
     if not name and (done := _run.offload(lane, task, tree, brief, limit)): return done
     task.pop("box_refs", None); task.pop("box_moves", None)
-    api_tool = cfg["tool"] in _run.API_TOOLS
+    api_tool = not tools.of(cfg).checkout
     if (name or not api_tool) and (task.get("box_only") or not _run.host_slot(lane, tid, opts.get("where") == "host", bool(task.get("host_floor")))):
         if tree and git(path, "status", "--porcelain"):
             try: _execute.commit_all(path, task, "WIP: box run failed")
             except _execute.CommitError as e: return "fail commit", str(e)[:160], "-"
         elif tree and git(path, "rev-list", "--count", f"{tree[3]}..HEAD") == "0": _execute.receipt(task, tree, state="held")
         return "held", "-", "-"
-    if not api_tool and not _run.host_mem_ok(pools.R.get("limits", {}).get("job_mem_max")):
+    if not api_tool and not _run.host_mem_ok(settings.get("limits.job_mem_max", pools.R)):
         _run.HOST.discard(tid); note(lane, tid, "held", "low memory headroom for the job cap"); return "held", "-", "-"
     if (left := _run.BOX_LEFT.pop(tid, None)):
         brief += f"\nAn earlier run on a remote box already committed its work on this branch; it could not read this host's files. Check those commits and finish what it left: {left}"
@@ -511,14 +511,13 @@ def run(lane, task):
     if err: return err
     res, early = _run_attempt(lane, task, tree, cwd, brief, spec, limit)
     if early: return early
-    text, rc, cost_cap, rate_waited, key_leaked, priv_reported, model, errs = res; tool = spec["tool"]
+    text, rc, cost_cap, rate_waited, key_leaked, priv_reported, model, errs = res; tool = tools.of(spec["tool"])
     quota = quota_check(task, lane, text, rc, model)
-    outage = rc not in (0, 124) and ("Account authentication is unavailable" in errs or (tool == "opencode" and bool(OUTAGE.search(errs))))
-    rejected = tool == "devin" and "warning: rejected a tool call" in text
+    outage = rc not in (0, 124) and ("Account authentication is unavailable" in errs or (tool.any_model and bool(OUTAGE.search(errs))))
     state = next((s for s, on in (("fail priv-report-in-diff", priv_reported), ("fail key-in-diff", key_leaked), ("requeued", rate_waited), ("fail cost_cap", cost_cap), ("outage", outage), ("quota", quota)) if on), "ok" if rc == 0 else f"fail rc={rc}")
-    if tool == "hamster" and not pools.STOPPING[0] and (reason := _run.hamster_failure_reason(rc, text)):
+    if not pools.STOPPING[0] and (reason := tool.failure(rc, text)):
         note(lane, tid, "failure-reason", reason)
-    if rejected and rc == 0: note(lane, tid, "warning rejected-tools")
+    if rc == 0 and (refused := tool.warning(text)): note(lane, tid, f"warning {refused}")
     if rc == 0 and len(text) <= 40: note(lane, tid, "warning tiny output", len(text))
     if re.search("model not found", errs, re.I) or MODEL_NOT_FOUND.search(text or ""): _mark_model_lane(lane, task)
     log_name = spec["log"].name
@@ -558,6 +557,19 @@ def _mark_tried(task, lane):
     lanes = tried.setdefault(base(task["id"]), set()); lanes.add(lane); return lanes
 def _next_lane(lane, task):
     return _run.retry_lane(pools.R, lane, _mark_tried(task, lane))
+def _lane_family(lane):
+    """A lane's family: same tool on the same gateway retries its own blind spot, not another's (12-26 blood-pkgv)."""
+    try:
+        L = (pools.R.get("lanes") or {}).get(lane, {})
+        return (str(L.get("tool") or lane), str(L.get("gateway") or lane))
+    except Exception: return (lane, lane)
+def _next_lane_family(lane, skip, fam):
+    """Next lane outside every family in fam and outside skip when one exists, else any untried lane:
+    strong lanes first, else the next in build order."""
+    conf = pools.R; order = _config.build_order(conf)
+    rest = [x for x in order if x not in {lane, *skip}]
+    cands = [x for x in rest if _lane_family(x) not in fam] or rest
+    return _config.pick_retry(conf, lane, order, cands)
 def _queue_next(task, lane, state, log, why, nxt):
     if nxt and _run.requeue_once(task, why, nxt): return
     if not nxt: stuck(task, lane, state, log)
@@ -571,8 +583,8 @@ def _ready(lane, provider):
         if go_lane: pools.go_ok()
         time.sleep(30); return False
     now = time.time()
-    gate = ("plan meter" if go_lane and not pools.go_ok() or lane == "haiku" and _run.claude_meter() >= 98
-            else "devin stop" if _lane_conf(lane).get("tool") == "devin" and not _run.devin_ok(lane) and not _run.box_available() else "")
+    gate = ("plan meter" if go_lane and not pools.go_ok() or _run.plan_used(lane) >= 98
+            else "plan stop" if tools.of(_lane_conf(lane)).plan_stop and not _run.devin_ok(lane) and not _run.box_available() else "")
     if gate: pools.gated[lane] = (gate, now + 45)
     if gate or now < pools.lane_stops.get(lane, 0) or pools.hold_active(lane, now): time.sleep(30); return False
     if now < pools.look_after.get(lane, 0): time.sleep(5); return False
@@ -587,14 +599,14 @@ def _claim(lane, provider):
             if now - _run.stepped[lane] >= _run.STEP and active[lane] >= cap[lane] < lanes[lane][3]:
                 cap[lane] += 1; _run.stepped[lane] = now; note(lane, "-", f"cap {cap[lane]}")
             slots = pools.slot_cap(lane); room = active[lane] < slots and sum(active.values()) < _run.TOTAL
-        tool = _lane_conf(lane).get("tool")
-        hold = bool(_lane_conf(lane).get("boxes_only")) or ((_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart") and tool not in _run.API_TOOLS) or (tool == "devin" and not _run.devin_ok(lane))
+        tool = tools.of(_lane_conf(lane)); used_up = tool.plan_stop and not _run.devin_ok(lane)
+        hold = bool(_lane_conf(lane).get("boxes_only")) or ((_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart") and tool.checkout) or used_up
         task = _run.take(lane, True) if sum(active.values()) < _run.TOTAL and active[lane] < (slots if pools.pooled(lane) else max(slots, lanes[lane][3])) else None
         boxed, host_wait = bool(task), _run.start_due.get("host", 0) - time.time()
         if not task and room:
             if hold:
                 task = _run.box_take(lane)
-                if not task and host_wait <= 0 and not _lane_conf(lane).get("boxes_only") and not (tool == "devin" and not _run.devin_ok(lane)) and _run.host_hold(lane) and _run.host_floor() and not _run.host_full():
+                if not task and host_wait <= 0 and not _lane_conf(lane).get("boxes_only") and not used_up and _run.host_hold(lane) and _run.host_floor() and not _run.host_full():
                     task = _run.take(lane, floor=True)
             elif host_wait <= 0: task = _run.take(lane)
             elif _run.offload_why(lane): task = _run.box_take(lane, _run.SPACING)
@@ -602,12 +614,13 @@ def _claim(lane, provider):
         now = time.time()   # taking a brief can take seconds: the spacing and the wait before the next look count from here
         if task:
             with pools.lock: active[lane] += 1
-            _run.start_due[provider] = now + (max(_run.SPACING, 20) if lane == "devin" else _run.SPACING)
+            _run.start_due[provider] = now + max(_run.SPACING, settings.lane(_lane_conf(lane), "spacing_s"))
             if not boxed: _run.start_due["host"] = now + _run.SPACING
         elif room and not hold and host_wait > 0: look[lane] = now + host_wait
         elif room: look[lane] = now + min(120, max(20, 10 * (now - t_look)))
         return task
 def _launch(lane, task):
+    _run.reviews.record_reviewed(task)
     start = time.time(); note(lane, task["id"], "start"); _execute.SETTLED.discard(task["id"]); task.pop("_stopped", None); _run._task_open(lane, task); task["t_start"] = start
     try: (ROOT / "live").mkdir(exist_ok=True); (ROOT / "live" / f"{task['id']}.start").write_text(f"{start}\n")
     except OSError: pass
@@ -619,7 +632,7 @@ def _observe(lane, task):
         while not stop.wait(3):
             if not cancel_requested(t["id"]): continue
             if not killed:
-                for p, _l, _t, _tr in list(live):
+                for p, _l, _t, _tr in live_jobs():
                     if _t is t: kill_job(p, job_unit(l, t))
                 killed = True
             if s := _run.SESSIONS.pop(t["id"], None):   # no process or box to kill: the session is the job
@@ -679,7 +692,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     if task.pop("parked_cont", None):
         _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state=state); release(look=False); return
     if state == "subq_over":
-        release(); why = f"diff {got} B over {'SUBQ_MAX' if cfg.get('tool') == 'subq' else 'HAMSTER_MAX'} {_run.SUBQ_MAX if cfg.get('tool') == 'subq' else _run.HAMSTER_MAX}; {lane} -> any"; _mark_tried(task, lane)
+        release(); why = f"diff {got} B over the limit of {_run.diff_limit(tools.of(cfg))}; {lane} -> any"; _mark_tried(task, lane)
         _execute.close_job(lane, task, state, why, log, start=start, row_state="requeued", task_state=state, task_detail=why, before_move=lambda: _run.to_any(file), move_to=queue); return
     zdr = pools.zdr_lane(cfg) and pools.zdr_refused(log)
     model_refused = not zdr and bool(re.search(r"model not found", tool_errors(ltext, lane, task.get("model_eff")), re.I) or MODEL_NOT_FOUND.search(ltext))
@@ -728,14 +741,24 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     elif state == "quota":
         pools.cap[lane], _run.stepped[lane] = max(1, pools.cap[lane] // 2) if pools.LANES[lane][3] else 0, time.time()
         _execute.quota_hold(lane, task, task.get("quota_line") or ""); target = _cont_target(task)
-    elif state in ("fail rc=-9", "fail rc=137") and cfg.get("tool") not in _run.API_TOOLS:
+    elif state in ("fail rc=-9", "fail rc=137") and tools.of(cfg).checkout:
         if not oom_seen(tid):
-            note(lane, tid, "oom", f"killed at the {pools.R['limits']['job_mem_max']} memory cap; requeued"); target = _cont_target(task)
+            note(lane, tid, "oom", f"killed at the {settings.get('limits.job_mem_max', pools.R)} memory cap; requeued"); target = _cont_target(task)
             if target == QUEUE and _execute.OOM_HINT not in (old := file.read_text()): file.write_text(f"{old.rstrip()}\n{_execute.OOM_HINT}")
         else:
             _mark_tried(task, lane); (queue / f"{tid}-cont.md").unlink(missing_ok=True); stuck(task, lane, state, log); target = done_dir
     elif noop:
-        nxt = _next_lane(lane, task)
+        b0 = base(tid)
+        fast = state == "no_work" and start is not None and time.time() - start < _config.FAST_NOWORK_S \
+            and fast_nowork_n.get(b0, 0) < _config.FAST_NOWORK_BOUNCE
+        if fast:
+            fast_nowork_n[b0] = fast_nowork_n.get(b0, 0) + 1
+            fast_tried.setdefault(b0, set()).add(lane)          # remembered, but spends no lane attempt
+            skip = {*tried.get(b0, ()), *fast_tried.get(b0, ())}
+            fam = {_lane_family(x) for x in fast_tried.get(b0, ())}
+            nxt = _next_lane_family(lane, skip, fam)            # next try: a lane of another family
+        else:
+            nxt = _next_lane(lane, task)
         for q in (cont_f, queue / f"{base(tid)}-cont.md"): q.unlink(missing_ok=True)
         _queue_next(task, lane, state, log, "" if state == "no_work" else _run.NOOP_RETRY_LINE.format(lane=lane), nxt); target = done_dir
     else:
@@ -786,12 +809,16 @@ QUOTA = re.compile(r"(HTTP|status(?:[ _]?code)?|error)\W{0,8}(429|403|402)\b|pay
                    r"refused: subq spend|balance is empty|credit balance is too low|out of credits|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance exhausted", re.I)
 CONCURRENCY = re.compile(r"concurrency limit (?:reached|exceeded)|too many concurrent", re.I)
 OC_MODEL = re.compile(r"providerID[\"']?\s*[=:]\s*[\"']?([^\s,\"'}]+)[\"']?[\s,]+[\"']?modelID[\"']?\s*[=:]\s*[\"']?([^\s,\"'}]+)", re.I)
-FINAL_ERR = re.compile(r"^(?:Error|ERROR|error|Fatal|FATAL|panic)\s*:|^Traceback \(most recent call last\):|^(?:hamster|subq|devin|opencode|grok|claude|codex)\s*[:!]")
+FINAL_ERR = re.compile(r"^(?:Error|ERROR|error|Fatal|FATAL|panic)\s*:|^Traceback \(most recent call last\):|^(?P<tool>[a-z][a-z0-9_]*)\s*[:!]")
+def _ends_run(line):
+    m = FINAL_ERR.match(line.strip())
+    return bool(m) and (not m["tool"] or m["tool"] in tools.names())
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 BLOCK = re.compile(r"^=== BRIEF[ \t]*\n(.*?)^=== END", re.M | re.S)
 PRIV_REPORT_PATH = re.compile(r"(^|/)priv_reports(/|$)")
 PROVIDER_RETRIES = "provider_retries.json"
 provider_retries, provider_matches, tried = {}, {}, {}
+fast_tried, fast_nowork_n = {}, {}   # fast no_work lanes spend no attempt; bounce count bounds the free retries
 _retries_root = None
 live, SESSIONS = [], {}
 holds, cooling = {}, {}
@@ -815,7 +842,8 @@ def round_of(tid):
     t = re.sub(r"(-cont|-retry)+$", "", tid)
     return t if tid.startswith("rv") and t.endswith("-rq") else base(tid)
 def git(cwd, *args):
-    rc, out = _landing_state.git_output(cwd, *args, timeout=GIT_TIMEOUT)
+    timeout = WORKTREE_ADD_TIMEOUT if args[:2] == ("worktree", "add") else GIT_TIMEOUT
+    rc, out = _landing_state.git_output(cwd, *args, timeout=timeout)
     return out if rc == 0 else None
 def note(*cells):
     with pools.lock, open(_run.sr.status_file(ROOT), "a") as fh:
@@ -832,7 +860,7 @@ def final_process_error(text):
     Agent prose after a quoted error is not a process error, so only the error block may follow it."""
     lines = [ln for ln in ANSI.sub("", _tp.oc2_plain(text)).splitlines() if not ln.startswith("box-")]
     while lines and not lines[-1].strip(): lines.pop()
-    i = next((j for j in range(len(lines) - 1, -1, -1) if FINAL_ERR.match(lines[j].strip())), None)
+    i = next((j for j in range(len(lines) - 1, -1, -1) if _ends_run(lines[j])), None)
     if i is None: return ""
     trace = lines[i].strip().startswith("Traceback")
     for ln in lines[i + 1:]:
@@ -847,17 +875,17 @@ def provider_error_lines(text, lane, model):
     pid, _, mid = str(model or "").partition("/"); pid, mid = pid.lower(), mid.lower()
     out = [ln for ln in (text or "").splitlines() if OC_STREAM_ERR.search(ln) and _model_match(OC_MODEL.search(ln), pid, mid)]
     if fin := final_process_error(text):
-        if _lane_conf(lane).get("tool") != "opencode" or _model_match(OC_MODEL.search(fin), pid, mid): out.append(fin)
+        if not tools.of(_lane_conf(lane)).any_model or _model_match(OC_MODEL.search(fin), pid, mid): out.append(fin)
     return out
 def tool_errors(text, lane, model):
     text = _tp.oc2_plain(text)
-    if _lane_conf(lane).get("tool") != "opencode": return text[-2000:]
+    if not tools.of(_lane_conf(lane)).any_model: return text[-2000:]
     fin = final_process_error(text)
     return "\n".join(provider_error_lines(text[-8192:], lane, model) + ([fin] if fin and not OC_MODEL.search(fin) else []))
 def model_tool_run(task, lane=None):
     if task.get("model_eff"): return True
     if (task.get("opts") or {}).get("run"): return False
-    return _lane_conf(lane or "").get("tool") in ("opencode", "devin", "claude", "grok", "codex", "subq", "hamster")
+    return not tools.of(_lane_conf(lane or "")).problem
 def quota_lane_only(task, L, lane):
     """A quota-class failure on a paid lane holds that lane only, never a gateway a free sibling shares."""
     return bool(task.get("lane_hold")) or _run.routing.lane_is_paid(L, lane)
@@ -873,9 +901,8 @@ def quota_check(task, lane, text, rc, model):
     if quota and "pool" in L:
         task["hold"] = pools.pool_hold(L, conline or qline)
         if conline: task["conc"] = True
-    if quota and (L.get("tool") == "devin" or L.get("gateway") in ("devin", "devinclaude") or lane == "devin") and _run.DEVIN_LINE_QUOTA.search(qline):
-        marker = _run.DEVIN_CLAUDE_QUOTA if L.get("gateway") == "devinclaude" else (None if str(model or "").startswith("claude-") else _run.DEVIN_QUOTA)
-        if marker:
+    if quota and tools.of(L).plan_out(qline):
+        if marker := tools.of(L).quota_marker(L, model):
             try: (ROOT / marker).write_text(json.dumps({"at": time.time()}))
             except OSError: pass
     if credit:
@@ -916,18 +943,32 @@ def cancel_why(tid):
     try: return (ROOT / "live" / f"{tid}.cancel").read_text(errors="replace").strip()
     except OSError: return ""
 def end_cancelled(lane, f):
-    note(lane, f.stem, "stopped", "cancelled: " + (cancel_why(f.stem) or "operator"))
+    note(lane, f.stem, "stopped", "cancelled: " + (cancel_why(f.stem) or "by hand"))
     if f.exists(): _run.move(f, DONE)
     (ROOT / "live" / f"{f.stem}.cancel").unlink(missing_ok=True)
+@functools.lru_cache(1)
+def has_scopes():
+    """True when systemd runs this machine; elsewhere (macOS, a container) a job runs without a memory cap, in its own process group."""
+    return bool(shutil.which("systemd-run")) and os.path.isdir("/run/systemd/system")
+def track(entry):
+    with pools.lock: live.append(entry)
+def untrack(p):
+    with pools.lock: live[:] = [x for x in live if x[0] is not p]   # one step: a job another thread adds meanwhile must not be lost
+def live_jobs():
+    with pools.lock: return list(live)
 def job_unit(lane, task):
     try:
-        if pools.R["lanes"].get(lane, {}).get("tool") in _run.API_TOOLS: return None
+        if not tools.of(pools.R["lanes"].get(lane, {})).checkout: return None
     except Exception: pass
+    if not has_scopes(): return None
     return scope_name(task["id"]) if task and task.get("id") else None
 def kill_job(p, unit=None):
     if unit:
         try: subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", f"{unit}.scope"], capture_output=True, timeout=30)
         except Exception: pass
+    try:
+        if not unit and os.getpgid(p.pid) == p.pid: os.killpg(p.pid, signal.SIGKILL)   # its children too: no scope holds them
+    except (OSError, TypeError): pass
     try: p.kill()
     except OSError: pass
 def stuck_s(now=None):
@@ -939,13 +980,15 @@ def stuck_s(now=None):
             if ep is not None: return max(0.0, (time.time() - ep) / 60.0)
             if md is not None: return (now - md) % 1440
     return float("inf")
-def claude_meter():
-    try: return int(json.load(open(_config.site_path("mailbox_usage")))["rate_limits"]["seven_day"]["used_percentage"])
-    except Exception: return 0
+def plan_used(lane):
+    """Percent of the plan used, where the lane's tool can tell; else 0."""
+    return tools.of(_lane_conf(lane)).quota(_lane_conf(lane)) or 0
 def load_tried():
     for c in _run.sr.status_rows(ROOT, hours=1e9):
         if _config.failed_attempt(c) and c[1] in pools.LANES:
             tried.setdefault(base(c[2]), set()).add(c[1])
+        elif _config.fast_nowork_row(c) and c[1] in pools.LANES:
+            fast_tried.setdefault(base(c[2]), set()).add(c[1])
 def oom_seen(tid):
     return any(len(c) > 3 and c[3] == "oom" and base(c[2]) == base(tid) for c in _run.sr.status_rows(ROOT, hours=1e9))
 def _sync_provider_retries():
@@ -964,7 +1007,7 @@ def _save_provider_retries():
         tmp = ROOT / (PROVIDER_RETRIES + ".tmp"); tmp.write_text(json.dumps(provider_retries)); os.replace(tmp, ROOT / PROVIDER_RETRIES)
 def provider_retry(tid, state, tool, log_name, lane=None, provider=None, model=None):
     _sync_provider_retries(); b = base(tid)
-    if state != "fail rc=1" or tool not in ("opencode", "omp", *_run.API_TOOLS): return False
+    if state != "fail rc=1" or not tools.of(tool).retry_errors: return False
     try: text = (OUT / log_name).read_text(errors="replace")
     except OSError: return False
     if lane is None and log_name.endswith(".log"):
@@ -998,15 +1041,16 @@ def provider_retry(tid, state, tool, log_name, lane=None, provider=None, model=N
 def provider_requeue(lane, task, log=None):
     tid = task["id"]; b = base(tid); n = provider_retries.get(b, 0)
     if time.time() < pools.lane_stops.get(lane, 0) and not task.get("no_retry"):
-        nxt = _run.retry_lane(pools.R, lane, {*tried.get(b, ()), lane}) or "any"
+        nxt = _run.retry_lane(pools.R, lane, {*tried.get(b, ()), *fast_tried.get(b, ()), lane}) or "any"
         note(lane, tid, "stopped", f"provider-retry {n}/2 -> {nxt}")
         if not _run.requeue_once(task, f"Provider errors on {lane}; requeued to {nxt}.", nxt): _execute.notify_stuck_owner(task, lane)
         _run.move(task["file"], DONE); return   # requeued, landed, or parked stuck: none of them runs again
     note(lane, tid, "stopped", f"provider-retry {n}/2")
     _run.move(task["file"], DONE if (QUEUE / f"{tid}-cont.md").exists() else QUEUE)
-def stall_s(tid, tool=None):
-    if tool == "devin": return None   # devin is silent until it ends: the time limit bounds it, log silence does not
-    return _run.STALL_REVIEW_S if tid.startswith(("rv", "sec-", "hunt-")) else _run.STALL_WORK_S
+def stall_s(tid, tool=None, lane=None):
+    if own := settings.lane(_lane_conf(lane), "stall_s"): return own
+    if tools.of(tool or "").silent: return None   # the time limit bounds it, log silence does not
+    return _run.STALL_REVIEW_S if tid.startswith(_run.telemetry.REVIEW_ID_PREFIXES) else _run.STALL_WORK_S
 def stall_note(lim):
     return f"stalled-{lim // 60}min-no-output"
 def dump_idle_lanes(now=None):

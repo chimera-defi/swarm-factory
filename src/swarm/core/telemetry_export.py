@@ -1,16 +1,15 @@
 """Public telemetry export: provider/model/thinking/speed settings (fast, boost, where_run, speed_basis) detail plus one roll-up per provider; no ids, repos, paths, quotas or accounts leave it."""
 import collections, datetime as dt, json, pathlib, re, statistics
 
-from swarm.core import telemetry_parse as _tp, telemetry_schema as _tschema, telemetry_views as _tv
+from swarm.core import settings as _settings, telemetry_parse as _tp, telemetry_schema as _tschema, telemetry_views as _tv
 
 _T = None   # telemetry.py's globals, set once when it loads
 
 _EXPORT_PERIOD_H = {"day": 24, "week": 168, "month": 720, "year": 8760}
 
 def _export_provider(provider, lane=None):
-    """Public provider key: Savant and SubQ share one roll-up; every api* lane is one Anthropic API provider; new lanes pass through."""
-    ll = str(lane or "").lower()
-    return "subq" if ll in ("savant", "savantgo", "subq") else "anthropic api" if ll.startswith("api") else str(provider or "unknown")
+    """Public provider name: the lane's entry in telemetry.export_names, else its provider."""
+    return _settings.get("telemetry.export_names").get(lane) or str(provider or "unknown")
 
 def _safe_label(v):
     if v is None: return None
@@ -101,8 +100,7 @@ def export(hours=48, out=None, root=None, db=None, now=None):
         def row_provider(r):
             p = _export_provider(r.get("provider"), r.get("lane"))
             if (not p or p == "unknown") and r.get("lane") in lanes:
-                L = _tv._lane_cfg(r["lane"], lanes[r["lane"]])
-                p = _export_provider(_tv.provider_of(r["lane"], L, r.get("provider_key"), L.get("model")), r["lane"])
+                p = _export_provider(_tv.provider_of(r["lane"], lanes[r["lane"]], r.get("provider_key")), r["lane"])
             return p
         norm = []
         for r in raw:
@@ -119,11 +117,10 @@ def export(hours=48, out=None, root=None, db=None, now=None):
         for lane, pk, usd, per in con.execute("SELECT h.lane, h.provider_key, h.plan_usd, h.plan_period FROM lane_hist h WHERE h.plan_usd>0 AND h.ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane AND x.plan_usd>0)"):
             add_fee(_export_provider(pk, lane), usd, per)
         for lane, L in lanes.items():
-            cfg = _tv._lane_cfg(lane, L)
-            prov = _export_provider(_tv.provider_of(lane, cfg, raw_model=cfg.get("model")), lane)
+            prov = _export_provider(_tv.provider_of(lane, L), lane)
             providers.add(prov)
-            if cfg.get("plan_usd") and cfg.get("plan_period"):
-                add_fee(prov, cfg["plan_usd"], cfg["plan_period"])
+            if L.get("plan_usd") and L.get("plan_period"):
+                add_fee(prov, L["plan_usd"], L["plan_period"])
         provider_plan_jobs = collections.Counter(r["provider"] for r in norm if _cost_class(r) == "plan")
         window = {"hours": hours, "since": _tp.iso(since), "until": _tp.iso(now)}
         as_of = _tp.iso(now)

@@ -3,7 +3,7 @@ Run from ops_loop after restack or `swarm groom [--dry-run]`; idempotent and saf
 
 import hashlib, os, pathlib, re, sqlite3, statistics, time
 from swarm.core import brief as _cbrief
-from swarm.core import config, history
+from swarm.core import config, history, reviews, settings
 from swarm.core.paths import CHAIN, ROOT
 from swarm.core.landing import proof as lp
 from swarm.core.landing import restack
@@ -16,20 +16,13 @@ _HOOKS = {}   # {swarm, run, fill, telemetry, reap}: the old modules this packag
 
 GROUPS = {"bugs": ["hunt", "audit", "sec", "edge"], "tests": ["gaps", "cover"], "clean": ["slim", "lint", "docs", "docs2", "perf"]}
 K2G = {k: g for g, ks in GROUPS.items() for k in ks}
-SKIP = {"lint-briefs-crss"}
 RB_STOCK = re.compile(
     r"(?:(?:rebase on fresh main: )?resolve conflicts of \S+ onto \S+, keep both intents, (?:keep both intents, )?run the repo's tests"
     r"|On your worktree rebase \S+ onto (?:fresh main \([^)]*\)|[^\s()]+?)\."
     r"(?: (?:Resolve every conflict keeping|It was refused stale-base \(.*\)\. Keep) both sides' intent, run the repo's tests and commit on your branch so the result sits on your own HEAD\. Do not force-push or reset --hard\.)?"
     r"|Last line: REPORT: sha, files resolved, test result\.)"
 )
-DEFAULTS = {
-    "batch_n": 6,
-    "park_hours": 72,
-    "park_pri": 8,
-    "park_depth": 3,
-    "auto": [],
-}
+DEFAULTS = {k: settings.SETTINGS["groom." + k][0] for k in ("batch_n", "park_hours", "park_pri", "park_depth", "auto")}
 RB_RE = re.compile(r"(?:resolve conflicts of|rebase on fresh main: resolve conflicts of) (\S+) onto (\S+)")
 RBB_LINE = re.compile(r"^\d+\.\s+(\S+) onto (\S+)\s*$")
 RV_LAND_RE = re.compile(r"Review commit [0-9a-f]{6,40} on main\b")
@@ -192,7 +185,7 @@ def _min_briefmax(conf, lanes):
     lims = []
     for n in [n for n in (build or lanes) if n in lanes and (lanes[n].get("cap", 0) or 0) > 0]:
         try:
-            v = int(lanes[n].get("brief_max", 32_000 if n == "hamster" else 0) or 0)
+            v = int(settings.lane(lanes[n], "brief_max"))
         except (TypeError, ValueError):
             v = 0
         if v:
@@ -231,11 +224,11 @@ def _stamp(now=None):
     return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
 
 
-def _skip_reason(root, rm, tid, cwd, body):
+def _skip_reason(root, rm, tid, cwd, body, commit=""):
     old = (rm.ROOT, rm.QUEUE, rm.TAKEN, rm.DONE)
     rm.ROOT, rm.QUEUE, rm.TAKEN, rm.DONE = root, root / "queue", root / "taken", root / "done"
     try:
-        return rm.skip_reason(tid, cwd, body)
+        return rm.skip_reason(tid, cwd, body, commit=commit)
     finally:
         rm.ROOT, rm.QUEUE, rm.TAKEN, rm.DONE = old
 
@@ -353,7 +346,7 @@ class _Groom:
                         continue
                     if len(alive) != len(brs) and not self.dry and _rewrite(p, _rbb_replaced(text, alive)):
                         self.touched.add(p.name)
-            why = _skip_reason(self.root, self.rm, tid, cwd, body)
+            why = _skip_reason(self.root, self.rm, tid, cwd, body, h.get("commit", ""))
             if why and why.startswith("branch already landed"):
                 if structured := self.tid_landed_why(cwd, tid):
                     self.drop_brief(p, structured)
@@ -365,7 +358,7 @@ class _Groom:
         for p in sorted((self.root / "taken").glob("*.md")):
             try:
                 h2, b2 = _cbrief.parse_headers(p.read_text(errors="replace"))
-                k2 = self.rm.brief_key(h2.get("cwd", ""), b2)
+                k2 = reviews.job_key(h2, b2)
                 taken_keys.add(k2)
                 taken_names[k2] = p.stem
             except OSError:
@@ -377,13 +370,13 @@ class _Groom:
                 h2, b2 = _cbrief.parse_headers(p.read_text(errors="replace"))
             except OSError:
                 continue
-            groups.setdefault(self.rm.brief_key(h2.get("cwd", ""), b2), []).append(p)
+            groups.setdefault(reviews.job_key(h2, b2), []).append(p)
         for key, ps in groups.items():
             ps.sort(key=lambda f: (-_prio(f, self.rm), _mtime(f), f.name))
             losers = ps if key in taken_keys else ps[1:]
             winner_id = taken_names.get(key) or (ps[0].stem if ps else "winner")
             for p in losers:
-                self.dup_move(p, winner_id, f"same brief_key dup-of:{winner_id}")
+                self.dup_move(p, winner_id, f"same task dup-of:{winner_id}")
         self.removed = self.dup
 
     def small(self):
@@ -634,7 +627,7 @@ class _Groom:
         fby = {}
         for p in sorted(self.q.glob("*.md")):
             k = p.stem.partition("-")[0]
-            if p.stem in SKIP or k not in K2G or "-" not in p.stem or _skip(p, self.now, self.sw, self.rm, self.touched):
+            if k not in K2G or "-" not in p.stem or _skip(p, self.now, self.sw, self.rm, self.touched):
                 continue
             try:
                 h, body = _cbrief.parse_headers(p.read_text(errors="replace"))

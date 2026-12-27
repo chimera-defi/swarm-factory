@@ -1,6 +1,5 @@
 """Read-only inspection for tidy's temporary directory sweep."""
 import os
-import re
 import stat
 import subprocess
 
@@ -48,11 +47,12 @@ def _fail(error):
     raise error
 
 
-def inspect_entry(path, info, signed, cut):
-    """Return a keep reason or an optional removal label and measured size."""
+def inspect_entry(path, info, kind, cut):
+    """Return a keep reason or an optional removal label and measured size. kind: own, listed, or unsigned (Python's default temp name)."""
     directory = stat.S_ISDIR(info.st_mode)
-    name = os.path.basename(path)
-    private = directory and stat.S_IMODE(info.st_mode) == 0o700 and re.fullmatch(r"tmp[a-z0-9_]{8}", name)
+    unsigned = kind == "unsigned"
+    if unsigned and not (directory and stat.S_IMODE(info.st_mode) == 0o700):
+        return "tmp no writer signature", None, 0
     newest, size = None, 0
     label = None
     if directory:
@@ -60,20 +60,16 @@ def inspect_entry(path, info, signed, cut):
             if root == path and not dirs and not files:
                 label = "tmp empty"
                 break
-            if not signed and not private:
-                return "tmp no writer signature", None, 0
-            if private and (guard := _repo_guard(root, dirs, files)):
+            if kind != "own" and (guard := _repo_guard(root, dirs, files)):
                 return guard, None, 0
             for entry in dirs + files:
                 item = os.lstat(os.path.join(root, entry))
                 newest = item.st_mtime if newest is None else max(newest, item.st_mtime)
                 if not stat.S_ISDIR(item.st_mode): size += item.st_size
-                if private and size > MAX_BYTES:
+                if unsigned and size > MAX_BYTES:
                     return "tmp over 50 MB", None, size
-            if not signed:
+            if unsigned:
                 label = "tmp mkdtemp"
-    elif not signed:
-        return "tmp no writer signature", None, 0
     if label == "tmp mkdtemp": cut -= 2 * 86400
     if (info.st_mtime if newest is None else newest) >= cut:
         return "tmp recent", None, 0

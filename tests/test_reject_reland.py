@@ -20,7 +20,7 @@ def pathlib_repo(repo):
 def test_drop_rejected_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
     import pathlib
     from conftest import point_root
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     st = swarm_stack({"plain": lane()})
     point_root(st.root, M)
@@ -37,7 +37,7 @@ def test_drop_rejected_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
 def test_pr_closed_unmerged_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
     import pathlib
     from conftest import point_root
-    import merge_train as M
+    from swarm.core.landing import train as M
     import swarm.core.landing.reject as R
     from conftest import lane
     st = swarm_stack({"plain": lane()})
@@ -55,7 +55,7 @@ def test_pr_closed_unmerged_stops_the_lander(swarm_stack, tmp_path, monkeypatch)
 def test_reverted_merge_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
     import pathlib
     from conftest import point_root, commit
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     st = swarm_stack({"plain": lane()})
     point_root(st.root, M)
@@ -75,7 +75,7 @@ def test_reverted_merge_stops_the_lander(swarm_stack, tmp_path, monkeypatch):
 def test_renamed_copy_of_dropped_rejected_work_stops(swarm_stack, tmp_path):
     import pathlib
     from conftest import point_root
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     st = swarm_stack({"plain": lane()})
     point_root(st.root, M)
@@ -94,7 +94,7 @@ def test_renamed_copy_of_dropped_rejected_work_stops(swarm_stack, tmp_path):
 def test_requeued_rejected_work_may_land(swarm_stack, tmp_path):
     import pathlib
     from conftest import point_root
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     import swarm.core.landing.reject as R
     st = swarm_stack({"plain": lane()})
@@ -113,7 +113,7 @@ def test_requeued_rejected_work_may_land(swarm_stack, tmp_path):
 def test_renamed_copy_after_pr_closed_unmerged_stops(swarm_stack, tmp_path, monkeypatch):
     import pathlib
     from conftest import point_root
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     import swarm.core.landing.reject as R
     st = swarm_stack({"plain": lane()})
@@ -133,7 +133,7 @@ def test_renamed_copy_after_pr_closed_unmerged_stops(swarm_stack, tmp_path, monk
 def test_renamed_copy_after_reverted_merge_stops(swarm_stack, tmp_path):
     import pathlib
     from conftest import point_root, git as g
-    import merge_train as M
+    from swarm.core.landing import train as M
     from conftest import lane
     st = swarm_stack({"plain": lane()})
     point_root(st.root, M)

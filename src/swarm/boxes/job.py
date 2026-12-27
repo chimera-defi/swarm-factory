@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
-from swarm.core import secrets
+from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
 from .agent37 import repo_key
@@ -12,7 +12,10 @@ from .shared import stage_shared_inputs, _project_top, _restore_shared_cmd
 
 _BRANCH = re.compile(r"(?:(?<=\.\.)|(?<![A-Za-z0-9_./-]))lane/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*")
 EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache'"
-SNAP_CACHE, SNAP_LOCKS = pathlib.Path("/var/tmp/swarm-snap-cache"), pathlib.Path("/var/tmp")
+SNAP_CACHE, SNAP_LOCKS = None, pathlib.Path("/var/tmp")
+def snap_cache():
+    """Where git bundles are kept between jobs: sandbox.cache_dir, else the user's cache directory."""
+    return SNAP_CACHE or settings.path("sandbox.cache_dir") or pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "swarm-snap-cache"
 TMP = "/tmp"
 BOX_SAMPLER = """import os, sys, time
 pid, t0 = int(sys.argv[1]), int(sys.argv[2])
@@ -100,15 +103,16 @@ def _base(tree, key, want, base):
     """Link the repo's cached bundle to base; returns the cached file and the main refs in it (ref -> sha). One bundle per repo, kept while main still holds its tips: packing a big repo takes half a minute of CPU."""
     tips = [_git(tree, "rev-parse", r, text=True, check=True).stdout.strip() for r in want]
     def usable(p): return not _git(tree, "bundle", "verify", str(p)).returncode and set(old := _listed(p)) == set(want) and not any(_git(tree, "merge-base", "--is-ancestor", s, r).returncode for r, s in old.items())
-    with _lock_file(SNAP_CACHE / f"{key}.lock") as lock:
+    cache = snap_cache()
+    with _lock_file(cache / f"{key}.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)   # two jobs of one repo build it once
-        cached = next((p for p in SNAP_CACHE.glob(f"{key}-*.bundle") if usable(p)), None)
+        cached = next((p for p in cache.glob(f"{key}-*.bundle") if usable(p)), None)
         if not cached:
-            cached, tmp = SNAP_CACHE / f"{key}-{'-'.join(tips)}.bundle", SNAP_CACHE / f".{key}.tmp"
+            cached, tmp = cache / f"{key}-{'-'.join(tips)}.bundle", cache / f".{key}.tmp"
             subprocess.run(["git", "-c", "pack.threads=2", "-C", str(tree), "bundle", "create", "-q", str(tmp), *want], capture_output=True, check=True)
             os.replace(tmp, cached)
         cached.touch()
-        for p in SNAP_CACHE.iterdir():
+        for p in cache.iterdir():
             if p.suffix in (".bundle", ".tmp") and p != cached and (p.name.startswith(f"{key}-") or time.time() - p.stat().st_mtime > 3 * 86400): p.unlink(missing_ok=True)
         try: os.link(cached, base)
         except OSError: shutil.copyfile(cached, base)
@@ -121,16 +125,18 @@ def _bundles(tree, snap, branches):
     if not want: raise RuntimeError("no main branch")
     main_ref = want[0]; main = g("rev-parse", main_ref); common = g("rev-parse", "--path-format=absolute", "--git-common-dir")
     key = hashlib.sha1(common.encode()).hexdigest()[:16]
-    SNAP_CACHE.mkdir(parents=True, exist_ok=True)
+    snap_cache().mkdir(parents=True, exist_ok=True)
     base = snap / "base.bundle"; cached, old = _base(tree, key, want, base)
-    refs = ["HEAD", *(r for r in want if g("rev-parse", r) != old[r]), *(f"refs/heads/{b}" for b in dict.fromkeys(branches) if b not in ("main", "master") and _has(tree, f"refs/heads/{b}"))]
+    full = lambda b: b if b.startswith("refs/") and _has(tree, b) else next((r for r in (f"refs/heads/{b}", f"refs/tags/{b}", f"refs/remotes/{b}") if _has(tree, r)), "")
+    named = {b: full(b) for b in dict.fromkeys(branches) if b not in ("main", "master")}
+    refs = ["HEAD", *(r for r in want if g("rev-parse", r) != old[r]), *dict.fromkeys(r for r in named.values() if r and r not in want)]
     def in_main(sha): return _git(tree, "merge-base", "--is-ancestor", sha, main).returncode == 0
     merged = {r: s for r in refs[1:] if r not in want and (s := g("rev-parse", r)) != main and in_main(s)}   # already merged: main's history carries it, a ref update is enough
     refs = [r for r in refs if r not in merged]
     tmp = []
     try:
-        for i, t in enumerate(dict.fromkeys(branches)):
-            if t in ("main", "master") or _has(tree, f"refs/heads/{t}"): continue
+        for i, (t, r) in enumerate(named.items()):
+            if r: continue
             sha = _git(tree, "rev-parse", "--verify", "-q", f"{t}^{{commit}}", text=True).stdout.strip()
             if not sha: continue
             ref = f"refs/swarm-review/{os.getpid()}-{time.time_ns()}-{i}-{sha[:12]}"
@@ -164,7 +170,7 @@ def named_branches(text):
 
 
 _REV = re.compile(r"commits\s+([\w./-]+)\.\.([\w./-]+)")
-_REF = re.compile(r"refs/heads/lane/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*")
+_REF = re.compile(r"refs/heads/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*")
 
 
 def review_revs(text):
@@ -195,21 +201,25 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     own = after.get(mine) if at == mine and after.get(mine) and after.get(mine) != before.get(mine) and after.get(mine) != head else None
     fresh = lambda s: bool(s) and s != head and s not in before.values() and not has(s)
     own_head = at != mine and fresh(sha) and ((at == "-") or (at not in before and at in after))
-    own_branch = None
-    if not own and at == mine and after.get(mine) in {before.get(mine), head}:
-        cand = [(n, s) for n, s in after.items() if n != mine and n not in before and n[11:] not in ignore and fresh(s)]
-        if len(cand) == 1: own_branch = cand[0]
-    own_tip = own or (sha if own_head else None) or (own_branch[1] if own_branch else None)
+    own_tip = own or (sha if own_head else None)
     moved = {n: (before.get(n), s) for n, s in after.items() if n.startswith("refs/heads/lane/") and s != before.get(n) and not (n == mine and at == mine) and not (n not in before and (s in before.values() or has(s)))}   # a new name on an old commit is no work
-    got["unnamed"] = [n[11:] for n in moved if not _REF.fullmatch(n)]
+    if history:
+        # Preserve new side branches without offering them for promotion.
+        for n, s in after.items():
+            if n == mine or n.startswith("refs/heads/lane/") or n in before or n[11:] in ignore: continue
+            # A fresh-box retry can recreate a commit already parked on the host.
+            if s != own_tip and s not in before.values() and _git(tree_path, "merge-base", "--is-ancestor", s, head).returncode:
+                moved[n] = (None, s)
+    got["unnamed"] = [n[11:] for n in moved if n.startswith("refs/heads/lane/") and not _REF.fullmatch(n)]
     got["seen"] = bool(moved)
-    moved = {n: v for n, v in moved.items() if _REF.fullmatch(n)}
+    moved = {n: v for n, v in moved.items() if not n.startswith("refs/heads/lane/") or _REF.fullmatch(n)}
     tip, carries = after.get(at), False
     idle = at != mine and at not in before and bool(tip) and (tip in before.values() or has(tip))
     if not idle and at != mine and at not in before and at in after:
         carries = b.drs(did, f"cd {w} && git merge-base --is-ancestor $(git rev-parse -q --verify {shlex.quote(mine)} || cat {TMP}/{tid}.base) HEAD; echo '<<<'$?'>>>'", 60)[1].strip() == "0"
         if carries: moved.pop(mine, None)
-    from_job = bool(history and not own_head and at != mine and mine in after and not carries and (sha in before.values() or sha == after[mine] or sha in {v[1] for v in moved.values()} or has(sha)))
+    lane_tips = {v[1] for n, v in moved.items() if n.startswith("refs/heads/lane/")}
+    from_job = bool(history and not own_head and at != mine and mine in after and not carries and (sha in before.values() or sha == after[mine] or sha in lane_tips or has(sha)))
     if from_job: moved.pop(mine, None)
     got["moved"], got["from_job"] = {n[11:]: v for n, v in moved.items()}, from_job
     if own_tip:
@@ -222,7 +232,7 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     if before.get(mine, head) != head: got["boot"] = before[mine]
     got["excl"] = sorted({head, *(s for s in before.values() if has(s))})
     f = f"{TMP}/{tid}.bundle"
-    extra = (["HEAD"] if at == "-" else [at]) if own_head else ([own_branch[0]] if own_branch else [])
+    extra = (["HEAD"] if at == "-" else [at]) if own_head else []
     refs = list(dict.fromkeys([*moved, *([mine] if own else []), *extra]))
     size = devin.size_reply(b.drs, did, f"cd {w} && git bundle create -q {f} {shlex.join([*refs, *('^' + s for s in got['excl'])])} >/dev/null 2>&1; echo '<<<'$(cat {f} 2>/dev/null | wc -c)'>>>'", 300, f"bundle creation {f}")
     cap = getattr(b, "MAX_IN", devin.MAX_IN)
@@ -278,7 +288,7 @@ def park_refs(repo, jid, got, secrets=()):
         boot = got.get("boot") and g("merge-base", "--is-ancestor", got["boot"], new).returncode == 0
         if g("update-ref", _parked(jid, name), new).returncode: lost.append(f"{name} {new[:12]} could not be stored"); continue
         done.append(f"{name}@{new[:12]}" + (" (holds the box setup commit)" if boot else ""))
-        if not boot: moves[name] = (moved[name][0], new)
+        if not boot and name.startswith("lane/"): moves[name] = (moved[name][0], new)
     return done, lost, moves
 
 
@@ -341,7 +351,7 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
                 repo = pathlib.Path(snap.name) / "repo"
                 subprocess.run(["git", "init", "-q", "-b", "swarm-snapshot", str(repo)], capture_output=True, check=True)
                 uri = pathlib.Path(tree_path).resolve().as_uri()
-                pull = ["git", "-C", str(repo), "fetch", "-q", "--upload-pack", "git -c pack.threads=2 upload-pack", "--depth", "50", "--no-tags", uri]
+                pull = ["git", "-C", str(repo), "fetch", "-q", "--upload-pack", "git -c pack.threads=2 upload-pack", "--no-tags", uri]
                 subprocess.run([*pull, "HEAD:refs/swarm/head"], capture_output=True, check=True)
                 refs = [f"refs/heads/{x}:refs/heads/{x}" for x in dict.fromkeys(("main", "master", *branches)) if _has(tree_path, f"refs/heads/{x}")]
                 if refs: subprocess.run([*pull, *refs], capture_output=True, check=True)
@@ -381,10 +391,6 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
         if not (re.fullmatch("[0-9a-f]{40}", base) and _git(tree_path, "merge-base", "--is-ancestor", base, "HEAD").returncode == 0): base = ""
         if base and any(_has(tree_path, f"refs/heads/{n}") for n in branches): base = ""
         if base and s["kind"] == "archive": base = ""
-        if base:
-            new = [l.split() for l in _git(tree_path, "rev-list", "--parents", f"{base}..HEAD", text=True, check=True).stdout.splitlines()]
-            have_c = {base, *(c[0] for c in new)}
-            if any(x not in have_c for c in new for x in c[1:]): base = ""
         if base:
             tar, delta = None, None
             if base != head:
@@ -468,10 +474,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     drs, get = b.drs, b.get
     tid, w, branch, head, history, before, installed = (st[k] for k in ("tid", "w", "branch", "head", "history", "before", "installed"))
     box_env = f"export PATH={w}/.venv/bin:$HOME/.local/bin:$PATH UV_CACHE_DIR=$HOME/.cache/uv-swarm UV_LINK_MODE=copy; "
-    if routing_cfg is not None:
-        cfg = base64.b64encode(routing_cfg).decode()
-        route = f"{TMP}/{tid}.routing"
-        box_env += f"printf %s {shlex.quote(cfg)} | base64 -d > {route}; export SWARM_ROUTING={route}; "
+    if routing_cfg is not None: route = f"{TMP}/{tid}.routing"; box_env += f"export SWARM_ROUTING={route}; "
     tail = f"$( {{ cat {TMP}/{tid}.log; cat {TMP}/{tid}.res; }} 2>/dev/null | tail -c 20000 | base64 -w0)"
     reset = ""
     if reset_base:
@@ -487,6 +490,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > {TMP}/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > {TMP}/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
     if attach: out = b.bg_wait(did, attach["bg"], attach["end"])
     else:
+        if routing_cfg is not None and not b.put(did, route, routing_cfg): raise RuntimeError("the routing file did not reach the box")
         if before_run: before_run()
         beat(did); kw = {"env": env} if env else {}
         if on_start:

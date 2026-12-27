@@ -8,27 +8,16 @@ import re
 import tempfile
 import time
 
+from swarm.core import settings
+
 GO_WINS = ("rolling", "weekly", "monthly")
 GO_STALE_S = 2 * 3600
 
 # Quota windows per lane: a meter reading describes a window and is valid until that window resets.
-# Defaults cover every lane; lanes may override with `windows: [{kind, resets}]` (or `quota_windows`).
+# A lane names its windows in `quota_windows: [{kind, resets}]` (or `windows`).
 QWINS = ("rolling", "5h", "daily", "weekly", "monthly")
 QWIN_S = {"rolling": 5 * 3600, "5h": 18000, "daily": 86400, "weekly": 7 * 86400, "monthly": 30 * 86400}
 _AT_RE = re.compile(r"(?<=\bat=)(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d(?::\d\d)?Z?)")
-_wins = lambda *kinds: [{"kind": k, "resets": "rolling"} for k in kinds]
-WINDOW_TABLE = {   # "rolling": the reset time is not known here; a reading that names its reset wins
-    "devin": [{"kind": "daily", "resets": "09:00Z"}, *_wins("weekly")],
-    "omp": _wins("5h", "weekly"),
-    "commandcode": _wins("5h", "monthly"),
-    "vercel": _wins("5h", "monthly"),
-    "fireworks": _wins("daily"),
-    "opendesign": _wins("5h", "weekly"),
-    "go": _wins("rolling", "weekly", "monthly"),
-    "godeepseek": _wins("rolling", "weekly", "monthly"),
-    "prime": _wins("daily"),
-    "primepaid": _wins("daily"),
-}
 
 
 def _now(now=None):
@@ -36,13 +25,12 @@ def _now(now=None):
 
 
 def lane_windows(name="", lane=None):
-    """Quota windows for a lane: explicit lane `windows`/`quota_windows` first, else a per-lane default, else from its reset."""
+    """Quota windows for a lane: `quota_windows` or `windows`, else one read from its reset."""
     lane = lane or {}
     raw = lane.get("quota_windows") or lane.get("windows")
     out = [{"kind": w["kind"], "resets": str(w.get("resets") or "rolling")}
            for w in (raw if isinstance(raw, list) else []) if isinstance(w, dict) and w.get("kind") in QWINS]
     if out: return out
-    if name in WINDOW_TABLE: return [dict(w) for w in WINDOW_TABLE[name]]
     kind = str(lane.get("reset") or "").partition(":")[0]
     return [{"kind": "5h" if kind == "rolling" else kind if kind in ("daily", "weekly", "monthly") else "daily", "resets": "rolling"}]
 
@@ -253,11 +241,8 @@ def window_of(lane, now):
 
 
 QUOTA_WIN_S = {k: v for k, v in QWIN_S.items() if k != "rolling"}
-FREE_LANES = {"free", "hy4free", "mimofree"}
-PAYG_LANES = {"primepaid"}
-DEFAULT_TARGET = 0.25
-FLAT_NAMES = {"commandcode", "omp", "vercel", "opendesign", "fireworks", "go", "godeepseek", "deepseek",
-              "prime", "codex", "flyrouter"}
+DEFAULT_TARGET = settings.SETTINGS["quota.target_pct"][0] / 100
+PLAN_KEYS = ("budget_jobs", "plan_usd", "plan_period", "meter_url", "quota_windows", "quota_target", "pool")
 
 
 def _norm_kind(k):
@@ -303,37 +288,31 @@ def _norm_window(w):
     return out
 
 
-def _lane_name(L, name=None):
-    return str(name or L.get("name") or L.get("lane") or "").lower()
-
-
 def _text(L, key):
     return str(L.get(key, "") or "").lower()
 
 
+def billing(L):
+    """free, plan, promo or payg, as the lane's `billing` says. A lane without it is judged by its older keys, never by its name."""
+    if b := _text(L, "billing"): return b
+    if L.get("free") is True or _text(L, "cost") == "free": return "free"
+    return "payg" if L.get("paid") is True or any(L.get(k) for k in ("payg", "pay_as_you_go", "fallback")) else ""
+
+
 def is_free_lane(L, name=None):
-    n = _lane_name(L, name)
-    return n in FREE_LANES or L.get("free") is True or L.get("cost") == "free" or "free" in n or "free" in _text(L, "gateway")
+    return billing(L) == "free"
 
 
 def is_payg_lane(L, name=None):
-    if is_free_lane(L, name): return False
-    n = _lane_name(L, name); gw = _text(L, "gateway"); model = _text(L, "model")
-    return bool(L.get("fallback") or L.get("payg") or L.get("pay_as_you_go") or n in PAYG_LANES
-                or gw == "zen" or "/zen/" in model or model.startswith("zen/"))
+    return billing(L) == "payg"
 
 
-def lane_is_paid(L, name=None):
-    """A lane that draws on paid credit (paid: true, payg billing, or a paygo/zen lane; free lanes excluded)."""
-    if is_free_lane(L, name) or _text(L, "cost") == "free" or "free" in _text(L, "model"): return False
-    return L.get("paid") is True or L.get("billing") == "payg" or is_payg_lane(L, name)
+lane_is_paid = is_payg_lane   # a lane that draws on paid credit
 
 
 def lane_kind(L, name=None):
-    if is_free_lane(L, name): return "free"
-    if is_payg_lane(L, name): return "payg"
-    n = _lane_name(L, name)
-    return "flat" if (n in FLAT_NAMES or any(L.get(k) for k in ("budget_jobs", "plan_usd", "plan_period", "meter_url", "quota_windows", "quota_target", "pool"))) else "other"
+    b = billing(L)
+    return b if b in ("free", "payg") else "flat" if b == "plan" or any(L.get(k) for k in PLAN_KEYS) else "other"
 
 
 def is_flat_plan(L, name=None):
@@ -344,8 +323,6 @@ def quota_windows(lane, name=None):
     """A lane's meter windows [{kind: 5h|daily|weekly|monthly, resets: rolling|fixed time}]. Pricing windows (days/utc) are skipped."""
     ws = [nw for key in ("quota_windows", "windows") for w in (lane.get(key) or []) if (nw := _norm_window(w))]
     if ws: return ws
-    for key in (_lane_name(lane, name), str(lane.get("gateway", "")).lower(), str(lane.get("model", "")).lower().split("/", 1)[0]):
-        if key in WINDOW_TABLE: return [{**w, "kind": _norm_kind(w["kind"])} for w in WINDOW_TABLE[key]]
     r = str(lane.get("reset", "") or ""); arg = lambda d: r.split(":", 1)[1] if ":" in r else d
     if r.startswith("rolling:"):
         try: secs = int(arg("18000"))
@@ -355,7 +332,7 @@ def quota_windows(lane, name=None):
     if r.startswith(("weekly", "monthly")):
         kind = r.partition(":")[0]
         return [{"kind": kind, "resets": f"fixed {arg('mon' if kind == 'weekly' else '1')} 00:00Z"}]
-    return [{"kind": "daily", "resets": "fixed 00:00Z"}] if lane_kind(lane, name) == "flat" else []
+    return [{"kind": "daily", "resets": "fixed 00:00Z"}] if billing(lane) not in ("free", "payg") and any(lane.get(k) for k in PLAN_KEYS) else []
 
 
 def reading_reset(win, at):

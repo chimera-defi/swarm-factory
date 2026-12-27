@@ -1,5 +1,5 @@
 
-"""ASKS 915: a proof landing (hand merge or owner PR merge) records source branch, source commit and
+"""A proof landing (hand merge or owner PR merge) records source branch, source commit and
 landed commit in the same step: one credit_lands call lands the task with all three."""
 import datetime as dt
 import pathlib

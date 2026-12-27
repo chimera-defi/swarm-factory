@@ -1,7 +1,8 @@
 """Git worktree preparation and branch helpers for the runner; git calls go through the runner hook."""
 import hashlib, os, pathlib, re
 from swarm.core import pools
-_run = None   # the runner module, injected by run.py: this module may not import a flat module
+from swarm.core.landing import state as landing_state
+_run = None   # the runner module, set by the runner: this module may not import it
 _git = lambda *a, **k: _run.git(*a, **k)
 def configure(run_module=None):
     global _run
@@ -24,7 +25,10 @@ def review_rebase(task, top):
     if pr: _run.rebase.fetch_default(repo)
     main = default_branch(repo, pr_only=pr)
     if not main or main == "HEAD" or _run.rebase.running(_run.ROOT, br, rv=False): return None
-    if int(_git(repo, "rev-list", "--count", f"{br}..{main}") or "0") > 0 and _run.rebase.rebase_branch(repo, br, main, _run.ROOT)[0] != "clean": return None
+    if int(_git(repo, "rev-list", "--count", f"{br}..{main}") or "0") > 0:
+        if not (lock := landing_state.try_lock(_run.ROOT / ".train.lock")): return None   # a landing pass may be on this branch: review it as it is
+        with lock:
+            if _run.rebase.rebase_branch(repo, br, main, _run.ROOT)[0] != "clean": return None
     if tip := _git(repo, "rev-parse", main): task["brief"] = re.sub(r"commits \w+\.\.HEAD", f"commits {tip[:10]}..HEAD", task["brief"], count=1)
     return br
 def branch_worktree(top, branch):
@@ -130,7 +134,10 @@ def worktree(task):
         prior = prior_branch(top, task["id"]); start = prior or reviewed or (base if par or fresh else None)
         if not path.exists():
             existing = branch_worktree(top, branch)
-            if existing and existing.exists() and existing.resolve() != pathlib.Path(_run.repo_root(top)).resolve(): path = existing
+            if existing and existing.exists() and existing.resolve() != pathlib.Path(_run.repo_root(top)).resolve():
+                ours = branch.startswith("lane/") or existing.resolve() == pathlib.Path(top).resolve()   # a job branch, or the checkout the brief itself names
+                if not owns_worktree(existing) and not (ours and _git(existing, "status", "--porcelain") == ""): raise RuntimeError(f"{branch} is checked out outside {_run.WORK}, in {existing}: a job would commit that checkout's files")
+                path = existing
         if path.exists():
             here = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
             if _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") != _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir"): raise RuntimeError(f"worktree {path.name} belongs to another repo")

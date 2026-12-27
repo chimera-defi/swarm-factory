@@ -16,7 +16,6 @@ from swarm.core import config, telemetry
 from swarm.core.telemetry_parse import MIN_GEN_S, messages
 
 TOKEN_NO_OWNER = "swarm, no owner recorded"
-TOKEN_CHANGE_DATE = "2026-12-16"
 
 
 def token_db(root, tele):
@@ -177,9 +176,9 @@ def token_collect(today, days=7, db=None, transcripts=True, projects=None, meter
     return dict(jobs=jobs, claude=claude, table=table, table_used=tu, quota=quota, pressure=pressure, coverage=cov, cur=(c0, c1), prev=(p0, p1), today=today, days=days)
 
 
-def token_render(d, db_name, change_date=TOKEN_CHANGE_DATE):
+def token_render(d, db_name, change_date=None):
     today = d["today"]
-    cur_days, prev_days, c0, c1, p0, p1 = token_windows(today, d["days"])
+    cur_days, prev_days, c0, c1, p0, p1 = token_windows(today, d["days"]); change_date = change_date or c0
     cJ, pJ = split(d["jobs"], cur_days, prev_days)
     cC, pC = split(d["claude"], cur_days, prev_days)
 
@@ -271,7 +270,7 @@ def token_render(d, db_name, change_date=TOKEN_CHANGE_DATE):
             diffs = [abs(by_day[x] - tab_day[x]) / tab_day[x] for x in both]
             ap(f"- Transcript scan vs claude_usage table: median day difference {sorted(diffs)[len(diffs) // 2] * 100:.0f}% across {len(both)} overlapping days.")
     L += ["- Tokens count input + output + cache write; cache reads are reported but excluded from the token total. Claude costs use the telemetry rate table; swarm costs are cost_usd as recorded (plan-billed lanes show $0).",
-          f"- Sources: swarm/{db_name} (jobs, job_submitters, meter, claude_usage), ~/.claude/projects transcripts (streamed line by line, per-session totals), swarm/meters.json, provider_costs.tsv, weekly_limit.csv.", ""]
+          f"- Sources: {db_name} (jobs, job_submitters, meter, claude_usage), ~/.claude/projects transcripts (streamed line by line, per-session totals), meters.json, provider_costs.tsv and the weekly limit file.", ""]
     return "\n".join(L) + "\n"
 
 
@@ -311,17 +310,18 @@ def run_summary(db=None, out=None):
 
 def main(argv=None):
     """swarm tokens: write the token and quota report; read-only on every source."""
-    tele, here, home = PULSE["telemetry"], PULSE["ROOT"], pathlib.Path.home()
+    tele, here = PULSE["telemetry"], PULSE["ROOT"]
     ap = argparse.ArgumentParser(prog="swarm tokens", description=__doc__)
     ap.add_argument("--db", type=pathlib.Path, default=token_db(here, tele))
-    ap.add_argument("--out", type=pathlib.Path, default=here.parent / "TOKEN_REPORT.md")
+    ap.add_argument("--out", type=pathlib.Path, default=here / "TOKEN_REPORT.md")
     ap.add_argument("--today", default=dt.date.today().isoformat())
     ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--since", help="list what changed since this day, YYYY-MM-DD (default: the start of the window)")
     ap.add_argument("--no-transcripts", action="store_true", help="use the claude_usage table only")
     a = ap.parse_args(argv)
     meters = (here / "meters.json", config.site_path("meters_file"))
     data = token_collect(a.today, a.days, a.db, not a.no_transcripts, None, meters, config.site_path("weekly_limit"), here / "provider_costs.tsv", tele)
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(token_render(data, token_db(here, tele).name, TOKEN_CHANGE_DATE))
+    a.out.write_text(token_render(data, token_db(here, tele).name, a.since))
     print(a.out)
     return 0

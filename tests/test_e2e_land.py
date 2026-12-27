@@ -32,7 +32,7 @@ def _stack(swarm_stack, **kw):
 def _load_swarm():
     """The `swarm` CLI script as a module, with ROOT/SWARM_ROOT already pointed at the temp dir."""
     here = pathlib.Path(__file__).resolve().parent.parent
-    loader = importlib.machinery.SourceFileLoader("swarm_cli_land", str(here / "swarm"))
+    loader = importlib.machinery.SourceFileLoader("swarm_cli_land", str(here / "src/swarm/cli.py"))
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_cli_land", loader))
     loader.exec_module(mod)
     return mod
@@ -43,8 +43,9 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     land verdict merges --no-ff, landed proof holds, and the brief/STATUS shapes readers expect survive."""
     st = _stack(swarm_stack)
     root = st.root
-    import run
-    import merge_train
+    from swarm.app import runner
+    run = runner()
+    from swarm.core.landing import train as merge_train
     from swarm.core.landing import proof as lp
     point_root(root, run, merge_train)
     fake_bin.add_runner_fakes(FAKE_LANE)
@@ -58,7 +59,7 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     assert state == "ok" and "commits=1" in got, (state, got)
 
     assert rv_briefs(root) == ["rv-work.md"], "the review is queued as the build ends"
-    cfg = land_cfg(repo)
+    cfg = {**land_cfg(repo), "trailer": "Landed-By: robot"}
     out1 = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
     assert "tested" in out1, out1
     assert run.queue_tested_reviews() == 0, "one review per change"
@@ -76,7 +77,7 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     ok, how = lp.landed_proof(str(repo), branch, "main", status_file=root / "STATUS.tsv")
     assert ok, how
     body = merge_train.git(str(repo), "log", "-1", "--format=%B")
-    assert body.startswith("Merge lane/work-swarm") and merge_train.TRAILER in body, body
+    assert body.startswith("Merge lane/work-swarm") and body.endswith("Landed-By: robot"), body
 
     brief = (root / "taken" / "work.md").read_text()
     assert brief.startswith(f"cwd: {repo}\nlane: any\n"), brief
@@ -88,7 +89,7 @@ def test_failing_landing_test_blocks_merge_and_leaves_main(swarm_stack, tmp_path
     """A red landing test blocks the merge: state test-failed, main untouched, LANDING.md names it."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     make_branch(repo, "cc", [("e.txt", "x\n")])
@@ -116,7 +117,7 @@ def test_disjoint_conflicts_queue_two_resolvers(swarm_stack, tmp_path):
 def _check_conflict_queue(swarm_stack, tmp_path, overlap):
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     C = "".join(f"l{i}\n" for i in range(20))
@@ -158,9 +159,10 @@ def test_tick_train_land_nudge_concurrently_one_merge_one_review(swarm_stack, tm
     one READY branch merges once, the tested branch gets exactly one review, neither merges twice."""
     st = _stack(swarm_stack)
     root = st.root
-    import run
-    import ops_loop
-    import merge_train
+    from swarm.app import runner
+    run = runner()
+    from swarm import ops_loop
+    from swarm.core.landing import train as merge_train
     sw = _load_swarm()
     nudge = sw.nudge
     point_root(root, run, ops_loop, merge_train, nudge, sw.recipient)
@@ -222,7 +224,7 @@ def test_held_dropped_and_pr_only_branches_never_merge(swarm_stack, tmp_path):
     """A held repo, a dropped branch and a pr_only repo are all left unmerged after a train pass."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
 
     dropped_repo = mkrepo(tmp_path / "dropped")
@@ -256,7 +258,7 @@ def test_second_train_pass_with_main_unchanged_does_no_rebase_or_test(swarm_stac
     """An already-tested branch on an unchanged main is not rebased or tested again on the next pass."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     make_branch(repo, "gg", [("g.py", "work\n")])
@@ -281,7 +283,7 @@ def test_owner_pr_branch_is_not_retested_when_main_changed_other_files(swarm_sta
     """Main moving in files the branch does not touch keeps the owner-PR test result; a touched file retests."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     lines = "".join(f"l{i}\n" for i in range(20))
@@ -341,7 +343,8 @@ def test_worktree_reuses_existing_linked_worktree(swarm_stack, tmp_path):
     """A branch already checked out in a linked worktree is reused by worktree(), never a second add."""
     st = _stack(swarm_stack)
     root = st.root
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(root, run)
     repo = mkrepo(tmp_path / "repo")
 

@@ -1,6 +1,7 @@
 """The step that strips keys from the environment of a landing check: run.check_env() runs a brief's
 `check:` (the gate that lands it) with the host environment but without the swarm-only keys."""
-import run
+from swarm.app import runner
+run = runner()
 
 
 def test_check_env_strips_swarm_only_keys_and_keeps_the_rest(monkeypatch):

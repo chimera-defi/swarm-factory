@@ -1,4 +1,4 @@
-"""A pin the runner never re-lanes (devin, pinned_only) on a lane parked at cap 0 is named by swarm status."""
+"""A pin the runner never re-lanes (keep_pins: always, pinned_only) on a lane parked at cap 0 is named by swarm status."""
 import os, time
 
 from swarm import cli
@@ -11,7 +11,7 @@ def test_parked_hard_pins_are_named(tmp_path):
         p = tmp_path / "queue" / f"{name}.md"
         p.write_text(f"cwd: /tmp\nlane: {lane}\ndo it\n")
         os.utime(p, (time.time() - age,) * 2)
-    lanes = {"devin": {"cap": 0}, "solo": {"cap": 0, "pinned_only": True}, "other": {"cap": 0}}
+    lanes = {"devin": {"cap": 0, "keep_pins": "always"}, "solo": {"cap": 0, "pinned_only": True}, "other": {"cap": 0}}
     got = cli.parked_pins({"lanes": lanes}, root=tmp_path)
     assert [(i, lane) for i, lane, _ in got] == [("dev", "devin"), ("only", "solo")]
     assert cli.parked_pins({"lanes": {k: {**v, "cap": 1} for k, v in lanes.items()}}, root=tmp_path) == []

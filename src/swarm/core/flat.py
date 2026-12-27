@@ -1,4 +1,4 @@
-"""Keep an old flat module working after its code moved into the package.
+"""One module that answers for names living in several others (ops_loop and the runner).
 
 Callers and tests read and patch attributes on the flat module. forward() sends every read, write and
 delete of a moved name to the module that now owns it, so a patch reaches the running code.

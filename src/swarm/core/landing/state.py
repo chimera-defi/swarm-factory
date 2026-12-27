@@ -1,5 +1,6 @@
 """Landing state: one git/state access layer, the undo blocklist, branch family names and non-destructive archival."""
 
+import fcntl
 import json
 import os
 import pathlib
@@ -24,10 +25,9 @@ __all__ = [
     "requested_files",
     "run_git",
     "sibling_branches",
-    "UNDO_FILENAME",
+    "try_lock",
 ]
 
-UNDO_FILENAME = "reports/UNDO_BRANCHES_1223.txt"
 OPERATIONAL = re.compile(r"(rv\d?|rvb|res|resb|rb|rbb|req|land|prep-land|train)-")   # jobs that review, rebase or land another job's work
 
 REPORT_PATTERN = r"(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT-[^/]*|[^/]*AUDIT(?:[_-]\d[\d_-]*)?)\.md$|(^|/)review\.notes(\.md)?$|^reports/[^/]*\.md$|(^|/)docs/audit/FINDINGS[^/]*\.md$|(^|/)[^/]*audit[^/]*/.*\.(?:png|jpe?g|webp|gif|bmp|avif)$|^out/(log|[^/]*report[^/]*|rv\d?[-_][^/]*\.log|review[^/]*\.log)$|(^|/)priv_reports/"
@@ -39,6 +39,15 @@ _REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier
 # Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
 JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif))$"
 JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
+
+
+def try_lock(path):
+    """The open lock file when no other process holds it (closing it lets go), else None."""
+    f = open(path, "a+")
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close(); return None
+    return f
 
 
 def _changed_files(repo, branch, main):
@@ -169,9 +178,14 @@ def json_write(path, data):
     os.replace(tmp, p)
 
 
+def train_path(root):
+    """Path of the merge train's state file."""
+    return pathlib.Path(root) / "train.json"
+
+
 def train_rows(root):
     """The branches map of a state root's train.json, or {}."""
-    raw = json_read(pathlib.Path(root) / "train.json", {})
+    raw = json_read(train_path(root), {})
     rows = raw.get("branches") if isinstance(raw, dict) else None
     return rows if isinstance(rows, dict) else {}
 
@@ -190,9 +204,14 @@ def tsv_rows(path):
     return [cells for line in lines if line.strip() and not line.lstrip().startswith("#") for cells in [line.split("\t")]]
 
 
+def ready_path(root):
+    """Path of LAND_READY.tsv, the branches waiting to land."""
+    return pathlib.Path(root) / "LAND_READY.tsv"
+
+
 def ready_rows(root):
     """LAND_READY.tsv rows as cells."""
-    return line_rows(pathlib.Path(root) / "LAND_READY.tsv")
+    return line_rows(ready_path(root))
 
 
 def ready_branches(root, repo=None):

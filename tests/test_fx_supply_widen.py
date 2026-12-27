@@ -99,7 +99,7 @@ def test_old_pass_retaken_only_when_the_module_changed(tmp_path):
 
 def _fill_module():
     import importlib.util
-    spec = importlib.util.spec_from_file_location("fillmod_probe", os.path.join(REPO, "fill.py"))
+    spec = importlib.util.spec_from_file_location("fillmod_probe", os.path.join(REPO, "src/swarm/fill.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
@@ -129,7 +129,7 @@ def test_fill_dup_done_young_no_longer_refuses_a_fresh_sweep(swarm_stack, tmp_pa
     os.utime(done / "hunt-repo-20250101.md", (time.time(), time.time()))
     _git(repo, "commit", "-q", "--allow-empty", "-m", "outside commit")
     env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root), "SWARM_ROUTING": str(st.routing)}
-    p = subprocess.run([sys.executable, os.path.join(REPO, "fill.py"), "r1", "hunt"], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+    p = subprocess.run([sys.executable, os.path.join(REPO, "src/swarm/fill.py"), "r1", "hunt"], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
     q = list((st.root / "queue").glob("hunt-repo-*.md"))
     assert q, (p.stdout, p.stderr)
 
@@ -151,10 +151,18 @@ def test_fill_dup_taken_still_refuses(swarm_stack, tmp_path):
     taken.mkdir(parents=True, exist_ok=True)
     (taken / "hunt-repo-20251225.md").write_text(brief)
     env = {**os.environ, "SWARM_COPY_ACTS": "1", "SWARM_ROOT": str(st.root), "SWARM_ROUTING": str(st.routing)}
-    p = subprocess.run([sys.executable, os.path.join(REPO, "fill.py"), "r1", "hunt"], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+    p = subprocess.run([sys.executable, os.path.join(REPO, "src/swarm/fill.py"), "r1", "hunt"], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
     q = list((st.root / "queue").glob("hunt-repo-*.md"))
     assert not q, (p.stdout, q)
     assert "active=1" in p.stdout, p.stdout
+
+
+def test_the_swarms_own_commits_are_known_by_the_trailers_of_its_lanes():
+    authors = _fill_module().swarm_authors
+    own = authors({"lanes": {"a": {"cap": 1, "trailer": "Model X <x@example.com>", "trailer_by_model": {"m": "Model Y <y@example.com>"}}, "b": {"cap": 0, "trailer": "Model Z <z@example.com>"}}})
+    commit = lambda name: bool(own.search(f"fix it\n\nCo-Authored-By: {name} <n@example.com>"))
+    assert commit("Model X") and commit("Model Y") and not commit("Model Z") and not commit("Model X Pro")
+    assert not authors({"lanes": {}}).search("Co-Authored-By: Model X <x@example.com>")
 
 
 def test_empty_queue_refills_owned_modules_despite_finished_passes(tmp_path, monkeypatch):
@@ -179,7 +187,7 @@ def test_empty_queue_refills_owned_modules_despite_finished_passes(tmp_path, mon
         (tmp_path / name).mkdir()
         _git(tmp_path / name, "init", "-q")
     site = {"owners": {"desk": ["repo", "retired", "restricted", "held"]},
-            "supply_words": [], "supply_only": {"repo": "^(?!private)"}}
+            "supply_words": ["wallet"], "supply_only": {"repo": "^(?!private)"}}
     monkeypatch.setattr(Q._config, "site", site.get)
     env.sw.load = lambda: {"schedule": {"total": 3}, "fill": {"surge_max": 2}, "site": site,
                            "repos": {"unowned": ["retired"]},

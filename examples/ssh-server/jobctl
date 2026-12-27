@@ -18,7 +18,7 @@ M=$MIRROR
 valid() { [[ "$1" =~ ^job[0-9]+$ ]] && [[ " ${POOLS[*]} " == *" $1 "* ]]; }
 # Keep both ends of a login transfer unprivileged. Never send login bytes over ssh.
 as_user() { local user=$1; shift; timeout -k 2s 12s setpriv --reuid="$user" --regid="$user" --clear-groups "$@"; }
-admin_user=${ADMIN_USER:-agents}
+admin_user=${ADMIN_USER:-swarm}
 admin_home=${ADMIN_HOME:-/home/$admin_user}
 login_path() {
   case "$1" in
@@ -51,7 +51,7 @@ grant_login() (
   printf '%s\n' "$tool" > "$S/$u.login" && stamp "$admin_file" >> "$S/$u.login" || exit 1
   as_user "$u" mkdir -p "${dst%/*}" || exit 1
   umask 077
-  as_user agents cat "$admin_file" | as_user "$u" dd of="$dst" status=none || exit 1
+  as_user "$admin_user" cat "$admin_file" | as_user "$u" dd of="$dst" status=none || exit 1
   [ -s "$dst" ] && stamp "$dst" >> "$S/$u.login"
 )
 save_refresh() (
@@ -64,11 +64,11 @@ save_refresh() (
   [[ -f $src && -s $src && $(realpath -e "$src") == "$src" && $(stamp "$src") != "$issued" ]] || exit 0
   # A partial rewrite or signed-out lease must not destroy the shared sign-in.
   login_status "$tool" "$u" "/jobs/$u/home" || exit 0
-  tmp=$(as_user agents mktemp "$admin_file.XXXXXXXX") || exit 1
-  trap 'as_user agents rm -f -- "$tmp"' EXIT
-  as_user "$u" cat "$src" | as_user agents dd of="$tmp" status=none || exit 1
+  tmp=$(as_user "$admin_user" mktemp "$admin_file.XXXXXXXX") || exit 1
+  trap 'as_user "$admin_user" rm -f -- "$tmp"' EXIT
+  as_user "$u" cat "$src" | as_user "$admin_user" dd of="$tmp" status=none || exit 1
   [[ $(stamp "$admin_file") == "$original" ]] || exit 0
-  as_user agents mv -fT "$tmp" "$admin_file"
+  as_user "$admin_user" mv -fT "$tmp" "$admin_file"
 )
 wipe() {
   local u=$1 i d k

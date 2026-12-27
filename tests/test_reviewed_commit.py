@@ -1,9 +1,13 @@
 """The train merges what was reviewed: a branch that got other changes after its review is not ready and is reviewed again."""
-import subprocess
+import os, subprocess
 
 import pytest
 
-import land_ready, ops_loop, run
+from swarm.core import settings
+from swarm.core.landing import ready as land_ready
+from swarm import ops_loop
+from swarm.app import runner
+run = runner()
 
 ENV = ["-c", "user.name=t", "-c", "user.email=t@t"]
 
@@ -51,8 +55,8 @@ def test_a_clean_rebase_keeps_its_review(repo):
     repo.g("rebase", "-q", "up", "lane/a-1-swarm"); repo.g("checkout", "-q", "--detach"); assert repo.ready() == ("READY", ""), "restacked onto origin's main"
 
 
-def test_a_review_without_a_commit_counts_as_before(repo):
-    (repo.root / "done/rv-a-1.md").write_text("cwd: /x\nlane: any\nReview.\n"); repo.commit("h", "x\n"); assert repo.ready() == ("READY", "")
+def test_a_review_without_a_commit_counts_while_the_branch_is_unchanged(repo):
+    (repo.root / "done/rv-a-1.md").write_text("cwd: /x\nlane: any\nReview.\n"); assert repo.ready() == ("READY", "")
 
 
 def test_a_continued_review_counts_for_the_commit_of_its_first_brief(repo):
@@ -113,6 +117,10 @@ def test_a_branch_made_by_hand_gets_a_second_review_when_it_moved(repo, monkeypa
     assert run.reviewed_branch("rv2-pair-x", str(repo.path)) == "pair-x"
     assert skip(old) == "review verdict already exists", "the reviewed head is not reviewed twice"
     new = repo.commit("p.py", "p = 2\n", "pair-x"); assert skip(new) is None, "the verdict is on the older head"
+    (repo.root / "done/rv-pair-x.md").write_text(f"cwd: {repo.path}\nlane: any\nReview.\n")   # the first review named its commit only in its verdict
+    with open(repo.root / "STATUS.tsv", "a") as fh: fh.write(f"12:05Z\tx\trv-pair-x\treviewed\tfix {old} bad\t9s\trv-pair-x.x.log\t2026-12-23T12:05Z\n")
+    header = lambda sha: run.skip_reason("rv2-pair-x", str(repo.path), "Second pass.\n", commit=sha)
+    assert header(old) == "review verdict already exists" and header(new) is None, "the commit in the brief's header counts"
 
 
 def test_a_failed_new_review_gets_its_retry(repo, monkeypatch):
@@ -201,7 +209,8 @@ def test_a_scratch_repo_under_local_state_is_not_ready(tmp_path, monkeypatch):
     assert not [x for x in got if ".local/state" in x[2]], got
 
 
-def test_a_leak_money_or_export_change_waits_for_the_adversarial_review(repo):
+def test_a_sensitive_change_waits_for_the_adversarial_review(repo, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
     (repo.path / "src/swarm/core").mkdir(parents=True)
     late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
     repo.review("rv-a-1-rq", late)
@@ -213,10 +222,11 @@ def test_a_leak_money_or_export_change_waits_for_the_adversarial_review(repo):
 
 
 def test_an_adversarial_wait_queues_the_missing_round_and_never_an_unowned_repo(repo, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
     br = "lane/a-1-swarm"
     shell = repo.commit("shell.py", "cmd = 'export GIT_INDEX_FILE=/tmp/x.idx'\n")
     mb = repo.g("merge-base", "main", br)
-    assert not run.sensitive_diff(str(repo.path), mb, br), "a shell export keyword is not the export check"
+    assert not run.sensitive_diff(str(repo.path), mb, br), "no configured word or path in it"
     repo.review("rv-a-1-rq", shell)
     repo.review("rv2-a-1", shell, "land")
     assert repo.ready() == ("READY", ""), "the shell export diff is not held for rv2"
@@ -242,6 +252,7 @@ def test_an_adversarial_wait_queues_the_missing_round_and_never_an_unowned_repo(
 
 
 def test_an_adversarial_wait_does_not_duplicate_a_live_same_tip_rv2(repo, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
     br = "lane/a-1-swarm"
     (repo.path / "src/swarm/core").mkdir(parents=True)
     late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
@@ -258,3 +269,64 @@ def test_an_adversarial_wait_does_not_duplicate_a_live_same_tip_rv2(repo, monkey
     (q / "rv2-a-1-rq-rq.md").rename(q / "rv2-a-1.md")
     ops_loop.groom_unreviewed({})
     assert [p.name for p in q.glob("*.md")] == ["rv2-a-1.md"], "the live same-tip rv2 is not duplicated"
+
+
+def _wire(repo, monkeypatch):
+    for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done").items(): monkeypatch.setattr(run, k, v)
+
+
+def test_review_sha_reads_at_and_range_ends():
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    for text in (f"Review lane/a-1-swarm at {sha}.", f"Review commits abc1234..{sha} only"):
+        assert run.review_sha(text) == sha, text
+    assert run.review_sha("look at the code; commits abc1234..HEAD") == ""
+
+
+def test_a_verdict_older_than_the_tip_does_not_cover_it_when_no_commit_is_named(repo):
+    (repo.root / "done/rv-a-1.md").write_text("cwd: /x\nlane: any\nReview.\n")
+    os.utime(repo.root / "out/rv-a-1.x.log", (1, 1))
+    assert repo.ready() == ("", land_ready.CHANGED)
+    (repo.root / "done/rv-a-1-cont.md").write_text("cwd: /x\nlane: any\nContinue.\n"); (repo.root / "out/rv-a-1-cont.x.log").write_text("VERDICT: land\n")
+    assert repo.ready() == ("READY", ""), "a later verdict, written after the tip, covers it"
+
+
+def test_the_runner_records_the_tip_it_starts_a_review_on(repo, monkeypatch):
+    _wire(repo, monkeypatch); monkeypatch.setattr(run, "_task_open", lambda *a: None)
+    brief = "Review the branch of this worktree.\n"
+    (repo.root / "done/rv-a-1.md").write_text(f"cwd: {repo.path}\nlane: any\n{brief}")
+    repo.g("checkout", "-q", "lane/a-1-swarm")
+    run._launch("x", {"id": "rv-a-1", "cwd": str(repo.path), "brief": brief, "opts": {}})
+    repo.g("checkout", "-q", "--detach"); run.note("x", "rv-a-1", "reviewed")
+    assert repo.ready() == ("READY", "")
+    repo.commit("h", "not reviewed\n")
+    assert repo.ready() == ("", land_ready.CHANGED)
+
+
+def _no_checkout_land(repo, monkeypatch, name, text):
+    _wire(repo, monkeypatch); monkeypatch.setitem(run.pools.R, "lanes", {"hs": {"tool": "hamster", "privacy": "public"}})
+    tip = repo.commit(name, text); brief = f"cwd: {repo.path}\nlane: any\ncommit: {tip}\nReview.\n"
+    f = repo.root / "taken/rv-a-1.md"; f.write_text(brief)
+    (repo.root / "done/rv-a-1.md").write_text(brief)
+    (repo.root / "out/rv-a-1.x.log").unlink()
+    (repo.root / "out/rv-a-1.hs.log").write_text("VERDICT: land\n")
+    monkeypatch.setattr(run, "queue_brief", lambda p, t: p.write_text(t))
+    run.report_review({"id": "rv-a-1", "cwd": str(repo.path), "file": f, "brief": "Review.\n", "opts": {"commit": tip}}, "rv-a-1.hs.log")
+    return repo.root / "queue/rv-a-1-retry.md"
+
+
+def test_a_land_from_a_lane_without_checkout_does_not_land_code(repo, monkeypatch):
+    retry = _no_checkout_land(repo, monkeypatch, "h.py", "x = 1\n")
+    assert repo.ready()[0] == ""
+    assert "lane with a checkout" in retry.read_text() and "lane: any" in retry.read_text()
+
+
+def test_a_land_from_a_lane_without_checkout_lands_docs(repo, monkeypatch):
+    repo.g("branch", "-f", "lane/a-1-swarm", "main")
+    retry = _no_checkout_land(repo, monkeypatch, "NOTES.md", "note\n")
+    assert land_ready.verdict("rv", "a-1", repo.root) == "land" and not retry.exists()
+
+
+def test_the_requeued_review_says_why_it_waits_when_no_lane_has_a_checkout(repo, monkeypatch):
+    retry = _no_checkout_land(repo, monkeypatch, "h.py", "x = 1\n")
+    body = retry.read_text(); monkeypatch.setitem(run.pools.LANES, "hs", ("m", "p", False, 1)); monkeypatch.setitem(run.pools.cap, "hs", 1)
+    assert run.lane_refuses_brief("hs", "rv-a-1-retry", "any", str(repo.path), body, {}, True, 1, 60) == "needs a lane with a checkout"

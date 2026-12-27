@@ -9,7 +9,7 @@ def _setup(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     monkeypatch.setenv("SWARM_COPY_ACTS", "1")   # the publish runs `swarm add` on the temp root
     st = swarm_stack({"plain": lane()})
-    import ops_loop  # noqa: F401 (wires the groom)
+    from swarm import ops_loop  # noqa: F401 (wires the groom)
     from swarm.core import groom
     from swarm.core.landing import batch
     (st.root / "queue-merged").mkdir()

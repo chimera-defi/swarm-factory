@@ -57,3 +57,24 @@ def test_boxload_alarm_gap_and_recovery():
     assert len(sent) == 3 and "unreachable 2 runs in a row" in sent[-1]
     run(st, fake(), sent, age=50000)
     assert st["boxload_unreach"] == 0 and len(sent) == 3
+
+def test_boxload_disk_alarm_not_silenced_by_load_alarm_gap():
+    st, sent = {}, []
+    run(st, fake(out=LOAD_OK.replace("0.30", "9.9")), sent)
+    assert len(sent) == 1 and "disk" not in sent[0]
+    run(st, fake(out=LOAD_OK.replace("0.30", "9.9").replace("50%", "96%")), sent)
+    assert len(sent) == 2 and "15-min load" in sent[0] and "disk 4% free" in sent[1]
+    run(st, fake(out=LOAD_OK.replace("0.30", "9.9").replace("50%", "96%")), sent)
+    assert len(sent) == 2
+
+def test_boxload_asks_the_configured_box_and_is_off_without_one(monkeypatch):
+    seen, sent = [], []
+    env = types.SimpleNamespace(DRY=False, notify_once=lambda s, c, t: sent.append(t))
+    site = {"box_host": "", "box_key": ""}
+    monkeypatch.setattr(core_state._config, "site", lambda k: site[k])
+    monkeypatch.setattr(core_state.subprocess, "run", lambda a, **k: seen.append(a) or fake())
+    for _ in range(2): core_state.boxload_alarm({"boxload_unreach": 5}, env=env)
+    assert not seen and not sent
+    site.update(box_host="ops@192.0.2.7", box_key="/k")
+    core_state.boxload_alarm({}, env=env)
+    assert "ops@192.0.2.7" in seen[0] and "/k" in seen[0]

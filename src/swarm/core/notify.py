@@ -13,27 +13,11 @@ import sys
 import threading
 import time
 
-from swarm.core import config as _config, secrets, brief as _brief, history as _history, notify_batch as batch
+from swarm.core import config as _config, settings, brief as _brief, history as _history, notify_batch as batch
 from swarm.core import paths as _paths
 from swarm.core import task
 from swarm.core.landing import state as landing_state
 from swarm.core.paths import CRSS, ROOT, json_load, json_save
-
-
-def _already_sent(db_path, task_id, recipient, kind):
-    """True when the message row is already there; reads through core/task's schema so a fresh db works too."""
-    conn = task.connect(db_path)
-    try: return conn.execute("SELECT 1 FROM message WHERE task=? AND recipient=? AND kind=?", (task_id, recipient, kind)).fetchone() is not None
-    finally: conn.close()
-
-
-def notify_once(db_path, task_id, recipient, kind, text, *, deliver_fn):
-    """Deliver one message at most once per (task, recipient, kind); record after success."""
-    if _already_sent(db_path, task_id, recipient, kind): return False
-    scrubbed = secrets.scrub(text)
-    if not deliver_fn(recipient, kind, scrubbed): return False
-    task.record_message(db_path, task_id, recipient, kind)
-    return True
 
 
 def git(cwd, *args, timeout=30):
@@ -115,7 +99,7 @@ def seen_told(seen, tid, live_owner, live, resolve):
 
 # ---- READY-branch nudge: classification, staleness/cooldown and message formatting (moved from flat nudge.py) ----
 OWNER = _config.site("owners")   # owner session -> the repos it lands
-DESK = _config.site("desks")   # desk session exceptions; others use <base>-desk
+DESK = _config.site("desks")   # owner -> the session that reads its notices
 FALLBACK = _config.site("fallback")   # takes branches of repos with no listed or live owner
 BASE_OWNERS = set(_config.site("base_owners"))
 
@@ -164,8 +148,7 @@ def parked_names(data):
 
 def resolve_base(base, live):
     """Base owner name -> the live session that owns it now: live desk first, else exact, else prefix, newest MMDD first."""
-    desk = DESK.get(base, base + "-desk")
-    if desk in live: return desk
+    if (desk := DESK.get(base)) and desk in live: return desk
     if base in live: return base
     hits = [n for n in live if n and n.startswith(base + "-")]
     if not hits: return None
@@ -229,14 +212,14 @@ def recent_failures(now, latest, row_stamp):
     return out
 
 def chain_alive(tid, latest, root, base_of, pending_bases):
-    """True when a -cont/-retry/-rq successor is queued, taken or finished: the chain carries the work, so the base failure is not news."""
+    """True when a successor (-cont/-retry/-rq/-again/-r, digits included) is queued, taken or finished: the chain carries the work, so the base failure is not news."""
+    base = base_of(tid)
     try:
-        if base_of(tid) in pending_bases(): return True
+        if base in pending_bases(): return True
     except Exception: pass
-    for suf in ("-cont", "-retry", "-rq"):
-        s = tid + suf
-        if s in latest or (pathlib.Path(root) / "done" / f"{s}.md").exists() or (pathlib.Path(root) / "queue-merged" / f"{s}.md").exists(): return True
-    return False
+    def carries(k): return k != tid and not tid.startswith(k) and base_of(k) == base
+    if any(carries(k) for k in latest): return True
+    return any(carries(s) for d in ("done", "queue-merged") for s in (p.stem for p in (pathlib.Path(root) / d).glob(base + "-*.md")))
 
 def done_push_told(tid, live_owner, live, seen_file):
     """True when done_push's completion push already delivered this job to the same live session (its seen file, resolved session)."""
@@ -345,7 +328,7 @@ def nudge_main(ctx):
         gap, last = st.get("gap", BASE_GAP), st.get("last")
         reason = None
         if live_owner is None or live_owner not in live: reason = "not in crss ls --json"
-        elif live_owner.endswith("-desk"): reason = "desk session; the secretary passes up decisions"
+        elif live_owner in DESK.values(): reason = "desk session; it passes up decisions"
         elif live_owner in parked: reason = "parked"
         elif not waited: reason = "no branch has waited 24 h yet"
         elif last is not None and now - last < gap: reason = f"within the {int(gap / 3600)}h gap"
@@ -366,11 +349,31 @@ def nudge_main(ctx):
 
 
 # ---- completion push: delivery tracking, asker resolution and the job-end failure wake (moved from flat done_push.py) ----
-# No flat root module is imported here: the thin done_push.py shim injects the old-module hooks (the land_ready,
-# campaign, nudge and history modules, ops_loop._landed_info, run.note and telemetry's db_path) through HOOKS; ROOT, CRSS
-# and POST are module globals so a test or caller that patches the flat module reaches the running code.
-HOOKS = {}   # {land_ready, campaign, nudge, history, landed_info, note, db_path}; set by the flat done_push shim
-POST = None   # land_ready.post_bus, wired by the shim (tests patch done_push.POST)
+# The CLI sets HOOKS to what this module may not import (landing's ready, campaign, nudge, ops_loop._landed_info, the runner's note
+# and telemetry's db_path). ROOT, CRSS and POST are module globals so a patch reaches the running code.
+HOOKS = {}   # {land_ready, campaign, nudge, history, landed_info, note, db_path}
+BUS = _config.site_path("bus")   # the message-bus CLI; None posts nothing
+
+def post_command(summary, key, to, kind="report"):
+    """Run site.notify_cmd with {to}, {kind}, {subject} and {text} filled in; without one the line goes to the log."""
+    cmd = settings.get("site.notify_cmd")
+    if not cmd:
+        print(f"notice for {to}: {summary}", file=sys.stderr); return True
+    values = {"to": to, "kind": kind, "subject": key, "text": summary}
+    argv = [re.sub(r"\{(to|kind|subject|text)\}", lambda m: values[m[1]], str(a)) for a in cmd]
+    try: return subprocess.run([os.path.expanduser(argv[0]), *argv[1:]], capture_output=True, text=True, timeout=CALL_TIMEOUT_S, stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired): return False
+
+def post_bus(summary, key, to="", sender=""):
+    if not BUS: return post_command(summary, key, bus_recipient(to or _config.site("coordinator")))
+    to, sender = bus_recipient(to or _config.site("coordinator")), sender or _config.site("status")
+    try:
+        r = run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r if r.returncode == 0 else False
+
+POST = lambda *a, **k: post_bus(*a, **k)
 CALL_TIMEOUT_S = 5   # bus/crss calls never hold a slot or the ops tick for long
 SEEN_F = "pushed.json"
 LOCK_F = "pushed.lock"
@@ -379,7 +382,7 @@ DROP_CATCHUP_S = 2 * 3600   # drops were silent before 12-23 and lone reviews be
 GOOD = ("ok", "no-change", "reviewed")
 MAX_POSTS = 25   # per run/process tick: a backlog drains over ticks instead of one burst
 BAD = ("rv", "unknown", "-", "")
-AUTOMATED = frozenset("rv rv2 rvy split probe sec hunt gaps audit slim perf edge docs docs2 lint cover supply surge backlog fill feed groom swarm hamster rb rbb res resb land lp selfcheck fixf".split())
+AUTOMATED = frozenset("rv rv2 rvy split probe sec hunt gaps audit slim perf edge docs docs2 lint cover supply surge backlog fill feed groom rb rbb res resb land selfcheck".split()) | set(settings.get("site.automated_prefixes"))
 
 def _base(tid):
     return _paths.CHAIN.sub("", tid or "")
@@ -417,6 +420,7 @@ def asker_of(tid, base, failed=False, automated=None, text=None):
     automated = is_automated(tid) if automated is None else automated
     rec = recorded_of(tid, base)
     text = _text_of(tid, base) if text is None else text
+    if not by_of(text) and (waiter := on_done_who(ROOT, tid, base)): text = f"by: {waiter}\n" + text
     if automated:
         names = [_config.successor(n) for n in (rec, by_of(text)) if n]
         for n in names:
@@ -473,27 +477,36 @@ def _target(who, live):
 
 ONDONE_F = "ONDONE.json"
 
-def mark_on_done(root, tid, who):
-    """Remember a session blocked in `swarm wait --on-done` on tid, so an ok result still wakes it."""
+@contextlib.contextmanager
+def _on_done(root):
+    """ONDONE.json as a dict, read and written back under its own lock; an unchanged one is not written."""
     p = pathlib.Path(root) / ONDONE_F
-    d = notify_load(p, {})
-    if not isinstance(d, dict): d = {}
-    d[tid] = {"who": who, "at": time.time()}
-    notify_save(p, d, indent=1)
+    with open(p.with_name(ONDONE_F + ".lock"), "a+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        d = notify_load(p, {})
+        if not isinstance(d, dict): d = {}
+        before = dict(d)
+        yield d
+        if d != before: notify_save(p, d, indent=1)
 
-def on_done_waiting(root, tid, base=None):
-    d = notify_load(pathlib.Path(root) / ONDONE_F, {})
-    if not isinstance(d, dict): return False
-    base = _base(tid) if base is None else base
-    return any(k in (tid, base) or _base(k) == base for k in d)
+def mark_on_done(root, tid, who):
+    """Remember a session blocked in `swarm wait --on-done` on tid, so its result wakes it."""
+    with _on_done(root) as d: d[tid] = {"who": who, "at": time.time()}
+
+def _same_job(k, tid, base): return k in (tid, base) or _base(k) == base
+
+def on_done_who(root, tid, base=None):
+    """The session waiting for this job or an earlier attempt of it, or None."""
+    d, base = notify_load(pathlib.Path(root) / ONDONE_F, {}), _base(tid) if base is None else base
+    return next((v.get("who") for k, v in d.items() if isinstance(v, dict) and _same_job(k, tid, base)), None) if isinstance(d, dict) else None
+
+def on_done_waiting(root, tid, base=None): return bool(on_done_who(root, tid, base))
 
 def drop_on_done(root, tid):
-    p = pathlib.Path(root) / ONDONE_F
-    d = notify_load(p, {})
-    if not isinstance(d, dict): return
     base = _base(tid)
-    if any(k in (tid, base) or _base(k) == base for k in d):
-        notify_save(p, {k: v for k, v in d.items() if k not in (tid, base) and _base(k) != base}, indent=1)
+    if not on_done_waiting(root, tid, base): return
+    with _on_done(root) as d:
+        for k in [k for k in d if _same_job(k, tid, base)]: del d[k]
 
 def waits_on(root, tid, base):
     """True when a queued/taken brief waits on this job via `after:` or a session waits via `swarm wait --on-done`."""
@@ -684,43 +697,29 @@ def wait_rows(root, ids, place_of):
 
 
 def register_on_done(root, ids, who, place_of, resolve):
-    """`swarm wait --on-done`: detach instead of blocking. Name the caller as each job's asker (by:) so done_push's
-    existing completion wake fires for it; never overwrite another asker, and never claim a wake that was not set."""
+    """`swarm wait --on-done`: detach instead of blocking. ONDONE.json names the caller, and the completion push wakes it. The brief is
+    never rewritten (a worker may be taking it), another asker is never replaced, and a wake that was not set is never claimed."""
     if not who:
         sys.exit("wait --on-done: no calling session ($CRSS_SESSION or tmux); block with `swarm wait ID` instead")
     if not resolve(who, "", None, fallback=None):
         sys.exit(f"wait --on-done: asker {who!r} cannot be resolved (neither a registered mailbox nor a live crss session); block with `swarm wait {' '.join(ids)}` instead")
+    def finished(tid):   # print its result line and exit like `swarm wait`
+        c = _history.final_row(root, tid)
+        if c:
+            print("\t".join(c[:7]))
+            raise SystemExit(0 if _history.report_outcome(c) == "ok" else 1)
+        sys.exit(f"wait --on-done: no brief {tid} in queue, taken or queue-parked; nothing to wake you for")
     for tid in ids:
         place = place_of(tid)
-        if not place:
-            c = _history.final_row(root, tid)
-            if c:   # already finished: print its result line and exit like `swarm wait`
-                print("\t".join(c[:7]))
-                raise SystemExit(0 if _history.report_outcome(c) == "ok" else 1)
-            sys.exit(f"wait --on-done: no brief {tid} in queue, taken or queue-parked; nothing to wake you for")
-        p = root / place / f"{tid}.md"
-        try: text = p.read_text(errors="replace")
-        except OSError:
-            sys.exit(f"wait --on-done: cannot read {tid} ({place}/); nothing registered")
-        existing = _history.by_value(text)
+        if not place: finished(tid)
+        try: text = (pathlib.Path(root) / place / f"{tid}.md").read_text(errors="replace")
+        except OSError: text = brief_text(root, tid)   # it moved on between the two reads
+        existing = _history.by_value(text) or on_done_who(root, tid)
         if existing and bus_recipient(_history.owner_part(existing)) != bus_recipient(_history.owner_part(who)):
             sys.exit(f"wait --on-done: {tid} already names asker {existing}; not overwriting it — block with `swarm wait {tid}`")
-        if not existing:
-            new = _history.with_by(text, who)
-            if new == text:
-                sys.exit(f"wait --on-done: {tid} brief is malformed; by: was not added, nothing registered")
-            tmp = p.with_name(p.name + f".ondone-{os.getpid()}.tmp")
-            try:
-                tmp.write_text(new)
-                if place_of(tid) != place:   # moved between read and write: do not clobber the copy in its new folder
-                    tmp.unlink(missing_ok=True)
-                    sys.exit(f"wait --on-done: {tid} left {place}/ before by: could be set; nothing registered")
-                os.replace(tmp, p)
-            except OSError as e:
-                try: tmp.unlink(missing_ok=True)
-                except OSError: pass
-                sys.exit(f"wait --on-done: could not write {tid} by: ({e}); nothing registered")
         mark_on_done(root, tid, who)
+        if not place_of(tid):   # it ended meanwhile, perhaps after its push
+            drop_on_done(root, tid); finished(tid)
     handle = "on-done " + ",".join(ids)
     print(f"{handle}: done_push will wake you at completion (no polling) (asker {who})")
     return handle
@@ -813,8 +812,8 @@ def wake_line(text=""):
 _HOME = pwd.getpwuid(os.getuid()).pw_dir   # the account's real home: a test that moves HOME must not move the guard
 _REAL_CRSS = _HOME + "/.local/bin/crss"
 _BUS_CFG = str(_config.site_path("bus") or "")
-_BUS_HOMES = [_HOME + "/agent-host-chat-control"] + ([os.path.dirname(os.path.dirname(_BUS_CFG))] if _BUS_CFG else [])   # the bus homes: any arg into one is the production bus
-_BUS_NAMES = ["coordination_bus_cli.py"] + ([os.path.basename(_BUS_CFG)] if _BUS_CFG else [])   # the legacy name stays guarded even when site.bus names another
+_BUS_HOMES = [os.path.dirname(os.path.dirname(_BUS_CFG))] if _BUS_CFG else []   # any argument into the bus's home is the production bus
+_BUS_NAMES = [os.path.basename(_BUS_CFG)] if _BUS_CFG else []
 _REAL_RUN = subprocess.run
 
 
@@ -886,8 +885,8 @@ def asker(text="", env=None):
 
 
 def bus_recipient(name):
-    """Strip the tmux session prefix even when the mailbox registry is unavailable."""
-    return name.removeprefix("ah_") if isinstance(name, str) else name
+    """Strip site.session_prefix, even when the mailbox registry is unavailable."""
+    return name.removeprefix(settings.get("site.session_prefix")) if isinstance(name, str) else name
 
 
 def _clean(name):
@@ -896,7 +895,7 @@ def _clean(name):
 
 
 def live_sessions(ttl=30):
-    """Live crss session names (without ah_, cached for ttl s), or frozenset() when crss ls is unavailable."""
+    """Live crss session names (without the session prefix, cached for ttl s), or frozenset() when crss ls is unavailable."""
     global _live_cache
     crss = CRSS or _REAL_CRSS
     now = time.monotonic()
@@ -909,7 +908,7 @@ def live_sessions(ttl=30):
 
 
 def mailbox_of(name, names=None):
-    """Map a dated session name (desk-1221, ah_desk-1221) to its registered mailbox (desk); exact names win."""
+    """Map a dated session name (desk-1221) to its registered mailbox (desk); exact names win."""
     names = mailboxes() if names is None else names
     name = bus_recipient(name)
     if not name or not names or name in names: return name

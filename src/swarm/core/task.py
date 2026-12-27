@@ -196,19 +196,6 @@ def record_attempt(db_path, task_id, number=None, *, lane=None, model=None, wher
         conn.close()
 
 
-def record_message(db_path, task_id, recipient, kind, sent_at=None):
-    """Record one sent message; False when (task, recipient, kind) was already sent."""
-    task_id = canonical(task_id)
-    conn = connect(db_path)
-    try:
-        if _row(conn, "SELECT id FROM message WHERE task=? AND recipient=? AND kind=?", (task_id, recipient, kind)) is not None: return False
-        conn.execute("INSERT INTO message(task, recipient, kind, sent_at) VALUES(?,?,?,?)",
-                     (task_id, recipient, kind, sent_at or _now()))
-        return True
-    finally:
-        conn.close()
-
-
 def get_task(db_path, task_id):
     task_id = canonical(task_id)
     conn = connect(db_path)

@@ -1,4 +1,4 @@
-"""ASKS 927: tool log usage markers, read-only sar history ingest and the pulse box table (fakes only, no network)."""
+"""Tool log usage markers, read-only sar history ingest and the pulse box table (fakes only, no network)."""
 import datetime as dt, json, pathlib, sqlite3, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -8,7 +8,7 @@ from swarm.addons import pulse as P
 from swarm.core import telemetry as T
 
 NOW = dt.datetime(2026, 12, 26, 12, 0, tzinfo=dt.timezone.utc)
-SAMPLE_SAR = """Linux 6.1.0 (hetzner) \t12/26/2026 \t_x86_64_\t(8 CPU)
+SAMPLE_SAR = """Linux 6.1.0 (buildhost) \t12/26/2026 \t_x86_64_\t(8 CPU)
 
 10:10:01 AM     LINUX RESTART\t(8 CPU)
 
@@ -127,7 +127,7 @@ def test_box_calls_survive_late_ingest_and_render(tmp_path, monkeypatch, capsys)
     exec(agent37.BOX_TOKENS, {})
     line = capsys.readouterr().out
     assert "tool_calls=1" in line
-    monkeypatch.setattr(hamster, "balance", lambda call: hamster.FLOOR + 2)
+    monkeypatch.setattr(hamster, "balance", lambda call: 2.0)
     monkeypatch.setattr(hamster, "call", lambda *args: {"status": "completed", "result": {"text": "done", "usage": {"toolCalls": 0}}})
     assert hamster.main(["test"]) == 0
     (out / "h.ham.log").write_text(capsys.readouterr().out)
@@ -144,13 +144,13 @@ def test_box_calls_survive_late_ingest_and_render(tmp_path, monkeypatch, capsys)
         bt = P.box_table(con, {"lanes": lanes}, NOW)
         assert [bt[p]["tool_calls"] for p in ("agent37", "ssh", "hamster")] == [None, 1, 0]
         lines = P.box_table_lines(bt, 24)
-        assert "tool_calls" in lines[0] and lines[2].split()[-3] == "1" and lines[3].split()[-3] == "0"
+        assert "tool_calls" in lines[0] and lines[1].split()[-3] == "1" and lines[2].split()[-3] == "0" and not any(l.startswith("agent37") for l in lines), "a sandbox that ran nothing has no line"
     finally:
         con.close()
 
 
 def test_ops_ingests_before_stalled_landing(tmp_path, monkeypatch):
-    import ops_loop
+    from swarm import ops_loop
     import pytest
     monkeypatch.setattr(ops_loop, "ROOT", tmp_path)
     monkeypatch.setattr(ops_loop, "put", lambda *args: None)
@@ -168,22 +168,24 @@ def test_ops_ingests_before_stalled_landing(tmp_path, monkeypatch):
 
 
 def test_hamster_token_estimate_and_measured_reply_never_mixed():
+    from swarm.app import tools
     from swarm.core import telemetry_parse as TP
+    closing = sys.modules[type(tools.of("hamster")).__module__].closing
     est = "done\nhamster: wall=42s spent=$0.01 balance=$4.00 model=particle-ai/particle-1 tool_calls=2 tokens~est=77\n"
-    h = TP.hamster_line(est)
+    h = closing(est)
     assert h["tokens_est"] == 77 and h["tool_calls"] == 2 and h.get("tokens_in") is None and h.get("tokens_out") is None
     vals = TP.tool_log_vals("hamster", est, "ham")
     assert vals["tokens_est"] == 77 and vals.get("tokens_in") is None and "tps" not in vals
     note = vals["usage_note"]
     assert note.startswith("estimated: hamster/ham") and "never mixed with measured totals" in note and "; no tps" in note
     meas = "done\nhamster: wall=42s spent=$0.01 balance=$4.00 model=m tokens=in=5 out=7\n"
-    h = TP.hamster_line(meas)
+    h = closing(meas)
     assert (h["tokens_in"], h["tokens_out"]) == (5, 7) and h.get("tokens_est") is None
     vals = TP.tool_log_vals("hamster", meas, "ham")
     assert (vals["tokens_in"], vals["tokens_out"]) == (5, 7)
     assert "estimated" not in vals["usage_note"] and "no tps,tool_calls" in vals["usage_note"]
     zero = "hamster: wall=1s spent=$0 balance=$4.00 model=m tokens=in=0 out=0\n"
-    h = TP.hamster_line(zero)
+    h = closing(zero)
     assert (h["tokens_in"], h["tokens_out"]) == (0, 0)
     old = "hamster: wall=42s spent=$0.01 balance=$4.00 model=m\n"
     vals = TP.tool_log_vals("hamster", old, "ham")

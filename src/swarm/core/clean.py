@@ -19,64 +19,37 @@ import tarfile
 import time
 
 from swarm.core import config as _config
-from swarm.core import history, tmp_scan
+from swarm.core import history, settings, tmp_scan
 
 MARK = {".venv": ("pyvenv.cfg",), "target": ("CACHEDIR.TAG", ".rustc_info.json")}
 REGEN = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"} | set(MARK)
 GIB = 1024 ** 3
 ARCHIVE_MAX = 50 * 1024 * 1024
 # ---- 8a tidy: worktrees, declared scratch paths, old out logs and leftovers; disk guard halves age limits
-SWEEP_EVERY, SWEEP_LOAD, TIDY_PRESSURE_MIN = 3600, 8.0, 20 * 60
+SWEEP_EVERY, TIDY_PRESSURE_MIN = 3600, 20 * 60
 TMP = os.path.realpath("/tmp")
-_HEX16, _HEX8 = "[0-9a-f]" * 16, "[0-9a-f]" * 8
-SWARM_TMP_GLOBS = (
-    "fx-job-*", "fx-one-*", "fx-two-*", "work-*.res", "work-*.err", "uv-*.lock",   # test fixtures; uv tool lock, skipped while held open
-    "job-*", f"*-{_HEX16}.*", f"*-{_HEX16}-*-{_HEX8}.*", "bg[0-9]*", "swarm-*", "boxrefs-*", "snap-*-*",   # box job workspace/files, box background dirs and swarm temp dirs
-    "sw-check-base-*", "campaign-plan-*", "testguard-*", ".spawn-*", "tmp*", "cancel-*",   # tests/conftest.py isolate(), tests/test_cancel.py
-    "feed-*", "refresh-fail-*",   # walletradar tests: merchant feed, refresh scripts
-    "com.google.Chrome.*", ".com.google.Chrome.*",   # headless Chrome profiles and Chrome temp files (signed/exact prefix)
-    "private-price-cache-*.lock", "private-book-*.lock",   # private-repo price/book locks
-    "crss-no-live-model.*", "wr-redirects-*", "ct-*",   # test shims, walletradar redirects, private-repo-3 token check
-    "sync-*", "refresh-json-*", "apply-activity-*", "feed-race-*",   # walletradar scratch repos
-)
-# Writer signatures for the standard 24-hour sweep
-_STATUS = history.status_file("").name
-TMP_SIGNED = {"tmp*": (_config.ROUTING_NAME, _STATUS), "cancel-*": (_STATUS,), "feed-*": ("pricing.json",), "refresh-fail-*": ("scripts",)}
-# extra writer signatures: glob -> tuples of files that must all exist inside the dir
-TMP_SIGS = {"crss-no-live-model.*": (("claude", "codex", "agy"),), "wr-redirects-*": (("frontend/scripts/build-redirects.js",),),
-            "ct-*": (("a.css",), ("a.html",), ("a.js",)), "sync-*": (("T.md",), ("scripts", "data", "frontend")),
-            "refresh-json-*": (("bin", "data", "scripts"),), "apply-activity-*": (("data", "frontend", "scripts"),),
-            "feed-*": (("feed.xml",),),
-            "tmp*": (("c.csv", "d.json", "monthly.csv", "o.csv"), ("bin", "m.log", "w"), ("ARMS.csv", "QUEUE.md", "STATUS.json", "out.md"), ("boxes.json",),
-                     ("A37_BOXES.tsv", "boxes.json", "boxes.json.lock"), (".a37_peak", "AGENT37_WATCH.log"), ("LANE_BENCH.tsv", "LANE_BENCH.md", "lane_bench.json"))}
-TMP_EMPTY_PREFIXES = ("com.google.Chrome.chrome_",)   # Chrome's own unpacker dirs: empty and this exact prefix
-TMP_CHROME_FILE = re.compile(r"^\.com\.google\.Chrome\.[A-Za-z0-9]{6}$")
-TMP_NO_GIT = ("crss-no-live-model.*", "wr-redirects-*", "ct-*", "sync-*", "refresh-json-*", "apply-activity-*", "feed-race-*")
+OWN_TMP_GLOBS = ("swarm-*", ".spawn-*-*", "campaign-plan-*", "sw-check-base-*", "boxrefs-*", "snap-[0-9]*-*")   # what the swarm itself creates; anything else is listed in tidy.tmp_globs
+_MKDTEMP = re.compile(r"tmp[a-z0-9_]{8}")   # Python's default name says nothing about who made it
 
 
-def _tmp_sig_ok(name, p, mode):
-    """True when the entry carries its writer's signature (or is an allowed empty/fixed-prefix leftover)."""
-    if name.startswith(TMP_EMPTY_PREFIXES):
-        try: return stat.S_ISDIR(mode) and not os.listdir(p)
-        except OSError: return False
-    if name.startswith("com.google.Chrome."):
-        return stat.S_ISDIR(mode) and os.path.lexists(os.path.join(p, "SingletonCookie"))
-    if name.startswith(".com.google.Chrome."): return bool(TMP_CHROME_FILE.match(name)) and stat.S_ISREG(mode)
-    if stat.S_ISDIR(mode) and any(fnmatch.fnmatchcase(name, g) for g in TMP_NO_GIT) and os.path.lexists(os.path.join(p, ".git")):
-        return False
-    sig = next((s for g, s in TMP_SIGNED.items() if fnmatch.fnmatchcase(name, g)), None)
-    sigs = next((v for g, v in TMP_SIGS.items() if fnmatch.fnmatchcase(name, g)), ())
-    if not sig and not sigs: return True
-    isdir = stat.S_ISDIR(mode)
-    return isdir and ((bool(sig) and any(os.path.exists(os.path.join(p, x)) for x in sig))
-                      or (bool(sigs) and any(all(os.path.exists(os.path.join(p, x)) for x in req) for req in sigs)))
-OPENCODE_NEVER = ("claude-",)
+def _tmp_kind(name, p, extra):
+    """own, listed (a tidy.tmp_globs pattern; what follows a / must exist inside), unsigned (listed under a name any program uses) or None."""
+    if any(fnmatch.fnmatchcase(name, g) for g in OWN_TMP_GLOBS): return "own"
+    kind = None
+    for g, _, inside in (g.partition("/") for g in extra):
+        if not fnmatch.fnmatchcase(name, g): continue
+        if inside and not os.path.lexists(os.path.join(p, inside)): continue
+        if inside or not _MKDTEMP.fullmatch(name): return "listed"
+        kind = "unsigned"
+    return kind
+
+
 PROVEN = "tidy_proven.json"   # {repo: {branch: tip}} with landing proof
-ARCHIVE_DIRS = ("queue-parked", "queue-paused-1215", "queue-paused-hamster-1219", "parked-owner-1217", "haiku1216", "queue-rejected")   # queue-duet is live (gather_live)
+ARCHIVE_DIRS = ("queue-parked", "queue-rejected")
 
 
 def tidy_conf(conf=None, env=None):
-    base = {"out_days": 14, "archive_days": 190, "min_free_pct": 15, "work_max_gb": 150, "roots": [], "load_max": SWEEP_LOAD}
+    base = {k: settings.SETTINGS["tidy." + k][0] for k in ("out_days", "archive_days", "min_free_pct", "min_free_gb", "work_max_gb", "roots", "load_max", "tmp_globs", "tmp_dirs", "archive_dirs")}
     if conf is None:
         try: r = env.load_routing(); conf = r.get("tidy", {}) if isinstance(r, dict) else {}
         except (Exception, SystemExit): conf = {}
@@ -467,7 +440,7 @@ def _tidy_pressure(conf, env=None):
         free_pct = 100.0 * u.free / u.total if u.total else 100.0
     except OSError: free_pct = 100.0
     work_gb = env.du(env.root / "work") / GIB if (env.root / "work").is_dir() else 0.0
-    return free_pct, work_gb, (free_pct < float(conf["min_free_pct"]) or work_gb > float(conf["work_max_gb"]))
+    return free_pct, work_gb, bool(history.disk_hold(env.root, conf)) or work_gb > float(conf["work_max_gb"])
 
 
 def _tidy_run(st, dry=None, conf=None, now=None, env=None):
@@ -700,7 +673,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                 try: p.unlink(); gone(p, "archive expired", size)
                 except OSError: keep("archive remove failed", p, size)
 
-    for name in (*ARCHIVE_DIRS, "queue-merged"):
+    for name in (*ARCHIVE_DIRS, *conf["archive_dirs"], "queue-merged"):
         d = env.root / name
         if not d.is_dir() or d.is_symlink(): continue
         cutoff = now - (3 if name == "queue-merged" else 7) * 86400
@@ -715,7 +688,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                 else:
                     if not dry:
                         dest = env.root / "done" / p.name; p.rename(dest); os.utime(dest, None)
-                        with open(env.status_file(env.root), "a") as fh: fh.write(f"{env.status_stamp()}\t-\t{p.stem}\tarchived\t{name}\n")
+                        history.append(env.status_file(env.root), env.status_stamp(), p.stem, "-", "archived", name)
                     rows.append((str(p), f"archived {name}", size))
             except OSError: keep("archive failed", p)
         if not dry and not any(d.iterdir()):
@@ -742,20 +715,20 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     if os.path.isdir(TMP) and not os.path.islink(TMP):
         opens = tmp_scan.open_paths()
         live = {os.path.realpath(x) for x in c.get("cwds", [])} | known
-        def tmp_sweep(base, names, cut, reason, patterns=None):
+        def tmp_sweep(base, names, cut, reason, every=False):
             rb = os.path.realpath(base)
             busy = {o[len(rb)+1:].split(os.sep, 1)[0] for o in opens if o.startswith(rb + os.sep)}
             inside = [rb] if rb in live else [o for o in live if o != rb]
             for name in sorted(names):
-                if name in (".", "..") or name.startswith(OPENCODE_NEVER): continue
-                if patterns is not None and not any(fnmatch.fnmatchcase(name, g) for g in patterns): continue
                 p = os.path.join(base, name)
+                kind = "listed" if every else _tmp_kind(name, p, conf["tmp_globs"])
+                if not kind: continue
                 try: stt = os.lstat(p)
                 except OSError: continue
                 if stat.S_ISLNK(stt.st_mode): keep("tmp symlink refused", p); continue
                 if stt.st_uid != os.getuid(): continue
                 try:
-                    guard, label, size = tmp_scan.inspect_entry(p, stt, _tmp_sig_ok(name, p, stt.st_mode), cut)
+                    guard, label, size = tmp_scan.inspect_entry(p, stt, kind, cut)
                 except OSError: keep("tmp unreadable", p); continue
                 if guard: keep(guard, p); continue
                 why = label or reason
@@ -772,15 +745,12 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
                         if env.rmtree(p): raise OSError("rmtree failed")
                     else: os.unlink(p)
                 except OSError: keep("tmp remove failed", p, size); continue
-                gone(p, why, size)
+                gone(p, why, size); env.log_line("tidy", f"{why}: {p}")
         try: names = os.listdir(TMP)
         except OSError: names = []
-        tmp_sweep(TMP, names, now - 86400, "tmp swarm leftover", SWARM_TMP_GLOBS)
-        oc = os.path.join(TMP, "opencode")
-        if os.path.isdir(oc) and not os.path.islink(oc):
-            try: oc_names = os.listdir(oc)
-            except OSError: oc_names = []
-            tmp_sweep(oc, oc_names, now - 3 * 86400, "opencode tmp old")
+        tmp_sweep(TMP, names, now - 86400, "tmp swarm leftover")
+        for d in (os.path.join(TMP, x) for x in conf["tmp_dirs"]):
+            if os.path.isdir(d) and not os.path.islink(d): tmp_sweep(d, os.listdir(d), now - 3 * 86400, f"{os.path.basename(d)} tmp old", every=True)
 
     if dry:
         try:
@@ -797,12 +767,12 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
         history.save_work_disk(env.root, {"tidy": conf})
     if archived: line += f"; {archived}"
     st["tidy"] = line
-    if guard and not dry: env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {free_pct:.0f}% (min {conf['min_free_pct']}%), work {work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
+    if guard and not dry: env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {free_pct:.0f}% (min {conf['min_free_pct']}% or {conf['min_free_gb']} GB), work {work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
     return line
 
 
 def tidy(st, dry=None, conf=None, now=None, env=None):
-    """Hourly sweep: 5m load < 8, one lock; dry is unthrottled."""
+    """Hourly sweep: 5m load under tidy.load_max, one lock; dry is unthrottled."""
     now = time.time() if now is None else now
     if dry is None: dry = bool(env.DRY) if env is not None else False
     conf = tidy_conf(conf, env)
@@ -812,8 +782,9 @@ def tidy(st, dry=None, conf=None, now=None, env=None):
             if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not _tidy_pressure(conf, env)[2]: return "not due"
         try: load5 = float(os.getloadavg()[1])
         except (OSError, AttributeError): load5 = 0.0
-        if load5 >= float(conf.get("load_max", SWEEP_LOAD)) and not _tidy_pressure(conf, env)[2]:
-            return f"skipped: 5m load {load5:.1f} >= {float(conf.get('load_max', SWEEP_LOAD)):g}, retry next tick"
+        load_max = float(conf.get("load_max") or 0.7 * (os.cpu_count() or 1))
+        if load5 >= load_max and not _tidy_pressure(conf, env)[2]:
+            return f"skipped: 5m load {load5:.1f} >= {load_max:g}, retry next tick"
         lock_f = open(env.root / ".tidy.lock", "a+")
         try: fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

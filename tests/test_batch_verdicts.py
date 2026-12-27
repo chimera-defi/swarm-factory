@@ -1,5 +1,6 @@
 """A review waiting inside a batch is not queued again."""
-import run
+from swarm.app import runner
+run = runner()
 
 
 def test_a_review_waiting_in_a_batch_is_not_queued_again(tmp_path, monkeypatch):

@@ -12,6 +12,7 @@ import time
 import types
 
 from conftest import git, lane, mkrepo
+from swarm.core import settings
 
 LANES = {
     "pub": lane(tool="opencode", model="test/pub", gateway="test", cap=1, privacy="public"),
@@ -359,7 +360,8 @@ def test_a_job_is_not_told_to_commit_a_private_report(swarm_stack):
     assert "no commit in this worktree" in line and "must commit its report" not in line
 
 
-def test_the_prompt_names_the_exact_output_path(swarm_stack):
+def test_the_prompt_names_the_exact_output_path(swarm_stack, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"private-folder": r"/agents/[^/\s]+/private\b"}, ""))
     run = swarm_stack(LANES).load("run")
     tree = ("/r", "/r/work/x", "lane/x-swarm", "HEAD")
     say = lambda out: run.job_prompt("task", "/r", tree, 3600, False, "Write the report to the output path.", output=out)
@@ -441,3 +443,22 @@ def test_host_run_guard_points_repo_paths_and_fails_on_main_checkout_edit(swarm_
     run._finish("any", task, "ok", "no-change", "host1.any.log", time.time(), slot_release=False)
     assert seen == ["fail shared-checkout"], seen
     assert any("fail shared-checkout" in "\t".join(r) for r in _rows(root)), _rows(root)
+
+
+def test_a_job_started_while_another_ends_stays_in_the_live_list(monkeypatch):
+    from swarm.core import worker
+    ended, kept, late = object(), object(), object()
+    starts = []
+
+    class SlowList(list):
+        def __iter__(self):
+            for x in list.__iter__(self):
+                if not starts:
+                    starts.append(threading.Thread(target=worker.track, args=((late, "", "", ""),)))
+                    starts[0].start(); starts[0].join(0.2)
+                yield x
+
+    monkeypatch.setattr(worker, "live", SlowList([(ended, "", "", ""), (kept, "", "", "")]))
+    worker.untrack(ended)
+    starts[0].join(5)
+    assert [x[0] for x in list.__iter__(worker.live)] == [kept, late]

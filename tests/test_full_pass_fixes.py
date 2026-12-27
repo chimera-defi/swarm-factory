@@ -1,10 +1,14 @@
 """Defects the full read of 23 Dec found: keys in logs, job text read as a control signal, duties that starve or stop."""
 import base64, json, os, shlex, sys, time
 import pytest
-import ops_loop as o, routing, run
+from swarm import ops_loop as o
+from swarm.core import config as routing
+from swarm.app import runner
+run = runner()
 from swarm.core import campaign
 from swarm.boxes import agent37 as sandbox_a37
-from swarm.core import pools
+from swarm.core import pools, privacy
+from swarm.adapters import probe
 
 KEY = "zz-fake-shared-key-0001"
 RESET = "\x1b[0m"
@@ -46,7 +50,7 @@ def test_the_key_reaches_the_box_after_its_setup(monkeypatch, tmp_path):
 
 
 def test_a_key_written_as_prose_marks_a_brief():
-    hit = lambda s: any(n == "key-assign" for _, n in routing.privacy_scan(s))
+    hit = lambda s: any(n == "key-assign" for _, n in privacy.privacy_scan(s))
     assert all(map(hit, ("secret key: abcd1234abcd1234", "password for db: abcd1234abcd1234", "api_key (prod): abcd1234abcd1234")))
     assert not any(map(hit, ("the password field: see docs/page12/reference34", "api_key: routing.save_key1234()", "secret name: SERVICE_KEY_2024_PROD")))
 
@@ -73,10 +77,10 @@ def test_unreadable_diff_means_the_diff_itself_was_not_read():
 def test_a_newer_reading_beats_an_older_operator_one(tmp_path):
     now = time.time()
     R = {"lanes": {"x": {"model": "a/b", "gateway": "gx", "windows": [{"kind": "weekly", "resets": "fixed mon 00:00Z"}]}}}
-    routing.write_operator_meter(tmp_path, R, "x", "reset", now - 7200)
-    read = lambda: {w["kind"]: w["pct"] for w in routing.quota_readings(tmp_path, R, now)["x"]["windows"]}
+    probe.write_operator_meter(tmp_path, R, "x", "reset", now - 7200)
+    read = lambda: {w["kind"]: w["pct"] for w in probe.quota_readings(tmp_path, R, now)["x"]["windows"]}
     assert read()["weekly"] == 0
-    routing._QUOTA_CACHE.clear()
+    probe._QUOTA_CACHE.clear()
     (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(now - 60)} gx ok weekly=0.40\n")
     assert read()["weekly"] == 40
 

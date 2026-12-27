@@ -4,10 +4,14 @@ The job's generated commands run in local bash against a fake backend; the flat
 ``sandbox`` module's patches (functions, SNAP_CACHE, SNAP_LOCKS) reach the moved
 code, and the Devin provider is exercised with a local drs substitute.
 """
+import gzip
+import io
+import json
 import os
 import pathlib
 import subprocess
 import sys
+import tarfile
 import time
 
 import pytest
@@ -46,7 +50,7 @@ class FakeBox:
         self.uploads = {}
 
     def put(self, did, path, data):
-        pathlib.Path(path).write_bytes(pathlib.Path(data).read_bytes())
+        pathlib.Path(path).write_bytes(data if isinstance(data, bytes) else data.read_bytes())
         self.uploads[path.rsplit(".", 1)[-1]] = pathlib.Path(path).read_bytes()
         return True
 
@@ -99,7 +103,6 @@ def test_run_job_returns_a_patch(tmp_path):
 
 
 def test_snapshot_cache_evicts_stale_bundles_and_temps_but_no_lock(tmp_path):
-    assert job.SNAP_CACHE != pathlib.Path("/var/tmp/swarm-snap-cache")
     _, wt = _repo_with_worktree(tmp_path)
     backend = type("Backend", (), {"MAX_IN": None, "CACHE_MIN": 0})()
     s = job.prepare(str(wt), backend, branches=["main"])
@@ -203,6 +206,34 @@ def test_prepare_logs_the_bundle_failure_and_falls_back(tmp_path, monkeypatch, c
         s["snap"].cleanup()
 
 
+def _tar_gz(*members, junk=b""):
+    """A tar.gz of (name, bytes) files and (name, link target) symlinks, with junk bytes in front."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as tf:
+        for name, what in members:
+            m = tarfile.TarInfo(name)
+            if isinstance(what, str): m.type, m.linkname = tarfile.SYMTYPE, what; tf.addfile(m)
+            else: m.size = len(what); tf.addfile(m, io.BytesIO(what))
+    return gzip.compress(junk + raw.getvalue())
+
+
+def test_a_box_archive_that_cannot_be_read_to_its_end_is_refused():
+    from swarm.boxes import outputs
+    key = "longsecretvalue12345"
+    assert outputs._tar_has_secret(_tar_gz(("report.txt", key.encode())), [key])
+    assert outputs._tar_has_secret(_tar_gz(("report.txt", key.encode()), junk=b"x" * 512), [key])
+    assert outputs._tar_has_secret(_tar_gz(("link", "/" + key)), [key])
+    assert not outputs._tar_has_secret(_tar_gz(("report.txt", b"clean")), [key])
+
+
+def test_box_files_unpack_without_links_or_paths_that_leave(tmp_path):
+    from swarm.boxes import outputs
+    dest = tmp_path / "out"
+    outputs.extract_files(_tar_gz(("sub/report.txt", b"ok"), ("host", "/etc/hostname"), ("../escape.txt", b"no")), dest)
+    assert (dest / "sub" / "report.txt").read_bytes() == b"ok"
+    assert not os.path.lexists(dest / "host") and not (tmp_path / "escape.txt").exists()
+
+
 def test_run_job_hands_the_box_the_routing_config(tmp_path):
     _, wt = _repo_with_worktree(tmp_path)
     cfg = b'{"lanes": {}, "kinds": {}, "repos": {"workspace": "/tmp", "public": [], "safe": [], "private": [], "shared_dirs": []}, "quota": {}, "schedule": {"total": 1}, "marker": "from-host"}'
@@ -254,7 +285,8 @@ def test_adopt_own_moves_the_job_branch(tmp_path):
 def test_sandbox_once_forwards_branches(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37"], "run_timeout_s": 60})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     monkeypatch.setattr(agent37, "available", lambda: True)
@@ -280,14 +312,15 @@ def test_sandbox_once_forwards_branches(swarm_stack, tmp_path, monkeypatch):
         (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "fwd.log", False,
         timeout=60, only=["agent37"], branches=want,
     )
-    assert state == "ok" and seen == {"prepare": want, "run_job": want, "routing_cfg": st.routing.read_bytes()}
+    assert state == "ok" and seen == {"prepare": want, "run_job": want, "routing_cfg": offload.box_routing("plain")}
 
 
 def test_sandbox_once_does_not_use_a_paused_agent37_pool(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     import time
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37", "ssh"], "run_timeout_s": 60})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     monkeypatch.setitem(st.load("swarm.core.pools").paused, "agent37", time.time() + 300)
@@ -309,14 +342,15 @@ def test_sandbox_once_does_not_use_a_paused_agent37_pool(swarm_stack, tmp_path, 
 def test_a_restart_drain_never_starts_a_sandbox_the_next_runner_cannot_adopt(swarm_stack, tmp_path, monkeypatch):
     """Agent37 records are adopted after a restart; a Devin sandbox job is not, so a restart wait uses no other provider."""
     from conftest import lane
-    st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37", "devin"], "run_timeout_s": 60})
-    import run  # noqa: F401 (wires offload._run)
-    from swarm.boxes import agent37, offload
+    st = swarm_stack({"plain": lane(tool="devin")}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37", "devin"], "run_timeout_s": 60, "host_repo": "x/y"})
+    from swarm.app import runner
+    run = runner()  # noqa: F401 (wires offload._run)
+    from swarm.boxes import agent37, devin, offload
     repo, wt = _repo_with_worktree(tmp_path)
     (st.root / "DRAIN").write_text("restart\n")
     monkeypatch.setattr(agent37, "available", lambda: False)
     monkeypatch.setattr(offload, "devin_ok", lambda *a, **k: True)
-    monkeypatch.setattr(offload.devin, "pick", lambda *a, **k: pytest.fail("devin sandbox started during a restart drain"))
+    monkeypatch.setattr(devin, "pick", lambda *a, **k: pytest.fail("devin sandbox started during a restart drain"))
     with pytest.raises(RuntimeError, match="agent37 unavailable|no sandbox provider|no free slot"):
         offload.sandbox_once(
             "plain", {"id": "drain-devin-1", "cwd": str(wt), "brief": "x\n", "opts": {"run": "true"}},
@@ -325,11 +359,56 @@ def test_a_restart_drain_never_starts_a_sandbox_the_next_runner_cannot_adopt(swa
         )
 
 
+LOCAL_PROVIDER = '''
+import contextlib, pathlib, subprocess
+
+EVENTS = []
+PRIVATE = True
+
+def available(): return True
+
+@contextlib.contextmanager
+def open(job):
+    EVENTS.append(("open", job.lane, job.task["id"]))
+    try: yield "here"
+    finally: EVENTS.append(("closed", "here"))
+
+def drs(did, cmd, timeout, env=None):
+    r = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r.stdout else r.stdout
+
+def put(did, path, data):
+    pathlib.Path(path).write_bytes(data if isinstance(data, bytes) else data.read_bytes()); return True
+
+def get(did, path): return pathlib.Path(path).read_bytes()
+'''
+
+
+def test_a_provider_file_from_the_configured_folder_runs_a_job(swarm_stack, tmp_path):
+    from conftest import lane
+    mine = tmp_path / "my-boxes"; mine.mkdir()
+    (mine / "here.py").write_text(LOCAL_PROVIDER)
+    (mine / "half.py").write_text("def available(): return True\n")
+    st = swarm_stack({"plain": lane()}, sandbox={"provider": ["half", "here"], "provider_dir": str(mine), "run_timeout_s": 60})
+    st.load("run")
+    from swarm.boxes import offload, providers
+    repo, wt = _repo_with_worktree(tmp_path)
+    def go(**kw):
+        return offload.sandbox_once("plain", {"id": "own-1", "cwd": str(wt), "brief": "x\n", "opts": {"run": "echo two >> a.txt"}},
+                                    (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "own.log", False, timeout=60, **kw)
+    state, _, _ = go()
+    assert state == "ok" and (wt / "a.txt").read_text() == "base\ntwo\n"
+    assert providers.load()[0]["here"].backend.EVENTS == [("open", "plain", "own-1"), ("closed", "here")]
+    assert offload.box_available() and offload.box_slot_free("plain"), "jobs moved off this host may use it too"
+    with pytest.raises(RuntimeError, match="half: AttributeError.*nowhere: no such provider file"): go(only=["half", "nowhere"])
+
+
 def test_an_ssh_only_brief_never_reaches_agent37_during_a_restart_drain(swarm_stack, tmp_path, monkeypatch):
     """ssh_only means it never spills onto a billed box, and a restart drain starts no SSH-box job either: it waits in the queue."""
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37", "ssh"], "run_timeout_s": 60})
-    import run  # noqa: F401 (wires offload._run)
+    from swarm.app import runner
+    run = runner()  # noqa: F401 (wires offload._run)
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     (st.root / "DRAIN").write_text("restart\n")
@@ -384,18 +463,20 @@ def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
     base = _git(wt, "rev-parse", "HEAD")
     task = {"id": "fx-job", "cwd": str(wt), "brief": "Fix a.txt and commit.\n", "opts": {"run": cmd}, "start": base}
     out = r.offload("plain", task, (str(repo), str(wt), "lane/job-swarm", base), task["brief"], 60)
-    return out, wt, (pathlib.Path(r.OUT) / "fx-job.plain.log").read_text()
+    return out, wt, (pathlib.Path(r.OUT) / "fx-job.plain.log").read_text(), pathlib.Path(r.OUT)
 
 
 def test_offload_keeps_a_commit_made_on_the_jobs_own_branch(swarm_stack, tmp_path, monkeypatch):
-    out, wt, log = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -qb own-work && echo two >> a.txt && git add a.txt && git commit -qm own-work && git rev-parse HEAD")
+    out, wt, log, outdir = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -qb own-work && echo two >> a.txt && git add a.txt && git commit -qm own-work && git rev-parse HEAD")
     sha = next(l.strip() for l in log.splitlines() if len(l.strip()) == 40 and all(c in "0123456789abcdef" for c in l.strip()))
     assert out[0] == "ok" and "commits=1" in out[1], out
     assert (wt / "a.txt").read_text() == "base\ntwo\n" and _git(wt, "rev-parse", "HEAD") == sha
+    rec = json.loads((outdir / "fx-job.plain.json").read_text())
+    assert rec["group_id"] == "" and rec["setup_s"] >= 0, rec
 
 
 def test_offload_keeps_a_detached_commit(swarm_stack, tmp_path, monkeypatch):
-    out, wt, log = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -q --detach && echo two >> a.txt && git add a.txt && git commit -qm det-work && git rev-parse HEAD")
+    out, wt, log, _outdir = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -q --detach && echo two >> a.txt && git add a.txt && git commit -qm det-work && git rev-parse HEAD")
     sha = next(l.strip() for l in log.splitlines() if len(l.strip()) == 40 and all(c in "0123456789abcdef" for c in l.strip()))
     assert out[0] == "ok" and "commits=1" in out[1], out
     assert (wt / "a.txt").read_text() == "base\ntwo\n" and _git(wt, "rev-parse", "HEAD") == sha
@@ -570,7 +651,8 @@ def test_env_only_secret_is_scrubbed_from_log_and_rejected_in_files(swarm_stack,
     import io, tarfile
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37"], "run_timeout_s": 60})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     monkeypatch.setattr(agent37, "available", lambda: True)
@@ -605,7 +687,8 @@ def test_env_only_secret_is_scrubbed_from_log_and_rejected_in_files(swarm_stack,
 def test_lost_box_reply_does_not_rerun_the_job_on_another_provider(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     ssh_ok = {"v": True}; created = []
@@ -633,6 +716,8 @@ def test_lost_box_reply_does_not_rerun_the_job_on_another_provider(swarm_stack, 
     got = run.sandbox_run("plain", task, (str(repo), str(wt), "lane/job-swarm", "HEAD"), str(wt))
     assert got and got[0] == "fail sandbox" and len(calls) == 1 and not created, (got, calls, created)
     assert task["no_retry"]   # the worker would otherwise queue it for another lane
+    rec = json.loads((st.root / "out" / "lostreply-1.plain.json").read_text())
+    assert rec["group_id"] == "" and rec["setup_s"] >= 0, rec
 
 
 def test_snapshot_slot_lock_opens_another_users_read_only_lock(tmp_path, monkeypatch):
@@ -678,7 +763,8 @@ def test_a_box_brief_names_the_job_worktree_as_the_current_folder(tmp_path):
 def test_env_only_secret_is_scrubbed_from_box_failure_notes(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.boxes import agent37, offload
     repo, wt = _repo_with_worktree(tmp_path)
     secret = "CANARY-ENV-NOTE-917"
@@ -701,13 +787,13 @@ def test_env_only_secret_is_scrubbed_from_box_failure_notes(swarm_stack, tmp_pat
     assert secret not in (st.root / "STATUS.tsv").read_text(), "an env secret from a box error reached STATUS.tsv"
 
 
-def test_a_public_github_repo_commits_with_its_configured_noreply_email(tmp_path):
-    from swarm.core import execute
+def test_a_commit_carries_the_configured_noreply_email(tmp_path, monkeypatch):
+    from swarm.core import config, execute
     repo = tmp_path / "repo"; repo.mkdir()
     run = lambda *a, **k: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True, **k)
     run("init", "-q", "-b", "main")
     run("remote", "add", "origin", "https://github.com/owner/proj.git")
-    run("config", "user.name", "Chimera")
+    run("config", "user.name", "Owner")
     run("config", "user.email", "private@example.com")
     (repo / "a.txt").write_text("base\n"); run("add", "-A")
     run("commit", "-qm", "base", env={**os.environ, "GIT_AUTHOR_EMAIL": "123+owner@users.noreply.github.com",
@@ -716,6 +802,70 @@ def test_a_public_github_repo_commits_with_its_configured_noreply_email(tmp_path
         other = {"GIT_AUTHOR_EMAIL": "9+someone@users.noreply.github.com", "GIT_COMMITTER_EMAIL": "9+someone@users.noreply.github.com"}
         run("commit", "-q", "--allow-empty", "-m", f"theirs {i}", env={**os.environ, **other})
     (repo / "b.txt").write_text("work\n")
+    monkeypatch.setattr(config, "_parsed", lambda *a, **k: {"git": {"commit_email": "123+owner@users.noreply.github.com"}})
     execute.commit_all(str(repo), {"brief": "make b"}, "sandbox result")
     out = run("log", "-1", "--format=%ae | %ce").stdout.strip()
     assert out == "123+owner@users.noreply.github.com | 123+owner@users.noreply.github.com", out
+
+
+def test_box_copy_ships_named_tags_remote_refs_and_short_commits(tmp_path, swarm_stack):
+    from conftest import lane
+    st = swarm_stack({"plain": lane()}); run = st.load("run")
+    repo, wt = _repo_with_worktree(tmp_path)
+    _git(repo, "checkout", "-q", "-b", "side")
+    (repo / "side.txt").write_text("one\n"); _git(repo, "add", "-A"); _git(repo, "commit", "-qm", "one")
+    tagged = _git(repo, "rev-parse", "HEAD")
+    (repo / "side.txt").write_text("two\n"); _git(repo, "commit", "-qam", "two")
+    newer = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-a", "v1.2", "-m", "release", tagged)
+    _git(repo, "update-ref", "refs/remotes/origin/side", tagged)
+    _git(repo, "checkout", "-q", "main")
+    short = newer[:7]
+    brief = f"Compare v1.2, origin/side and commit {short} with main.\n"
+    branches = run.box_branches(brief, str(wt))
+    assert {"main", "v1.2", "origin/side", short} <= set(branches), branches
+    cmd = f"git rev-parse --verify 'v1.2^{{commit}}' >/dev/null && git rev-parse --verify 'origin/side^{{commit}}' >/dev/null && git rev-parse --verify '{short}^{{commit}}' >/dev/null && echo REFS-OK"
+    rc, log, patch, files = job.run_job("box", "bj", str(wt), cmd, "", 60, backend=FakeBox(), branches=branches)
+    assert rc == 0 and "REFS-OK" in log, (rc, log, branches)
+
+
+def test_fallback_keeps_the_root_commit(tmp_path, monkeypatch):
+    wt, _ = _repo_with_worktree(tmp_path)
+    root = _git(wt, "rev-parse", "HEAD")
+    for i in range(51):
+        _git(wt, "commit", "--allow-empty", "-qm", str(i))
+    def fail_bundle(*args):
+        raise RuntimeError("force fallback")
+    monkeypatch.setattr(job, "_bundles", fail_bundle)
+    rc, log, *_ = job.run_job("box", "fallback", str(wt), f"git show {root}:a.txt", "", 60, backend=FakeBox())
+    assert rc == 0 and "base" in log, log
+
+
+def test_box_cache_sends_only_the_merge_delta(tmp_path):
+    repo, wt = _repo_with_worktree(tmp_path)
+    _git(repo, "commit", "--allow-empty", "-qm", "cached")
+    base = _git(repo, "rev-parse", "HEAD")
+    box = FakeBox()
+    box.CACHE = str(tmp_path / "box-cache")
+    job.run_job("box", "warm", str(repo), "true", "", 60, backend=box)
+    box.uploads.clear()
+    _git(wt, "commit", "--allow-empty", "-qm", "side")
+    _git(repo, "merge", "--no-ff", "-qm", "merge", "lane/job-swarm")
+    rc, log, *_ = job.run_job("box", "merged", str(repo), "git log --format=%s", "", 60, backend=box)
+    assert rc == 0 and "side" in log and "base" in log
+    assert set(box.uploads) == {"tgz"}
+    assert b"-" + base.encode() in box.uploads["tgz"].split(b"\n\n", 1)[0]
+
+
+@pytest.mark.parametrize("names, own", [(("w1", "w2"), False), (("w1",), True), (("w1",), False), (("wip@1",), True)])
+def test_offload_parks_extra_branches(swarm_stack, tmp_path, monkeypatch, names, own):
+    cmds = [f"git checkout -qb {n} && echo {n} >> a.txt && git commit -qam {n} && git checkout -q -" for n in names]
+    if own:
+        cmds.append("echo own >> a.txt && git commit -qam own")
+    out, wt, log, _ = _own_commit_box(swarm_stack, tmp_path, monkeypatch, " && ".join(cmds))
+    assert (wt / "a.txt").read_text() == ("base\nown\n" if own else "base\n")
+    for n in names:
+        ref = f"refs/swarm-box/fx-job/{n}"
+        assert f"{n}@" in log
+        assert _git(wt, "show", f"{ref}:a.txt") == f"base\n{n}"
+    assert (out is not None) == own

@@ -5,7 +5,7 @@ root (the `swarm` script) hands them to wire(). The core modules read them as at
 import os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 
 from swarm.core import brief as _brief, claim, execute as _execute, flat as _flat, gates, pools, reviews, jobproc as _jobproc, worker as _worker, worktree as _worktree
-from swarm.core import brief as brief_reason, prompt as frames, release as deploy
+from swarm.core import brief as brief_reason, prompt as frames, release as deploy, settings
 from swarm.core.config import NOOP_RETRY_LINE, load, noop_expected, reexec_uv, retry_brief, retry_lane
 from swarm.core.config import save_routing as _save_routing
 from swarm.core.privacy import secret_value
@@ -37,10 +37,11 @@ def _load_globals():
     """Refresh the tuning and repo values from the live pools.R/S config (import and routing reload share this)."""
     global TOTAL, GO_STOP, STEP, SPACING, SUBQ_MAX, HARD_LIMIT, PROGRESS_WINDOW, POLL, W, PUBLIC, SAFE, SHARED
     global MAX_ATTEMPTS, RATE_ATTEMPTS, GO_MAX_AGE_S, METER_RETRY_S, MEM_RESERVE_KB, HEAVY_BYTES, HAMSTER_MAX
-    global DEFAULT_PRIORITY, PROVIDER_RETRY_S, AFTER_GRACE_S, STREAM_QUIET_S, STALL_WORK_S, STALL_REVIEW_S, STALL_DEVIN_S
+    global DEFAULT_PRIORITY, PROVIDER_RETRY_S, AFTER_GRACE_S, STREAM_QUIET_S, STALL_WORK_S, STALL_REVIEW_S
     T = lambda k: routing.tuning(pools.R, k)
-    TOTAL, STEP, SPACING, GO_STOP = S["total"], S["step_s"], S["spacing_s"], pools.R["quota"]["go_stop_percent"]
-    SUBQ_MAX, HARD_LIMIT, PROGRESS_WINDOW, POLL = S["subq_max_bytes"], S["hard_limit_s"], S["progress_window_s"], S["poll_s"]
+    own = lambda k: settings.get(k, {**pools.R, "schedule": S})
+    TOTAL, STEP, SPACING, GO_STOP = S["total"], own("schedule.step_s"), own("schedule.spacing_s"), own("quota.go_stop_percent")
+    SUBQ_MAX, HARD_LIMIT, PROGRESS_WINDOW, POLL = (own(f"schedule.{k}") for k in ("subq_max_bytes", "hard_limit_s", "progress_window_s", "poll_s"))
     W, PUBLIC, SAFE, SHARED = pools.R["repos"]["workspace"], pools.R["repos"]["public"], pools.R["repos"]["safe"], tuple(pools.R["repos"]["shared_dirs"])
     MAX_ATTEMPTS, RATE_ATTEMPTS = int(T("max_attempts")), int(T("rate_attempts"))
     GO_MAX_AGE_S, METER_RETRY_S = float(T("go_max_age_s")), float(T("meter_retry_s"))
@@ -48,7 +49,7 @@ def _load_globals():
     HAMSTER_MAX = int(T("hamster_max"))
     DEFAULT_PRIORITY, PROVIDER_RETRY_S = int(T("default_priority")), float(T("provider_retry_s"))
     AFTER_GRACE_S, STREAM_QUIET_S = float(T("after_grace_s")), float(T("stream_quiet_s"))
-    STALL_WORK_S, STALL_REVIEW_S, STALL_DEVIN_S = (int(T(k)) for k in ("stall_work_s", "stall_review_s", "stall_devin_s"))
+    STALL_WORK_S, STALL_REVIEW_S = (int(T(k)) for k in ("stall_work_s", "stall_review_s"))
 USED_TTL = 10   # pools.used_up() caches one lane's answer this long
 
 start_lock = threading.Lock()
@@ -75,7 +76,7 @@ def reload_routing():
         if "tuning" not in new: pools.R.pop("tuning", None)   # a removed tuning block falls back instead of keeping stale values
         _load_globals()
         for k, l in pools.R["lanes"].items():
-            fresh = (l["model"] if l["tool"] == "opencode" else None, l["gateway"], l["privacy"] != "any", l["cap"])
+            fresh = pools.lane_row(l)
             if k not in pools.LANES or pools.LANES[k][3] != l["cap"]:
                 pools.cap[k] = l["cap"]
             pools.LANES[k] = fresh
@@ -138,6 +139,7 @@ def main():
     only_installed("swarm run")
     signal.signal(signal.SIGTERM, on_term)   # before any startup work: a stop at any point saves WIP like a restart
     signal.signal(signal.SIGINT, on_term)
+    threading.Thread(target=_execute.stop_watch, daemon=True).start()
     deploy.mark_running()
     sandbox.cleanup_snaps()
     sandbox_a37._load(_offload.attach_boxes())   # adopt boxes a previous process left; those with a recorded job stay with it

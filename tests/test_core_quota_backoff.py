@@ -84,6 +84,6 @@ def test_an_outage_pauses_and_requeues_unchanged_and_neither_it_nor_a_rate_wait_
     assert run.paused.get("g", 0) > time.time(), run.paused
     rows = rows_for(run, "t-out")
     assert any(c[3] == "outage" for c in rows), rows
-    monkeypatch.setattr(cli, "hooks", SimpleNamespace(telemetry=SimpleNamespace(status_success=lambda r: True)))
+    monkeypatch.setattr(cli, "_telemetry", SimpleNamespace(status_success=lambda r: True))
     assert cli.lane_rate(rows, "opencode") == (0, 0), rows
     assert cli.lane_rate(rows + [["00:00Z", "opencode", "t-last", "requeued", "rate limit", ""]], "opencode") == (0, 0)

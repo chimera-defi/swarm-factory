@@ -7,7 +7,7 @@ from fixtures_land import add_worktree, land_cfg, make_branch, ready, train_stat
 
 def test_box_test_timeout_is_cached_then_retried_after_ttl(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"plain": lane()})
-    import merge_train as M
+    from swarm.core.landing import train as M
     point_root(st.root, M)
     root, repo = st.root, mkrepo(tmp_path / "repo")
     make_branch(repo, "to", [("a.txt", "changed\n")])

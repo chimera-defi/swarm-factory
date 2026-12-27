@@ -28,7 +28,7 @@ def cfg_module(monkeypatch):
 
 def _example(tmp_path, name="routing.json", edit=None):
     r = json.loads(EXAMPLE.read_text())
-    r["site"].update(launcher="claude-launcher", coordinator="coordinator-a", fallback="status-desk")
+    r["site"].update(launcher="launcher-a", coordinator="coordinator-a", fallback="status-desk")
     if edit: edit(r)
     p = tmp_path / name
     p.write_text(json.dumps(r))

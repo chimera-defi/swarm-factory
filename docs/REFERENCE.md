@@ -11,7 +11,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | Command | What it does |
 |---|---|
 | `run` | The queue runner, in the foreground. Ctrl-C saves unfinished work and requeues it. |
-| `drain` | Start no new jobs. Running jobs finish. It stays on until you run `resume`. |
+| `drain` | Start no new jobs. Running jobs finish. It ends with `resume`, or by itself after 4 hours. |
 | `resume` | Allow starts again. |
 | `doctor [LANE...]` | One real model call per lane, with the exact error if it fails. This spends model usage. |
 | `caps [LANE=N...]` | Show or set how many jobs each lane runs at once. |
@@ -30,7 +30,7 @@ Run commands as `current/swarm <command>` from the swarm checkout. `current` poi
 | `wait ID... [--timeout S]` | Block until the jobs end. |
 | `search WORDS` | Search the web (not swarm jobs). |
 | `cancel ID --why TEXT` | Stop a job in any state, without requeuing it. |
-| `drop ID --why REASON` | Close a queued brief you no longer want. `drop --help` lists the accepted reasons. |
+| `drop ID --why REASON` | Close a queued brief you no longer want. REASON starts with one of `dup-of:ID`, `landed:SHA`, `superseded-by:ID`, `operator: text`, `void: text` or `rejected:CODE`; `drop --help` lists the codes. A dropped id cannot be used again. |
 
 ### Land and maintain
 
@@ -97,11 +97,11 @@ Swarm keeps state in its checkout. `SWARM_ROOT` overrides the location.
 
 ## Config
 
-The config is JSON at `~/.config/crss/routing.json`. `SWARM_ROUTING` points at another file, and `CRSS_HOME` at another directory. Start from [the example](../examples/routing.example.json).
+The config is JSON at `~/.config/swarm/routing.json`. `SWARM_ROUTING` points at another file, and `CRSS_HOME` at another directory. An installation that only has the older `~/.config/crss/routing.json` keeps using it. Start from [the example](../examples/routing.example.json).
 
 The runner re-reads the file while running. If the live file is broken, it falls back to the newest good `routing.bak-*` backup.
 
-Required sections are `lanes`, `kinds`, `repos`, `quota` and `schedule`.
+Required sections are `lanes`, `kinds`, `repos` and `schedule`. `schedule` needs only `total`.
 
 ### lanes
 
@@ -109,16 +109,16 @@ A lane is one way to run a model: a command line tool plus a model.
 
 | Key | Meaning |
 |---|---|
-| `tool` | The command line tool, for example `opencode`, `claude` or `devin`. A `claude` lane runs `/usr/bin/claude`. |
+| `tool` | The command line tool, for example `opencode`, `claude` or `devin`. The lane's `bin` names another program. |
 | `model` | Model name passed to the tool. Not needed for `grok` or `subq`. |
 | `gateway` | Who serves the model. |
 | `privacy` | `public`, `safe` or `any`: which repos the lane may see. |
 | `cap` | Jobs this lane runs at once. `0` turns it off. |
 | `time_limit_s` | Time limit per job. |
-| `cost` | A free-text note about what the lane costs. |
+| `cost` | A free-text note about what the lane costs. What the swarm goes by is `billing`, with `job_usd` and `daily_usd` as spending limits. |
 | `pinned_only` | Only briefs that name the lane may use it. |
 
-### kinds, repos, quota, schedule
+### kinds and repos
 
 | Key | Meaning |
 |---|---|
@@ -129,8 +129,6 @@ A lane is one way to run a model: a command line tool plus a model.
 | `repos.shared_inputs` | Per project (repo top-level path): shared file and directory inputs staged once per box group, pristine between members; refused when private on a public lane, secret or escaping links. |
 | `repos.parallel` | `true` or a list of repos that may run several jobs at once. They branch from the default branch. |
 | `repos.unowned` | Repo names that are never built or landed. |
-| `schedule.total` | Jobs running at once, across all lanes. |
-| `schedule.hard_limit_s` | Upper time limit the runner applies. |
 
 ### review
 
@@ -166,11 +164,371 @@ The example config has no `landing` block. Without one, swarm merges only into i
 
 | Key | Meaning |
 |---|---|
-| `limits.job_mem_max` | Memory limit for each job, for example `"4G"`. |
+| `bounds` | Lane name -> `[lowest, highest]` cap that automatic cap changes keep to. |
+| `agent37.big_tree_bytes` | A tracked tree above this size (default 1 GB) ships on a vm box. |
 | `tuning.max_attempts` | Attempts before a job is listed in `STUCK.md`. |
 | `tuning.default_priority` | Priority when a brief sets none. |
 | `tidy.out_days` | Days to keep job logs. |
 | `tidy.min_free_pct`, `tidy.work_max_gb` | Disk limits that guide clean-up. |
-| `agent37.big_tree_bytes` | A tracked tree above this size (default 1 GB) ships on a vm box. |
 
-The `site` block names your own people and paths for notifications. Keep the block from the example. An empty `site.bus` posts nothing.
+### Optional settings
+
+Nothing here is needed for a first run. The `site` keys hold the names and paths of your own installation. A setting that is not in your file has the default below, and an empty default means the feature is off. `swarm config` prints the same list with your values, `swarm config WORD` filters it, and `swarm config --check` validates the file. For `lanes.NAME.*`, use the name of your lane.
+
+The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in the config: `frames.build`, `frames.rv`, `frames.scan` and `frames.plan` replace the `head` and `tail` put around a brief of that type, `frames.deepseek_line` is the line DeepSeek models get, and `frames.templates` adds text for the jobs whose `lanes`, `kinds`, `ids` or `requires` (a phrase in the brief) match.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `site.notify_cmd` | `[]` | Command that sends an alert to you, as a list; {to}, {kind}, {subject} and {text} are filled in. Empty: alerts go to the log only. |
+| `site.session_cli` | `""` | Path of a tool that lists and messages agent sessions. Empty: jobs never message a session. |
+| `site.passthrough` | `{}` | Extra `swarm` subcommands that run another program: name -> command list. |
+| `site.sender` | `"swarm"` | Name the swarm signs its messages with. |
+| `site.session_prefix` | `""` | Prefix your terminal multiplexer puts before session names. |
+| `site.adapters_dir` | `""` | Folder with your own tool adapters, one file per tool (docs/ADAPTERS.md). Empty: only the built-in ones. |
+| `site.host_name` | `""` | Label for this machine in telemetry. Empty: the host name. |
+| `site.job_rules` | `""` | Text added to every job prompt, for example your tool-chain rules. |
+| `site.asks_file` | `""` | Path of a Markdown file with your open requests, one table row each (number, date, request, who, state). Empty: not used. |
+| `site.gated_words` | `[]` | Regular expressions. A request that matches waits for you: no brief is drafted from it. |
+| `site.automated_prefixes` | `[]` | First words of the ids of jobs that nobody waits for, besides the swarm's own; they end silently. |
+| `site.todo_file` | `""` | A Markdown list of steps only you can do; a dated entry for `operator` adds its line there. Empty: not used. |
+| `site.todo_heading` | `""` | Text of the heading its lines go under. Empty: the first heading. |
+| `site.noop_ok_prefixes` | `[]` | Job id prefixes whose jobs may finish without changing a file. |
+| `site.launcher` | `"launcher"` | Session that gets questions and blockers. The default name stands for nobody. |
+| `site.coordinator` | `"coordinator"` | Session that gets landing and queue reports. The default name stands for nobody. |
+| `site.status` | `"swarm-status"` | Name reports are sent under and to. |
+| `site.fallback` | `"swarm-status"` | Recipient of a finished job whose asker is unknown. |
+| `site.audit` | `"audit"` | Recipient of messages that only need to be on record. |
+| `site.org` | `""` | Your GitHub organisation. |
+| `site.bus` | `""` | Path of a message-bus command line tool. Empty: no bus messages. |
+| `site.owners` | `{}` | Session -> the repos it looks after; it gets their reports and lands them. |
+| `site.desks` | `{}` | A session -> the session that reads its mail. |
+| `site.base_owners` | `[]` | Sessions that may own a job id by its first word. |
+| `site.retired` | `{}` | A session that is gone -> the one that reads its mail. |
+| `site.own_sessions` | `[]` | Name prefixes of sessions that are restarted last. |
+| `site.priv_reports` | `"~/.swarm/priv_reports"` | Folder for reports that must not enter a repo. |
+| `site.rulings` | `"~/.swarm/rulings"` | Folder where a brief that asks for one row per branch leaves its table. |
+| `site.workspace_roots` | `[]` | Folders searched for a repo named without a path. |
+| `site.private_paths` | `[]` | Path patterns whose briefs stay off public lanes. |
+| `site.project_prefixes` | `[]` | Folder prefixes left out of project names in the token report, longest first. |
+| `site.usual_places` | `[]` | Folders a job is told to look in instead of searching the whole disk. |
+| `site.routing_docs` | `[]` | Documents whose lane table is kept up to date. |
+| `site.first_repos` | `[]` | Words on a brief's first line that put it at the front of the queue. |
+| `site.first_jobs` | `[]` | Job id prefixes that go to the front of the queue. |
+| `site.supply_only` | `{}` | Repo name -> regular expression of the only paths automatic module passes may read. |
+| `site.supply_words` | `[]` | Regular expressions of paths automatic module passes skip, besides vendored, test and build files. |
+| `site.opencode_key` | `"~/.config/swarm/secrets/opencode.key"` | Key file of the OpenCode lanes. |
+| `site.omp_key` | `"~/.config/swarm/secrets/omp.key"` | Key file of the media and search service. |
+| `site.agent37_key` | `"~/.config/swarm/secrets/agent37.key"` | Key file of the Agent37 sandboxes. |
+| `site.hamster_secrets` | `"~/.config/swarm/secrets/hamster"` | Folder of the Hamster login files. |
+| `site.hamster_instance` | `""` | Hamster instance to use. |
+| `site.hamster_org` | `""` | Hamster organisation to use. |
+| `site.opencode_db` | `"~/.local/share/opencode/opencode.db"` | OpenCode's own database, read for token counts. |
+| `site.token_usage` | `""` | File of token use written by another tool. Empty: not read. |
+| `site.meters_file` | `"~/.config/swarm/meters.json"` | File of hand-read quota meters. |
+| `site.mailbox_usage` | `""` | File with your Claude plan's use as JSON. Empty: that meter is not read. |
+| `site.mailbox_registry` | `""` | File that maps mailboxes to sessions. Empty: none. |
+| `site.mergiraf_bin` | `"~/.local/bin/mergiraf"` | Path of mergiraf when it is not on PATH. |
+| `site.doctor_cache` | `"~/.cache/swarm-doctor"` | Cache folder of `swarm doctor`. |
+| `site.sysstat_dir` | `"/var/log/sysstat"` | Folder of sar files for host load history. Missing: skipped. |
+| `site.local_state` | `"~/.local/state"` | Folder of local state a job may not land. |
+| `site.ledger` | `""` | Folder of your task ledgers. Empty: the folder above the swarm's. |
+| `site.drafts` | `""` | Folder outside git for the drafts a job writes. Empty: one beside the ledgers. |
+| `site.repeats` | `""` | File of repeated requests. Empty: none. |
+| `site.dup_lint` | `""` | Path of a duplicate-code checker. Empty: none. |
+| `site.weekly_limit` | `""` | File with a weekly token limit. Empty: none. |
+| `site.box_host` | `""` | SSH target of the job server the load alarm reads. Empty: skipped. |
+| `site.box_key` | `""` | SSH key file for it. |
+| `ops.addons` | `[]` | Optional housekeeping groups the tick runs: operator (host upkeep, digest, ledgers) and feedback (briefs from user feedback). |
+| `ops.duties_off` | `[]` | Names of single tick duties to skip. |
+| `ops.brief_tail` | `"Keep the change small and run its check end to end."` | Text added to every brief the tick writes itself. |
+| `ops.units` | `[]` | systemd user units the health check keeps running. |
+| `ops.watch_sessions` | `[]` | Agent sessions the health check expects to be alive. |
+| `ops.service_unit` | `"swarm.service"` | systemd user unit of the runner, for restart and age checks. |
+| `ops.apt_upgrade` | `false` | Install security updates with sudo apt-get in the quiet hours. |
+| `ops.apt_reboot` | `false` | Reboot when an update asks for it. |
+| `ops.session_restart` | `false` | Restart idle agent sessions after a tool update. |
+| `ops.restart_protect` | `""` | Regular expression of sessions that are never restarted. Needed for ops.session_restart. |
+| `ops.quiet_hours` | `[1, 5]` | Hours (UTC) in which host upkeep may run: from the first up to the last. |
+| `ops.digest_hour` | `6` | Hour (UTC) of the daily digest. |
+| `ops.deps_refresh` | `[]` | Repos whose lock files get a weekly refresh pull request. |
+| `ops.deps_merge` | `false` | Merge a dependency pull request once its checks pass. |
+| `ops.deps_footer` | `""` | Text at the end of a dependency pull request, for example a signature. |
+| `ops.deps_tests` | `""` | Test command for a dependency refresh. Empty: the repo's landing.tests command. |
+| `ops.due_duties` | `[]` | Dated ledger entries the tick may act on, by key. |
+| `ops.due_hourly` | `[]` | Of those, the entries that repeat every hour and wake their session until they are closed. |
+| `ops.companion_repo` | `""` | Repo in the workspace that the tick keeps installed from its main branch. |
+| `ops.companion_install` | `[]` | Command that installs the companion repo, run in its checkout. |
+| `ops.land_target` | `0` | Merges a day you aim for; 0 shows none and raises no alarm. |
+| `ops.ready_max` | `0` | Reviewed branches waiting for two hours before an alarm; 0 is off. |
+| `ops.disk_alarm_pct` | `90` | Disk use that raises an alarm. |
+| `ops.queue_low_wake` | `[]` | Sessions woken once when fewer than ten briefs were queued for ten minutes. |
+| `ops.timezone` | `""` | Time zone of the reports, for example Europe/Lisbon. Empty: this machine's own. |
+| `tick.daily_usd` | `10` | Dollars a day at which the pay-per-use lanes stop. |
+| `tick.promo_usd` | `null` | Dollars a day at which the promo lanes stop. Unset: no limit. |
+| `tick.offload_target_pct` | `0` | Share of jobs you aim to run off this machine; 0 shows none. |
+| `tick.offload_load` | `-1` | Load above which jobs move to a box. Negative: cores times tick.offload_load_frac. |
+| `tick.offload_load_frac` | `0.5` | Share of the cores that counts as loaded when tick.offload_load is negative. |
+| `tick.offload_jobs` | `5` | Jobs on this machine above which new ones move to a box. |
+| `tick.offload_big_bytes` | `0` | A repo with more tracked bytes than this runs on a box. 0: tuning.heavy_bytes. |
+| `tick.offload_heavy_s` | `0` | A job whose earlier run took this many seconds runs on a box. 0: not looked at. |
+| `tick.host_floor` | `3` | Jobs that can only run here may still start under high load while fewer than this many run here. |
+| `tick.devin_floor` | `3` | Jobs of the devin tool that may still start here under high load. |
+| `tick.devin_stop_pct` | `90` | Daily use of a Devin plan, in percent, that stops new paid jobs. |
+| `schedule.host_reserve` | `4` | Most slots on this machine kept for briefs that say where: host. |
+| `schedule.host_jobs` | `-1` | Jobs at a time on this machine. Negative: half the cores. |
+| `schedule.host_cpu_pct` | `0` | CPU ceiling of all jobs here together, in percent of one core. 0: half the cores. |
+| `schedule.load_stop` | `-1` | Load that stops new starts here. Negative: the number of cores. |
+| `schedule.load_resume` | `-1` | Load below which starts resume. Negative: three quarters of the cores. |
+| `brief.kind_prefixes` | `{}` | Job id prefixes you use for a kind of work, besides the ids the swarm writes itself: read_only (looks, changes nothing), scan and docs (light box), land (ends in a merge), solo (shares no box) -> list. |
+| `tick.meter_lanes` | `[]` | Lanes that need a working quota reading before they get more slots. |
+| `tick.never_park` | `[]` | Lanes whose slots are never set to zero for a used-up quota. |
+| `quota.target_pct` | `25` | Share of a plan's window its lane aims to use, in percent. |
+| `rebalance.live` | `false` | Move slots between lanes. false: only log what it would do to REBALANCE.tsv. |
+| `rebalance.ceiling` | `8` | Most slots it gives one lane. |
+| `rebalance.band` | `10` | Points of quota use ahead of or behind an even spend that count as even. |
+| `rebalance.moves` | `3` | Most slots moved from one lane to another in one pass. |
+| `rebalance.reversal_s` | `1800` | Seconds before a move may be undone. |
+| `rebalance.stale_s` | `21600` | Age at which a quota reading no longer moves slots. |
+| `rebalance.landed_hours` | `24` | Hours over which the share of landed work is compared. |
+| `rebalance.idle_s` | `300` | Seconds without a start while work waits before a lane counts as idle. |
+| `tick.self_fix` | `false` | Let the swarm write briefs against its own code. |
+| `landing.no_merge` | `[]` | Parts of a remote URL whose repos are never merged by the swarm. |
+| `landing.lane` | `"any"` | Lane for landing jobs. |
+| `landing.per_tick` | `15` | Branches of one repo tested in one landing pass. |
+| `landing.wait_s` | `600` | Seconds swarm-land waits for another landing pass to end. |
+| `landing.undo_file` | `"reports/UNDO_BRANCHES.txt"` | List of branches that must never merge, one a line, under the swarm folder or the repo. |
+| `landing.behaviour_files` | `[]` | Hook files of the coding agent that may land like any file; a live hook file not listed waits for its owner. A name or the end of a path. |
+| `landing.verdict_words` | `[]` | Extra review verdicts recorded as the reviewer wrote them, for example "ship-ok"; "not ship-ok" counts too. They never merge a branch. |
+| `landing.trailer` | `""` | Trailer line for merge commits. Empty: none. |
+| `landing.requirements_file` | `""` | File a branch that changes code must also update, in repos that keep it, for example REQUIREMENTS.md. A branch without it lands with a note. Empty: not checked. |
+| `landing.visual_proof` | `{}` | Screenshots a change to pages must show, for example {"widths": [390, 1280], "themes": ["light", "dark"]}. Empty: not asked for. |
+| `landing.mergiraf_sha256` | `[]` | Accepted checksums of the mergiraf merge driver. Empty: any. |
+| `landing.scan_repos` | `[]` | Repos, by name or path, whose branches may not land with a server address, a login, a key or a value of this file in their added lines. |
+| `landing.scan_private_files` | `[]` | Path patterns of files in those repos that you never publish: names from this file may stand there, addresses, logins and keys may not. One without a slash means the top folder. |
+| `landing.test_timeout_s` | `1500` | Time limit of one landing test run. |
+| `landing.remote_tests_cmd` | `[]` | Command that runs a test command on another machine; {dir} and {cmd} are filled in. Empty: tests run here. |
+| `schedule.total` | `4` | Jobs running at once, across all lanes. |
+| `schedule.step_s` | `10` | Seconds between two raises of a lane's cap. |
+| `schedule.spacing_s` | `1` | Seconds between two starts at one provider. |
+| `schedule.limit_s` | `1200` | Longest expected time of the jobs that swarm groom merges into one. |
+| `schedule.hard_limit_s` | `2400` | Time limit that no job passes, progress or not. |
+| `schedule.progress_window_s` | `300` | A job at its time limit runs on while its last output is newer than this. |
+| `schedule.poll_s` | `5` | Seconds between two checks of a running job. |
+| `schedule.subq_max_bytes` | `200000` | Longest diff sent to a review tool that has no checkout. |
+| `limits.job_mem_max` | `"4G"` | Memory cap of one job on this machine. |
+| `quota.go_stop_percent` | `{}` | Used share of a plan window, in percent, at which its lanes stop: {rolling, weekly, monthly}. |
+| `archive.keep` | `[]` | Jobs whose branches are never archived. |
+| `archive.ledger_files` | `[]` | Files whose edit has to land: a branch that changes one is not archived as a report. |
+| `limits.min_free_mem_kb` | `0` | Free memory needed to start a job. 0: a tenth of this machine's memory, at most 4 GB. |
+| `limits.surge_load_per_core` | `0.7` | Load per core below which extra jobs may start. |
+| `limits.lane_cap_ceiling` | `0` | Highest cap a lane may be given. 0: no ceiling. |
+| `tuning.job_token_cap` | `0` | Tokens after which an OpenCode job is stopped; its work so far is kept. 0: no cap. |
+| `tuning.skip_superseded_reviews` | `true` | Skip the review of a commit that a newer one of its branch replaced. |
+| `tuning.max_attempts` | `4` | Attempts before a job is listed in STUCK.md. |
+| `tuning.rate_attempts` | `4` | Attempts of a job that a provider refused for its rate limit. |
+| `tuning.go_max_age_s` | `18000` | Age in seconds at which a quota reading no longer counts. |
+| `tuning.meter_retry_s` | `300` | Seconds before a failed quota reading is tried again. |
+| `tuning.mem_reserve_kb` | `1000000` | Memory kept free when jobs on this machine get their limits. |
+| `tuning.heavy_bytes` | `10000000` | Tracked bytes above which a repo counts as heavy. |
+| `tuning.hamster_max` | `26000` | Longest diff, in bytes, that a Hamster lane reviews. |
+| `tuning.default_priority` | `5` | Priority of a brief that sets none. |
+| `tuning.provider_retry_s` | `60` | Seconds a provider rests after it refused a job. |
+| `tuning.after_grace_s` | `120` | Seconds a brief with `after:` waits for a job id that does not exist yet. |
+| `tuning.stream_quiet_s` | `20` | Seconds without output after which a finished answer counts as complete. |
+| `tuning.stall_work_s` | `300` | Seconds without output before a build counts as stuck. |
+| `tuning.stall_review_s` | `900` | Seconds without output before a review counts as stuck. |
+| `tuning.token_cap_arm` | `false` | Trial: only half the jobs run with tuning.job_token_cap. |
+| `git.commit_name` | `""` | Author name of job commits. Empty: the repo's own git config. |
+| `git.commit_email` | `""` | Author address of job commits. Empty: the repo's own git config. |
+| `fill.skip_words` | `[]` | Repos and paths whose name contains one of these are never picked for automatic scans. |
+| `fill.kinds` | `{}` | Scan texts by name, replacing or adding to the built-in ones. |
+| `fill.tail` | `""` | Text added to every automatic scan. |
+| `fill.skip` | `["gaps", "docs", "audit", "perf", "edge", "lint", "cover", "docs2", "slim"]` | Scans that `swarm fill` does not queue. |
+| `fill.surge` | `["lint", "cover", "docs2", "edge", "perf", "slim"]` | Scans used to fill free slots. |
+| `fill.surge_max` | `0` | Most scans and module passes queued by the swarm itself in one tick to fill free slots. 0: none. |
+| `fill.swarm_repeat_h` | `6` | Hours before a scan of a repo repeats when only the swarm has changed it. |
+| `fill.supply_open` | `6` | Module passes of one repo that may wait or run at a time. |
+| `tick.refill_below` | `0` | The tick runs `swarm fill` when fewer briefs than this are queued. 0: never. |
+| `refill.enabled` | `false` | Draft new briefs from the asks file when the queue runs low. |
+| `refill.low` | `40` | Queued briefs under which it drafts. |
+| `refill.full` | `60` | Queued briefs up to which it drafts. |
+| `refill.lane` | `"any"` | Lane that drafts them. |
+| `feedback.lane` | `"any"` | Lane that drafts briefs from feedback. |
+| `groom.auto` | `[]` | Upkeep of the queue that changes it: fill merges automatic scans of one repo, park sets old briefs aside. Without them it only says what it would do. |
+| `groom.batch_n` | `6` | Most jobs merged into one. |
+| `groom.park_hours` | `72` | Age at which a waiting brief may be parked. |
+| `groom.park_pri` | `8` | A brief of this priority or more urgent is never parked. |
+| `groom.park_depth` | `3` | Only a brief that was continued this many times, or is in STUCK.md, is parked. |
+| `repos.extra_private` | `[]` | Paths of private repos outside the workspace. |
+| `frames.enabled` | `true` | Wrap a brief in the frame of its type. |
+| `frames.ab` | `1` | Share of the jobs that get a frame, 0 to 1. Below 1 is a trial that compares the two groups. |
+| `frames.off_lanes` | `[]` | Lanes that never get a frame. |
+| `frames.build_good` | `false` | Trial: add the line that says what a good build looks like. |
+| `frames.context_pack` | `false` | Trial: add a short pack of the files a build will need. |
+| `frames.eval_gate` | `false` | Use a prompt text only when `frame_evals.json` has a result for exactly that text. |
+| `frames.salts` | `{}` | Trial name -> word that splits its jobs in two groups; a new word makes a new split. |
+| `tidy.out_days` | `14` | Days to keep job logs. |
+| `tidy.archive_days` | `190` | Days to keep archived logs. |
+| `tidy.roots` | `[]` | Folders besides work/ and out/ in which clean-up may delete the worktrees of finished jobs. |
+| `tidy.load_max` | `0` | Load above which clean-up waits. 0: 0.7 per core. |
+| `tidy.work_max_gb` | `150` | Most space the worktrees of the jobs may take, in GB. |
+| `tidy.min_free_pct` | `15` | No job starts when less than this share of the disk is free and also less than tidy.min_free_gb. |
+| `tidy.min_free_gb` | `20` | The second half of that rule, in GB. |
+| `tidy.tmp_globs` | `[]` | Extra name patterns in the temp directory that clean-up may delete after a day. "name-*/file": only when that file is inside. The swarm's own are built in. |
+| `tidy.tmp_dirs` | `[]` | Folders in the temp directory whose entries clean-up may delete after three days, for example one a tool keeps its scratch files in. |
+| `tidy.archive_dirs` | `[]` | Extra folders in the swarm directory whose week-old briefs move to done/. |
+| `tidy.keep_dirs` | `[]` | Folder names in the swarm directory that clean-up leaves alone. |
+| `privacy.markers` | `{}` | Extra private words: name -> regular expression. A brief that matches never goes to a public lane. |
+| `review.sensitive` | `[]` | Regular expressions. A change with a matching path or changed line always gets a full review and a second, adversarial one, for example "(^|/)auth/". |
+| `review.shrink_low_risk` | `false` | Skip the review of docs-only changes and shorten the review of tiny ones. |
+| `review.holdout` | `0.25` | Share of jobs that keep the full review anyway, to compare against. |
+| `review.tiny_lines` | `15` | Most changed lines of a tiny change. |
+| `review.ask_cmd` | `{}` | Reviewers outside the lanes for `swarm ask`: name -> command list; {file} is the prompt file. |
+| `gateway.url` | `""` | Its local address, for lanes with via_gateway. Empty: off. |
+| `gateway.key_file` | `""` | File with its key. |
+| `meter.browser_model` | `""` | Model of the Claude session that reads a lane with meter: browser. Empty: its default. |
+| `meter.browser_permission_mode` | `""` | Permission mode of that session. It runs unattended in your own signed-in browser: a mode that asks cannot finish, one that does not ask may do anything there. Empty: its default. |
+| `prices.models` | `{}` | Dollars per million tokens: part of a model id -> {in, out, cache}; the longest match counts. A model without a price is shown as unknown. |
+| `pulse.targets` | `{}` | Targets shown next to the figures in `swarm pulse`. |
+| `pulse.baselines` | `{}` | Earlier figures shown for comparison in `swarm pulse`. |
+| `media.base_url` | `""` | Address of the media API (APIMart's request shape). Empty: media jobs are off. |
+| `media.key` | `""` | Its key, as env:NAME or file:PATH. |
+| `media.default_models` | `{}` | Media model per kind, video and music, each as MODEL or MODEL@VERSION (for video @RESOLUTION). |
+| `media.prices` | `{}` | Dollars per unit: model -> price. A model without a price is refused. |
+| `media.price_units` | `{}` | What a price is for: model -> second, clip or track. Unset: seconds for video, one track for music. |
+| `media.job_usd` | `0` | Most one job may spend on media, in dollars. 0: media jobs are refused. |
+| `media.day_usd` | `0` | Most all jobs may spend on media in a day (UTC), in dollars. |
+| `spotlight.url` | `""` | Address of a service that shortens long tool output, for lanes with `spotlight`. Empty: off. |
+| `spotlight.key` | `""` | Its key file. Empty: the address is a proxy that adds the key. |
+| `telemetry.export_names` | `{}` | Provider name in the public export: lane -> name. A lane that is not listed shows its provider. |
+| `telemetry.study_from` | `""` | First day (YYYY-MM-DD) of the daily token study of site.token_usage. Empty: the first recorded job. |
+| `schedule.restart_min_gap_s` | `0` | Seconds between two restarts of the service for new code; `swarm restart --now` ignores it. |
+| `search.url` | `""` | Address of a web search API for jobs. Empty: off. |
+| `search.key` | `""` | Its key, as env:NAME or file:PATH. |
+| `sandbox.provider` | `["ssh", "agent37"]` | Box providers to try, in order: a file name in src/swarm/boxes/providers or in sandbox.provider_dir. |
+| `sandbox.provider_dir` | `""` | Folder with your own box providers, one Python file each. |
+| `sandbox.run_timeout_s` | `1800` | Time limit of a where: sandbox command. |
+| `sandbox.group_max` | `3` | Most briefs of one repo that share a box run, 1 to 6. |
+| `sandbox.box_wait_s` | `3600` | Seconds a heavy brief waits for a free box before it runs here. |
+| `sandbox.cache_dir` | `""` | Directory for cached git bundles. Empty: swarm-snap-cache in your cache directory. |
+| `sandbox.host_repo` | `""` | Repo a Devin cloud sandbox is started from, as owner/name. |
+| `export.public` | `[]` | Values of this file that may appear in the public copy, for example the name of your public organisation. |
+| `export.private` | `[]` | Further words the public copy must not contain. |
+| `export.remote` | `""` | Git address of the public copy. Empty: nothing is published. |
+| `export.author` | `""` | `Name <address>` on the public commits. Empty: as on the last public commit; the first one gets a neutral name. |
+| `export.alert` | `""` | Session that is told when a sync fails. Empty: nobody. |
+| `export.test_cmd` | `""` | Shell command that tests the public copy, run in it. Empty: its own test suite. |
+| `export.review_cmd` | `[]` | Command that must accept the added lines before they are published; {file} is the list. Empty: the scan alone decides. |
+| `sandbox.ssh.host` | `""` | Address of your job server. Empty: none. |
+| `sandbox.ssh.port` | `22` | Its SSH port. |
+| `sandbox.ssh.key` | `"~/.ssh/id_ed25519"` | Private key that logs in there. |
+| `sandbox.ssh.slots` | `1` | Jobs at a time on it. |
+| `sandbox.ssh.lease_s` | `7200` | Seconds after which the server takes a job user back. |
+| `sandbox.ssh.deny` | `["secrets"]` | Words in a repo's path or origin address that keep it off the server. Your list replaces the default; [] denies nothing. |
+| `sandbox.ssh.admin` | `"swarm"` | Admin user on your job server. |
+| `sandbox.ssh.pools` | `["swarm"]` | Lease pools on it: jobs use the first, the checks look at all. |
+| `sandbox.ssh.tools` | `""` | Manifest of tools to install on it. |
+| `sandbox.ssh.mirror` | `""` | Directory on it that mirrors your repos. Empty: no mirror. |
+| `sandbox.ssh.mirror_list` | `""` | File that lists what to mirror. Empty: nothing is sent. |
+| `agent37.pool_max` | `4` | Boxes at a time. |
+| `agent37.max_uses` | `5` | Jobs after which a box is deleted. |
+| `agent37.max_age_s` | `10800` | Age at which a box is deleted. |
+| `agent37.box_types` | `{"review": "default", "scan": "default", "docs": "default", "build": "vm"}` | Instance type per kind of job: default, vm or performance. |
+| `agent37.resources` | `{"cpu": 2, "memory": 4, "disk": 12}` | Size of a box: cores, GB of memory, GB of disk. |
+| `agent37.big_tree_bytes` | `1000000000` | A tracked tree above this size always gets a vm box. |
+| `agent37.template` | `"agent37-ubuntu"` | Template of vm and performance boxes. |
+| `agent37.default_template` | `"agent37-base"` | Template of default boxes. |
+| `agent37.opencode_version` | `"1.19.6"` | opencode version installed on a box whose own is too old. |
+| `agent37.idle_timeout_s` | `300` | Seconds of no use after which the provider puts a box to sleep. |
+| `agent37.auto_delete_s` | `3600` | Seconds after which the provider deletes a sleeping box. |
+| `agent37.reap_idle_s` | `120` | Seconds an unused box is kept when the queue is empty. |
+| `agent37.hot_idle_s` | `600` | Seconds an unused box is kept while work is queued. |
+| `agent37.sweep_s` | `1800` | Seconds between two looks for boxes no job owns; at least 1800. |
+| `agent37.retry_s` | `1800` | Wait after the provider refused a call. |
+| `agent37.retry_max_s` | `21600` | Longest such wait; it doubles until then. |
+| `agent37.min_balance` | `0.05` | Balance in dollars at which boxes are deleted and no new one is made. |
+| `agent37.balance_alert` | `0.1` | Balance in dollars that raises an alert. |
+| `agent37.spend_month_usd` | `50` | Spending pace per month that raises an alert. It stops nothing. |
+| `agent37.low_use_jobs` | `5` | Fewer box jobs than this in a day raise an alert. |
+| `lanes.NAME.bin` | `""` | Program to run. Empty: the tool's usual name on PATH. |
+| `lanes.NAME.service_tier` | `""` | Service tier passed to a tool that has one. |
+| `lanes.NAME.provider` | `""` | Provider name for reports. Empty: the gateway. |
+| `lanes.NAME.billing` | `""` | free, plan (a flat subscription), promo (credit that runs out) or payg (each job costs money). |
+| `lanes.NAME.strong` | `false` | Use this lane for a second try after a job changed nothing. |
+| `lanes.NAME.reserve` | `false` | Takes only jobs that waited long or failed elsewhere. |
+| `lanes.NAME.only` | `""` | rv: this lane takes reviews only; build: no reviews. Empty: every type. |
+| `lanes.NAME.any` | `true` | false: takes only jobs that name this lane (or a lane in also_takes), never `lane: any`. |
+| `lanes.NAME.also_takes` | `[]` | Lanes whose pinned jobs this lane may take too. |
+| `lanes.NAME.keep_pins` | `""` | What happens to a job pinned to this lane while it is busy. wait: no other lane takes it for the first ten minutes; always: never, except a sandbox command on a lane that can use boxes. Empty: a lane that is free may take it. |
+| `lanes.NAME.defer_to` | `""` | Pool that gets a public `lane: any` job first when it has a free lane, from wait_s until the job is 30 minutes old. |
+| `lanes.NAME.brief_max` | `0` | Longest brief in bytes. 0: no limit. |
+| `lanes.NAME.spacing_s` | `0` | Least seconds between two starts, when more than the schedule's. |
+| `lanes.NAME.stall_s` | `0` | Seconds without output before a job counts as stuck. 0: the default for its type. |
+| `lanes.NAME.wait_s` | `0` | Seconds a job waits here before it is left to the pool in defer_to. |
+| `lanes.NAME.offload_key` | `false` | Its key may be sent to a rented sandbox. |
+| `lanes.NAME.meter` | `""` | How its quota is read: prime, vercel, stencil, go or commandcode; or browser, which starts a Claude session on the signed-in Fireworks page. Empty: by its gateway, when that is one of these names. |
+| `lanes.NAME.stop_percent` | `{}` | Quota use that stops new jobs, per window. |
+| `lanes.NAME.quota_target` | `0.5` | Share of its plan window to aim for. |
+| `lanes.NAME.quota_windows` | `[]` | Quota windows of its plan: rolling, daily, weekly, monthly. |
+| `lanes.NAME.free_models` | `[]` | Models of this lane that cost nothing. |
+| `lanes.NAME.floor_usd` | `0` | Account balance at which this lane stops. Unset: not checked. |
+| `lanes.NAME.label` | `""` | Name used in commit trailers. Empty: the model. |
+| `lanes.NAME.plan_usd` | `0` | Price of its subscription, in dollars per plan_period. |
+| `lanes.NAME.plan_period` | `""` | What plan_usd pays for: day, week, month or year. |
+| `lanes.NAME.plan_renews` | `""` | Next renewal date of its plan, YYYY-MM-DD. Shown in the plan report. |
+| `lanes.NAME.daily_usd` | `0` | Dollars a day at which this pay-per-use lane stops. Unset: tick.daily_usd. |
+| `lanes.NAME.job_usd` | `0` | Dollars after which a running job is stopped. 0: no limit. |
+| `lanes.NAME.base_url` | `""` | Address of an OpenAI-compatible API. Empty: a provider the tool knows itself. |
+| `lanes.NAME.key` | `""` | File with its key. |
+| `lanes.NAME.native` | `false` | Its address speaks the Anthropic Messages API. |
+| `lanes.NAME.via_gateway` | `false` | Send its calls through your own proxy (gateway.url). The lane setting gateway: true turns this on. |
+| `lanes.NAME.pool` | `""` | Name shared by lanes that run the same model: a job for one of them may go to another. |
+| `lanes.NAME.fallback` | `false` | Leave it out of its pool: it runs only when the others cannot. Without billing it also counts as payg. |
+| `lanes.NAME.models` | `[]` | More models a brief may name for it. |
+| `lanes.NAME.options` | `{}` | Request options for its model, for example {"reasoningEffort": "high"}. |
+| `lanes.NAME.effort` | `""` | Thinking effort, for a tool that takes one. Empty: medium. |
+| `lanes.NAME.limit` | `{}` | Its model's limits, {context, output} in tokens, so that long jobs are compacted in time. |
+| `lanes.NAME.tiers` | `{}` | Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high. |
+| `lanes.NAME.boost` | `{}` | Another model for a while: {model, until, cap, variant}. It ends by itself, or after three provider errors in a row. |
+| `lanes.NAME.zdr` | `false` | Ask the provider for zero data retention, where it takes the x-cmd-zdr header. Unset: judged by base_url. |
+| `lanes.NAME.light_model` | `""` | Model for reviews, for a tool that runs its own models. |
+| `lanes.NAME.trailer` | `""` | Commit trailer of its jobs, Name <address>. Empty: none. |
+| `lanes.NAME.trailer_by_model` | `{}` | The same per model, model -> trailer. Its keys are also the models a brief may name. |
+| `lanes.NAME.codemode` | `{}` | Trial of another program for a share of its jobs: {bin, share, types}. |
+| `lanes.NAME.spotlight` | `{}` | Trial of an OpenCode plugin for a share of its jobs: {share, repos, types}. |
+| `lanes.NAME.reset` | `""` | When its budget starts again: daily, weekly:DAY, monthly:DAY or rolling:SECONDS. |
+| `lanes.NAME.windows` | `[]` | Quota windows as in quota_windows, or price windows: {days, utc, price_mult}. |
+| `lanes.NAME.budget_jobs` | `0` | Jobs it may start before its reset. 0: not counted. |
+| `lanes.NAME.meter_url` | `""` | Address that tells what is left of its quota. |
+| `lanes.NAME.max_cap` | `0` | Highest cap it may be given, 1 to 8. Unset: limits.lane_cap_ceiling. |
+| `lanes.NAME.backlog_offpeak` | `false` | Queue more work for it while its price window is cheap. |
+| `lanes.NAME.price_in` | `0.0` | Dollars per million input tokens. |
+| `lanes.NAME.price_out` | `0.0` | Dollars per million output tokens. |
+| `lanes.NAME.price_cache_read` | `0.0` | Dollars per million cached input tokens. |
+
+## Environment
+
+None is needed for a normal install. A variable wins over the config file.
+
+| Variable | Meaning |
+|---|---|
+| `SWARM_ROOT` | State folder. Default: the checkout; for an installed wheel, `swarm-factory` in `$XDG_STATE_HOME` or `~/.local/state`. |
+| `SWARM_ROUTING`, `CRSS_HOME` | The config file, or the folder that holds it. |
+| `SWARM_LEDGER`, `SWARM_WORKSPACE`, `SWARM_DRAFTS` | In place of `site.ledger`, `repos.workspace` and `site.drafts` for the tick. |
+| `SWARM_FRAMES` | Folder of prompt frames for jobs with a `frame:` header. |
+| `SWARM_SECRETS_DIR` | Folder of key files that lane keys name. Default: `secrets` in the state folder. |
+| `SWARM_TZ` | Time zone of the reports, for example `Europe/Paris`. |
+| `SWARM_AUTO_BRIEFS_OFF` | `all`, or kinds with commas between: briefs the swarm would write for itself and now does not. |
+| `SWARM_SWEEP_DUE` | `kind:repo` names `swarm fill` may queue. Unset: all. |
+| `SWARM_CLAUDE_SETTINGS` | Claude settings file the landing pass reads. |
+| `SWARM_UV_RUN` | `1`: use the current Python and do not start again through `uv run`. |
+| `SWARM_COPY_ACTS` | `1`: a copy that is not deployed may act. For tests whose commands are all fakes. |
+| `SWARM_EXPORT_REPO`, `SWARM_EXPORT_REF` | Repo and commit that `scripts/export.sh` exports. |
+| `SWARM_EXPORT_STRICT` | `1`: refuse when your config is missing or has an empty `site` block. `swarm sync-public` sets it. |
+| `SWARM_EXPORT_PRIVATE_NAMES` | More private names for the export check, with commas between. |
+| `SWARM_REQUIRE_EXPORT_GATE` | `1`: the export tests fail, not skip, when gitleaks or git is missing. Also on when `CI` is set. |
+| `SWARM_MIRROR_REPO`, `SWARM_MIRROR_REMOTE`, `SWARM_MIRROR_ALERT`, `SWARM_MIRROR_TEST` | The repo to publish, and in place of `export.remote`, `export.alert` and `export.test_cmd`. |
+| `MEDIA_BASE_URL`, `MEDIA_KEY_FILE` | Address and key file of the media API. |
+| `TOKEN_USAGE_DIR` | In place of `site.token_usage`. |
+| `CRSS`, `CRSS_LEDGER` | Paths of the optional session tool and ledger tool. |
+| `CRSS_SESSION`, `CRSS_SESSION_NAME` | Set by the session tool: who queued a brief. |

@@ -7,7 +7,7 @@ from fixtures_land import add_worktree, land_cfg, make_branch, ready
 
 def test_tested_approved_branch_merges_before_untested_and_without_a_retest(swarm_stack, tmp_path):
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     runs = tmp_path / "runs"
     first, second = mkrepo(tmp_path / "first"), mkrepo(tmp_path / "second")
@@ -32,7 +32,7 @@ def test_tested_approved_branch_merges_before_untested_and_without_a_retest(swar
 
 def test_proven_branches_keep_to_the_pass_budget(swarm_stack, tmp_path):
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repos = [mkrepo(tmp_path / n) for n in ("one", "two")]
     cfg = land_cfg(repos[0], tests="true")
@@ -51,7 +51,7 @@ def test_proven_branches_keep_to_the_pass_budget(swarm_stack, tmp_path):
 
 def test_train_own_repo_first_and_missed_passes_age_ahead(tmp_path, monkeypatch):
     import os
-    import merge_train as M
+    from swarm.core.landing import train as M
 
     own, other = tmp_path / "swarm", tmp_path / "other"
     monkeypatch.setattr(M, "ROOT", own)

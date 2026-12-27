@@ -6,7 +6,7 @@ from conftest import lane
 
 @pytest.mark.parametrize("argv,code", [(["--help"], 0), (["--hlep"], 2), (["status"], 2), (["--train", "--tune"], 2), (["--d"], 2), (["--tr"], 2)])
 def test_other_arguments_run_nothing(swarm_stack, argv, code, capsys):
-    o = swarm_stack({"free": lane()}).load("ops_loop")
+    o = swarm_stack({"free": lane()}).load("swarm.ops_loop")
     with pytest.raises(SystemExit) as e: o.cli(argv)
     assert e.value.code == code
 
@@ -39,7 +39,7 @@ def test_every_command_is_a_named_function():
 
 
 def test_known_arguments_pick_their_pass(swarm_stack):
-    o = swarm_stack({"free": lane()}).load("ops_loop")
+    o = swarm_stack({"free": lane()}).load("swarm.ops_loop")
     assert [o.cli(a) for a in ([], ["--dry"], ["--train"], ["--tune", "--dry"])] == [o.main, o.main, o.land, o.tune]
 
 
@@ -62,7 +62,7 @@ def test_uv_entry_points_and_python3_fallback(tmp_path, swarm_stack):
     repo = pathlib.Path(__file__).resolve().parents[1]
     assert (repo / "pyproject.toml").exists() and (repo / "uv.lock").exists() and (repo / ".python-version").exists()
     pyproject = (repo / "pyproject.toml").read_text()
-    assert 'swarm = "swarm_cli:main"' in pyproject and 'swarm-run = "run:main"' in pyproject
+    assert 'swarm = "swarm.cli:main"' in pyproject and 'swarm-run = "swarm.cli:cmd_run"' in pyproject
 
     env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "SWARM_ROOT": str(st.root), "SWARM_ROUTING": str(st.routing)}
     r = subprocess.run([sys.executable, str(repo / "swarm"), "--help"], env={**env, "SWARM_UV_RUN": "1"}, capture_output=True, text=True)
@@ -75,7 +75,7 @@ def test_uv_entry_points_and_python3_fallback(tmp_path, swarm_stack):
                 "SWARM_ROOT": str(st.root), "SWARM_ROUTING": str(st.routing)}
         r = subprocess.run(["uv", "run", "swarm", "--help"], cwd=repo, env=uenv, capture_output=True, text=True)
         assert r.returncode == 0 and "usage: swarm" in r.stdout, r.stderr
-        r = subprocess.run(["uv", "run", "python", "-c", "import run; assert callable(run.main)"], cwd=repo, env=uenv, capture_output=True, text=True)
+        r = subprocess.run(["uv", "run", "python", "-c", "import sys; sys.path.insert(0, 'src'); from swarm.app import runner; assert callable(runner().main)"], cwd=repo, env=uenv, capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
 
 
@@ -84,7 +84,7 @@ def test_tick_land_skip_by_land_ready_age(tmp_path, monkeypatch):
     repo = pathlib.Path(__file__).resolve().parents[1]
 
     def run_tick(age_s):
-        ld = importlib.machinery.SourceFileLoader("swarm_tick_mod", str(repo / "swarm"))
+        ld = importlib.machinery.SourceFileLoader("swarm_tick_mod", str(repo / "src/swarm/cli.py"))
         sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_tick_mod", ld))
         ld.exec_module(sw)
         sw.ROOT = tmp_path
@@ -109,11 +109,14 @@ def test_tick_land_skip_by_land_ready_age(tmp_path, monkeypatch):
     assert run_tick(3000) == ["land", "nudge"], "a stale LAND_READY must scan"
 
 
+GAP = 7200   # schedule.restart_min_gap_s in these tests
+
+
 def _load_swarm_cli(tmp_path, monkeypatch, live=(), mailboxes=("alice", "desk-b")):
-    import importlib.machinery, importlib.util, json, pathlib
+    import importlib.machinery, importlib.util, json, os, pathlib
     from swarm.core import notify as recipient
     repo = pathlib.Path(__file__).resolve().parents[1]
-    ld = importlib.machinery.SourceFileLoader("swarm_ondone_cli_mod", str(repo / "swarm"))
+    ld = importlib.machinery.SourceFileLoader("swarm_ondone_cli_mod", str(repo / "src/swarm/cli.py"))
     sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_ondone_cli_mod", ld))
     ld.exec_module(sw)
     for d in ("queue", "taken", "done", "queue-parked"):
@@ -124,12 +127,16 @@ def _load_swarm_cli(tmp_path, monkeypatch, live=(), mailboxes=("alice", "desk-b"
     monkeypatch.setattr(recipient, "_cache", (None, None))
     monkeypatch.setattr(recipient, "live_sessions", lambda ttl=30: frozenset(live))
     sw.ROOT = tmp_path
+    r = json.loads(pathlib.Path(os.environ["SWARM_ROUTING"]).read_text())
+    r["schedule"]["restart_min_gap_s"] = GAP
+    (tmp_path / "gap.json").write_text(json.dumps(r))
+    monkeypatch.setenv("SWARM_ROUTING", str(tmp_path / "gap.json"))
     return sw
 
 
 def test_on_done_rejects_unresolvable_asker(tmp_path, monkeypatch, capsys):
     import argparse
-    sw = _load_swarm_cli(tmp_path, monkeypatch, live=("swarm-map-1224",))
+    sw = _load_swarm_cli(tmp_path, monkeypatch, live=("desk-a",))
     (tmp_path / "queue" / "j1.md").write_text("cwd: /tmp\nlane: free\nDo work\n")
     monkeypatch.setenv("CRSS_SESSION", "ghost-session")
     monkeypatch.delenv("TMUX", raising=False)
@@ -145,20 +152,20 @@ def test_on_done_rejects_unresolvable_asker(tmp_path, monkeypatch, capsys):
 
 def test_on_done_accepts_live_crss_session_without_mailbox(tmp_path, monkeypatch, capsys):
     import argparse
-    sw = _load_swarm_cli(tmp_path, monkeypatch, live=("swarm-map-1224",))
+    sw = _load_swarm_cli(tmp_path, monkeypatch, live=("desk-a",))
     (tmp_path / "queue" / "j1.md").write_text("cwd: /tmp\nlane: free\nDo work\n")
-    monkeypatch.setenv("CRSS_SESSION", "ah_swarm-map-1224")
+    monkeypatch.setenv("CRSS_SESSION", "mux_desk-a")
     monkeypatch.delenv("TMUX", raising=False)
 
     handle = sw.cmd_wait(argparse.Namespace(ids=["j1"], timeout=None, on_done=True))
     assert handle == "on-done j1"
     out = capsys.readouterr().out
     assert "done_push will wake you" in out
-    assert "by: ah_swarm-map-1224" in (tmp_path / "queue" / "j1.md").read_text()
+    assert "by:" not in (tmp_path / "queue" / "j1.md").read_text() and "mux_desk-a" in (tmp_path / "ONDONE.json").read_text()
 
-    # Bare session name matches an existing by: run:ah_<same> header
-    (tmp_path / "queue" / "j2.md").write_text("cwd: /tmp\nlane: free\nby: run:ah_swarm-map-1224\nDo work\n")
-    monkeypatch.setenv("CRSS_SESSION", "swarm-map-1224")
+    # Bare session name matches an existing by: run:mux_<same> header
+    (tmp_path / "queue" / "j2.md").write_text("cwd: /tmp\nlane: free\nby: run:mux_desk-a\nDo work\n")
+    monkeypatch.setenv("CRSS_SESSION", "desk-a")
     assert sw.cmd_wait(argparse.Namespace(ids=["j2"], timeout=None, on_done=True)) == "on-done j2"
 
 
@@ -183,14 +190,14 @@ def test_restart_defers_within_min_gap_and_drains_on_plain_restart(tmp_path, mon
     monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
     monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
 
-    # Within MIN_GAP without --now: schedules deferred restart via systemd-run, does not restart service yet
+    # Within the gap without --now: schedules deferred restart via systemd-run, does not restart service yet
     monkeypatch.setattr(sw, "service_age", lambda: 60)
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
     assert any(c[0] == "systemd-run" for c in calls) and not any(c[:3] == ["systemctl", "--user", "restart"] for c in calls)
 
-    # Past MIN_GAP: plain restart drains first, then restarts service and clears non-manual DRAIN
+    # Past the gap: plain restart drains first, then restarts service and clears non-manual DRAIN
     calls.clear(); drained = []
-    monkeypatch.setattr(sw, "service_age", lambda: sw.MIN_GAP + 60)
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     monkeypatch.setattr(sw, "drain_wait", lambda: drained.append(True) or True)
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
     assert drained == [True]
@@ -205,7 +212,7 @@ def test_a_graceful_restart_never_kills_running_jobs_at_the_drain_limit(tmp_path
     monkeypatch.setattr(sw.time, "sleep", lambda s: None)
     monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
     monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
-    monkeypatch.setattr(sw, "service_age", lambda: sw.MIN_GAP + 60)
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     monkeypatch.setattr(sw, "drain_wait", lambda: False)
     (tmp_path / "taken" / "still-running.md").write_text("cwd: /tmp\nlane: any\nwork\n")
     (tmp_path / "DRAIN").write_text("restart\n")
@@ -237,7 +244,7 @@ def test_a_deferred_restart_retries_under_a_second_unit_name(tmp_path, monkeypat
     monkeypatch.setattr(sw.time, "sleep", lambda s: None)
     monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
     monkeypatch.setattr(sw.subprocess, "run", run)
-    monkeypatch.setattr(sw, "service_age", lambda: sw.MIN_GAP + 60)
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     monkeypatch.setattr(sw, "drain_wait", lambda: False)
     (tmp_path / "DRAIN").write_text("restart\n")
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
@@ -255,7 +262,7 @@ def test_restart_now_overtakes_a_waiting_restart_which_stands_down(tmp_path, mon
     monkeypatch.setattr(sw.time, "sleep", lambda s: None)
     monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
     monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "active", ""))
-    monkeypatch.setattr(sw, "service_age", lambda: sw.MIN_GAP + 60)
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     restarted = lambda: sum(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
     (tmp_path / "taken" / "long.md").write_text("cwd: /tmp\nlane: any\nwork\n")
     (tmp_path / ".restart_pending").write_text("")   # a plain restart is waiting for long.md
@@ -282,7 +289,7 @@ def test_a_restart_waits_only_for_jobs_it_would_cut_off(tmp_path, monkeypatch):
     import json, os, time as _time, types
     sw = _load_swarm_cli(tmp_path, monkeypatch)
     now = _time.time(); live = tmp_path / "live"; live.mkdir()
-    monkeypatch.setitem(sw._cli.hooks.__dict__, "run", types.SimpleNamespace(box_record=lambda t: (live / f"{t}.box.json").exists()))
+    monkeypatch.setattr(sw, "runner", lambda: types.SimpleNamespace(box_record=lambda t: (live / f"{t}.box.json").exists()))
     (tmp_path / "DRAIN").write_text("restart\n"); os.utime(tmp_path / "DRAIN", (now - 600,) * 2); (tmp_path / ".restart_pending").write_text("")
     def job(tid, start, box=False):
         (tmp_path / "taken" / f"{tid}.md").write_text("cwd: /tmp\nlane: any\nwork\n")
@@ -307,7 +314,7 @@ def test_restart_flag_dead_pid_live_pid_and_expiry(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(sw.time, "sleep", lambda s: None)
     monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
     monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
-    monkeypatch.setattr(sw, "service_age", lambda: sw.MIN_GAP + 60)
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     monkeypatch.setattr(sw, "drain_wait", lambda: True)
     restarted = lambda: sum(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
     pend = tmp_path / ".restart_pending"
@@ -344,7 +351,7 @@ def test_job_show_shows_skip_reason(tmp_path, monkeypatch, capsys):
     sw = _load_swarm_cli(tmp_path, monkeypatch)
     (tmp_path / "done" / "rv-a-1.md").write_text("cwd: /tmp\nlane: any\nReview.\n")
     (tmp_path / "STATUS.tsv").write_text("12:00Z\t-\trv-a-1\tskipped\treview verdict already exists\t2026-12-24T12:00Z\n")
-    monkeypatch.setattr(sw, "hooks", types.SimpleNamespace(run=types.SimpleNamespace(queued_block=lambda qp, root: "")))
+    monkeypatch.setattr(sw, "runner", lambda: types.SimpleNamespace(queued_block=lambda qp, root: ""))
     sw.cmd_show(argparse.Namespace(id="rv-a-1"))
     out = capsys.readouterr().out
     assert "skipped: review verdict already exists" in out, out
@@ -371,7 +378,7 @@ def test_job_ops_bump_edit_show_peek_send_and_ls(tmp_path, monkeypatch, capsys):
     assert "line2" in capsys.readouterr().out
 
     import types
-    monkeypatch.setattr(sw, "hooks", types.SimpleNamespace(run=types.SimpleNamespace(queued_block=lambda qp, root: "")))
+    monkeypatch.setattr(sw, "runner", lambda: types.SimpleNamespace(queued_block=lambda qp, root: ""))
     sw.cmd_show(argparse.Namespace(id="j-ops"))
     assert "state: queued" in capsys.readouterr().out
 
@@ -489,7 +496,7 @@ def test_section5_json_and_usage_exit_codes(tmp_path, monkeypatch, capsys):
         sw.cmd_notify(argparse.Namespace(action="rm", prefix="missing", to=None, sender=None, json=True))
     assert e.value.code == 2
 
-    monkeypatch.setattr(sw, "hooks", types.SimpleNamespace(ops_loop=types.SimpleNamespace(tidy=lambda st, dry: "nothing to tidy")))
+    monkeypatch.setattr(sw, "_ops", lambda: types.SimpleNamespace(tidy=lambda st, dry: "nothing to tidy"))
     sw.cmd_tidy(argparse.Namespace(dry_run=True, json=True))
     assert json.loads(capsys.readouterr().out)["summary"] == "nothing to tidy"
 
@@ -516,14 +523,14 @@ def test_per_job_status_wait_and_send_cover_their_paths(tmp_path, monkeypatch, c
     (tmp_path / "STATUS.tsv").write_text("12:00Z\tfree\tj-1\tok\t-\t2s\t-\n")
     (tmp_path / "queue" / "j-w.md").write_text("cwd: /tmp\nlane: free\nWait.\n")
     (tmp_path / "queue" / "j-s.md").write_text("cwd: /tmp\nlane: free\nsession: desk\nTalk.\n")
-    monkeypatch.setattr(sw, "hooks", types.SimpleNamespace(land_ready=types.SimpleNamespace(verdict=lambda kind, tid: "ok" if kind == "rv" else "")))
+    monkeypatch.setattr(sw, "_ready", types.SimpleNamespace(verdict=lambda kind, tid: "ok" if kind == "rv" else ""))
     sw.cmd_status(argparse.Namespace(ids=["j-1"], json=False, all=False))
     out = capsys.readouterr().out
     assert "j-1" in out and "rv=ok" in out and "rv2=" in out
     sw.cmd_status(argparse.Namespace(ids=["missing-job"], json=False, all=False))
     assert "missing-job: " in capsys.readouterr().out
     seen = []
-    monkeypatch.setattr(sw, "_notify", types.SimpleNamespace(wait_jobs=lambda root, ids, **kw: seen.append((root, ids, kw))))
+    monkeypatch.setattr(sw, "recipient", types.SimpleNamespace(wait_jobs=lambda root, ids, **kw: seen.append((root, ids, kw))))
     sw.cmd_wait(argparse.Namespace(ids=["j-w"], timeout=5, json=False, on_done=False))
     assert seen and seen[0][1] == ["j-w"] and seen[0][2]["timeout"] == 5
     with pytest.raises(SystemExit) as e:
@@ -546,7 +553,7 @@ def test_flag_drain_and_resume_and_meter_wiring(tmp_path, monkeypatch, capsys):
     assert not (tmp_path / "DRAIN").exists() and "drain off" in capsys.readouterr().out
     calls = []
     monkeypatch.setattr(sw, "load", lambda: {"lanes": {}})
-    monkeypatch.setattr(sw, "routing", types.SimpleNamespace(operator_meter=lambda root, conf, lane, action: calls.append((root, lane, action)) or f"{lane} {action}"))
+    monkeypatch.setattr(sw, "probe", types.SimpleNamespace(operator_meter=lambda root, conf, lane, action: calls.append((root, lane, action)) or f"{lane} {action}"))
     sw.cmd_meter(argparse.Namespace(lane="devin", action="used=42"))
     assert calls == [(tmp_path, "devin", "used=42")] and "devin used=42" in capsys.readouterr().out
 
@@ -563,7 +570,7 @@ def test_usage_query_commands_sql_stats_fails_and_ls(tmp_path, monkeypatch, caps
         return ["job", "cause"], [("j1", "timeout")]
 
     tm = types.SimpleNamespace(ROOT=tmp_path, query=query, results=lambda *a, **k: {"rows": [1]}, success_by_day=lambda *a, **k: {"d": 1})
-    monkeypatch.setattr(sw, "hooks", types.SimpleNamespace(telemetry=tm))
+    monkeypatch.setattr(sw, "_telemetry", tm)
     monkeypatch.setattr(views, "hooks_stats", lambda *a, **k: ([], []))
 
     sw.cmd_sql(argparse.Namespace(query="select 1", json=True))
@@ -594,15 +601,14 @@ def test_nudge_maps_a_retired_submitter_to_its_successor(tmp_path, monkeypatch, 
     from swarm.core import config
     sw = _load_swarm_cli(tmp_path, monkeypatch)
     routing = tmp_path / "routing.json"
-    routing.write_text(json.dumps({"site": {"retired": {"swarm-build": "swarm-coorch"}}}))
+    routing.write_text(json.dumps({"site": {"retired": {"old-seat": "new-seat"}}}))
     monkeypatch.setattr(config, "PATH", routing)
-    monkeypatch.setitem(sw._HOOK_MODS, "nudge", types.SimpleNamespace(CRSS="crss"))
-    monkeypatch.setattr(sw, "recipient", types.SimpleNamespace(run_notice=lambda *a, **k: types.SimpleNamespace(returncode=0)))
+    monkeypatch.setattr(sw, "nudge", types.SimpleNamespace(CRSS="crss"))
 
     def nudge_to(recorded):
-        monkeypatch.setitem(sw._HOOK_MODS, "done_push", types.SimpleNamespace(submitter_of=lambda tid, base, text: recorded, brief_text_of=lambda tid: ""))
+        monkeypatch.setattr(sw, "recipient", types.SimpleNamespace(run_notice=lambda *a, **k: types.SimpleNamespace(returncode=0), submitter_of=lambda tid, base, text: recorded, brief_text_of=lambda tid: ""))
         sw.cmd_nudge(argparse.Namespace(id="j1", text=["hi"], json=True))
         return json.loads(capsys.readouterr().out)["to"]
 
-    assert nudge_to("swarm-build") == "swarm-coorch"
+    assert nudge_to("old-seat") == "new-seat"
     assert nudge_to("live-seat") == "live-seat"

@@ -7,7 +7,7 @@ from swarm.core import telemetry as T
 
 
 def test_guarded_steps_are_timed_even_when_they_fail(tmp_path, monkeypatch):
-    import ops_loop
+    from swarm import ops_loop
     monkeypatch.setattr(ops_loop, "ROOT", tmp_path); monkeypatch.setattr(T, "ROOT", tmp_path)
     monkeypatch.setattr(ops_loop, "_guard", lambda st, duty, day=None: duty(st))
     def fine(st): return "ran"
@@ -30,7 +30,7 @@ def test_an_expected_no_change_is_a_success_and_a_refused_report_has_its_own_cau
     assert (s(), s(report=True), s(expected=True)) == (False, True, True)
     scan = lambda **k: T.success_of("work", "scan", True, "no-change", **k)
     assert (scan(), scan(report=True), T.success_of("rv", "scan", True, "no-change", report=True)) == (False, True, False)
-    assert T._noop_ok("tri-idea-1224") and T._noop_ok("land-x") and not T._noop_ok("sw-fix")
+    assert T._noop_ok("supply-idea") and T._noop_ok("landprep-x") and not T._noop_ok("sw-fix")
     assert T.cause("fail priv-report-in-diff", "", [], "quota exceeded, no such file") == "priv_report_in_diff"
 
 

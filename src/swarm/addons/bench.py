@@ -51,7 +51,7 @@ def bench_charts(rows, days):
             series = [(d, (by_lane[lane].get(d) or {}).get(key)) for d in days]
             vals = [v for _d, v in series if v]
             mx = max(vals) if vals else 1
-            cells = " ".join("-" if v is None else ("·" if not v else _SPARK[min(7, round(7.0 * v / mx))]) for _d, v in series)
+            cells = " ".join(f"{'-' if v is None else ('·' if not v else _SPARK[min(7, round(7.0 * v / mx))]):>5}" for _d, v in series)
             lines.append(f"{lane:11} {key:8} {cells}")
     return lines
 

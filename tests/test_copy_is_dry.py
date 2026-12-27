@@ -4,7 +4,7 @@ import json, os, pathlib, shutil, subprocess, sys
 import pytest
 
 TOP = pathlib.Path(__file__).resolve().parents[1]
-ACTING = ["ops_loop.py", "merge_train.py", "run.py", "swarm groom", "fill.py", "swarm flyrouter-guard", "swarm a37-watch", "swarm fw-meter", "swarm drops --requeue",
+ACTING = ["swarm ops", "swarm run", "swarm groom", "swarm fill", "swarm flyrouter-guard", "swarm a37-watch", "swarm fw-meter", "swarm drops --requeue",
           "swarm train", "swarm tune", "swarm hamster-feed", "swarm restart", "swarm tick", "swarm caps deepseek=1", "swarm tidy", "swarm nudge", "swarm add x.md"]
 
 
@@ -24,10 +24,10 @@ def copy_code(to):
 
 def swarm_calls(code, lines, tmp, **extra):
     driver = tmp / "drive_swarm.py"
-    driver.write_text("""import contextlib, importlib.machinery, importlib.util, io, json, pathlib, sys
+    driver.write_text("""import contextlib, io, json, pathlib, sys
 code = pathlib.Path(sys.argv[1]); lines = json.loads(sys.argv[2]); sys.path.insert(0, str(code))
-ld = importlib.machinery.SourceFileLoader('swarm_copy', str(code / 'swarm'))
-m = importlib.util.module_from_spec(importlib.util.spec_from_loader('swarm_copy', ld)); ld.exec_module(m)
+sys.path.insert(0, str(code / 'src'))
+from swarm import cli as m
 out = []
 for line in lines:
     sys.argv = [str(code / 'swarm'), *line.split()]
@@ -65,7 +65,7 @@ def test_a_copy_may_only_read_an_installed_swarm(tmp_path):
     reading = ("show x", "stats", "fails", "study", "news", "peek x", "queue", "ls", "wait y", "ab any model", "sql select+1", f"lint-brief {brief}")
     for line, r in zip(reading, swarm_calls(code, list(reading), tmp_path, SWARM_ROOT=str(root))):
         assert r["rc"] != 97 and "is a copy" not in r["err"], line + r["err"]
-    r = subprocess.run([sys.executable, "-c", "import sys, swarm_paths; from swarm.core import telemetry as T; T.connect().close(); T.query(sys.argv[1])", f"ATTACH DATABASE '{tmp_path}/new.db' AS x"], cwd=code, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'src'); from swarm.core import telemetry as T; T.connect().close(); T.query(sys.argv[1])", f"ATTACH DATABASE '{tmp_path}/new.db' AS x"], cwd=code, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, capture_output=True, text=True)
     assert "too many attached" in r.stderr and not (tmp_path / "new.db").exists(), r.stderr
     assert brief.read_text().endswith("do it\n") and sorted(p.name for p in root.iterdir()) == ["current", "queue", "releases"]
 
@@ -78,7 +78,7 @@ def test_a_worktree_does_not_install_itself(tmp_path):
 
 def test_the_guard_covers_the_ledger_and_the_bus(monkeypatch, tmp_path):
     import testguard
-    monkeypatch.setattr(testguard, "LIVE", "/srv/ledger/swarm"); monkeypatch.setattr(testguard, "HITS", [])
+    monkeypatch.setattr(testguard, "LIVE", "/srv/ledger/swarm"); monkeypatch.setattr(testguard, "HITS", []); monkeypatch.setattr(testguard, "BUS_CLI", "bus_cli.py")
     for event, args in (("open", ("/srv/ledger/ASKS.md", "a", os.O_WRONLY)), ("sqlite3.connect", ("/srv/ledger/swarm/telemetry.db",)), ("sqlite3.connect", ("file:/srv/ledger/swarm/telemetry.db?mode=rw",))):
         with pytest.raises(PermissionError): testguard.hook(event, args)
     testguard.hook("sqlite3.connect", ("file:/srv/ledger/swarm/telemetry.db?mode=ro",)); testguard.hook("sqlite3.connect", (":memory:",))
@@ -94,9 +94,9 @@ def test_installed_knows_the_release_the_checkout_and_a_stranger(tmp_path):
     root = tmp_path / "state"
     rel = copy_code(root / "releases" / "abc"); (rel / "STATE_ROOT").write_text(str(root))
     copy_code(tmp_path / "other")
-    for f in rel.glob("*.py"): shutil.copy2(f, root / f.name)
+    shutil.copytree(rel / "src", root / "src")
     (root / "current").symlink_to("releases/abc")
-    ask = lambda code, **env: subprocess.run([sys.executable, "-c", "import swarm_paths; print(swarm_paths.installed())"], cwd=code, env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True).stdout.strip()
+    ask = lambda code, **env: subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, 'src'); from swarm.core import paths; print(paths.installed())"], cwd=code, env={"PATH": "/usr/bin:/bin", **env}, capture_output=True, text=True).stdout.strip()
     assert ask(rel) == "True" and ask(root) == "True"
     assert ask(tmp_path / "other") == "False"
     assert ask(tmp_path / "other", SWARM_ROOT=str(root)) == "False"   # naming the live state does not make a copy the live code

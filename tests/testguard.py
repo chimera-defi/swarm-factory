@@ -1,9 +1,8 @@
 """Loaded by swarm_paths when a test runs: the test, and the scripts it starts, see an idle host without a network.
 A host tool the test did not fake (crss, systemctl, ...) is a stub, another machine refuses the connection.
 A write in the live swarm, the ledger around it, ~/.config/crss or on the bus is stopped, and the test process ends red even when the code under test swallowed the error."""
-import atexit, os, pathlib, shutil, sys, tempfile
+import atexit, json, os, pathlib, shutil, sys, tempfile
 
-HOST_TOOLS = {"crss", "crss-ledger", "crss-wake", "systemctl", "systemd-run", "notify-op", "opencode", "claude", "codex", "devin", "gh"}
 CODE = pathlib.Path(__file__).resolve().parents[1]
 HITS = []
 
@@ -18,7 +17,16 @@ def live_root():
 
 LIVE = live_root()
 CONFIG = os.path.realpath(os.path.expanduser("~/.config/crss"))
-BUS_CLI = "coordination_bus_cli.py"
+def own_tools():
+    """Names of the commands this machine's config runs, and of its bus command."""
+    try: site = json.loads(pathlib.Path(CONFIG, "routing.json").read_text())["site"]
+    except (OSError, ValueError, KeyError): return set(), ""
+    commands = [site.get("notify_cmd"), [site.get("session_cli")], *(site.get("passthrough") or {}).values()]
+    return {os.path.basename(str(c[0])) for c in commands if c and c[0]}, os.path.basename(str(site.get("bus") or ""))
+
+
+OWN, BUS_CLI = own_tools()
+HOST_TOOLS = {"crss", "systemctl", "systemd-run", "opencode", "claude", "codex", "devin", "gh"} | OWN
 TMP = tuple({os.path.realpath(tempfile.gettempdir()), "/tmp"})
 WRITES = {"os.remove": ((0, 1),), "os.rename": ((0, 2), (1, 3)), "os.mkdir": ((0, 2),), "os.rmdir": ((0, 1),), "os.truncate": ((0, None),), "shutil.rmtree": ((0, None),)}   # event -> (path, its dir_fd) argument positions
 
@@ -48,6 +56,7 @@ def real_tool(exe, env):
 
 def real_bus(argv, cwd):
     """The command line runs the host's bus CLI, not a test's fake of it."""
+    if not BUS_CLI: return False
     words = [argv] if isinstance(argv, (str, bytes)) else argv or ()
     paths = [os.path.realpath(os.path.join(cwd or ".", os.fsdecode(w))) for w in words if isinstance(w, (str, bytes, os.PathLike)) and os.fsdecode(w).endswith(BUS_CLI)]
     return any(os.path.exists(p) and not any(under(p, t) for t in TMP) for p in paths)
@@ -92,6 +101,8 @@ def stubs():
 
 
 def install():
+    if getattr(sys, "_swarm_testguard", False): return   # a stack fixture imports this module again; an audit hook cannot be removed
+    sys._swarm_testguard = True
     if not os.environ.get("SWARM_TEST"): os.environ["SWARM_TEST"] = "1"; atexit.register(finish); stubs()   # scripts the test starts inherit both
     else: atexit.register(finish)
     sys.addaudithook(hook)

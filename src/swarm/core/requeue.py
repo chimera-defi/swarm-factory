@@ -367,7 +367,7 @@ def git_text(repo, *args):
 
 
 def fill_rebuild(bid, conf):
-    """Rebuild a standing fill.py sweep brief from its kind/repo/round id; the template is the source of truth."""
+    """Rebuild a standing swarm.fill sweep brief from its kind/repo/round id; the template is the source of truth."""
     kind = bid.split("-", 1)[0]
     try:
         fill = _HOOKS["fill"]()

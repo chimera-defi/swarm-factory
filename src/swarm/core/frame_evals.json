@@ -1,0 +1,14 @@
+[
+  {"name": "build-frame", "version": 1, "sha256": "0bb2d020305ecb11082ead847e60304cb7f22a5adfd6afe0f4f88db987c57aaa", "evidence": "grandfathered"},
+  {"name": "build-good-frame", "version": 1, "sha256": "cc58680ce3111a48dfa6ae2a56ee594fef781f5e4395dd99e8eb978b6d1fa879", "evidence": "grandfathered"},
+  {"name": "rv-frame", "version": 1, "sha256": "c568c6a72be647117bb03c894c3b9e423e34db9ded32fd3f228c9a85e83c9e4f", "evidence": "grandfathered"},
+  {"name": "scan-frame", "version": 1, "sha256": "e5ba995cc61590c77aee9763eba465382dcd51c26217ae16095a323198610cc0", "evidence": "grandfathered"},
+  {"name": "plan-frame", "version": 1, "sha256": "4bac1f6fe5ee96db6c05cd266aba7e095c679a5b627275977e81a53ea976d3b5", "evidence": "grandfathered"},
+  {"name": "job_tail", "version": 1, "sha256": "439083f38956ba51ece90631552c6ea23c5c29570d3d5710e408e77e01ba7375", "evidence": "grandfathered"},
+  {"name": "RV_ASK", "version": 1, "sha256": "439083f38956ba51ece90631552c6ea23c5c29570d3d5710e408e77e01ba7375", "evidence": "grandfathered"},
+  {"name": "rebuild_move", "version": 1, "sha256": "439083f38956ba51ece90631552c6ea23c5c29570d3d5710e408e77e01ba7375", "evidence": "grandfathered"},
+  {"name": "rebuild_move", "version": 2, "sha256": "37a6afa350a141086c8dd377483693bf733188b31965d2c106cee9d1ea645d32", "evidence": "trial: frame-version, 0.5"},
+  {"name": "research_relay", "version": 1, "sha256": "a00342c8ca62c563a6f764042607d9db839204ea5c62aa17f8e14b8c521fe7b3", "evidence": "grandfathered"},
+  {"name": "research_arm", "version": 1, "sha256": "f93e614b3fa9223e194f3157672841898c0fc0f15f4b7d80f6dd842470b7d9e1", "evidence": "grandfathered"},
+  {"name": "research_referee", "version": 1, "sha256": "e6163c61371034a90b19c60644fe7af7a2ffd1c38a9021d13a89c40855a387df", "evidence": "grandfathered"}
+]

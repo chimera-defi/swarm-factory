@@ -1,13 +1,15 @@
-"""Codex lane: `codex exec` through codex-slot, and its usage-limit and 429 errors pause it."""
+"""Codex lane: `codex exec` through my-codex, and its usage-limit and 429 errors pause it."""
 import pathlib, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "src"))
-from swarm.core import causes, execute, worker
+from swarm.app import tools
+from swarm.core import causes, worker
 
 
 def test_argv_passes_model_effort_and_tier():
-    cmd = execute.codex_argv({"model": "gpt-6.3-astra"}, "-do it")
-    assert cmd[:4] == ["codex-slot", "exec", "-m", "gpt-6.3-astra"]
+    codex = tools.of("codex")
+    cmd = codex.command(tools.Job(codex, {"model": "gpt-6.3-astra", "bin": "my-codex", "service_tier": "priority"}, "-do it"))
+    assert cmd[:4] == ["my-codex", "exec", "-m", "gpt-6.3-astra"]
     assert "model_reasoning_effort=medium" in cmd and "service_tier=priority" in cmd
     assert cmd[-2:] == ["--", "-do it"]
 

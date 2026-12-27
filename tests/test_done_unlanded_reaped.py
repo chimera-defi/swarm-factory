@@ -7,7 +7,7 @@ from conftest import commit, git, lane, mkrepo
 
 def test_a_job_whose_worktree_was_removed_is_checked_in_the_repo_that_holds_its_commit(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401  (wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"   # repos under the swarm root are review clones, so the test repo sits beside it
@@ -43,7 +43,7 @@ def test_a_job_whose_worktree_was_removed_is_checked_in_the_repo_that_holds_its_
 
 def test_a_job_whose_newest_review_of_its_commit_is_drop_is_not_counted(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401  (wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"
@@ -78,7 +78,7 @@ def test_a_job_whose_newest_review_of_its_commit_is_drop_is_not_counted(swarm_st
 
 def test_a_review_owner_job_is_not_counted_as_unlanded(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401  (wires the report add-ons)
+    from swarm import ops_loop  # noqa: F401  (wires the report add-ons)
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir(exist_ok=True)
@@ -112,7 +112,7 @@ def _commit_files(repo, files, msg, when):
 
 def test_report_only_branches_are_not_counted_as_unlanded(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir()
@@ -141,14 +141,14 @@ def test_report_only_branches_are_not_counted_as_unlanded(swarm_stack, tmp_path,
 
 def test_work_already_on_main_under_another_sha_is_not_counted(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir()
     monkeypatch.setattr(T, "ROOT", root)
     monkeypatch.setitem(rep.PULSE, "ROOT", root)
     monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
-    repo, other, now = mkrepo(tmp_path / "repo"), mkrepo(tmp_path / "agent-memory"), dt.datetime.now(dt.timezone.utc)
+    repo, other, now = mkrepo(tmp_path / "repo"), mkrepo(tmp_path / "notes-repo"), dt.datetime.now(dt.timezone.utc)
     when = now.timestamp() - 8 * 3600
     git(other, "branch", "-m", "main", "master")
     shas = {}
@@ -182,19 +182,19 @@ def test_work_already_on_main_under_another_sha_is_not_counted(swarm_stack, tmp_
     assert f"trap {shas['trap']}" not in got["landed"]
 
 
-def test_unmerged_code_in_chimericlabs_llc_stays_counted(swarm_stack, tmp_path, monkeypatch):
+def test_unmerged_code_in_a_second_repo_stays_counted(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir()
     monkeypatch.setattr(T, "ROOT", root)
     monkeypatch.setitem(rep.PULSE, "ROOT", root)
     monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
-    repo, now = mkrepo(tmp_path / "chimericlabs-llc"), dt.datetime.now(dt.timezone.utc)
+    repo, now = mkrepo(tmp_path / "repo-b"), dt.datetime.now(dt.timezone.utc)
     when = now.timestamp() - 8 * 3600
     shas = {}
-    for job, rel in (("merged-sw-chimericlabs-llc-2551a4", "x.py"), ("xask-888-build", "y.py")):
+    for job, rel in (("merged-sw-repo-b-2551a4", "x.py"), ("xask-888-build", "y.py")):
         git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
         shas[job] = _commit_files(repo, {rel: job + "\n"}, job, when)
         git(repo, "checkout", "-q", "main")
@@ -212,7 +212,7 @@ def test_unmerged_code_in_chimericlabs_llc_stays_counted(swarm_stack, tmp_path, 
 
 def test_requested_report_deliverables_are_still_not_counted(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir()
@@ -222,9 +222,9 @@ def test_requested_report_deliverables_are_still_not_counted(swarm_stack, tmp_pa
     repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
     when = now.timestamp() - 8 * 3600
     jobs = {
-        "sm25b-numcheck": "reports/NUMCHECK_SM25B.md",
-        "iris-audio-rest-1225": "reports/AUDIO_QA_REST_1225.md",
-        "st-etf-sources-1226-retry": "reports/ST_ETF_SOURCES_1226.md",
+        "m1-numcheck": "reports/NUMCHECK_M1.md",
+        "audio-rest-1225": "reports/AUDIO_QA_REST_1225.md",
+        "st-csv-sources-1226-retry": "reports/ST_CSV_SOURCES_1226.md",
     }
     shas = {}
     for job, rel in jobs.items():
@@ -253,7 +253,7 @@ def _pick_with_edit(repo, sha, rel, text, msg, when):
 
 def test_cherry_picks_with_conflict_edits_match_subject_and_author_time_for_every_commit(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"; root.mkdir()

@@ -1,4 +1,5 @@
 """SSH login leases against a disposable jobctl filesystem and fake SSH transport."""
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -6,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from conftest import lane, mkrepo
+from swarm.app import tools
 
 
 @pytest.fixture
@@ -19,24 +21,24 @@ MIRROR=$PWD/mirror
 for f in nft loginctl pkill mountpoint chown ipcs crontab; do eval "$f() { :; }"; done
 pgrep() { return 1; }
 timeout() { shift 3; "$@"; }
-setpriv() { shift 3; "$@"; }
+setpriv() { echo "${1#--reuid=}" >> "$USERS_LOG"; shift 3; "$@"; }
 find() { [[ $1 == "$PWD"/jobs/* ]] && command find "$@"; }
 devin() { echo "${STATUS:-Logged in as test}"; }
 codex() { echo "fake account"; return "${RC:-0}"; }
 ''')
     script = helper.read_text().replace("/etc/jobctl.conf", str(conf))
-    for path in ("/jobs", "/home/" + "agents"):
+    for path in ("/jobs", "/home/$admin_user"):
         script = script.replace(path, str(tmp_path) + path)
     for u in ("job1", "job2"):
         for d in ("home", f"tmp-inst/{u}", f"vartmp-inst/{u}"):
             (tmp_path / "jobs" / u / d).mkdir(parents=True)
-    admin = tmp_path / "home" / "agents"
+    admin = tmp_path / "home" / "swarm"
     for path in (".codex/auth.json", ".local/share/devin/credentials.toml"):
         (admin / path).parent.mkdir(parents=True)
         (admin / path).write_text("fixture")
 
     def call(*args, rc=0, **env):
-        env = {"ADMIN_HOME": str(tmp_path / "home" / "agents"), **env}
+        env = {"USERS_LOG": str(tmp_path / "users"), "ADMIN_HOME": str(tmp_path / "home" / "swarm"), **env}
         r = subprocess.run(["bash", "-s", "--", *args], input=script, cwd=tmp_path,
                            env=env, text=True, capture_output=True, timeout=5)
         assert r.returncode == rc and not r.stderr, r.stderr
@@ -68,15 +70,16 @@ def test_release_refreshes_once_and_wipes_before_reuse(box, tmp_path):
     assert not list(home.iterdir())
     (tmp_path / "jobs" / "job2" / "home" / ".codex" / "auth.json").write_text("stale")
     box("release", "job2", "bb")
-    assert (tmp_path / "home" / "agents" / ".codex/auth.json").read_text() == "refreshed"
+    assert (tmp_path / "home" / "swarm" / ".codex/auth.json").read_text() == "refreshed"
     box("acquire", "swarm", "0", "cc", "mirror", "devin")
     assert other.exists() and not auth.exists()
     other.unlink()
     other.symlink_to(tmp_path / "jobctl.conf")
     box("reap")
-    assert (tmp_path / "home" / "agents" / ".local/share/devin/credentials.toml").read_text() == "fixture"
+    assert (tmp_path / "home" / "swarm" / ".local/share/devin/credentials.toml").read_text() == "fixture"
     box("acquire", "swarm", "60", "dd")
     assert not list(home.iterdir())
+    assert set((tmp_path / "users").read_text().split()) == {"swarm", "job1", "job2"}   # the configured admin, no fixed login
 
 
 def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
@@ -99,7 +102,7 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
 def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, monkeypatch):
     cfg = lane(tool=tool, model="full", light_model="light", trailer_by_model={"full": "Full"})
     st = swarm_stack({"cli": cfg})
-    r, boxes, execute = map(st.load, ("run", "swarm.boxes.offload", "swarm.core.execute"))
+    r, boxes = map(st.load, ("run", "swarm.boxes.offload"))
     ssh = r.sandbox_ssh
     repo = str(mkrepo(tmp_path / "repo"))
     tree = repo, repo, "lane/test-swarm", r.git(repo, "rev-parse", "HEAD")
@@ -133,7 +136,7 @@ def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, mo
     argv, = commands
     assert task["brief"] in argv[-1]
     if tool == "devin":
-        assert argv[1:] == execute.devin_argv(cfg, {}, True, argv[-1])[1]
         assert task["model_eff"] == "light"
-    else:
-        assert argv == ["codex", *execute.codex_argv(cfg, argv[-1])[1:]]
+    adapter = tools.of(tool)
+    if tool == "devin": assert argv.pop(0) == "DEVIN_DELEGATE_TIMEOUT=60"
+    assert argv == [tool, *adapter.command(tools.Job(adapter, cfg, argv[-1], review=True, on_box=True))[1:]]

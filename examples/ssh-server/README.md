@@ -20,15 +20,15 @@ This separates jobs by Linux user on one shared kernel. It is not a virtual mach
 
 On your machine, make a key without a passphrase (the swarm cannot type one):
 
-    ssh-keygen -t ed25519 -N '' -f ~/.ssh/swarm_box
+    ssh-keygen -t ed25519 -N '' -f ~/.ssh/example_key
 
-Copy this folder and `~/.ssh/swarm_box.pub` to the server, then as root:
+Copy this folder and `~/.ssh/example_key.pub` to the server, then as root:
 
-    ADMIN_PUBKEY=/root/swarm_box.pub JOB_COUNT=4 bash setup.sh
+    ADMIN_PUBKEY=/root/example_key.pub JOB_COUNT=4 bash setup.sh
 
 The script turns off password login and root login. Keep your root session open until this works:
 
-    ssh -i ~/.ssh/swarm_box swarm@SERVER 'sudo -n jobctl reap'
+    ssh -i ~/.ssh/example_key swarm@SERVER 'sudo -n jobctl reap'
 
 Settings are variables at the top of `setup.sh` (admin name, job count, limits, `TOOL_BINS`).
 Check you have the disk and memory: each job user may use up to `JOB_DISK` (25G) and `JOB_MEM` (12G).
@@ -40,7 +40,7 @@ If the server's DNS resolver has a private address, job users cannot resolve nam
 Then add this to your swarm config (see `docs/SANDBOXES.md`):
 
     "sandbox": {"provider": ["ssh"], "run_timeout_s": 1800,
-                "ssh": {"host": "SERVER", "admin": "swarm", "key": "~/.ssh/swarm_box", "slots": 4}}
+                "ssh": {"host": "SERVER", "admin": "swarm", "key": "~/.ssh/example_key", "slots": 4}}
 
 ## The interface the swarm uses
 
@@ -51,15 +51,10 @@ Then add this to your swarm config (see `docs/SANDBOXES.md`):
 
 Exit codes of `acquire`: 2 bad arguments, 3 no free user, 4 egress rules not loaded.
 
-Job users log in through `/usr/local/sbin/jobrun`. By default (rollout mode) it treats the first word of a
-command as a lease token only when it is exactly 16 hex digits (the length the swarm generates), checks that
-token with `jobctl check`, and runs the rest; any other command runs unchanged so existing tokenless callers
-(such as `boxrun` over ssh, git push and rsync on the desk or swarm pools) keep working. That closes the old-box-id
-hole for token-carrying sessions while rollout completes.
+Job users log in through `/usr/local/sbin/jobrun`. When the first word of a command is a lease token (exactly 16 hex
+digits, as the swarm sends), it runs the rest only while that token holds the user. Other commands run unchanged, so git
+push and rsync from your own scripts work. Set `JOBRUN_STRICT=1` in `/etc/jobctl.conf` (root-owned, mode 644) to
+refuse commands without a valid token.
 
-As the last rollout step, once every caller either carries a lease token or has been moved off tokenless use,
-set `JOBRUN_STRICT=1` in the root-owned `/etc/jobctl.conf` (keep mode 644). Strict mode rejects any command
-whose first word is not a valid lease token; `setup.sh` writes `JOBRUN_STRICT=0`.
-
-`mirror` opens a read-only copy of chosen repos to that one lease. The scripts that fill the mirror are not
-part of this folder; without them the argument does nothing.
+`mirror` opens a read-only copy of chosen repos to that one lease. To fill it, set `sandbox.ssh.mirror` and
+`sandbox.ssh.mirror_list` (see `docs/SANDBOXES.md`).

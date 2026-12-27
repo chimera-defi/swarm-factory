@@ -7,7 +7,7 @@ import pytest
 from conftest import lane, point_root
 
 ALREADY = {
-    "wr-port-tablecell-1224": ("Port commit 094649a onto main.\n",
+    "port-tablecell-1": ("Port commit 094649a onto main.\n",
         "Already on main \u2014 no changes made.\n"),
     "desk-a-seal-counter-1224b": ("Update the seal counter on the research page and commit.\n",
         "The open PR 591 already matches the re-derived ledger totals.\n"
@@ -132,7 +132,7 @@ def test_box_own_commit_message_is_reused(swarm_stack, tmp_path, monkeypatch):
     msg = "fix(hook): box own subject\n\nBody line.\n\nCo-Authored-By: Box <box@example.com>"
     cmd = ("git checkout -qb own-work HEAD~1 && echo new > b.txt && git add b.txt && "
            "git commit -qm 'fix(hook): box own subject' -m 'Body line.' -m 'Co-Authored-By: Box <box@example.com>' && git rev-parse HEAD")
-    out, wt, _log = tb._own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd)
+    out, wt, *_ = tb._own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd)
     got = subprocess.run(["git", "-C", str(wt), "log", "-1", "--format=%B"], capture_output=True, text=True, check=True).stdout
     assert out[0] == "ok", out
     assert (wt / "b.txt").read_text() == "new\n"

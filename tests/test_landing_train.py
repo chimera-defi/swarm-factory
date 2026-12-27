@@ -10,13 +10,21 @@ import pytest
 
 from conftest import git, lane, mkrepo, point_root
 from fixtures_land import add_worktree, land_cfg, make_branch, ready, res_briefs, swarm_land, train_state
+from swarm.boxes import agent37, job as sandbox
+from swarm.core import notify, settings
+from swarm.core.landing import branch, testrun
+
+@pytest.fixture(autouse=True)
+def _requirements_file(monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "landing.requirements_file", ("REQUIREMENTS.md", ""))
+
 
 LINES = "".join(f"l{i}\n" for i in range(20))
 
 
 def _train(swarm_stack, tmp_path, files=()):
     st = swarm_stack({"plain": lane()})
-    import merge_train as M
+    from swarm.core.landing import train as M
     point_root(st.root, M)
     repo = mkrepo(tmp_path / "repo")
     for name, text in files:
@@ -40,7 +48,7 @@ def _move_main(repo, name, text):
 
 def test_swarm_repo_work_files_stay_out_of_main_but_the_report_is_saved(swarm_stack):
     st = swarm_stack({"plain": lane()})
-    import merge_train as M
+    from swarm.core.landing import train as M
     root = point_root(st.root, M)
     repo = root
     git(repo, "init", "-q", "-b", "main")
@@ -129,72 +137,44 @@ def test_a_branch_that_guts_a_file_is_refused_as_stale(swarm_stack, tmp_path):
     assert (repo / "big.txt").read_text() == LINES
 
 
-def test_a_branch_that_leaves_REQUIREMENTS_md_stale_is_refused(swarm_stack, tmp_path):
+def _req_cfg(repo): return land_cfg(repo) | {"requirements_file": "REQUIREMENTS.md"}
+
+
+def test_a_requirements_file_is_only_a_rule_where_it_is_configured(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
     _branch(root, repo, "rq", [("feature.txt", "feature\n")])
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
-    assert train_state(root, "lane/rq-swarm")["state"] == "requirements-stale"
-    assert not (repo / "feature.txt").exists()
+    assert train_state(root, "lane/rq-swarm")["state"] == "merged"
+
+
+def test_a_branch_that_leaves_REQUIREMENTS_md_stale_still_lands_with_a_note(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
+    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
+    M.run_tick(root=root, cfg=_req_cfg(repo), now=time.time())
+    st = train_state(root, "lane/rq-swarm")
+    assert st["state"] == "merged" and "REQUIREMENTS.md row is missing" in st.get("note", "")
+    assert (repo / "feature.txt").exists() and not _req_briefs(root)
+    assert "REQUIREMENTS.md row is missing" in (root / "LANDING.md").read_text()
     _branch(root, repo, "rqd", [("feature-ok.txt", "ok\n"), ("REQUIREMENTS.md", "| feature | state |\n| new | unverified |\n")])
-    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
-    assert train_state(root, "lane/rqd-swarm")["state"] == "merged"
-    assert (repo / "feature-ok.txt").exists() and not (repo / "feature.txt").exists()
+    M.run_tick(root=root, cfg=_req_cfg(repo), now=time.time() + 1)
+    st = train_state(root, "lane/rqd-swarm")
+    assert st["state"] == "merged" and "REQUIREMENTS.md row is missing" not in st.get("note", "")
+    assert (repo / "feature-ok.txt").exists()
 
 
 def _req_briefs(root):
     return sorted(p.name for p in (pathlib.Path(root) / "queue").glob("req-*.md"))
 
 
-def test_requirements_stale_queues_one_resolver_and_lands_its_row_only(swarm_stack, tmp_path):
+def test_a_branch_recorded_as_requirements_stale_is_tried_again_and_lands(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
-    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
-    cfg = land_cfg(repo)
-    M.run_tick(root=root, cfg=cfg, now=time.time())
-    assert train_state(root, "lane/rq-swarm")["state"] == "requirements-stale"
-    assert _req_briefs(root) == ["req-rq.md"]
-    brief = (root / "queue" / "req-rq.md").read_text()
-    assert "lane/rq-swarm" in brief and "REQUIREMENTS.md" in brief and "feature.txt" not in brief
-    assert not (repo / "feature.txt").exists()
-    M.run_tick(root=root, cfg=cfg, now=time.time() + 1)
-    assert _req_briefs(root) == ["req-rq.md"] and not (repo / "feature.txt").exists()
-    (root / "queue" / "req-rq.md").rename(root / "done" / "req-rq.md")
-    git(repo, "checkout", "-q", "-b", "lane/req-rq-swarm", "lane/rq-swarm")
-    (repo / "REQUIREMENTS.md").write_text("| feature | state |\n| rq | verified |\n")
-    git(repo, "add", "REQUIREMENTS.md"); git(repo, "commit", "-qm", "requirements row")
-    git(repo, "checkout", "-q", "main")
-    M.run_tick(root=root, cfg=cfg, now=time.time() + 2)
-    assert train_state(root, "lane/rq-swarm")["state"] == "merged"
-    assert (repo / "feature.txt").exists() and "| rq | verified |" in (repo / "REQUIREMENTS.md").read_text()
-
-
-def test_requirements_resolver_changing_other_files_is_refused_for_a_new_review(swarm_stack, tmp_path):
-    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
-    _branch(root, repo, "rq", [("feature.txt", "feature\n")])
-    cfg = land_cfg(repo)
-    M.run_tick(root=root, cfg=cfg, now=time.time())
-    (root / "queue" / "req-rq.md").rename(root / "done" / "req-rq.md")
-    git(repo, "checkout", "-q", "-b", "lane/req-rq-swarm", "lane/rq-swarm")
-    (repo / "REQUIREMENTS.md").write_text("| feature | state |\n| rq | verified |\n")
-    (repo / "feature.txt").write_text("sneaky code change\n")
-    git(repo, "add", "REQUIREMENTS.md", "feature.txt"); git(repo, "commit", "-qm", "row plus code")
-    git(repo, "checkout", "-q", "main")
-    M.run_tick(root=root, cfg=cfg, now=time.time() + 1)
-    st = train_state(root, "lane/rq-swarm")
-    assert st["state"] == "requirements-stale" and "new review" in st.get("note", "")
-    assert not (repo / "feature.txt").exists() and _req_briefs(root) == []
-
-
-def test_requirements_resolver_honours_drop_and_owner_review(swarm_stack, tmp_path):
-    M, root, repo = _train(swarm_stack, tmp_path, [("REQUIREMENTS.md", "| feature | state |\n")])
-    _branch(root, repo, "dr", [("dropped.txt", "x\n")])
-    (root / "dropped.tsv").write_text("lane/dr-swarm\tduplicate\n")
-    _branch(root, repo, "ow", [("owned.txt", "x\n")])
-    (root / "done" / "ow.md").write_text(f"cwd: {repo}\nlane: any\nreview: owner\nMake owned.\n")
-    cfg = land_cfg(repo)
-    M.run_tick(root=root, cfg=cfg, now=time.time())
-    assert _req_briefs(root) == ["req-ow.md"]
-    assert "review: owner" in (root / "queue" / "req-ow.md").read_text()
-    assert train_state(root, "lane/dr-swarm").get("state", "") != "requirements-stale"
+    _branch(root, repo, "rs", [("feature.txt", "feature\n")])
+    (root / "train.json").write_text(json.dumps({"branches": {"lane/rs-swarm": {
+        "state": "requirements-stale", "res_id": "req-rs", "res_kind": "requirements", "req_id": "req-rs"}}}))
+    M.run_tick(root=root, cfg=_req_cfg(repo), now=time.time())
+    st = train_state(root, "lane/rs-swarm")
+    assert st["state"] == "merged" and "REQUIREMENTS.md row is missing" in st.get("note", "")
+    assert (repo / "feature.txt").exists() and not _req_briefs(root)
 
 
 def test_uncommitted_edits_in_the_main_checkout_are_not_merged_over(swarm_stack, tmp_path):
@@ -364,19 +344,19 @@ def test_a_hung_box_test_frees_the_train_lock(swarm_stack, tmp_path, monkeypatch
     M, root, repo = _train(swarm_stack, tmp_path)
     _branch(root, repo, "hz", [("h.txt", "x\n")])
     hang, gone = threading.Event(), []
-    monkeypatch.setattr(M, "_sandbox_enabled", lambda: True)
-    monkeypatch.setattr(M.sandbox, "run_job", lambda *a, **k: (hang.wait(10), (0, "late", b"", b""))[1])
-    monkeypatch.setattr(M, "SANDBOX_TEST_LIMIT", 0.1)
-    monkeypatch.setattr(M.sandbox_a37, "create", lambda job: "box")
-    monkeypatch.setattr(M.sandbox_a37, "release", lambda did: None)
-    monkeypatch.setattr(M.sandbox_a37, "delete", gone.append)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
+    monkeypatch.setattr(sandbox, "run_job", lambda *a, **k: (hang.wait(10), (0, "late", b"", b""))[1])
+    monkeypatch.setattr(testrun, "GRACE_S", 0.1); monkeypatch.setattr(testrun, "_limit", lambda: 0)
+    monkeypatch.setattr(agent37, "create", lambda job: "box")
+    monkeypatch.setattr(agent37, "release", lambda did: None)
+    monkeypatch.setattr(agent37, "delete", gone.append)
     try:
         M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     finally:
         hang.set()
     assert train_state(root, "lane/hz-swarm")["state"] == "test-timeout" and gone == ["box"]
     calls = []
-    monkeypatch.setattr(M.sandbox, "run_job", lambda *a, **k: calls.append(1) or (0, "ran", b"", b""))
+    monkeypatch.setattr(sandbox, "run_job", lambda *a, **k: calls.append(1) or (0, "ran", b"", b""))
     out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
     assert not calls and "test-timeout on the same main and branch" in out, out
     with open(root / ".train.lock", "w") as lock:
@@ -540,9 +520,9 @@ def test_review_owner_branch_never_lands_and_its_resolver_carries_owner(swarm_st
     assert "lane/ow-swarm: tested, waits for its owner" in out, out
     assert train_state(root, "lane/ow-swarm")["state"] == "tested" and not (repo / "w.txt").exists(), "owner branch must not merge"
     assert "review: owner\n" in (root / "queue" / "res-oc.md").read_text(), "resolver must carry review: owner"
-    line = M.status_line(root, 0, land_cfg(repo))
+    line = branch.status_line(root, 0, land_cfg(repo))
     assert "awaiting owner 1" in line and "awaiting review 0" in line, line
-    import land_share as L
+    from swarm.addons import land_share as L
     scan = L.tested(root, time.time(), land_cfg(repo))
     assert scan["counts"].get("waits for its owner") == 1 and not scan["rows"], scan
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
@@ -637,7 +617,7 @@ def test_train_tests_the_branch_with_the_reviewers_commit(swarm_stack, tmp_path)
 
 def test_live_hook_owner_lands(swarm_stack, tmp_path, monkeypatch):
     M, root, repo = _train(swarm_stack, tmp_path, [("hook file.py", "old\n")])
-    import land_share as L
+    from swarm.addons import land_share as L
     _branch(root, repo, "hook", [("hook file.py", "new\n")])
     _branch(root, repo, "other", [("other.txt", "ok\n")])
     (root / "done" / "hook.md").write_text("by: hook-desk\n")
@@ -647,7 +627,7 @@ def test_live_hook_owner_lands(swarm_stack, tmp_path, monkeypatch):
     command = f'timeout 5 python3 "{tmp_path}/link"'
     settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": command}]}]}}))
     posts = []
-    monkeypatch.setattr(L.land_ready, "post_bus", lambda msg, key, to: posts.append((msg, key, to)) or True)
+    monkeypatch.setattr(notify, "post_bus", lambda msg, key, to: posts.append((msg, key, to)) or True)
     out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert (repo / "hook file.py").read_text() == "old\n", out
     assert "live hook file: owner lands" in out and (repo / "other.txt").exists()
@@ -682,31 +662,31 @@ def test_review_hook_stays_unmerged(swarm_stack, tmp_path, monkeypatch):
         (tmp_path / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "python3 -I ~/repo/hook.py"}]}]}}))
         return True, ""
 
-    monkeypatch.setattr(M._train, "_run_tests", install_hook)
-    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
+    monkeypatch.setattr(M, "_run_tests", install_hook)
+    monkeypatch.setattr(notify, "post_bus", lambda *a, **kw: True)
     out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert "live hook file: owner lands" in out
     assert (repo / "hook.py").read_text() == "old\n"
 
 
 def test_behaviour_hook_lands_guard_stays_held(swarm_stack, tmp_path, monkeypatch):
-    M, root, repo = _train(swarm_stack, tmp_path, [("repeat-lint.py", "old\n"), ("private-repo-guard.py", "old\n")])
-    _branch(root, repo, "bh", [("repeat-lint.py", "new\n")])
-    _branch(root, repo, "gd", [("private-repo-guard.py", "new\n")])
-    _branch(root, repo, "ts", [("chrome-tabs-stop/stop.py", "new\n")])
+    M, root, repo = _train(swarm_stack, tmp_path, [("style-lint.py", "old\n"), ("guard.py", "old\n")])
+    _branch(root, repo, "bh", [("style-lint.py", "new\n")])
+    _branch(root, repo, "gd", [("guard.py", "new\n")])
+    _branch(root, repo, "ts", [("tabs/stop.py", "new\n")])
     _branch(root, repo, "bare", [("hooks/stop.py", "new\n")])
     settings = tmp_path / "settings.json"
     monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", str(settings))
     settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [
-        {"command": f"python3 {repo}/repeat-lint.py"},
-        {"command": f"python3 {repo}/private-repo-guard.py"},
-        {"command": f"python3 {repo}/chrome-tabs-stop/stop.py"},
+        {"command": f"python3 {repo}/style-lint.py"},
+        {"command": f"python3 {repo}/guard.py"},
+        {"command": f"python3 {repo}/tabs/stop.py"},
         {"command": f"python3 {repo}/hooks/stop.py"}]}]}}))
-    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
-    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
-    assert (repo / "repeat-lint.py").read_text() == "new\n", out
-    assert (repo / "chrome-tabs-stop" / "stop.py").read_text() == "new\n", out
-    assert (repo / "private-repo-guard.py").read_text() == "old\n", out
+    monkeypatch.setattr(notify, "post_bus", lambda *a, **kw: True)
+    out = M.run_tick(root=root, cfg=land_cfg(repo) | {"behaviour_files": ["style-lint.py", "tabs/stop.py"]}, now=time.time())
+    assert (repo / "style-lint.py").read_text() == "new\n", out
+    assert (repo / "tabs" / "stop.py").read_text() == "new\n", out
+    assert (repo / "guard.py").read_text() == "old\n", out
     assert not (repo / "hooks" / "stop.py").exists(), out
     assert "live hook file: owner lands" in out
 
@@ -767,7 +747,7 @@ def test_the_oldest_waiting_conflict_takes_the_free_repo_slot(swarm_stack, tmp_p
 @pytest.mark.parametrize("ahead", [False, True])
 def test_live_hook_branch_base(swarm_stack, tmp_path, monkeypatch, ahead):
     M, root, repo = _train(swarm_stack, tmp_path, [("hook.py", "old\n")])
-    monkeypatch.setattr(M.land_ready, "post_bus", lambda *a, **kw: True)
+    monkeypatch.setattr(notify, "post_bus", lambda *a, **kw: True)
     git(repo, "branch", "-m", "master")
     old = git(repo, "rev-parse", "HEAD").strip()
     _move_main(repo, "hook.py", "landed\n")

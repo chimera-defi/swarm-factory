@@ -4,7 +4,7 @@ second parent, an ok status row with commits>0, or commits past its reflog creat
 import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time
 
 from swarm.core import history, state as _state
-from swarm.core import config as _config
+from swarm.core import settings
 from swarm.core.landing import state as landing_state
 from swarm.core.paths import CODE, ROOT   # noqa: F401  (CODE kept for parity with the old flat import)
 
@@ -238,7 +238,7 @@ def _creation_base(repo, branch_ref):
     return out.splitlines()[-1].strip() if rc == 0 and out.splitlines() else ""
 
 
-# ---- archived lanes (archive_land.py): a landed branch moves from refs/heads/lane/X to refs/archive/lane/X
+# ---- archived lanes (landing/archive.py): a landed branch moves from refs/heads/lane/X to refs/archive/lane/X
 ARCHIVE_REF = "refs/archive/"
 LEDGER = "ARCHIVE.tsv"   # ts, repo git dir, branch, sha, archive ref, evidence, landing commit on main ('' = finished, nothing landed), job
 _SUFFIX = re.compile(r"-[0-9a-f]{12}$")   # a name already archived at another sha keeps both
@@ -585,7 +585,7 @@ def log_no_landed(root, branch, how):
 # ---- done = merged, tested, live where deployed, branch and worktree gone. Counted and reported, never a hold.
 DONE_CHECKS = ("merge", "test", "live", "branch", "worktree")
 def deployed_live():
-    return (_config.site("crss_repo"),)   # plus the swarm's own checkout and any repo with a refs/swarm-live/ ref
+    return tuple(filter(None, [settings.get("ops.companion_repo")]))   # plus the swarm's own checkout and any repo with a refs/swarm-live/ ref
 TESTED = re.compile(r"(?mi)^Tested:[ \t]*\S.*\bpass[ \t.]*$")
 NOT_PASSED = re.compile(r"(?i)\b[1-9]\d* (?:tests? )?(?:failed|failing|failures?|errors?)\b|(?<![\w./=-])(?<!\b0 )(?<!\b0 test )(?<!\b0 tests )failed(?![\w/=-]|\.\w)|(?:\bnot|\bnever|n't)\s+pass")   # a result, not a command's "-k 'not slow'"
 

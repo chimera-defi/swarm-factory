@@ -7,16 +7,14 @@ from swarm.core.paths import CODE, ROOT
 
 KEEP = 5
 GRACE_S = 86400   # a pass or a deferred restart may still run from a release that was live this recently
-SMOKE = "import run, ops_loop, merge_train, land_ready, swarm.core.notify, swarm.core.telemetry"
-OUTSIDE = "import land_ready"   # what tools with their own python3 import (coland, costate): no dependency here until they use the release's python
+SMOKE = "import sys; sys.path.insert(0, 'src'); from swarm import app, ops_loop; app.runner()"
+OLD_SMOKE = "import run, ops_loop, merge_train, land_ready, swarm.core.notify, swarm.core.telemetry"   # releases made before 2026-12-27, for --back
+OUTSIDE = "import sys; sys.path.insert(0, 'src'); from swarm.core.landing import ready"   # what a tool outside the release imports with its own python3: no dependency here
 
 
 def _smoke(dst):
-    """Import the runner's package modules a release has, plus app.py on older releases that still carry it."""
-    sw = dst / "src" / "swarm"
-    mods = [f"swarm.{m}" for m in ("core.pools", "core.reviews", "core.gates") if (sw / m.replace(".", "/")).with_suffix(".py").exists()]
-    if (sw / "app.py").exists(): mods.append("swarm.app")
-    return SMOKE + (", " + ", ".join(mods) if mods else "")
+    """Import what a release starts: everything the runner and the maintenance passes load."""
+    return OLD_SMOKE if (dst / "routing.py").exists() and not (dst / "src" / "swarm" / "ops_loop.py").exists() else SMOKE
 
 
 def _git(root, *a, **k):
@@ -85,7 +83,8 @@ def python(dst):
 def build(sha="main", root=ROOT):
     """Unpack sha into releases/, check it, return its name. Only a release with a VERIFIED file passed; anything else is built again."""
     root = pathlib.Path(root)
-    name = _git(root, "rev-parse", "--short=12", sha + "^{commit}").decode().strip()
+    try: name = _git(root, "rev-parse", "--short=12", sha + "^{commit}").decode().strip()
+    except subprocess.CalledProcessError: raise SystemExit(f"deploy: no commit {sha!r} in {root}") from None
     dst = root / "releases" / name
     if (dst / "VERIFIED").exists(): python(dst); return name
     shutil.rmtree(dst, ignore_errors=True); dst.mkdir(parents=True)
@@ -94,7 +93,7 @@ def build(sha="main", root=ROOT):
         (dst / "STATE_ROOT").write_text(str(root) + "\n")
         py = python(dst)
         if not (dst / ".venv").exists(): _check(name, [py, "-c", _smoke(dst)], dst)
-        if (dst / "land_ready.py").exists(): _check(f"{name} for tools outside it", [shutil.which("python3", path=os.defpath) or sys.executable, "-c", OUTSIDE], dst)
+        if (dst / "src" / "swarm" / "core" / "landing" / "ready.py").exists(): _check(f"{name} for tools outside it", [shutil.which("python3", path=os.defpath) or sys.executable, "-c", OUTSIDE], dst)
         if (dst / "swarm").exists(): _check(name, [str(dst / "swarm"), "--help"], dst)
         (dst / "VERIFIED").touch()
     finally:

@@ -2,6 +2,7 @@
 import io, urllib.error, urllib.request
 import pytest
 from swarm.boxes import agent37 as a37
+from swarm.core import settings
 
 
 @pytest.fixture
@@ -16,7 +17,7 @@ def provider(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     monkeypatch.setattr(a37.time, "time", lambda: p["now"])
     monkeypatch.setattr(a37.time, "sleep", lambda s: None)
-    monkeypatch.setattr(a37, "_KEY", "testkey"); monkeypatch.setattr(a37, "cfg", lambda k: a37.DEFAULTS[k])
+    monkeypatch.setattr(a37, "_KEY", "testkey"); monkeypatch.setattr(a37, "cfg", lambda k: settings.SETTINGS["agent37." + k][0])
     monkeypatch.setattr(a37, "HALT", [""]); monkeypatch.setattr(a37, "_bal", {"at": p["now"], "usd": 5.0})
     monkeypatch.setattr(a37, "REFUSED", {"why": "", "until": 0.0, "wait": 0.0})
     return p

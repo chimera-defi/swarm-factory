@@ -35,13 +35,13 @@ def env_for(tmp_path, added, queued=0):
     root = tmp_path / "root"
     for d in ("queue", "taken", "done"):
         (root / d).mkdir(parents=True, exist_ok=True)
-    (root / "taken" / "asknext-2.md").write_text("cwd: /l\nlane: any\ncampaign: ASKS 2\n")
+    (root / "taken" / "asknext-2.md").write_text("cwd: /l\nlane: any\ncampaign: 2\n")
     (root / "DUE.tsv").write_text("*\tboss\trule-3\ttrue\n")
     rows = [(r, f"words of {r}", "", cells(r, owed="op" if r == "4" else "us")) for r in ("1", "2", "3", "4")]
     state, woke = {}, []
     return SimpleNamespace(
         ROOT=root, LEDGER=tmp_path / "ledger", DRY=False, woke=woke, state=state,
-        sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30, "load_stop": 18}},
+        sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30, "load_stop": 18}, "refill": {"enabled": True}},
                            status_rows=lambda h: [["t", "x", "asknext-3", "ok", ""]]),
         queued_count=lambda supply=True: queued + (40 if supply else 0), load1=lambda: 1.0,
         read=lambda p: p.read_text() if p.exists() else "",
@@ -74,6 +74,13 @@ def test_run_queues_only_free_rows_once(tmp_path):
     assert json.loads(env.state["refill.json"])["rows"]["1"]["n"] == refill.MAX_TRIES
 
 
+def test_an_installation_that_did_not_ask_for_it_gets_no_briefs(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    env.sw.load = lambda: {"schedule": {"total": 30}}
+    assert refill.run(env=env, now=NOW) == "" and added == [] and not env.woke
+
+
 def test_run_adds_nothing_to_a_held_queue(tmp_path):
     added = []
     env = env_for(tmp_path, added, queued=37)
@@ -93,7 +100,7 @@ def test_a_row_naming_unowned_code_anywhere_is_skipped(tmp_path):
 
 def test_requeue_refuses_unowned_code(swarm_stack, monkeypatch, tmp_path):
     from conftest import lane
-    o = swarm_stack({"free": lane()}, repos={"unowned": ["old-repo"]}).load("ops_loop")
+    o = swarm_stack({"free": lane()}, repos={"unowned": ["old-repo"]}).load("swarm.ops_loop")
     env, seen = o.refill_env(), []
     monkeypatch.setattr(o._requeue, "requeue_needs", lambda rows, **kw: seen.append(kw["add"]) or [])
     env.requeue_rows([])
@@ -102,7 +109,8 @@ def test_requeue_refuses_unowned_code(swarm_stack, monkeypatch, tmp_path):
     assert seen[0](o.ROOT, brief, "x-cont") == (1, "unowned repo")
 
 
-def test_unlanded_day_is_done_only_with_its_report(tmp_path):
+def test_unlanded_day_is_done_only_with_its_report(tmp_path, monkeypatch):
+    monkeypatch.setattr(refill, "reports", lambda: tmp_path / "ledger" / "priv_reports" / "refill")
     added = []
     env = env_for(tmp_path, added)
     start = calendar.timegm((2026, 12, 26, 0, 0, 0))

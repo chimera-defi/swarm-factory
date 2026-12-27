@@ -11,39 +11,36 @@ import re
 import sys
 import subprocess
 from swarm.core import history as sr
-from swarm.core import release
-from swarm.core.landing import proof, state as landing_state
+from swarm.core import release, settings
 from swarm.core.landing.restack import _active_holds, _branch_aliases
 
-from .reports import FLAT_PLAN_LANES, PLAN_PERIOD_DAYS, PULSE, UTC, columns, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, quota_report_rows, row, rows, scalar, study_lines
+from .reports import PLAN_PERIOD_DAYS, PULSE, UTC, columns, flat_lane, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, plan_renewal, quota_report_rows, quota_row, row, rows, scalar, study_lines
 from .unlanded import done_unlanded, done_unlanded_line
-from .weekly import weekly_line, weekly_trend
+from .weekly import weekly_lines, weekly_trend
 
-# ---- the known bottlenecks, each measured now next to its first baseline and its target (`swarm pulse`); an unreadable figure is None ("?"), never zero
-# key: (label, unit, baseline 23 Dec 2026, target); every target is "at most" except the ones in BOTTLENECKS_MORE
+# ---- the known bottlenecks, measured now (swarm pulse); an unreadable figure is None ("?"), never zero
+# key: (label, unit). Your own earlier figures and targets come from pulse.baselines and pulse.targets; a target is "at most" except the ones in BOTTLENECKS_MORE
 BOTTLENECKS = {
-    "repair_pct": ("fresh tokens spent on review and landing repair, 24 h", "%", 58, 30),
-    "tok_per_land": ("fresh tokens per landed job, 24 h", "k", 822, 400),
-    "worst_runs": ("most runs of one brief, 24 h", "", 24, 3),
-    "repeat_reviews": ("bundled review ranges already reviewed at the same tip, 24 h", "%", 43, 5),
-    "restacks": ("branches restacked, 24 h", "", 4622, 700),
-    "unmerged": ("unmerged lane branches", "", 707, 60),
-    "runner_cpu": ("runner CPU since it started, share of a core", "%", 59, 10),
-    "duty_cpu": ("train, tick and land CPU, 24 h", " min", 943, 200),
-    "box_pct": ("jobs run off this host, 24 h", "%", 53, 90),
-    "fallback_pct": ("box jobs that fell back to this host, 24 h", "%", 20, 5),
-    "ok_pct": ("jobs that ended ok, 24 h", "%", 75, 85),
-    "land_6h": ("landings recorded within 6 h of the job's end, 24 h", "%", 66, 80),
-    "queue_to_land": ("queued to landing recorded, median, 24 h", " h", 4, 2),
-    "finished_to_land": ("finished to landing recorded, median, 24 h", " h", 2, 1),
-    "claude_per_land": ("Claude use of the swarm's own sessions per landed job, last full day, list price", " cents", 61, 31),
-    "telemetry_age": ("age of the newest job in telemetry", " min", 90, 30),
-    "quota_age": ("age of the quota report", " h", 34, 1),
+    "repair_pct": ("fresh tokens spent on review and landing repair, 24 h", "%"),
+    "tok_per_land": ("fresh tokens per landed job, 24 h", "k"),
+    "worst_runs": ("most runs of one brief, 24 h", ""),
+    "repeat_reviews": ("bundled review ranges already reviewed at the same tip, 24 h", "%"),
+    "restacks": ("branches restacked, 24 h", ""),
+    "unmerged": ("unmerged lane branches", ""),
+    "runner_cpu": ("runner CPU since it started, share of a core", "%"),
+    "duty_cpu": ("train, tick and land CPU, 24 h", " min"),
+    "box_pct": ("jobs run off this host, 24 h", "%"),
+    "fallback_pct": ("box jobs that fell back to this host, 24 h", "%"),
+    "ok_pct": ("jobs that ended ok, 24 h", "%"),
+    "land_6h": ("landings recorded within 6 h of the job's end, 24 h", "%"),
+    "queue_to_land": ("queued to landing recorded, median, 24 h", " h"),
+    "finished_to_land": ("finished to landing recorded, median, 24 h", " h"),
+    "claude_per_land": ("Claude use of the swarm's own sessions per landed job, last full day, list price", " cents"),
+    "telemetry_age": ("age of the newest job in telemetry", " min"),
+    "quota_age": ("age of the quota report", " h"),
 }
 BOTTLENECKS_MORE = {"box_pct", "ok_pct", "land_6h"}
-OWN_PROJECTS = "project LIKE '%swarm%' AND project NOT LIKE '%swarm-work-%'"   # Claude projects of the sessions that build and run the swarm, not the jobs it runs
 REPAIR_JOBS = r"^(rv|rb-|rbb-|res-|resb-|land-|prep-land|train-)"
-DUTY_UNITS = {"swarm-train.service", "swarm-tick.service", "swarm-land.service"}
 
 
 def _sh(*a):
@@ -57,15 +54,17 @@ def cpu_seconds(text):
     return sum(float(n) * f[u] for n, u in re.findall(r"([\d.]+)(min|ms|us|d|h|s)\b", text))
 
 
-def runner_cpu(now, unit="swarm.service"):
+def runner_cpu(now):
+    unit = settings.get("ops.service_unit")
     kv = dict(l.split("=", 1) for l in _sh("systemctl", "--user", "show", unit, "--timestamp=unix", "-p", "CPUUsageNSec", "-p", "ActiveEnterTimestamp").splitlines() if "=" in l)
     try: up = now.timestamp() - float(kv["ActiveEnterTimestamp"].lstrip("@"))
     except (KeyError, ValueError): return None
     return 100 * int(kv["CPUUsageNSec"]) / 1e9 / up if up > 600 and kv.get("CPUUsageNSec", "").isdigit() else None
 
 
-def duty_cpu(units=DUTY_UNITS):
-    rows = re.findall(r"Consumed (.+?) CPU time", _sh("journalctl", "--user", "--since", "-24h", "-o", "cat", *(x for u in sorted(units) for x in ("-u", u))))
+def duty_cpu():
+    stem = settings.get("ops.service_unit").removesuffix(".service"); units = [f"{stem}-{d}.service" for d in ("land", "tick", "train")]
+    rows = re.findall(r"Consumed (.+?) CPU time", _sh("journalctl", "--user", "--since", "-24h", "-o", "cat", *(x for u in units for x in ("-u", u))))
     return sum(map(cpu_seconds, rows)) / 60 if rows else None
 
 
@@ -95,11 +94,12 @@ def repeat_reviews(root, now):
     return 100 * (n - len(seen)) / n if n else None
 
 
-def landing_times(con, now, since):
-    """(landings merged within 6 h of the job's end %, median hours from queued to merged, median hours from finished to merged, Claude cents of the swarm's own sessions per landed job yesterday); None for what cannot be read."""
+def landing_times(con, now, since, name="swarm"):
+    """(landings merged within 6 h of the job's end %, median hours from queued to merged, median hours from finished to merged, Claude cents of the swarm's own sessions per landed job yesterday); None for what cannot be read.
+    The swarm's own sessions are the Claude projects whose folder name holds the data folder's name, without the jobs in its work folder."""
     got = rows(con, "SELECT (julianday(l.ts)-julianday(j.ended))*24, (julianday(l.ts)-julianday(j.queued))*24 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.ts>=? AND j.ended IS NOT NULL", (since,), default=[])
     day = (now - dt.timedelta(days=1)).strftime("%Y-%m-%d")
-    cost, landed = row(con, f"SELECT (SELECT sum(cost_usd) FROM claude_usage_proj WHERE day=? AND {OWN_PROJECTS}), (SELECT count(*) FROM jobs WHERE landed=1 AND substr(ended,1,10)=?)", (day, day), default=None) or (None, None)
+    cost, landed = row(con, f"SELECT (SELECT sum(cost_usd) FROM claude_usage_proj WHERE day=? AND project LIKE ? AND project NOT LIKE ?), (SELECT count(*) FROM jobs WHERE landed=1 AND substr(ended,1,10)=?)", (day, f"%{name}%", f"%{name}-work-%", day), default=None) or (None, None)
     return (100 * sum(e <= 6 for e, _ in got) / len(got) if got else None, median(q for _, q in got), median(e for e, _ in got), 100 * cost / landed if cost and landed else None)
 
 
@@ -111,7 +111,7 @@ def measure_bottlenecks(con, now, root, unmerged=None, quota_age=None, telemetry
     off, host = sum(r[3] in ("box", "devin") for r in jobs), sum(r[3] == "host" for r in jobs)
     why = rows(con, "SELECT coalesce(s.host_reason,''), count(*) FROM jobs j JOIN job_settings s ON s.id=j.id WHERE j.ended>=? AND j.where_run='host' GROUP BY 1", (since,), default=None)
     fell = None if why is None else (dict(why).get("box fallback", 0) if dict(why).get("", 0) <= sum(dict(why).values()) / 10 else None)   # an older db has no column; most host jobs unrecorded: no guess
-    land_6h, queue_to_land, finished_to_land, claude_per_land = landing_times(con, now, since)
+    land_6h, queue_to_land, finished_to_land, claude_per_land = landing_times(con, now, since, pathlib.Path(root).name)
     ok = scalar(con, "SELECT 100.0*avg(coalesce(success,ok)) FROM jobs WHERE ended>=? AND coalesce(success,ok) IS NOT NULL", (since,))
     return dict(ok_pct=ok, land_6h=land_6h, queue_to_land=queue_to_land, finished_to_land=finished_to_land, claude_per_land=claude_per_land, repair_pct=100 * repair / fresh if fresh else None, tok_per_land=fresh / landed / 1000 if landed else None,
                 worst_runs=worst_runs(jobs), repeat_reviews=repeat_reviews(root, now), restacks=restacks(root, now), unmerged=unmerged, runner_cpu=runner_cpu(now), duty_cpu=duty_cpu(),
@@ -120,14 +120,15 @@ def measure_bottlenecks(con, now, root, unmerged=None, quota_age=None, telemetry
 
 
 def bottleneck_lines(m):
-    out = ["-- BOTTLENECKS (now | baseline 23 Dec | target) --"]
-    for k, (label, unit, base, goal) in BOTTLENECKS.items():
-        v = m.get(k); ok = v is not None and (v >= goal if k in BOTTLENECKS_MORE else v <= goal)
-        out.append(f"{'ok ' if ok else '-> ' if v is not None else '?  '}{label}: {'?' if v is None else f'{v:.0f}{unit}'} | {base}{unit} | {goal}{unit}")
+    bases, goals = settings.get("pulse.baselines"), settings.get("pulse.targets")
+    out = ["-- BOTTLENECKS (now" + " | baseline" * bool(bases) + " | target" * bool(goals) + ") --"]
+    for k, (label, unit) in BOTTLENECKS.items():
+        v, goal = m.get(k), goals.get(k); ok = goal is None or v is not None and (v >= goal if k in BOTTLENECKS_MORE else v <= goal)
+        out.append(f"{'?  ' if v is None else 'ok ' if ok and goal is not None else '-> ' if not ok else '   '}{label}: {'?' if v is None else f'{v:.0f}{unit}'}"
+                   + "".join(f" | {x.get(k, '-')}{unit if k in x else ''}" for x in (bases, goals) if x))
     return out
 
 
-RMAP = {"godeepseek": "opencode go", "deepseek": "opencode go", "fireworks": "fireworks", "omp": "omp", "opendesign": "open design", "vercel": "vercel", "prime": "prime", "primepaid": "prime", "hamster": "hamster", "commandcode": "command code"}
 iso = iso_minute
 def _pct(v): return "-" if v is None else f"{v:.0f}%"
 def num_or_dash(v, nd=1): return "-" if v is None else f"{v:.{nd}f}"
@@ -198,7 +199,7 @@ def offload_stats(con, root, cfg, now, cores=None):
     jobs, landed = con.execute("SELECT count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND where_run='box'", (iso(now - dt.timedelta(days=7)),)).fetchone()
     box = dict(month=spent / 7 * 30, budget=float(PULSE["sandbox_a37"].cfg("spend_month_usd")), days=left / (spent / 7) if left is not None else None, job=spent / jobs if jobs else None, landed=spent / landed if landed else None) if spent else None
     ld = tk.get("offload_load")
-    return dict(share=share, box=box, target=float(tk.get("offload_target_pct", 80)), reasons=reasons, busy=busy, alive=alive, age_min=(now - newest).total_seconds() / 60 if newest else None,
+    return dict(share=share, box=box, target=float(settings.get("tick.offload_target_pct", cfg)), reasons=reasons, busy=busy, alive=alive, age_min=(now - newest).total_seconds() / 60 if newest else None,
                 offload_load=cores * float(tk.get("offload_load_frac", 0.5)) if ld is None else ld, offload_jobs=tk.get("offload_jobs", 5), host_jobs=int(S.get("host_jobs", max(1, cores // 2))))
 def box_table(con, cfg, now, hours=24):
     """Per box provider (agent37, ssh, hamster) over the window: ok, landed, wall, cpu/mem where known, tps, setup failures, cost per job.
@@ -245,13 +246,13 @@ def box_table(con, cfg, now, hours=24):
 def box_table_lines(bt, hours):
     fmt = lambda v, d=1: "unknown" if v is None else f"{v:.{d}f}"
     out = [f"-- box table ({hours:g}h: provider jobs ok landed wall_min cpu_s mem_mb tps tool_calls setup_fail $/job) --"]
-    for p in ("agent37", "ssh", "hamster"):
-        r = bt.get(p) or {}
+    for p, r in bt.items():
+        if not r.get("jobs"): continue
         calls = "" if r.get("tool_calls") is None else f"{r['tool_calls']:g}"
         cost = "unknown" if r.get("cost_per_job") is None else f"${r['cost_per_job']:.4f}"
         out.append(f"{p:9}{r.get('jobs', 0):>5}{r.get('ok', 0):>4}{r.get('landed', 0):>5} {fmt(r.get('wall_min')):>8} {fmt(r.get('cpu_s')):>8} {fmt(r.get('mem_mb'), 0):>8} {fmt(r.get('tps'), 0):>8} {calls:>10} {r.get('setup_fail', 0):>6} {cost:>10}")
         if r.get("est_in") is not None: out.append(f"{'':9}tokens not reported by {p}; its prompt and answer text alone: about {r['est_in']:.0f} in, {r['est_out']:.0f} out per job (median)")
-    return out
+    return out if len(out) > 1 else []
 
 def unrecorded(con, root, now):
     """Jobs that ended over an hour ago, after the newest job row: telemetry runs each half hour, so any here means recording stopped."""
@@ -282,7 +283,7 @@ def slot_stats(con, root, cfg, now):
         return (sum(a[i] for i in m) / len(m), len(m)) if m else (None, 0)
     try: idle = json.loads((root / "live" / "idle_lanes.json").read_text())
     except (OSError, ValueError): idle = {}
-    return dict(total=total, target=90.0, h1=avg(run, 1380), h24=avg(run, 0), idle=idle, fill=(avg(fill, 1380)[0], avg(fill, 0)[0]),
+    return dict(total=total, target=float(settings.get("pulse.targets", cfg).get("slot_pct", 0)), h1=avg(run, 1380), h24=avg(run, 0), idle=idle, fill=(avg(fill, 1380)[0], avg(fill, 0)[0]),
                 lanes={l: (v.get("cap", 0), avg(per.get(l, [0] * 1441), 0)[0]) for l, v in cfg.get("lanes", {}).items() if v.get("cap")})
 def landing_holds(root, cfg, now):
     """Active landing holds with age, owner, reason, end and the READY branches each one keeps waiting."""
@@ -309,20 +310,22 @@ def landing_holds(root, cfg, now):
     return sorted(out, key=lambda x: (x["repo"], x["branch"]))
 
 
+def _target(x): return f", target {x['target']:g}%" if x["target"] else ""
 def slot_line(s, now):
     def cell(a, of):
         if a[0] is None or not of: return "no work waited"
         pct_ = 100 * a[0] / of; return f"{a[0]:.1f}/{round(of, 1):g} ({pct_:.0f}%{' LOW' if pct_ < s['target'] else ''})"
     low = sorted(((c - a, l, a, c) for l, (c, a) in s["lanes"].items() if a is not None and c - a >= 0.5), reverse=True)[:5]
     why = ", ".join(f"{l} {v['why']} {max(0, now - v['since']) / 60:.0f}m" for l, v in s["idle"].items()) or "none"
-    return (f"slots while work waits: 1h {cell(s['h1'], s['fill'][0])}, 24h {cell(s['h24'], s['fill'][1])}, target {s['target']:g}% | below share 24h: "
+    return (f"slots while work waits: 1h {cell(s['h1'], s['fill'][0])}, 24h {cell(s['h24'], s['fill'][1])}{_target(s)} | below share 24h: "
             + (", ".join(f"{l} {a:.1f}/{c}" for _, l, a, c in low) or "none") + f" | idle now: {why}")
 def offload_line(o):
     def cell(s): return "no data" if s["pct"] is None else f"{s['pct']:.0f}%{' LOW' if s['pct'] < o['target'] else ''} ({s['jobs']}j)"
     why = "not recorded yet" if o["reasons"] is None else ", ".join(f"{k} {n}" for k, n in o["reasons"]) or "no data"
     stale = f"STALE: newest job {o['age_min']:.0f}m old | " if o["age_min"] is not None and o["age_min"] > 30 else ""
+    boxes = f" | boxes busy {o['busy'] or '?'}, alive {'?' if o['alive'] is None else o['alive']}" if o["busy"] or o["alive"] is not None else ""
     b = o.get("box"); usd = lambda v, d: "?" if v is None else f"${v:.{d}f}"
-    return (f"offload: {stale}box share 1h {cell(o['share']['h1'])}, 24h {cell(o['share']['h24'])}, target {o['target']:g}% | host 24h: {why} | boxes busy {o['busy'] or '?'}, alive {'?' if o['alive'] is None else o['alive']} | offload_load {o['offload_load']:g}, offload_jobs {o['offload_jobs']}, host_jobs {o['host_jobs']}"
+    return (f"offload: {stale}box share 1h {cell(o['share']['h1'])}, 24h {cell(o['share']['h24'])}{_target(o)} | host 24h: {why}{boxes} | offload_load {o['offload_load']:g}, offload_jobs {o['offload_jobs']}, host_jobs {o['host_jobs']}"
             + (f"\nbox cost at the 7-day pace: {usd(b['month'], 0)} a month (target ${b['budget']:g}{', OVER' if b['month'] > b['budget'] else ''}), balance lasts {'?' if b['days'] is None else format(b['days'], '.0f')} days | {usd(b['job'], 4)} a job, {usd(b['landed'], 3)} a landed job" if b else ""))
 def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores=None, dry=False):
     routing, T = PULSE["routing"], PULSE["telemetry"]; _proot = PULSE["ROOT"]
@@ -395,19 +398,19 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
             failures.setdefault(cause, {})[blame] = failures.setdefault(cause, {}).get(blame, 0) + n
             if cause == "noop" and sub: noop_sub[sub] += n
         value = []
-        for lane in sorted(set(plans) | ({"opendesign"} if only in (None, "opendesign") else set())):
+        for lane in sorted(plans):
             if only and lane != only: continue
             p = plans.get(lane, {}); usd, period = p.get("usd"), p.get("period") or "month"; pd = PLAN_PERIOD_DAYS.get(period, 30)
-            row = next((x for x in report["rows"] if (rk := RMAP.get(lane)) and rk in x["provider"].lower()), None); renewal = parse_day((row or {}).get("resets", ""), now); start = now - dt.timedelta(days=pd)
+            L = LC.get(lane, {}); row = quota_row(report["rows"], L); renewal = parse_day((row or {}).get("resets", ""), now) or plan_renewal(L, now, pd); start = now - dt.timedelta(days=pd)
             if renewal and now < renewal and renewal - dt.timedelta(days=pd) <= now: start = renewal - dt.timedelta(days=pd)
             roll = job_cost_rollup(con, lane, iso(start), success_expr=sx, unpriced=True)
             jobs, ok, landed, tokens, billed, mi, mo, nullc = (roll[k] for k in ("jobs", "ok", "landed", "tokens", "billed", "unpriced_in", "unpriced_out", "cost_null"))
-            L = LC.get(lane, {}); est = mi / 1e6 * float(L.get("price_in", 0)) + mo / 1e6 * float(L.get("price_out", 0)) if (L.get("price_in") or L.get("price_out")) else 0.0; m = meters.get(lane); qpct = m.get("used_pct") if m else None; days = (renewal - now).days if renewal and renewal > now else None
+            est = mi / 1e6 * float(L.get("price_in", 0)) + mo / 1e6 * float(L.get("price_out", 0)) if (L.get("price_in") or L.get("price_out")) else 0.0; m = meters.get(lane); qpct = m.get("used_pct") if m else None; days = (renewal - now).days if renewal and renewal > now else None
             burn = qpct / max(1.0, (now - start).total_seconds() / 86400) if qpct is not None else None
             plan_lane = bool(usd) and (L.get("billing") == "plan" or L.get("plan_usd") is not None)
             pc, share, basis = plan_cost(usd, pd, used=(qpct / 100 if qpct is not None else None), elapsed_days=(now - start).total_seconds() / 86400) if plan_lane else (None, None, None)
             total = pc if pc is not None else billed + est
-            value.append(dict(lane=lane, plan=(row or {}).get("plan") or p.get("source") or "-", jobs=jobs, ok=ok, landed=landed, success=ok, success_pct=100.0 * ok / jobs if jobs else None, ok_pct=100.0 * ok / jobs if jobs else None, tokens=tokens, billed=billed, estimated=est, cost_flagged=bool(est > 0 or (nullc or 0) > 0), cost=total, cost_basis=basis or "cash", plan_share=share, cost_per_ok=total / ok if ok else None, cost_per_success=total / ok if ok else None, cost_per_landed=total / landed if landed else None, plan_usd=usd, period=period, tokens_per_plan_dollar=tokens / usd if usd else None, jobs_per_plan_dollar=jobs / usd if usd else None, quota_pct=qpct, burn_per_day=burn, days_to_renewal=days, renewal=renewal.strftime("%Y-%m-%d") if renewal else None))
+            value.append(dict(lane=lane, flat=flat_lane(L), plan=(row or {}).get("plan") or p.get("source") or "-", jobs=jobs, ok=ok, landed=landed, success=ok, success_pct=100.0 * ok / jobs if jobs else None, ok_pct=100.0 * ok / jobs if jobs else None, tokens=tokens, billed=billed, estimated=est, cost_flagged=bool(est > 0 or (nullc or 0) > 0), cost=total, cost_basis=basis or "cash", plan_share=share, cost_per_ok=total / ok if ok else None, cost_per_success=total / ok if ok else None, cost_per_landed=total / landed if landed else None, plan_usd=usd, period=period, tokens_per_plan_dollar=tokens / usd if usd else None, jobs_per_plan_dollar=jobs / usd if usd else None, quota_pct=qpct, burn_per_day=burn, days_to_renewal=days, renewal=renewal.strftime("%Y-%m-%d") if renewal else None))
         try: boxes = len(json.loads((root / ".a37_boxes.json").read_text(errors="replace")))
         except (OSError, ValueError, TypeError): boxes = 0
         study = study_lines(root, 7, now); t24 = T.lane_rows(con, now, 24); t1 = T.lane_rows(con, now, 1)
@@ -422,9 +425,9 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
                 omp = (to or 0) / max(1, msgs or 0)
                 cl.append(dict(project=proj, cost=round(cost or 0, 6), share=(100.0 * (cost or 0) / cltot if cltot else None), sessions=sess.get(proj, 0), messages=msgs or 0, out_per_msg=omp))
         except Exception: cl = []
-        try: weekly = weekly_trend(con, now)
+        try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" or k == "haiku" for k, v in LC.items()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):
@@ -434,7 +437,7 @@ def per_repo_line(daily):
 
 def render(d):
     T = PULSE["telemetry"]; out = []; o = out.append
-    o(f"swarm pulse {d['now']}  queue {sum(d['queue'].values())} ({', '.join(f'{k} {v}' for k, v in d['queue'].items()) or '0'})  run/cap {sum(d['run'].values())}/{sum(d['cap'].values())}  load {d['load']:.2f}/{d['cores']} cores  Agent37 ${num_or_dash(d['agent37_balance'],2)} {d['agent37_boxes']} boxes")
+    o(f"swarm pulse {d['now']}  queue {sum(d['queue'].values())} ({', '.join(f'{k} {v}' for k, v in d['queue'].items()) or '0'})  run/cap {sum(d['run'].values())}/{sum(d['cap'].values())}  load {d['load']:.2f}/{d['cores']} cores" + (f"  Agent37 ${num_or_dash(d['agent37_balance'],2)} {d['agent37_boxes']} boxes" if d['agent37_balance'] is not None or d['agent37_boxes'] else ""))
     if d.get("undeployed"): o(f"NOT LIVE: main is {d['undeployed']} merges ahead of the running release; run swarm deploy, then swarm restart")
     if d.get("unrecorded"): o(f"NOT RECORDED: {d['unrecorded']} jobs ended over an hour ago and have no row in {T.db_path(T.ROOT).name}; the numbers below are stale")
     if d.get("slots"): o(slot_line(d["slots"], d["now_ts"]))
@@ -492,7 +495,7 @@ def render(d):
         out.append(f"lane branches: {b['unmerged']} unmerged, oldest {b['oldest_days']:g}d | {b['superseded']} superseded (archived not counted)" + (" | per repo: " + per if per else ""))
     byc = collections.Counter({c: sum(bl.values()) for c, bl in d["failures"].items()}); byb = collections.Counter({b: sum(bl.get(b, 0) for bl in d["failures"].values()) for b in {k for bl in d["failures"].values() for k in bl}})
     out.append(f"-- failures 24h ({sum(byc.values())}) -- by cause: " + (", ".join(f"{k} {v}" for k, v in byc.most_common()) or "none") + " | by blame: " + (", ".join(f"{k} {v}" for k, v in byb.most_common()) or "none"))
-    if d.get("weekly"): out.append(weekly_line(d["weekly"]))
+    if d.get("weekly"): out.extend(weekly_lines(d["weekly"]))
     if d.get("bottlenecks"): out.extend(bottleneck_lines(d["bottlenecks"]))
     if d.get("common_causes"): out += ["-- common causes 7d (short) --", *d["common_causes"]]
     if d.get("noop_sub"): out.append("-- noop sub-causes 24h -- " + ", ".join(f"{k} {v}" for k, v in sorted(d["noop_sub"].items())))
@@ -503,8 +506,8 @@ def render(d):
         burn = (f"{num_or_dash(v['burn_per_day'])}%/d vs {v['days_to_renewal']}d" if v["burn_per_day"] is not None and v["days_to_renewal"] is not None else f"{num_or_dash(v['burn_per_day'])}%/d" if v["burn_per_day"] is not None else "-")
         cs = "-" if v["cost_per_success"] is None else "$" + num_or_dash(v["cost_per_success"], 3); cl = "-" if v["cost_per_landed"] is None else "$" + num_or_dash(v["cost_per_landed"], 3)
         base = f"{v['lane']:11} {v['plan'][:14]:14} {v['jobs']}j landed {v['landed']} {tokm(v['tokens'])} {'success ' + _pct(v['success_pct']) if v['jobs'] else 'success -'} "
-        if v["lane"] in FLAT_PLAN_LANES:
-            out.append(base + f"within plan {'free' if v['lane'] == 'prime' else plan} q {_pct(v['quota_pct'])} $0 marginal cost {cost} $/success {cs} $/landed {cl} renew {v['renewal'] or '-'}")
+        if v["flat"]:
+            out.append(base + f"within plan {plan if v['plan_usd'] else 'free'} q {_pct(v['quota_pct'])} $0 marginal cost {cost} $/success {cs} $/landed {cl} renew {v['renewal'] or '-'}")
         else:
             out.append(base + f"cost {cost} plan {plan} tok/$ {num_or_dash(v['tokens_per_plan_dollar'],0)} jobs/$ {num_or_dash(v['jobs_per_plan_dollar'],1)} $/success {cs} $/landed {cl} q {_pct(v['quota_pct'])} burn {burn} renew {v['renewal'] or '-'}")
     if d.get("box_table"): out.extend(box_table_lines(d["box_table"], d.get("hours", 24)))

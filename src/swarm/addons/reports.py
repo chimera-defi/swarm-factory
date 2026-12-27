@@ -10,12 +10,12 @@ import pathlib
 import re
 import sqlite3
 import statistics
-import subprocess
 from typing import Any
 
 from swarm.addons import rework as _rework
+from swarm.core import settings
 
-PULSE: dict = {}   # the old flat modules this package may not import; the swarm script fills it
+PULSE: dict = {}   # what this package may not import; swarm.cli fills it
 UTC = dt.timezone.utc
 ISO_MINUTE = "%Y-%m-%dT%H:%MZ"
 PLAN_PERIOD_DAYS = {"day": 1, "week": 7, "month": 30, "year": 365}
@@ -208,14 +208,8 @@ def job_cost_rollup(conn: sqlite3.Connection, lane: str, since: str, *, success_
     return dict(zip(keys, conn.execute(sql, (lane, since)).fetchone()))
 
 
-LANES = ("deepseek", "omp", "commandcode", "fireworks", "vercel", "opendesign", "antseed", "hamster")
 MIN_JOBS = 30
-FREE_MODEL_LANES = {"devin"}
 QWINS = ("5h", "daily", "weekly", "monthly")
-FLAT_PLAN_LANES = {"vercel", "godeepseek", "prime", "commandcode", "omp"}
-PROVIDER_OF = {"godeepseek": "opencode go", "deepseek": "opencode go", "fireworks": "fireworks", "omp": "omp",
-               "opendesign": "open design", "vercel": "vercel ai gateway", "prime": "prime intellect",
-               "primepaid": "prime intellect", "hamster": "hamster", "commandcode": "command code", "devin": "devin"}
 KIND_ALIAS = {"5h": "5h", "5-hour": "5h", "daily": "daily", "weekly": "weekly", "monthly": "monthly",
               "month": "monthly", "rolling": "5h", "window5h": "5h", "rolling5h": "5h", "weekly7d": "weekly",
               "pass": "monthly"}
@@ -236,10 +230,21 @@ Flat-plan/subscription lanes are never dropped on cost; cost is information only
 - **Fair value** (pulse VALUE block, jobs/$ fair column): projected jobs per full plan period = jobs since the plan cycle start over the quota fraction used in the lane's own window; jobs/$ and tokens/$ divide by the plan price (measured spend per job for pay-as-you-go/credit lanes). The projected figure prints only at 5%+ quota used, else n/a with raw jobs and spend so far. The fair band marks lanes within ±10 points of the median used fraction of the flat-plan lanes; its median jobs/$ is the standard number (VALUE.tsv, one row per lane per week)."""
 
 
-def order(lane):
-    """Named lanes in the report's order, then prime, then anything else."""
-    if lane in LANES: return (0, LANES.index(lane), lane)
-    return (1 if lane == "prime" else 2, 0, lane)
+def flat_lane(L):
+    """A lane whose next job costs nothing more: a subscription or a free one."""
+    return L.get("billing") in ("plan", "free") or (not L.get("billing") and L.get("paid") is False)
+
+
+def provider_name(L):
+    """The provider's name as a quota report writes it: the lane's provider setting, else its gateway."""
+    return (settings.lane(L, "provider") or L.get("gateway") or "").lower()
+
+
+def plan_renewal(L, now, days):
+    """Next renewal of a lane's plan: plan_renews, moved on by whole periods once it has passed; None when unset."""
+    d = parse_day(settings.lane(L, "plan_renews"), now)
+    while d and d <= now: d += dt.timedelta(days=days)
+    return d
 
 
 def med(xs): return median(xs)
@@ -247,8 +252,10 @@ def fmt(v, nd=2): return fmt_number(v, nd)
 def pct(v): return fmt_pct(v)
 
 
-def provider_collect(con, now=None, tele=None):
-    """One dict per lane from the 7-day window; tele.agg is the lane_day aggregate, so ok% and land% match the scorecard."""
+def provider_collect(con, now=None, tele=None, lanes=None):
+    """One dict per lane from the 7-day window; tele.agg is the lane_day aggregate, so ok% and land% match the scorecard;
+    in the order of lanes (the config's), then by name."""
+    lanes = lanes or {}; place = {n: i for i, n in enumerate(lanes)}
     tele = tele or PULSE.get("telemetry")
     now = now or dt.datetime.now(dt.timezone.utc); since = iso_minute(now - dt.timedelta(days=7))
     rows = dict_rows(con, tele.agg(f"ended>='{since}'", "'7d'"))
@@ -257,14 +264,14 @@ def provider_collect(con, now=None, tele=None):
     conc = {r[0]: r[1:] for r in con.execute("SELECT lane, ok_parallel, onset_parallel FROM lane_conc")}; out = []
     for r in rows:
         lane = r["lane"]; mt, landed, rs = extra.get(lane, (None, 0, 0)); tokens = (r["tokens_in"] or 0) + (r["tokens_out"] or 0); cost = r["cost_usd"]
-        usd, period = plan.get(lane, (None, None)); landed = landed or 0; success = r["success"] or 0
+        usd, period = plan.get(lane, (None, None)); landed = landed or 0; success = r["success"] or 0; free = bool(settings.lane(lanes.get(lane, {}), "free_models"))
         po = None if cost is None else cost / success if success else float("inf") if cost else None
         out.append(dict(lane=lane, jobs=r["jobs"], success=success, success_pct=r["success_pct"], nochange_pct=r["nochange_pct"], nochange=r["nochange"] or 0,
-                        ok_pct=r["success_pct"], causes={k: r[k] for k in tele.CAUSES}, plan_per_job=(usd / r["jobs"]) if usd and r["jobs"] and lane not in FREE_MODEL_LANES else None,
+                        ok_pct=r["success_pct"], causes={k: r[k] for k in tele.CAUSES}, plan_per_job=(usd / r["jobs"]) if usd and r["jobs"] and not free else None, free_model=free,
                         restarts=rs or 0, med_tps=mt, tokens=tokens, cost=cost, plan_usd=usd, period=period,
                         cost_per_m=cost * 1e6 / tokens if tokens and cost is not None else None, land_pct=r["land_pct"], landed=landed,
                         cost_per_success=po, cost_per_ok=po, flat_plan=bool(usd), conc=conc.get(lane, (None, None))))
-    return sorted(out, key=lambda r: order(r["lane"]))
+    return sorted(out, key=lambda r: (place.get(r["lane"], len(place)), r["lane"]))
 
 
 def verdicts(rows):
@@ -405,9 +412,10 @@ def _meter_lines(root):
 def window_kind(w): return KIND_ALIAS.get(w) or (w if w in QWINS else None)
 
 
-def quota_row(qrows, lane):
-    p = PROVIDER_OF.get(lane, "")   # "" is in every name: an unmapped lane has no row
-    return next((x for x in qrows if p and p in x["provider"].lower()), None)
+def quota_row(qrows, L):
+    """The quota report row of a lane's provider, else None."""
+    p = provider_name(L)
+    return next((x for x in qrows if p and re.search(rf"\b{re.escape(p)}\b", x["provider"].lower())), None)
 
 
 def meter_readings(lane, conf, root, con, now=None, route=None):
@@ -433,7 +441,7 @@ def meter_readings(lane, conf, root, con, now=None, route=None):
         except Exception: at = None
         if at is None or (nts - at) / 3600 > route.QWIN_S.get(kind, 86400) / 3600: continue
         out[kind] = float(u)
-    f, qrows = quota_report_rows(root, now); r = quota_row(qrows, lane)
+    f, qrows = quota_report_rows(root, now); r = quota_row(qrows, L)
     if r:
         at = r.get("read_at")
         for kind, w in (r.get("windows") or {}).items():
@@ -468,25 +476,8 @@ def lane_metered(lane, conf, root, con):
     root = pathlib.Path(root); L = (conf or {}).get("lanes", {}).get(lane) or {}; gw = L.get("gateway") or lane
     if any((line.split()[0] if line.split() else "") in (lane, gw) and not line.startswith("#") for line in _meter_lines(root)): return True
     if scalar(con, "SELECT count(*) FROM meter WHERE lane=?", (lane,), default=0): return True
-    f, qrows = quota_report_rows(root); r = quota_row(qrows, lane)
+    f, qrows = quota_report_rows(root); r = quota_row(qrows, L)
     return bool(r and ("%" in (r.get("used") or "") or "$" in (r.get("used") or "")))
-
-
-def plan_prices_renewal(root, lane, now):
-    """Renewal from the newest reports/PLAN_PRICES_*.md table row naming the lane's provider (fallback when the quota report hides it)."""
-    root = pathlib.Path(root)
-    fs = sorted((root / "reports").glob("PLAN_PRICES_*.md"), key=lambda p: p.name)
-    for f in reversed(fs):
-        kw = PROVIDER_OF.get(lane, lane).lower()
-        for line in f.read_text(errors="replace").splitlines():
-            if kw not in line.lower():
-                continue
-            cells = [c.strip() for c in line.strip("|").split("|")] if line.startswith("|") else [line]
-            for cell in cells[2:7]:
-                d = parse_day(cell, now)
-                if d and now < d <= now + dt.timedelta(days=120):
-                    return d
-    return None
 
 
 def value_rows(conf=None, now=None, root=None, con=None, tele=None, route=None, routing_source=None):
@@ -508,14 +499,13 @@ def value_rows(conf=None, now=None, root=None, con=None, tele=None, route=None, 
         todo = [k for k, v in lanes.items() if v.get("plan_usd") and v.get("plan_period")] + list(PAYG)
         for lane in sorted(set(todo)):
             usd, period = lane_price(lane, conf, con, routing_source)
-            if lane in FLAT_PLAN_LANES: period = period or "month"
-            payg = lane in PAYG
+            payg, L = lane in PAYG, lanes[lane]
             readings, resets = meter_readings(lane, conf, root, con, now, route)
             win = pick_window(readings, lane, conf, period, route); used = readings.get(win) if win else None
             pd = PLAN_PERIOD_DAYS.get(period or "month", 30)
-            qrow = quota_row(qrows, lane)
+            qrow = quota_row(qrows, L)
             renewal = parse_day((qrow or {}).get("resets", ""), now) if qrow else None
-            if renewal is None: renewal = plan_prices_renewal(root, lane, now)
+            if renewal is None: renewal = plan_renewal(L, now, pd)
             resetkd = {"month": "monthly", "week": "weekly", "day": "daily", "year": "monthly"}.get(period)
             if resetkd and resetkd in resets: renewal = renewal or dt.datetime.fromtimestamp(resets[resetkd], dt.timezone.utc)
             start = now - dt.timedelta(days=pd)
@@ -525,7 +515,7 @@ def value_rows(conf=None, now=None, root=None, con=None, tele=None, route=None, 
                 start = renewal - dt.timedelta(days=pd * n)
             roll = job_cost_rollup(con, lane, iso_minute(start), success_expr="ok")
             jobs, ok, landed, tokens, spend, nullc = (roll[k] for k in ("jobs", "ok", "landed", "tokens", "billed", "cost_null"))
-            row_ = dict(lane=lane, plan_usd=usd, period=period, payg=payg, used=used, win=win, renewal=renewal, start=start,
+            row_ = dict(lane=lane, flat=flat_lane(L), plan_usd=usd, period=period, payg=payg, used=used, win=win, renewal=renewal, start=start,
                         jobs=jobs, ok=ok, tokens=tokens, spend=spend, nullcost=nullc or 0, readings={k: round(v, 4) for k, v in readings.items()})
             metered = bool(readings) or lane_metered(lane, conf, root, con)
             pc, share, basis = plan_cost(usd, pd, used=used, elapsed_days=(now - start).total_seconds() / 86400) if usd and not payg else (None, None, None)
@@ -570,9 +560,9 @@ def value_lines(rows_, band):
         r = rows_[lane]; g = r.get; usd, per = g("plan_usd"), g("period"); plan = f"${usd:g}/{per}" if usd and per else ("credit" if g("payg") else "-")
         u = g("used"); q = "-" if u is None else f"{u*100:.0f}% {g('win') or ''}"; proj, jpu, tpu = g("projected_jobs"), g("jobs_per_usd"), g("tokens_per_usd")
         jobs, spend = g("jobs") or 0, g("spend") or 0.0; jc = f"jobs {jobs} since {r['start'].strftime('%m-%d')}" if g("start") else f"jobs {jobs}"; bd = "*band" if g("band") else ""
-        if lane in FLAT_PLAN_LANES:
-            pc = "plan free" if lane == "prime" else f"plan ${usd:g}/{per or 'month'}" if usd else f"plan {plan}"
-            o.append("  ".join(c for c in [lane, pc, f"q {q}", jc, "within plan, $0 marginal", bd] if c)); continue
+        if g("flat"):
+            pc = f"plan ${usd:g}/{per or 'month'}" if usd else "plan free"
+            o.append("  ".join(c for c in [lane, pc, f"q {q}", jc, "within plan, $0 marginal", "" if proj is None else f"proj {proj:.0f}", "" if jpu is None else f"jobs/$ {jpu:.2f}", bd] if c)); continue
         pj = g("cost_per_job")
         o.append("  ".join(c for c in [lane, f"plan {plan}", f"q {q}", jc, f"spend ${spend:.2f}" + (f"/job ${pj:.4f}" if pj is not None else "") + (" free" if g("payg") and spend == 0 else ""),
                           "not metered" if g("not_metered") else f"proj {proj:.0f}" if proj is not None else "proj n/a", "n/a" if jpu is None else f"jobs/$ {jpu:.2f}", "n/a" if tpu is None else f"tok/$ {tpu:,.0f}", bd] if c))
@@ -617,8 +607,7 @@ def study_lines(root=None, days=7, now=None, tele=None):
 
 
 def _git_out(repo, *a):
-    try: return subprocess.run(["git", "-C", str(repo or "."), *a], capture_output=True, text=True, timeout=120).stdout
-    except (OSError, subprocess.TimeoutExpired): return ""
+    return _rework._git_default(repo, *a)
 
 
 def rework_counts(repo, shas, days=3, cache=None):
@@ -648,14 +637,14 @@ def rework_line(days=7, root=None, now=None, tele=None):
 
 
 def operator_tz(tz=None, routing_load=None):
-    """The operator-zone day timezone: explicit arg, SWARM_TZ, the config's operator_tz/timezone, else the host local zone."""
+    """The operator-zone day timezone: explicit arg, SWARM_TZ, ops.timezone, else the host local zone."""
     routing_load = routing_load or getattr(PULSE.get("routing"), "load", None)
     if tz is not None:
         from zoneinfo import ZoneInfo
         return ZoneInfo(tz) if isinstance(tz, str) else tz
     name = os.environ.get("SWARM_TZ")
     if not name and routing_load is not None:
-        try: name = routing_load().get("operator_tz") or routing_load().get("timezone")
+        try: name = settings.get("ops.timezone", routing_load())
         except BaseException: name = None
     if name:
         from zoneinfo import ZoneInfo
@@ -808,7 +797,7 @@ def provider_render(rows_, now=None, value=None, band=None, model_rows=None, fai
     lrows = []
     for r in rows_:
         c = ", ".join(f"{k} {r['causes'][k]}" for k in tele.CAUSES if r["causes"][k]); c = ", ".join(x for x in (c, f"restart {r['restarts']}" if r["restarts"] else "") if x) or "-"
-        pl = f"free model, ${r['plan_usd']:g} plan" if r["lane"] in FREE_MODEL_LANES and r["plan_usd"] else f"{r['plan_usd']:g}/{r['period']}" if r["plan_usd"] and r["period"] else f"{r['plan_usd']:g}" if r["plan_usd"] else "-"
+        pl = f"free model, ${r['plan_usd']:g} plan" if r.get("free_model") and r["plan_usd"] else f"{r['plan_usd']:g}/{r['period']}" if r["plan_usd"] and r["period"] else f"{r['plan_usd']:g}" if r["plan_usd"] else "-"
         op, on = r["conc"]; v = (value or {}).get(r["lane"], {}); fv = v.get("jobs_per_usd"); ppj = f"{r['plan_per_job']:.2f}" if r.get("plan_per_job") is not None else "-"
         lrows.append(md_row([r["lane"], r["jobs"], pct(r["success_pct"]), pct(r["nochange_pct"]), c, fmt(r["med_tps"]), f"{r['tokens']:,}", fmt(r["cost"]), pl, ppj, fmt(r["cost_per_m"]), fmt(r["cost_per_success"]), pct(r["land_pct"]), f"{op if op is not None else '-'}/{on if on is not None else '-'}", "-" if fv is None else f"{fv:.2f}", "*" if v.get("band") else "-", f"**{r['verdict']}**"]))
     out += md_table(["Lane", "Jobs", "Success%", "No-change%", "Fail causes", "Med tok/s", "Tokens", "Billed $", "Plan $", "Plan $/job",
@@ -816,7 +805,7 @@ def provider_render(rows_, now=None, value=None, band=None, model_rows=None, fai
                "---|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|---|---")
     out += ["", "## By model x provider (7d)",
             "Same success metric as the lane table (no-change builds are not successes; run minutes, tok/s and $/success count successes only). "
-            "`apples-to-apples` marks a model that runs on 2+ providers here (same model, different provider); the rest are different models and not comparable. Lineage per PLANS.md.", ""]
+            "`apples-to-apples` marks a model that runs on 2+ providers here (same model, different provider); the rest are different models and not comparable.", ""]
     out += md_table(["Model", "Provider", "Lineage", "Jobs", "Success%", "Avg min", "p90 min", "Tok/s", "$/success", "Compare"],
                [md_row([m["model"], m["provider"], m["lineage"], m["jobs"], pct(m["success_pct"]), fmt(m["avg_run_min"]),
                        fmt(m["p90_run_min"]), fmt(m["med_tps"]), fmt(m["cost_per_success"], 3), m["comparison"]]) for m in (model_rows or [])] or
@@ -852,7 +841,7 @@ def run(con=None, now=None, tele=None, route=None, notify_fn=None, routing_sourc
     notify_fn = notify_fn or PULSE.get("notify_once")
     own = con is None; con = con or tele.open_ro()
     try:
-        rows_ = provider_collect(con, now, tele); cfg = route.load(); vrows, band = value_rows(cfg, now, tele.ROOT, con, tele, route, routing_source)
+        cfg = route.load(); rows_ = provider_collect(con, now, tele, cfg.get("lanes", {})); vrows, band = value_rows(cfg, now, tele.ROOT, con, tele, route, routing_source)
         save_value(vrows, band, tele.ROOT, now); since = iso_minute((now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(days=7)); lanes = cfg.get("lanes", {})
         mrows = tele.model_provider_rows(con, now, since=since, lanes=lanes); frows = tele.failure_rows(con, now, since=since, lanes=lanes)
     finally:

@@ -6,7 +6,9 @@ from swarm.core import release as deploy
 
 
 def commit(repo, text, msg):
-    (repo / "swarm_paths.py").write_text((deploy.CODE / "swarm_paths.py").read_text())
+    (repo / "src/swarm/core").mkdir(parents=True, exist_ok=True)
+    for d in ("src/swarm", "src/swarm/core"): (repo / d / "__init__.py").touch()
+    (repo / "src/swarm/core/paths.py").write_text((deploy.CODE / "src/swarm/core/paths.py").read_text())
     (repo / "app.py").write_text(text)
     for c in (["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", msg]):
         subprocess.run(["git", "-C", repo, *c], check=True)

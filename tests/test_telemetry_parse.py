@@ -108,6 +108,7 @@ def test_claude_records_streams_transcripts(tmp_path, monkeypatch):
     (pdir / "s1.jsonl").write_text(line + "\n")
     def boom(*a, **k):
         raise AssertionError("Transcript must be streamed, not read whole")
+    P.claude_rate("m")   # the config is read once, before
     monkeypatch.setattr(pathlib.Path, "read_text", boom)
     recs = P._claude_records(projects=tmp_path, max_age_d=9999)
     assert len(recs) == 1 and recs[0]["input_tokens"] == 10 and recs[0]["output_tokens"] == 20

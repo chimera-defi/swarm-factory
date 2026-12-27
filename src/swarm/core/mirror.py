@@ -37,7 +37,14 @@ def line(root, now=None):
     if not isinstance(rec, dict):
         return ""
     if rec.get("error"):
-        return "public mirror FAILED " + str(rec["error"])[:200]
+        sha = str(rec.get("public_sha") or "")[:10]
+        ts = _epoch(rec.get("synced_at"))
+        if not rec.get("synced_at"):
+            tail = "never synced"
+        else:
+            age = _age((now or time.time()) - ts) if ts is not None else "?"
+            tail = f"public {sha} synced {age} ago" if sha else f"synced {age} ago"
+        return f"public mirror FAILED {str(rec['error'])[:200]}; {tail}"
     sha = str(rec.get("main_sha") or rec.get("public_sha") or "")[:10]
     ts = _epoch(rec.get("synced_at"))
     age = _age((now or time.time()) - ts) if ts is not None else "?"

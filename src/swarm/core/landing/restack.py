@@ -4,7 +4,7 @@ restacked. A clean rebase moves the branch (old tip kept at refs/swarm-rebased/<
 branch untouched and is only counted: the merge train owns every conflict resolver. Known conflicting
 (branch sha, main sha) pairs are cached in rebase.json and skipped until either side moves; a live resolver
 brief for the branch is folded instead of spawning another one.
-A resolver's lane/<tid>-rs tip (or an existing rb-/res- resolver branch) is adopted with branch -f, old tip kept.
+A resolver's lane/<tid>-rs tip (or an existing rb-/res- resolver branch) is adopted, old tip kept.
 Never touches main, a dirty worktree, or a branch with a running job (taken/<id>.md)."""
 import os, pathlib, re, tempfile, time
 from swarm.core import config
@@ -123,6 +123,11 @@ def worktree_of(repo, branch):
     return None, False
 
 
+def _move(repo, branch, new, old):
+    """Point branch at new, unless it left old meanwhile or a worktree holds it (update-ref alone would not mind either)."""
+    return worktree_of(repo, branch)[0] is None and _g(repo, "update-ref", f"refs/heads/{branch}", new, old)[0] == 0
+
+
 def rebase_branch(repo, branch, main, root=ROOT, dry=False):
     """('clean'|'noop'|'conflict'|'dirty'|'skip', old_sha). In a clean worktree rebase in place; otherwise in a throwaway worktree."""
     old = git(repo, "rev-parse", branch)
@@ -171,8 +176,7 @@ def rebase_branch(repo, branch, main, root=ROOT, dry=False):
             rc, _ = _g(repo, "update-ref", ref, old)
             if rc:
                 return "skip", old
-            rc2, _ = _g(repo, "branch", "-f", branch, new)
-            if rc2:
+            if not _move(repo, branch, new, old):
                 _restore_ref(repo, ref, prev)
                 return "skip", old
         return "clean", old
@@ -224,7 +228,7 @@ def _hold_for(holds, repo, branch):
     return None
 
 def _active_holds(entries, now):
-    """RCA Rule 6: the holds that still stand, {realpath: {owner, why, until}} plus {(realpath, branch): {...}} for
+    """The holds that still stand, {realpath: {owner, why, until}} plus {(realpath, branch): {...}} for
     entries naming a branch (that branch and its rv branch only). A structured entry {repo, owner, until, why[, branch]}
     lapses once now > until, so an expired hold never blocks the train; a plain repo name (legacy) is held until cleared."""
     if isinstance(entries, dict):   # a single structured entry, or a legacy {repo: why} mapping
@@ -273,7 +277,7 @@ def _resolution_branch(repo, branch, main, root, branches):
 
 
 def _adopt_resolution(repo, branch, main, root, branches):
-    """Move lane/<tid>-swarm to the resolver tip with branch -f, keeping the old tip in refs/swarm-rebased/<tid>."""
+    """Move lane/<tid>-swarm to the resolver tip, keeping the old tip in refs/swarm-rebased/<tid>."""
     src = _resolution_branch(repo, branch, main, root, branches)
     old = git(repo, "rev-parse", branch)
     new = git(repo, "rev-parse", src) if src else ""
@@ -286,17 +290,13 @@ def _adopt_resolution(repo, branch, main, root, branches):
     rc, _ = _g(repo, "update-ref", ref, old)   # never move without the old tip saved
     if rc:
         return False
-    rc, _ = _g(repo, "branch", "-f", branch, new)
-    if rc:
-        wt, dirty = worktree_of(repo, branch)
-        if wt and not dirty:
-            _g(wt, "checkout", "-q", "--detach")
-            rc, _ = _g(repo, "branch", "-f", branch, new)
-            if rc:
-                _g(wt, "checkout", "-q", branch)
-    if rc and git(repo, "rev-parse", branch) == old:
-        _restore_ref(repo, ref, prev)
-    return rc == 0
+    wt, dirty = worktree_of(repo, branch)
+    if wt and not dirty: _g(wt, "checkout", "-q", "--detach")
+    moved = _move(repo, branch, new, old)
+    if not moved:
+        if wt and not dirty: _g(wt, "checkout", "-q", branch)
+        if git(repo, "rev-parse", branch) == old: _restore_ref(repo, ref, prev)
+    return moved
 
 
 def auto_repos(cfg, root):

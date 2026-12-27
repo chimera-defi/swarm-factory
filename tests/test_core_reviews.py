@@ -6,7 +6,8 @@ from conftest import git, lane, mkrepo, point_root
 
 def _run(swarm_stack, tmp_path):
     st = swarm_stack({"plain": lane()})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     return run, st.root, mkrepo(tmp_path / "repo")
 
@@ -268,7 +269,8 @@ def test_skip_reason_skips_a_review_of_a_branch_with_no_commits_ahead(swarm_stac
 
 def test_the_review_only_lane_does_not_ask_git_about_builds_and_worked_bases_follow_the_ledger(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"plain": lane(), "subq": lane(tool="subq")})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     repo, asked = mkrepo(tmp_path / "repo"), []
     monkeypatch.setattr(run, "skip_reason", lambda tid, *a, **k: asked.append(tid))

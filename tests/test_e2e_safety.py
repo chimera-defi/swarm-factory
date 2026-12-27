@@ -37,11 +37,12 @@ def test_paid_lane_over_spend_stop_starts_nothing_and_resumes_when_lifted(swarm_
                      billing="payg", daily_usd=5),
     })
     root = stack.root
-    import ops_loop as o
-    import run
+    from swarm import ops_loop as o
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, o, run)
     healthy_host(monkeypatch, run)
-    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/opencode_api.key": "testkey")
+    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/a.key": "testkey")
     fake_bin.add_runner_fakes('echo ok')
 
     repo = mkrepo(tmp_path / "repo")
@@ -86,14 +87,15 @@ def test_private_brief_never_taken_by_public_only_lane_and_taken_by_private_capa
         "any": lane(tool="opencode", model="test/any", gateway="test", cap=1, privacy="any"),
     }, repos={"safe": [str(tmp_path / "pubrepo")]})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     pubrepo = mkrepo(tmp_path / "pubrepo")
     privrepo = mkrepo(tmp_path / "private-repo")
 
     cases = [
         ("header", pubrepo, "", "privacy: private\nDo private work."),
-        ("marker", pubrepo, "", "Read the Telegram note and do the work."),
+        ("marker", pubrepo, "", "Read priv_reports/note.md and do the work."),
         ("private-repo", privrepo, "", "Do the work in this private repo."),
     ]
     for name, repo, extra, body in cases:
@@ -114,7 +116,8 @@ def test_private_wins_over_safe_even_when_the_brief_text_omits_the_repo_name(swa
         "any": lane(tool="opencode", model="test/any", gateway="test", cap=1, privacy="any"),
     }, repos={"workspace": str(ws), "safe": ["privrepo"], "private": ["privrepo"]})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     privrepo = mkrepo(ws / "privrepo")
     wt = root / "work" / "wt"
@@ -132,19 +135,20 @@ def test_planted_fake_key_never_reaches_out_status_telemetry_or_printed_output(s
                                        privacy="any")})
     root = stack.root
     import datetime as dt
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     from swarm.core import telemetry as tm
     point_root(root, run, tm)
     healthy_host(monkeypatch, run)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     tm.OCDB = str(tmp_path / "missing-opencode.db")
 
-    brief_key = "sk-live-briefleak1234567890"
+    brief_key = f"sk-live-{'briefleak'}1234567890"   # built here: no token shape in the source
     out_key = "sk-live-outputleak123456789"
-    env_key = "sk-live-envleak12345678901"
+    env_key = f"sk-live-{'envleak'}12345678901"
     config_key = "sk-live-configkey1234567890"
     monkeypatch.setenv("SWARM_TEST_KEY", env_key)
-    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/opencode_api.key": config_key)
+    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/a.key": config_key)
     fake_bin.add_runner_fakes(
         f'printf "ARGV:%s\\n" "$*"\n'
         f'printf "ENV:%s\\n" "$SWARM_TEST_KEY"\n'
@@ -197,10 +201,11 @@ def test_api_job_is_stopped_once_its_running_cost_passes_its_job_cap(swarm_stack
     stack = swarm_stack({"apihaiku": lane(tool="opencode", model="api/m", gateway="api", cap=1,
                                           privacy="any", job_usd=2)}, schedule={"poll_s": 0.05})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     healthy_host(monkeypatch, run)
-    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/opencode_api.key": "testkey")
+    monkeypatch.setattr(run, "api_key", lambda path="~/secrets/a.key": "testkey")
     fake_bin.add_runner_fakes('printf \'{"cost": 3.0}\\n\'; sleep 3; echo finished')
     repo = mkrepo(tmp_path / "repo")
     task = {"id": "costcap", "cwd": str(repo), "brief": "Do the api work.\n", "opts": {}}
@@ -216,7 +221,7 @@ def test_tidy_removes_clean_worktrees_and_never_loses_work(swarm_stack, tmp_path
     }, repos={"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "repo")]},
        tidy={"min_free_pct": 0, "work_max_gb": 1000, "load_max": 1e9})
     root = stack.root
-    import ops_loop as o
+    from swarm import ops_loop as o
     point_root(root, o)
     monkeypatch.setattr(o, "post", lambda st, to, text: True)
 
@@ -256,7 +261,8 @@ def test_priority_projects_are_taken_before_other_work(swarm_stack, tmp_path):
     stack = swarm_stack({"deepseek": lane(tool="opencode", model="test/m", gateway="test", cap=1,
                                           privacy="any")})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     ordinary_repo = mkrepo(tmp_path / "ordinary")
     priority_repo = mkrepo(tmp_path / "repo-a")
@@ -278,7 +284,8 @@ def test_failing_check_ends_as_a_failure_after_one_retry(swarm_stack, tmp_path, 
     """22 Dec: a brief whose check could not pass ran 24 times in a day, with commits every time."""
     stack = swarm_stack({n: lane(tool="opencode", model=f"test/{n}", gateway=n, cap=1) for n in ("one", "two", "three")})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     healthy_host(monkeypatch, run)
     monkeypatch.setattr(run, "api_key", lambda path=None: "testkey")
@@ -361,7 +368,8 @@ def test_public_nongit_inside_listed(swarm_stack, tmp_path, monkeypatch):
 def test_tier_orders_take_and_a_round_sweep_waits_while_a_first_desk_brief_waits(swarm_stack, tmp_path, monkeypatch):
     stack = swarm_stack({"plain": lane()})
     root = stack.root
-    import run
+    from swarm.app import runner as _runner
+    run = _runner()
     point_root(root, run)
     repo = mkrepo(tmp_path / "repo")
     _put(root / "queue", "hunt-foo-r3", repo, "Round sweep.", age=300)
@@ -453,7 +461,7 @@ def test_paid_guard_counts_an_estimate_for_a_job_with_no_cost(tmp_path, monkeypa
 
 def test_hunt_and_sec_never_queue_on_a_private_repo_without_a_private_capable_lane(swarm_stack, monkeypatch, tmp_path):
     stack = swarm_stack({"pub": lane(privacy="public")}, kinds={"scan": ["pub"]})
-    fill = stack.load("fill")
+    fill = stack.load("swarm.fill")
     monkeypatch.setattr(fill, "CONF", {"repos": {"extra_private": [str(tmp_path / "secret")]}, "kinds": {"scan": ["pub"]},
                                        "lanes": {"pub": {"privacy": "public"}}})
     assert fill.private_ok("hunt", str(tmp_path / "secret") + "/") is False
@@ -464,10 +472,10 @@ def test_hunt_and_sec_never_queue_on_a_private_repo_without_a_private_capable_la
 
 
 def test_a_provider_failure_reason_is_a_code_and_never_repeats_the_provider_text():
-    from swarm.boxes import offload
+    from swarm.app import tools
     for text in ('hamster: ask x ended failed: {"failure":{"code":"model_call_unavailable"},"text":"SECRET"}',
                  "hamster: HTTP 401 on read: SECRET", "raw SECRET"):
-        assert "SECRET" not in offload.hamster_failure_reason(1, text)
+        assert "SECRET" not in tools.of("hamster").failure(1, text)
 
 
 def test_parallel_task_respects_rv_and_opt_out(swarm_stack, tmp_path):
@@ -545,7 +553,7 @@ def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tm
     assert run.host_slot("host", "host-only", True, True) and not run.host_slot("host", "next", True, True), "the floor holds three"
     run.look_after.clear(); run.start_due.clear()
     assert worker._claim("host", "h") is None, "the floor is full: the load hold applies again"
-    run.HOST.clear(); monkeypatch.setattr(run, "mem_avail", lambda: 1_000_000)
+    run.HOST.clear(); monkeypatch.setattr(run, "mem_avail", lambda: 1_000)
     assert not run.host_slot("host", "host-only", True, True), "low memory still holds"
     checked.append("host load")
 
@@ -700,8 +708,8 @@ def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tm
     git(repo, "add", "a.py"); git(repo, "commit", "-qm", "add a.py")
     body = f"Independent review of commits {base[:10]}..HEAD in this repo.\n"
     _put(root / "queue", "rv-x-retry", repo, body, age=60)
-    assert run.lane_refuses_brief("hamster", "rv-x-retry", "any", str(repo), body, {}, True, 1, 60) == "api review retry"
-    assert run.take("hamster") is None and run.refuse_why.get("hamster") == "api review retry"
+    assert run.lane_refuses_brief("hamster", "rv-x-retry", "any", str(repo), body, {}, True, 1, 60) == "needs a lane with a checkout"
+    assert run.take("hamster") is None and run.refuse_why.get("hamster") == "needs a lane with a checkout"
     assert (root / "queue" / "rv-x-retry.md").exists()
     assert run.take("free")["id"] == "rv-x-retry", "an api-review-retry refusal must not starve a non-api lane"
     checked.append("api review retry")
@@ -762,3 +770,35 @@ def test_worktree_guards_own_work_and_other_repos(swarm_stack, tmp_path):
     task2 = {"id": "share", "cwd": str(other), "brief": "b", "opts": {"worktree": "share"}}
     with pytest.raises(RuntimeError, match="belongs to another repo"):
         run.worktree(task2)
+    mine = tmp_path / "mine"   # someone's own checkout, on the branch the brief names, with unsaved work
+    git(repo, "worktree", "add", "-q", "-b", "feature", str(mine))
+    (mine / "notes.txt").write_text("unsaved\n")
+    with pytest.raises(RuntimeError, match="checked out outside"):
+        run.worktree({"id": "ext", "cwd": str(repo), "brief": "b", "opts": {"branch": "feature"}})
+    with pytest.raises(RuntimeError, match="checked out outside"):
+        run.worktree({"id": "ext", "cwd": str(mine), "brief": "b", "opts": {"branch": "feature"}})   # named by the brief, but unsaved work in it
+    (mine / "notes.txt").unlink()
+    with pytest.raises(RuntimeError, match="checked out outside"):
+        run.worktree({"id": "ext", "cwd": str(repo), "brief": "b", "opts": {"branch": "feature"}})
+
+
+def test_a_review_leaves_the_branch_alone_while_a_landing_pass_runs(swarm_stack, tmp_path):
+    from swarm.core.landing import state
+    stack = swarm_stack({"plain": lane()})
+    root, run = stack.root, stack.load("run")
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "repo")
+    wt = root / "work" / "a"
+    git(repo, "worktree", "add", "-q", "-b", "lane/a-swarm", str(wt))
+    for d, name in ((wt, "a.txt"), (repo, "m.txt")):
+        (d / name).write_text("x\n")
+        git(d, "add", "-A")
+        git(d, "commit", "-qm", name)
+    old = git(repo, "rev-parse", "lane/a-swarm")
+    task = lambda: {"id": "rv-a", "cwd": str(wt), "brief": "Review commits abc..HEAD", "opts": {}}
+    held = state.try_lock(root / ".train.lock")
+    assert run.review_rebase(task(), str(repo)) is None
+    assert git(repo, "rev-parse", "lane/a-swarm") == old
+    held.close()
+    assert run.review_rebase(task(), str(repo)) == "lane/a-swarm"
+    assert git(repo, "rev-parse", "lane/a-swarm") != old

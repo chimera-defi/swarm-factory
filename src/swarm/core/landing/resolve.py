@@ -1,19 +1,19 @@
-"""Merge-train conflicts and resolver briefs: merge-tree probes, the commands a resolver runs, the conflict and review-fix briefs, and the resolver lifecycle. merge_train.py injects the names this one may not import and forwards every moved name back."""
+"""Merge-train conflicts and resolver briefs: merge-tree probes, the commands a resolver runs, the conflict and review-fix briefs, and the resolver lifecycle. swarm.app injects the names this one may not import and forwards every moved name back."""
 import hashlib, os, pathlib, re, shlex, shutil, subprocess, time
-from swarm.core import config as _config, derived as _derived, history
+from swarm.core import config as _config, derived as _derived, history, settings as _settings
 from swarm.core.landing import proof, ready, state as landing_state
 from swarm.core.paths import CHAIN
 
-# Injected by merge_train.py; each default keeps this module importable and testable on its own.
+# Set by swarm.app; each default keeps this module importable and testable on its own.
 _CFG = ("user.name=swarm-train", "user.email=swarm@localhost")
-REPORT_FILE, _REPORT_NOTE = re.compile(r"$^"), re.compile(r"$^")      # merge_train.REPORT_FILE, ._REPORT_NOTE
-_FORK, _BASE_TID = (lambda repo, branch, upstream: ""), (lambda tid: tid or "")                   # merge_train._fork, ._base_tid
+REPORT_FILE, _REPORT_NOTE = re.compile(r"$^"), re.compile(r"$^")      # branch.REPORT_FILE, ._REPORT_NOTE
+_FORK, _BASE_TID = (lambda repo, branch, upstream: ""), (lambda tid: tid or "")                   # branch._fork, ._base_tid
 _PARSE_WHY, _REJECTED = (lambda text: ("", "")), (lambda root: set())                             # drop_record.parse_why, .rejected_branches
 _VALIDATE_WHY, _APPEND_DROPPED = (lambda *a: (False, "", "", "")), (lambda *a, **k: None)         # drop_record.validate_why, .append_dropped
-MERGIRAF_SHA256 = "2312337d88d152900832e325a3662cfadde5ae310c6fb2d0e2ca2892727bed46"; _MGF_SHA = {}   # mergiraf v0.20.0 x86_64 static binary; only this exact binary runs as a merge driver
-RESOLVER_PREFIXES = ("rb-", "rbb-", "res-", "resb-", "req-"); RESOLVER_QUEUE_GRACE_S = 600   # RCA Rule 4: an unstarted queued resolver holds the repo slot at most 10 min
+_MGF_SHA = {}   # mergiraf binary -> its checksum
+RESOLVER_PREFIXES = ("rb-", "rbb-", "res-", "resb-", "req-"); RESOLVER_QUEUE_GRACE_S = 600   # an unstarted queued resolver holds the repo slot at most 10 min
 RESOLVER_REPO_MAX = 3   # live resolvers per repo, side by side only while their conflicting files do not overlap
-_ROUTING_LOAD = _config.load   # merge_train re-wires this to the live routing loader
+_ROUTING_LOAD = _config.load   # swarm.app points this at the live routing loader
 
 def _run(repo, *a, timeout=900):
     return landing_state.run_rc(repo, *a, timeout=timeout, config=_CFG)
@@ -23,13 +23,18 @@ def _git(repo, *a):
     return out if rc == 0 else ""
 
 def _mergiraf_exe():
-    """Verified mergiraf command (quoted if off PATH), or "" when missing or its checksum differs from the pin."""
+    """Verified mergiraf command (quoted if off PATH), or "" when missing or its checksum is not one of landing.mergiraf_sha256 (none listed: any)."""
     on_path = shutil.which("mergiraf"); mgf = pathlib.Path(on_path or _config.site_path("mergiraf_bin"))
     if not mgf.is_file(): return ""
     if mgf not in _MGF_SHA:
-        try: _MGF_SHA[mgf] = hashlib.sha256(mgf.read_bytes()).hexdigest() == MERGIRAF_SHA256
-        except OSError: _MGF_SHA[mgf] = False
-    return ("mergiraf" if on_path else shlex.quote(str(mgf))) if _MGF_SHA[mgf] else ""
+        try: _MGF_SHA[mgf] = hashlib.sha256(mgf.read_bytes()).hexdigest()
+        except OSError: _MGF_SHA[mgf] = ""
+        if _MGF_SHA[mgf] and not _mergiraf_ok(mgf): print(f"mergiraf at {mgf} is not used: its sha256 {_MGF_SHA[mgf]} is not in landing.mergiraf_sha256", flush=True)
+    return ("mergiraf" if on_path else shlex.quote(str(mgf))) if _mergiraf_ok(mgf) else ""
+
+def _mergiraf_ok(mgf):
+    pins = _settings.get("landing.mergiraf_sha256")
+    return bool(_MGF_SHA[mgf]) and (not pins or _MGF_SHA[mgf] in pins)
 
 def _merge_tree(repo, main, branch, base=None):
     return landing_state.merge_tree(repo, main, branch, base=base, messages=False, timeout=300, fail=99)
@@ -118,16 +123,6 @@ def _queue_resolve(root, wt, tid, branch, rid, files, hunks, task, intent, attem
             f"Conflicting files: {', '.join(files)}\n{hunks}\n"
             + ("" if how else f"In your worktree merge {branch} into your branch, ") + "Resolve the conflicts keeping both sides' intent, "
             "run the repo's tests and commit. Do not force-push or reset --hard.\nLast line: REPORT: sha, files resolved, test result.\n")
-    return False if dry else _enqueue(root, rid, history.with_by(text, f"merge_train:{history.brief_owner(tid, _brief_text(root, tid))}"))
-
-def _queue_req_resolve(root, wt, tid, branch, rid, task, dry, review="none"):
-    text = (f"cwd: {wt}\nlane: any\npri: 7\nparallel: yes\nreview: {review}\n"
-            f"Add or update the REQUIREMENTS.md row for {branch} (merge train; REQUIREMENTS.md stale).\n"
-            f"Run exactly, in your worktree:\n    git checkout -B lane/{rid}-swarm {branch}\n"
-            "Do not move or check out the parent branch itself. Change only REQUIREMENTS.md: add or update the row for this branch's change "
-            "(where, proof and state). Do not change code, tests or any other file. Run the repo's tests and commit on your branch so the result "
-            "sits on your own HEAD. Do not force-push or reset --hard.\n"
-            f"Branch intent (brief {tid}):\n{task}\nLast line: REPORT: sha, files changed, test result.\n")
     return False if dry else _enqueue(root, rid, history.with_by(text, f"merge_train:{history.brief_owner(tid, _brief_text(root, tid))}"))
 
 def _queue_rv_resolve(root, wt, tid, branch, candidate, rid, why, reviews, task, attempts, dry, review="none"):

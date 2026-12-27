@@ -4,8 +4,10 @@ import time as _time
 
 from swarm.core import config as _config
 from swarm.core import history as _history
+from swarm.core import settings as _settings
 from swarm.core import telemetry_parse as _tp
 from swarm.core import telemetry_views as _tv
+from swarm.core import tools as _tools
 from swarm.core.telemetry_schema import _Median, migrate
 
 _T = None   # telemetry.py's globals, set once when it loads
@@ -33,7 +35,7 @@ def _noop_ok(job, text="", ltext="", expect_noop=True):
     base, R = _tp._base(job or ""), _T["routing"]
     return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
 
-_SETTINGS_COLS = ("base_sha", "head_sha", "mem_peak_kb", "cpu_s")
+_SETTINGS_COLS = ("base_sha", "head_sha", "mem_peak_kb", "cpu_s", "group_id", "setup_s")
 _CAUSE_RULES = (
     (r"^fail.priv-report-in-diff", "priv_report_in_diff"),
     (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
@@ -325,7 +327,7 @@ def lane_tool(con, lane, L=None):
 
 def _tool_vals(con, job, lane, tool=None, L=None):
     tool = tool or lane_tool(con, lane, L)
-    if tool not in ("hamster", "devin"): return {}
+    if not _tools.of(tool).log_usage: return {}
     try: text = (_T["ROOT"] / "out" / f"{job}.{lane}.log").read_text(errors="replace")
     except OSError: text = ""
     return _tp.tool_log_vals(tool, text, lane)
@@ -382,7 +384,7 @@ def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
     return con.execute(f"INSERT OR IGNORE INTO jobs ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(cols.values())).rowcount
 def ingest(now=None, lanes=None, db=None, hours=72):
     """Idempotent: finished jobs (ok, fail*, quota rows) from STATUS joined to opencode sessions by work/<job> directory and time."""
-    db = _T["OCDB"] if db is None else db; root = _T["ROOT"]
+    db = _T["OCDB"] if db is None else db; root = _T["ROOT"]; began = _time.time()
     now = now or dt.datetime.now(dt.timezone.utc); lanes = lanes if lanes is not None else _T["_cfg_lanes"]()
     ev, con, n = list(status_events(now, hours)), _T["connect"](), 0
     _repair_undated(con, now); con.commit()
@@ -392,7 +394,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         for _p, _m, m in _tp.messages(db, since, net=False):
             if m["dur"] and m["out"]: o = tps.setdefault(m["sid"], [0, 0]); o[0] += m["out"]; o[1] += m["dur"]
     except (sqlite3.Error, OSError): pass
-    has_claude = any(l.get("tool") == "claude" or k == "haiku" for k, l in lanes.items())   # no Claude lane (or a test lane set): never read the transcripts
+    has_claude = any(_tp.claude_lane(l) for l in lanes.values())   # no Claude lane (or a test lane set): never read the transcripts
     job_cwd, _cr = {}, []
     def claude_recs():
         if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1, root=root))
@@ -424,12 +426,12 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                 con.commit(); return
             sid = f"{job}|{lane}|{ts}"; used.add(sid)
             o = outcome(job, lane, e, det, t, st, sn)
-            L = _tv._lane_cfg(lane, L0) or {}; model = _model_of(det, L)
+            L = L0 or {}; model = _model_of(det, L)
             text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
             if cwd: job_cwd.setdefault(job, cwd)
-            cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(lane, L) and (cr := claude_recs()) else []
+            cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(L) and (cr := claude_recs()) else []
             cti, cto, cv = _tp.claude_sums(cl)
-            sq = _tp.subq_log(job, lane, root=root); usage = sq and sq[1:3]
+            sq = _tp.log_totals(job, lane, L.get("tool"), root=root); usage = sq and sq[1:3]
             bt = _tp.box_tokens(job, lane, st, t, _T["_cfg_lanes"]().get(lane) if L0 is None else L0, root=root) or usage
             oc = _tp.oc2_log(job, lane, root=root); ov = _tp.oc2_vals(oc) if oc else {}
             hi, ho = (sum(s[2] for s in mm), sum(s[3] for s in mm)) if mm else (cti, cto)
@@ -467,7 +469,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             tvr.setdefault("usage_note", tv_note)
             insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst, **tvr)
             con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
-            if rec:   # the effective model/settings run.py recorded at start (jobs.model is the lane's configured one)
+            if rec:   # the effective model/settings the runner recorded at start (jobs.model is the lane's configured one)
                 js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason", "codemode", "spotlight")
                 con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason, codemode, spotlight) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge", "codemode", "spotlight") else rec.get(c) for c in js_cols)))
@@ -497,7 +499,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             t0, ln = _tp.iso(dt.datetime.fromtimestamp(int(p[0]), dt.timezone.utc)), gw.get(p[1], p[1])
             for kv in p[3:]:
                 w, _, v = kv.partition("=")
-                if w == "balance":   # vercel credit balance (run.py), an account flag and not a quota window
+                if w == "balance":   # vercel credit balance (runner), an account flag and not a quota window
                     con.execute("INSERT OR IGNORE INTO account_flag (ts, lane, flag, value) VALUES (?,?,?,?)", (t0, ln, "vercel_balance", v)); continue
                 try: fv = float(v)
                 except ValueError: continue
@@ -510,7 +512,8 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         con.commit()   # git proofs take seconds: never under the write lock
         _T["credit_lands"](con, now=now, cwds=job_cwd)
         con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
-        try: rollup_day(SWARM_DAY_START, con, db)   # the token-usage study's daily numbers (swarm_day), from the backfill day on
+        try:
+            if TOKEN_USAGE: rollup_day(None, con, db)   # the token-usage study's daily numbers (swarm_day)
         except Exception as e:   # the study's scripts live in another repo: without them swarm_day keeps its last rows and the jobs still count
             con.rollback()
             _tlog(now, "-", "-", f"swarm_day rollup skipped: {type(e).__name__}: {e}")
@@ -518,9 +521,11 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
         con.commit()
     finally: con.close()
+    try: (pathlib.Path(root) / STAMP).write_text(f"{_time.time() - began:.1f}")
+    except OSError: pass
     return n
-TOKEN_USAGE = pathlib.Path(os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage") or "/nonexistent")
-SWARM_DAY_START = "2026-12-14"   # first day of the swarm_day backfill (overlaps the study's daily.csv)
+TOKEN_USAGE = os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage")   # the study's scripts; unset: no study
+STAMP = ".telemetry_ingested"   # its time is the last ingest, its text the seconds that took
 
 def _study():
     d = str(TOKEN_USAGE)
@@ -584,13 +589,14 @@ def _study_landed(acc, since_day, repo, de, cs):
         a["commits_landed"] = a.get("commits_landed", 0) + 1
         a["code_added"] = a.get("code_added", 0) + de.code_lines({"files": files, "added_src": add["src"], "added_test": add["test"]})
 
-def rollup_day(since_day=SWARM_DAY_START, con=None, db=None):
-    """Rebuild swarm_day from since_day on: the token-usage study's daily numbers per lane and model (see the module doc above)."""
+def rollup_day(since_day=None, con=None, db=None):
+    """Rebuild swarm_day from since_day (default telemetry.study_from, else the first job) on: the token-usage study's daily numbers per lane and model (see the module doc above)."""
     de, bi, cs = _study()
     db = str(db or _T["OCDB"])
     own = con is None
     con = con or _T["connect"]()
     try:
+        since_day = since_day or _settings.get("telemetry.study_from") or con.execute("SELECT substr(min(ended),1,10) FROM jobs").fetchone()[0] or "1970-01-01"
         acc = collections.defaultdict(dict)
         _study_tokens(acc, db, since_day, de, bi); _study_landed(acc, since_day, _T["ROOT"], de, cs)
         for day, lane, model, n in con.execute("SELECT substr(ended,1,10), lane, model, count(*) FROM jobs WHERE landed=1 AND substr(ended,1,10)>=? GROUP BY 1,2,3", (since_day,)).fetchall():
@@ -676,7 +682,7 @@ def _backfill(con, lanes, now, ocdb):
     rows = con.execute("""SELECT id, job, lane, started, ended, session_ids,
         (tokens_in IS NULL OR tokens_out IS NULL OR tok_in_fresh IS NULL OR tok_output IS NULL OR tok_cache_read IS NULL OR tok_cache_write IS NULL OR model_res IS NULL OR cost_usd IS NULL OR cost_source IS NULL OR usage_note IS NULL)
         FROM jobs WHERE started IS NOT NULL AND ended IS NOT NULL ORDER BY started, rowid""").fetchall()
-    need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, miss in rows if miss and _tp.claude_lane(lane, lanes.get(lane) or {})}
+    need_claude = {rid: (job, lane, started, ended) for rid, job, lane, started, ended, _sids, miss in rows if miss and _tp.claude_lane(lanes.get(lane))}
     cl_rows = {}
     if need_claude:
         keys = sorted({k for job, _lane, _st, _en in need_claude.values() for k in (job.lower(), _tp._base(job).lower()) if k})
@@ -730,16 +736,16 @@ def enrich(con, rid, vals, src=None):
 
 def fill(con, lanes, ids=None, rec=None, live=False):
     """Lineage, provider, plan and settings columns for rows without a provider_key (or the given ids)."""
-    params = ids or tuple(_tv.LANE_DEFAULTS); qs = ",".join("?" * len(params))
+    params = ids or tuple(k for k, v in lanes.items() if v.get("billing")); qs = ",".join("?" * len(params))
     where = f"j.id IN ({qs})" if ids else f"j.provider_key IS NULL OR (j.billing IS NULL AND j.lane IN ({qs}))"
     rows = con.execute("SELECT j.id, j.job, j.lane, j.provider, j.model, j.ended, s.model_eff, s.variant, s.speed, s.boost, s.where_run, s.id FROM jobs j LEFT JOIN job_settings s ON s.id=j.id WHERE " + where, params).fetchall()
     for rid, job, lane, prov, model, ended, meff, variant, spd, boost, where, has_s in rows:
         r, L0, h = rec or {}, lanes.get(lane) or {}, _T["lane_at"](con, lane, ended)
-        g, hg, L, known = r.get, h.get, _tv._lane_cfg(lane, L0), bool(rec) or has_s is not None or live
+        g, hg, L, known = r.get, h.get, L0, bool(rec) or has_s is not None or live
         meff, variant, spd, where = g("model_eff") or meff, g("variant") or variant, g("speed") or spd, g("where_run") or where
         req = meff or model or (L.get("model") if live else L0.get("model"))
-        pk = g("provider_key") or hg("provider_key") or _tv.provider_of(lane, L, prov, req)
-        billing, usd = g("billing") or hg("billing") or _tv.LANE_DEFAULTS.get(lane, {}).get("billing"), g("plan_usd") or hg("plan_usd")
+        pk = g("provider_key") or hg("provider_key") or _tv.provider_of(lane, L, prov)
+        billing, usd = g("billing") or hg("billing") or L.get("billing"), g("plan_usd") or hg("plan_usd")
         think = _T["thinking_level"](L, variant, req, hg("tool") or L.get("tool")) if known else None
         fast_v = g("fast") if g("fast") is not None else int("fast" in (spd, variant) or str(req or "").endswith("-fast")) if known else None
         boost_v = g("boost") if rec else boost if boost is not None else (0 if live else None)

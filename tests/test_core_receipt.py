@@ -14,7 +14,7 @@ from swarm.core.receipt import Receipt, receipt_path, write_receipt  # noqa: E40
 
 def _sample() -> Receipt:
     return Receipt(
-        task="neon-w1-receipt-1223",
+        task="w1-receipt-1223",
         attempt=2,
         lane="flash",
         provider="fireworks",
@@ -34,7 +34,6 @@ def _sample() -> Receipt:
         base_sha="a" * 40,
         head_sha="b" * 40,
         files_changed=["src/swarm/core/receipt.py"],
-        tests_run=["tests/test_core_receipt.py"],
         verdict="pass",
         mem_kb=4096,
         cpu_s=12.5,

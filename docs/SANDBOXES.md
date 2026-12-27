@@ -21,11 +21,13 @@ A brief can ask for a box:
 
 `where: host` pins a job to this machine. The pin may be dropped if nothing in the brief needs this machine.
 
-For a `where:` box job:
+For a `where:` box job, `sandbox.provider` names the providers to try, in order (default `["ssh", "agent37"]`):
 
-1. Your SSH server, if it is reachable, the repo is allowed and the brief is not private.
-2. Agent37, if it has a key and balance.
-3. Devin, only for `lane: devin`, and only if you list `devin` in `sandbox.provider`. For other lanes the list is not used. It takes the names `ssh`, `agent37` and `devin`.
+- `ssh`: if your server is reachable, the repo is allowed and the brief is not private. It costs nothing per job, so it
+  is also tried first when the list names only `agent37`.
+- `agent37`: if it has a key and balance.
+- `devin`: only for briefs of your first lane with `"tool": "devin"`.
+- the name of your own provider file, see [Add a provider](#add-a-provider).
 
 A box job gets a second try on a fresh box. Once your command has started, no other provider runs it again.
 
@@ -47,12 +49,13 @@ to a box (`offload_key`), there is no git repo, the brief names files or tools t
 ## What never leaves this machine
 
 - **SSH server:** repos whose git folder path or origin URL contains a word in the deny list, and briefs marked
-  `privacy: private` or caught by the privacy scan. The default list is
-  `broker, wallet, trading, crypto, secrets`. Setting `sandbox.ssh.deny` replaces it, so copy the words you
-  want to keep. Folders that are not git repos are not sent.
+  `privacy: private` or caught by the privacy scan. The default list is `["secrets"]`. Setting `sandbox.ssh.deny`
+  replaces it. A refused job says `repo denied on box`. Folders that are not git repos are not sent.
 - **Agent37 and Devin have no repo deny list.** A private repo goes there if the lane is allowed to see it.
   Do not point them at a repo you would not upload. An Agent37 box that held a private repo is not handed
   to a public-only lane again.
+- **Your config file.** A box gets a small one with the lane that runs the job: tool, model, gateway and limits. No
+  address, key, path, repo list or other lane is in it.
 - **What a box receives:** SSH and Agent37 get a git bundle with the history of `main` (or `master`) and of
   branches the brief names. Devin gets a snapshot without history. Outside files the brief names are copied
   only if they pass checks for size and secrets.
@@ -70,7 +73,7 @@ to a box (`offload_key`), there is no git repo, the brief names files or tools t
 
 ## Set up each one
 
-Settings live in `~/.config/crss/routing.json`. The example config has no box set up; add the blocks below.
+Settings live in `~/.config/swarm/routing.json`. The example config has no box set up; add the blocks below.
 
 ### Your own server (SSH)
 
@@ -85,34 +88,48 @@ installs it on a fresh Ubuntu or Debian server.
           "host": "server.example.com",
           "admin": "swarm",
           "port": 22,
-          "key": "~/.ssh/swarm_box",
+          "key": "~/.ssh/example_key",
           "slots": 4,
           "lease_s": 7200,
-          "deny": ["broker", "wallet", "trading", "crypto", "secrets", "my-private-repo"]
+          "deny": ["secrets", "my-private-repo"]
         }
       }
     }
 
-Defaults: `admin` "agents", `port` 22, `key` `~/.ssh/id_ed25519`, `slots` 1, `lease_s` 7200. The box is off
+Defaults: `admin` "swarm", `port` 22, `key` `~/.ssh/id_ed25519`, `slots` 1, `lease_s` 7200. The box is off
 while `host` is empty. Keep `slots` no higher than the server's job users. A lease that outlives `lease_s` is
 wiped by the server, so keep it above your longest job. The server's host key is trusted on first use.
 
-`box/jobparity.sh` runs each job type in `box/jobtypes.list` on this host and as a leased job user and compares exit codes and test counts (`--compare HOST BOX` compares saved results offline); it refuses repos matching `sandbox.ssh.deny` or with no readable deny list.
+Scripts for the server, all run from this machine. They read `sandbox.ssh`; to use other values, copy
+`scripts/box/box.env.example` to `scripts/box/box.env`.
+
+- `scripts/box/push.sh` installs the tools listed in the file `sandbox.ssh.tools` names. Start from
+  `scripts/box/tools.manifest.example`. Versions and checksums you leave as `-` are taken from this machine. The install step
+  runs as root, so the admin user needs sudo for it; the user `setup.sh` makes may only run `jobctl`.
+- `scripts/box/parity.sh` compares those tool versions here and on the server.
+- `scripts/box/jobparity.sh` runs each job type in `scripts/box/jobtypes.list` on this host and as a leased job user and
+  compares exit codes and test counts (`--compare HOST BOX` compares saved results offline). It refuses repos matching
+  `sandbox.ssh.deny`, and runs nothing when that list is not in your config.
+- `scripts/box/mirror_sync.py` keeps a read-only copy of chosen repos and files on the server. It is off until you set
+  `sandbox.ssh.mirror` (the directory there, `/srv/swarm-mirror` with `setup.sh`) and `sandbox.ssh.mirror_list` (a file
+  with lines `repo PATH` or `file PATH`, relative to your home). `swarm tick` then sends what changed. To give jobs those
+  files at the same paths as here, run `samepaths_install.sh` on the server once.
 
 The box needs your agent tool (`opencode`), or it downloads it in each job. `node` and `npm` are needed for
 projects that use them. Jobs have no root on the box.
 
 ### Agent37
 
-Put the API key alone in `~/secrets/agent37_api.key`, mode 600.
+Put the API key alone in the file `site.agent37_key` names (default `~/.config/swarm/secrets/agent37.key`), mode 600.
 
     {
       "sandbox": {"provider": ["agent37"], "run_timeout_s": 1800},
       "agent37": {"pool_max": 4, "max_uses": 5, "max_age_s": 10800, "spend_month_usd": 50}
     }
 
-All `agent37` fields are optional. `spend_month_usd` only sends a warning; it does not stop spending.
-When the balance is $0.05 or less, the swarm stops and deletes its boxes. A 429 or 403 answer stops all
+All `agent37` fields are optional; [REFERENCE.md](REFERENCE.md) lists them, with `resources` (box size) and
+`opencode_version`. `spend_month_usd` only sends a warning; it does not stop spending. Warnings go to the log and to
+the command in `site.notify_cmd`. When the balance is `min_balance` ($0.05) or less, the swarm stops and deletes its boxes. A 429 or 403 answer stops all
 calls for a while. The orphan sweep deletes boxes on the account that this process does not own once they are
 older than the longest lane time limit plus 10 minutes, so use an account that only the swarm uses.
 
@@ -125,14 +142,42 @@ Install and sign in to the `devin` CLI, then:
       "sandbox": {"provider": ["devin"], "host_repo": "your-org/your-repo", "run_timeout_s": 1800}
     }
 
-Use it with a brief that has `lane: devin` and `where: sandbox`. The swarm keeps one sandbox and reuses it
+Use it with a brief for your Devin lane (`lane: devin` if you named it so) and `where: sandbox`. The swarm keeps one sandbox and reuses it
 while it answers. It cannot delete sandboxes: remove them in Devin yourself. Job environment variables are not
 passed to Devin.
+
+### Add a provider
+
+A provider is one Python file. Set `sandbox.provider_dir` to a folder, put `mybox.py` in it and list `"mybox"` in
+`sandbox.provider`. A file with the name of a shipped provider replaces it.
+
+    import contextlib, subprocess, my_cloud
+
+    PRIVATE = False                        # True: may hold private code
+
+    def available():                       # configured and reachable now
+        return my_cloud.signed_in()
+
+    @contextlib.contextmanager
+    def open(job):                         # job.lane, job.task, job.tree, job.fresh, job.env
+        did = my_cloud.create()
+        try: yield did
+        finally: my_cloud.delete(did)
+
+    def drs(did, cmd, timeout, env=None):  # run a shell command: (exit code, text)
+        ...
+
+    def put(did, path, data): ...          # bytes or a local pathlib.Path; return True
+    def get(did, path): ...                # return bytes
+
+`drs` returns what the command printed between `<<<` and `>>>`, or all output when there are no marks. Slots, retries
+and the other optional names are described in `src/swarm/boxes/providers/__init__.py`; the shipped providers beside
+it are examples. A file that does not load is skipped, and a job that finds no provider names the reason.
 
 ### Hamster
 
 Hamster is a model lane, not a box. The brief (and for reviews or edits, the diff or named files) is sent to
-the service. Add `~/secrets/tryhamster/instance.json` and `token.json`, set `site.hamster_org` and
+the service. Add `instance.json` and `token.json` to the folder `site.hamster_secrets` names (default `~/.config/swarm/secrets/hamster`), set `site.hamster_org` and
 `site.hamster_instance`, and add a lane with `"tool": "hamster"`. See [REFERENCE.md](REFERENCE.md) for lane fields.
 `swarm hamster --sandbox` is also used for queued build briefs when `lanes.hamster.sandbox` is true and the repo and brief are public (public-only lane rule); reviews keep using the normal ask. It is off by default (`false`) and returns the work as commits on the job branch.
 
@@ -153,9 +198,10 @@ Landing tries the test command off this machine first:
 
 1. Your SSH server, when it is reachable and the repo is allowed (swarm's own repo only when
    `sandbox.ssh.test_root` is true).
-2. For swarm's own repo, `boxrun` when that command is installed.
+2. For swarm's own repo, the command in `landing.remote_tests_cmd`, when it is set.
 3. Agent37, when it is in `sandbox.provider` and available; it is never used for swarm's own repo.
 
 A pass in any box counts. When no box passes, the test runs on this machine, and that result wins. If a
-test inside `boxrun` times out or an Agent37 test makes no progress for 20 minutes, the branch counts as
-not tested and does not merge. The box gets a copy of your routing config file, so keep secrets out of it.
+test in that remote command times out or an Agent37 test makes no progress for 20 minutes, the branch counts as
+not tested and does not merge. A test box still gets a copy of your
+whole routing config file, so keep secrets out of it.

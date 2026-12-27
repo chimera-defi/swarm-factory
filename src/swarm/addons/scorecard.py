@@ -112,7 +112,7 @@ def run(ingest=True, now=None, lanes=None, tele=None):
 
 # ---------------------------------------------------------------- STATS.json and STATS.md: every provider's 7 days for one cat
 DAYS = 7
-NOTES = ["success_pct and cost per finished job leave restarts out of the denominator. landed counts a job once, only on its own successful attempt; upstream land attribution is still being fixed (bus 27755, 27964), so treat it as approximate.",
+NOTES = ["success_pct and cost per finished job leave restarts out of the denominator. landed counts a job once, only on its own successful attempt.",
          "tok_s is one average per job, not a per-request peak; rows sharing identical tokens and speed (one session recorded twice) are left out.",
          "plan cost = plan price per plan_period x (quota % at the reading minus % at the lane's first job) over the jobs ended in that plan window up to the reading, not the 7d window (scaled by window days / plan_period days): an estimate. Jobs outside it are unpriced; full_price in STATS.json = the plan's price over all 7d jobs."]
 def rnd(v, n=1): return None if v is None else round(v, n)
@@ -139,13 +139,12 @@ def plan_window(lane, L, meter, first, now, root):
         start = prev.replace(day=min(end.day, prev.day)) if kind == "monthly" else end - dt.timedelta(days=days)
     if named and first and first - start > dt.timedelta(days=1):   # the plan was already in use before this lane's first job
         hist = []
-        if L.get("gateway") == "go":
-            try: lines = (root / "provider_costs.tsv").read_text().splitlines()
-            except (OSError, ValueError): lines = []
-            for p in (l.split("\t") for l in lines):
-                try: val = float(p[3])
-                except (IndexError, ValueError): continue
-                if len(p) > 3 and p[2] == f"go_{kind}_used_pct" and (t := parse_ts(p[0])) and t >= start: hist.append((abs((t - first).total_seconds()), val))
+        try: lines = (root / "provider_costs.tsv").read_text().splitlines()
+        except (OSError, ValueError): lines = []
+        for p in (l.split("\t") for l in lines):
+            try: val = float(p[3])
+            except (IndexError, ValueError): continue
+            if p[2] == f"{L.get('gateway')}_{kind}_used_pct" and (t := parse_ts(p[0])) and t >= start: hist.append((abs((t - first).total_seconds()), val))
         if not hist: return None, None, None, "no quota reading at this lane's first job"
         base = min(hist)[1]
     label = f"{kind} {base:g}% -> {pct:g}% used" + ("" if named else ", reset not recorded, jobs of one window back priced")
@@ -169,9 +168,9 @@ def cost(lane, L, rows, wide, meter, metered, first, now, root):
         return d if inside else out("plan share, estimated", None, why="no job between the window start and the reading", full_price=full)
     if metered is not None: return out("provider meter, 7d spend, measured", metered)
     have = [r for r in rows if r[2] is not None]
-    if not have or not (bill in ("payg", "promo") or L.get("price_in") or L.get("gateway") == "claude" or any(r[2] > 0 for r in have)):
+    if not have or not (bill in ("payg", "promo") or L.get("price_in") or L.get("tool") == "claude" or any(r[2] > 0 for r in have)):
         return None, "no finished jobs" if not rows else "no price, plan or recorded spend for this lane"
-    basis = "Claude subscription, list-price estimate, not cash" if L.get("gateway") == "claude" else "promo credit, not cash" if bill == "promo" else "recorded per-job spend"
+    basis = "Claude subscription, list-price estimate, not cash" if L.get("tool") == "claude" else "promo credit, not cash" if bill == "promo" else "recorded per-job spend"
     return out(basis, sum(r[2] for r in have), have, coverage=f"{len(have)}/{len(rows)} jobs have a cost")
 def stats_build(root=None, cfg=None, now=None):
     T, routing = PULSE["telemetry"], PULSE["routing"]

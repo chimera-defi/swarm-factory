@@ -1,18 +1,29 @@
 """Intake, backfill, surge, requeue and ask reconciliation duties for the ops loop. Every runtime hook arrives in `env`; duties tests monkeypatch (add_brief, backfill, standing_fill, surge, requeue, reconcile, edit_ledger, close_row) run as `env.<name>(...)`."""
-import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time
+import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
-from swarm.core import config as _config, brief as _brief, history as _history, task as _task
+from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
 from swarm.core.paths import CHAIN
 from swarm.core.landing import proof as _proof, state as _landing_state
 
-GATED = re.compile(r"\b(place (an? )?orders?|credentials?|api keys?|sign[- ]?in|log ?in|EXECUTION_APPROVED\w*|top ?up|porkbun|dns|wallet)\b", re.I)
+_GATED = r"\b(credentials?|api keys?|sign[- ]?in|log ?in)\b"
 RECEIPT = re.compile(r"RECEIPT:\s*(sha|bus|hash|keys|swarm)|\bmerged [0-9a-f]{7}|\bPR ?\d+ merged|\bCLOSED\b|\bDROPPED\b")
 CHECKABLE = re.compile(r"test|check|fixture|pytest|assert", re.I)
 LOOP_STEPS_H = (3, 6, 12, 24, 48, 96, 168, 720)   # frequent to monthly: each empty round doubles the gap
 LOOP_START = 0
-QUOTA_LANES = ("omp", "vercel", "opendesign", "commandcode", "prime", "primepaid")
-SURGE_LOAD = 8.0
 RUNNERS = re.compile(r"`((?:uv run|pytest|python3 -m pytest|sh test|bash test|npm test|npm run test|cargo test|go test)[^`;&|<>$()]*)`")
+
+def gated(text):
+    """True for work no job may do alone: signing in, handling keys, and the installation's site.gated_words."""
+    return bool(re.search("|".join([_GATED, *settings.get("site.gated_words")]), text, re.I))
+
+
+GATED = types.SimpleNamespace(search=gated)   # what the feedback add-on asks
+
+
+def asks_file():
+    """Path of the table of open requests (a bare name is in the ledger folder); "" when the installation keeps none."""
+    return str(settings.path("site.asks_file") or "")
+
 
 def base(tid):
     """The job id without its -cont, -retry and -rq suffixes."""
@@ -51,20 +62,21 @@ def _landed_set(env, strip_swarm=False):
 
 
 def _asks_cells(text):
-    """Stripped pipe-table cell lists from ASKS.md markdown rows."""
+    """Stripped pipe-table cell lists from the rows of the asks file."""
     for line in text.splitlines():
         if line.startswith("|"):
             yield [x.strip() for x in line.strip().strip("|").split("|")]
 
 
-# ---- shared: open rows of ASKS.md and FLEET_TASKS.md
+# ---- shared: open rows of the asks file and FLEET_TASKS.md
 def asks_closed(*, env):
-    """Ids ASKS.md (the live ledger) already shows CLOSED: a stale ASKS_OPEN.json row must not queue work."""
-    return {c[0] for c in _asks_cells(env.read(env.LEDGER / "ASKS.md")) if len(c) >= 6 and c[5].startswith("CLOSED")}
+    """Ids the asks file already shows CLOSED: a stale ASKS_OPEN.json row must not queue work."""
+    return {c[0] for c in _asks_cells(env.read(env.LEDGER / asks_file())) if len(c) >= 6 and c[5].startswith("CLOSED")}
 
 
 def open_rows(*, env):
-    """(id, title, check, whole line) for every open row in both ledgers."""
+    """(id, title, check, whole line) for every open row in both ledgers; none without site.asks_file."""
+    if not asks_file(): return
     closed = env.asks_closed()
     for r in env.jload(env.LEDGER / "ASKS_OPEN.json", []):
         c = r["cells"]
@@ -106,7 +118,7 @@ def repo_name(cwd, *, env=None):
 def bounded(rid, title, check, line, *, env):
     """(repo, None) when the row can be a brief, else (None, why)."""
     if RECEIPT.search(line): return None, "has receipt"
-    if GATED.search(title + " " + check): return None, "gated"
+    if gated(title + " " + check): return None, "gated"
     if not CHECKABLE.search(check): return None, "no runnable check"
     repo = env.repo_of(check + " " + title)
     if repo and repo_name(repo, env=env) in unowned(env.sw.load()): return None, "unowned repo"
@@ -183,7 +195,7 @@ def loop_outcome(st, ids, now=None, *, env):
         state, detail = r[3], " ".join(r[4:])
         if state in ("ok", "noop", "no_work"):
             if "no-change" in detail or "commits=0" in detail: continue
-            ep = _history.row_stamp(r)[0]   # written but unmerged holds the loop for a day, not for ever (970: 25 h with no rows queued)
+            ep = _history.row_stamp(r)[0]   # written but unmerged holds the loop for a day, not for ever
             if ep is None or (now or time.time()) - ep < 86400: return "pending", None
         elif state in ("dropped", "skipped"): continue
         elif state.startswith("fail") or state in ("outage", "quota", "stop", "stopped", "requeue"):
@@ -324,7 +336,7 @@ QUEUE_FLOOR_H = 2
 
 def queue_target(R, *, env):
     """Briefs for about two hours of work (at least slot capacity plus one)."""
-    slots = int((R.get("schedule") or {}).get("total", 20))
+    slots = int(settings.get("schedule.total", R))
     try: rate = env.sw.drain_rate(QUEUE_FLOOR_H, env.ROOT) or 0
     except Exception: rate = 0
     return max(slots + 1, int(QUEUE_FLOOR_H * rate))
@@ -376,7 +388,7 @@ def intake(*, env):
         if f.name.startswith("rows-") or time.time() - f.stat().st_mtime < 120: continue
         text = env.read(f).rstrip() + "\n" + env.QUALITY
         bid = f"bf-{re.sub(r'[^a-z0-9]', '', f.stem.lower())}-{time.strftime('%m%d%H%M')}"
-        ok = env.swarm("lint-brief", str(f))[0] == 0 and not GATED.search(text.split("\n", 2)[-1].replace(env.QUALITY, "")) and env.add_brief(bid, text.encode()[:2000].decode("utf-8", "ignore"))
+        ok = env.swarm("lint-brief", str(f))[0] == 0 and not gated(text.split("\n", 2)[-1].replace(env.QUALITY, "")) and env.add_brief(bid, text.encode()[:2000].decode("utf-8", "ignore"))
         if ok: good.append(bid)
         else: bad += 1
         if not env.DRY:
@@ -417,7 +429,7 @@ def draft_slot(*, env):
 
 
 def draft(st, rows, gated=True, *, env):
-    """One deepseek brief per 10 rows that code can't turn into a brief; each row is tried once a week."""
+    """One drafting brief (refill.lane) for the rows that code can't turn into a brief; each row is tried once a week."""
     return (env.model_loop(st, "draft", lambda: env._draft(st, rows)) or "") if gated else env._draft(st, rows)
 
 
@@ -435,7 +447,7 @@ def _draft(st, rows, *, env):
     listing = env.DRAFTS / f"rows-{name}.md"
     if not env.DRY:
         env.DRAFTS.mkdir(parents=True, exist_ok=True); listing.write_text("Eligible repos: " + ", ".join(eligible) + "\n\n" + "\n\n".join(f"{r[0]}: {r[1]}\ncheck: {r[2]}" for r in todo_rows))
-    text = (f"cwd: {env.DRAFTS}\nlane: deepseek\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
+    text = (f"cwd: {env.DRAFTS}\nlane: {settings.get('refill.lane', config)}\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
             f"find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/<row id>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', then under 1200 bytes: "
             "the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup.\nLast line: REPORT: ids written, ids skipped and why.\n")
@@ -465,7 +477,7 @@ def ask_step_blocked(rid, line, *, env):
             if ep is not None and (last_noop is None or ep > last_noop): last_noop = ep
     if last_noop is not None:
         changed = 0.0
-        for name in ("ASKS.md", "ASKS_OPEN.json", "FLEET_TASKS.md"):
+        for name in (asks_file(), "ASKS_OPEN.json", "FLEET_TASKS.md"):
             try: changed = max(changed, (env.LEDGER / name).stat().st_mtime)
             except OSError: pass
         if changed <= last_noop + 5:
@@ -480,6 +492,7 @@ def ask_step_blocked(rid, line, *, env):
 
 
 def backfill(st, *, env):
+    if not (asks_file() and settings.get("refill.enabled")): return ""
     good, bad = env.intake()
     rec = st.get("model_loops", {}).get("draft", {})
     if good and rec:
@@ -518,14 +531,14 @@ def backfill(st, *, env):
 
 
 def fillmod(*, env):
-    """fill.py from the code dir, pointed at the (test-movable) ROOT."""
-    m = env.module("fill_mod", env.CODE / "fill.py")
+    """swarm/fill.py, loaded fresh, pointed at the (test-movable) ROOT."""
+    m = env.module("fill_mod", pathlib.Path(__file__).resolve().parents[1] / "fill.py")
     m.ROOT = env.ROOT
     return m
 
 
 def surge_used(R, now=None, *, env):
-    vals = [v for l in QUOTA_LANES if l in R["lanes"] and (v := env.pool_used(R, l, now)) is not None]
+    vals = [v for l in settings.lanes_with("billing", R, value="plan") if (v := env.pool_used(R, l, now)) is not None]
     return max(vals) if vals else None
 
 
@@ -595,7 +608,8 @@ def _sweep_pending(st, key, tid, now, *, env):
 
 
 def standing_fill(st, *, env):   # no outer loop: it would back every sweep off together
-    R = env.sw.load(); T = R.get("tick") or {}
+    R = env.sw.load(); below = settings.get("tick.refill_below", R)
+    if below <= 0: return ""
     q = env.queued_count(supply=False)
     now = time.time()
     floor = queue_floor(R, now, env=env)
@@ -609,13 +623,13 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
         due = [f"{k}:{r}" for k, r in pairs if not pending(k, r)]
     else:
         due = [f"{k}:{r}" for k, r in pairs if env.loop_due(st, sweep_key(k, r), None, now) <= now]
-    if not (q < T.get("refill_below", 120) or cheap or floor): return f"queue {q} full; gates refused: queue_full={cand}" + _why(pairs, "queue_full")
+    if not (q < below or cheap or floor): return f"queue {q} full; gates refused: queue_full={cand}" + _why(pairs, "queue_full")
     if env.DRY: return "dry: would fill"
     if not due:
         line = f"queue {q}; sweeps not due; gates refused: due={cand - len(due)}" + _why([p for p in pairs if f"{p[0]}:{p[1]}" not in due], "due")
         return f"queue {q} below floor {floor}; sweeps all pending; gates refused: due={cand}" if floor else line
     before = _stems(env.ROOT, ("queue",))
-    rc, out = env.run(sys.executable, str(env.tool("fill.py", env.ROOT)), env.sw.fill_bucket(now),
+    rc, out = env.run(str(env.tool("swarm", env.ROOT)), "fill", env.sw.fill_bucket(now),
                       env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due)))
     added = sorted(_stems(env.ROOT, ("queue",)) - before)
     if rc == 0:
@@ -635,22 +649,22 @@ def _why(pairs, gate):
 
 
 def surge(st, *, env):
-    """Surge fill: quota lanes under 50% used, queue under 5, host load under 8 -> up to fill.surge_max briefs for public/safe repos."""
+    """Surge fill: plan lanes under 50% used, queue under 5, host load under limits.surge_load_per_core -> up to fill.surge_max briefs for public/safe repos."""
     return env.model_loop(st, "surge", lambda: env._surge(st)) or ""
 
 
 def _surge(st, *, env):
     R = env.sw.load()
-    limit = int((R.get("fill") or {}).get("surge_max", 6))
+    limit = int(settings.get("fill.surge_max", R))
     if limit <= 0: return ""
     used = env.surge_used(R)
     if used is None or used >= 0.5: return ""
     if env.queued_count(supply=False) >= 5: return ""
-    if os.getloadavg()[0] >= SURGE_LOAD: return ""
+    if os.getloadavg()[0] >= settings.get("limits.surge_load_per_core", R) * (os.cpu_count() or 1): return ""
     fm = env.fillmod(); fm.CONF = R
     kinds = fm.surge_kinds(R)
     if not kinds: return ""
-    repos = R.get("repos") or {}; W = repos.get("workspace", "")
+    repos = R.get("repos") or {}; W = os.path.expanduser(repos.get("workspace") or "")
     cand, seen = [], set()
     for name in list(repos.get("public") or []) + list(repos.get("safe") or []):
         p = os.path.normpath(name if os.path.isabs(name) else os.path.join(W, name))
@@ -678,8 +692,7 @@ def _surge(st, *, env):
 
 
 def covered(jid, *, env):
-    """Already answered elsewhere: Claude Duet wrote a verdict for it, or a later sandbox attempt (-sbxN) replaced it."""
-    if any(re.search(rf"(?<![\w-]){re.escape(jid)}(?![\w-])", env.read(f)) for f in env.ROOT.glob("DUET*VERDICTS*.md")): return True
+    """A later sandbox attempt (-sbxN) replaced it."""
     if not (m := re.match(r"(.*)-sbx(\d+)", jid)): return False
     later = (re.match(rf"{re.escape(m[1])}-sbx(\d+)", f.stem) for d in ("queue", "taken", "done") for f in (env.ROOT / d).glob(m[1] + "-sbx*.md"))
     return any(n and int(n[1]) > int(m[2]) for n in later)
@@ -785,7 +798,7 @@ def requeue(st, *, env):
             if tried is None:  # Match worker.load_tried, including failures before the stale window.
                 tried = {}
                 for row in env.sw.status_rows(1e9):
-                    if _config.failed_attempt(row):
+                    if _config.failed_attempt(row) or _config.fast_nowork_row(row):
                         tried.setdefault(base(row[2]), set()).add(row[1])
             if not (nxt := env.routing.retry_lane(R, lane, tried.get(base(jid), ()))):
                 reason = "; no other build lane"
@@ -818,12 +831,20 @@ def pinned_watchdog(st, now=None, *, env):
         if to == "unknown": to = _config.site("launcher")
         msg = f"swarm stalled: {tid} queued for {age // 60} min pinned to {lane} with free cap, not started; see swarm status"
         if env.post(st, to, msg, key=key): sent.append(tid)
-    q = list((root / "queue").glob("*.md"))
+    q = []
+    for p in (root / "queue").glob("*.md"):
+        try: q.append((p, p.stat().st_mtime))
+        except OSError: pass
     if q:
-        oldest = min(q, key=lambda p: p.stat().st_mtime)
-        starts = [p.stat().st_mtime for d, pat in (("taken", "*.md"), ("live", "*.start")) for p in (root / d).glob(pat)]
-        if now - max([oldest.stat().st_mtime, *starts]) >= STATIC_QUEUE_S:
-            key = f"stalled-queue-{oldest.stem}"
+        oldest, oldest_m = min(q, key=lambda x: x[1])
+        starts = []
+        for d, pat in (("taken", "*.md"), ("live", "*.start")):
+            for p in (root / d).glob(pat):
+                try: starts.append(p.stat().st_mtime)
+                except OSError: pass
+        last = max([oldest_m, *starts])
+        if now - last >= STATIC_QUEUE_S:
+            key = f"stalled-queue-{oldest.stem}-{int(last)}"
             if key not in posted:
                 why = []
                 for probe in (lambda: env.sw.queue_waits_line(root), lambda: env.sw.host_hold_line(conf, root, len(q))):
@@ -834,7 +855,7 @@ def pinned_watchdog(st, now=None, *, env):
                     idle = (env.jload(root / "live" / "idle_lanes.json", {}) or {}) if hasattr(env, "jload") else json.loads((root / "live" / "idle_lanes.json").read_text())
                 except Exception: idle = {}
                 if idle: why.append("idle lanes: " + ", ".join(f"{k} {v.get('why', '')} {max(0, int((now - v.get('since', now)) // 60))}m" for k, v in sorted(idle.items())))
-                msg = (f"swarm queue static {int((now - oldest.stat().st_mtime) // 60)} min: {len(q)} queued, oldest {oldest.stem}; diagnosis: "
+                msg = (f"swarm queue static {int((now - oldest_m) // 60)} min: {len(q)} queued, oldest {oldest.stem}; diagnosis: "
                        + ("; ".join(why) or "no gate reported a reason (check swarm status and runner log)"))
                 to = _config.site("launcher")
                 if to == "unknown": to = None
@@ -895,13 +916,13 @@ def close_row(rid, receipt, *, env):
         if len(c) < 9: return None
         c[6] = f" CLOSED {receipt}; was: {c[6].strip()} "
         return "|".join(c)
-    return env.edit_ledger("ASKS.md", rid, asks) or env.edit_ledger("FLEET_TASKS.md", rid, lambda l: l.replace("- [ ]", "- [x]", 1) + f" | {receipt}")
+    return env.edit_ledger(asks_file(), rid, asks) or env.edit_ledger("FLEET_TASKS.md", rid, lambda l: l.replace("- [ ]", "- [x]", 1) + f" | {receipt}")
 
 
 def fold_duplicates(*, env):
-    """Open ASKS rows with word-for-word the same ask: later ones are folded into the first."""
+    """Open rows of the asks file with word-for-word the same ask: later ones are folded into the first."""
     first, out = {}, []
-    for c in _asks_cells(env.read(env.LEDGER / "ASKS.md")):
+    for c in _asks_cells(env.read(env.LEDGER / asks_file())):
         if len(c) < 7 or not c[5].startswith("OPEN"): continue
         rid, words = c[0], " ".join(c[2].lower().split())
         if len(words) < 40 or words.startswith("ops_loop"): continue
@@ -911,6 +932,7 @@ def fold_duplicates(*, env):
 
 
 def reconcile(st, *, env):
+    if not asks_file(): return ""
     landed = [b for b in env.read(env.landed_file(env.ROOT)).split() if b.startswith("lane/") and not b.startswith(("lane/rv-", "lane/rv2-", "lane/split-"))]
     found, closed, still_open = {}, [], set()
     for rid, _, _, line in env.open_rows():
@@ -928,7 +950,7 @@ def reconcile(st, *, env):
                     break
     folded = env.fold_duplicates()
     lint = (path := _config.site_path("dup_lint")) and env.module("dup_lint", path)
-    dups = list(lint.issues(lint.parse(env.LEDGER / "ASKS.md"))) if lint else []
+    dups = list(lint.issues(lint.parse(env.LEDGER / asks_file()))) if lint else []
     env.put("ASKS_PROPOSALS.md", "# Landed work naming an open row (coordinator: does the diff cover the whole ask?)\n| row | branch | sha | file |\n|---|---|---|---|\n"
         + "\n".join(found.values()) + "\n\n## Likely duplicates\n" + "\n".join(dups) + "\n")
     told = set(st.get("proposed", []))
@@ -958,7 +980,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=()):
     """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed. `header` is the brief's parsed header, `place_of` says where an id's brief is now."""
     who = _history.current_session()
     def record():   # the status line, the branch trace and the task row; dropping one round (-r2, -cont) leaves its task open
-        with open(_history.status_file(root), "a") as fh: fh.write("\t".join([_history.ts_stamp(), "-", tid, "dropped", why] + ([f"by={who}"] if who else [])) + "\n")
+        _history.append(_history.status_file(root), _history.ts_stamp(), tid, "-", "dropped", why, *([f"by={who}"] if who else []))
         _history.append_dropped(root, branches, why)
         heir = _history.successor_id(why)
         going = any(_task.canonical(p.stem) == tid for p in (root / "taken").glob(f"{tid}-*.md"))

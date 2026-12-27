@@ -20,25 +20,26 @@ free -m                                   # at least 4 GB available for host job
 command -v opencode claude devin          # at least one, already signed in
 ```
 
-[uv](https://docs.astral.sh/uv/) is the only extra tool. The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). `uv` may fetch the pinned Python 3.12 when your `python3` is newer; below 4 GB available memory the runner holds new host jobs with `start hold: high load`.
+[uv](https://docs.astral.sh/uv/) is the only extra tool. The model tool must work on its own first: run one prompt with it. `zstd` is optional for `swarm tidy` log archiving (without it old logs are kept). The first `./swarm` command needs the network: `uv` downloads the build backend (hatchling) from PyPI, and Python 3.12 if you do not have it. Nothing is downloaded later.
 
 ## 2. Install
 
 ```sh
 git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm
-mkdir -p ~/.config/crss
-cp -n examples/routing.example.json ~/.config/crss/routing.json
+mkdir -p ~/.config/swarm
+test ! -e ~/.config/swarm/routing.json && cp examples/routing.example.json ~/.config/swarm/routing.json
 ```
 
-If `~/.config/crss/routing.json` was already there, stop and ask: this machine may have a swarm.
+If the last command failed, the file was already there. Stop and ask: this machine may have a swarm.
 
 ## 3. Write the config
 
-Edit `~/.config/crss/routing.json`:
+Edit `~/.config/swarm/routing.json`:
 
 | Key | Set it to |
 |---|---|
 | `lanes.local.tool`, `lanes.local.model` | The tool from step 1 and a model your user's plan covers. Add one lane per tool and model. |
+| `lanes.*.gateway`, `lanes.*.cost` | The provider's name, and a short note such as `flat plan` or `free`. Both are for reports. |
 | `lanes.*.privacy` | `any` lets the lane see every repo. Use `public` for a provider that may train on what it sees. |
 | `lanes.*.cap` | Jobs at once on that plan. Start with 1. |
 | `kinds.build`, `kinds.review`, `kinds.scan` | Your lane names. |
@@ -55,7 +56,7 @@ Edit `~/.config/crss/routing.json`:
 
 `tests` is your project's own test command: install its test tool first (for a Python project, `uv add --dev pytest` and use `uv run pytest -q`). A missing tool fails the merge as `test-failed`.
 
-Keep the `site` block as it is. Every key is in [the reference](REFERENCE.md#config).
+The `site` block is for names and paths of your user's own installation: other agent sessions, a message bus, private folders. A first run needs none of it. This file is the only place for private values; never write one into the code. Every key is in [the reference](REFERENCE.md#config). Check the file with `./swarm config --check`.
 
 ## 4. Deploy
 
@@ -99,9 +100,11 @@ current/swarm wait first --timeout 1800
 current/swarm status first
 ```
 
+If the job stays queued and `STATUS.tsv` says `start hold: high load`, the machine is busier than its number of cores or has under 4 GB of free memory. Wait, or raise `schedule.load_stop` and `schedule.load_resume` in the config.
+
 Check: the row says `ok` and `commits=1`. The review `rv-first` runs next. When `status first` shows `rv=land`, run `current/swarm train`, then `git log --oneline -3` in the project. With no `landing` entry, show your user the branch `lane/first-swarm` instead.
 
-If a job fails, `current/swarm fails` gives the cause and `current/swarm peek first` the log.
+If a job fails, `current/swarm fails` gives the cause and `current/swarm peek first` the log. If the review `rv-first` fails, the branch waits: with one lane there is no other model to ask. Test the lane with `current/swarm doctor local`, fix it, or read the branch and merge it by hand. `STUCK.md` lists jobs that ran out of attempts.
 
 ## 7. Remember it
 
@@ -122,7 +125,7 @@ For bulk, parallel or background work, use the swarm: read /path/to/swarm/skills
 Say what is running, which repos it may merge into, which plans it uses, and how to stop it:
 
 ```sh
-current/swarm drain                       # finish running jobs, start no more
+current/swarm drain                       # finish running jobs, start no more for 4 hours or until `resume`
 systemctl --user stop swarm        # stop; unfinished work is saved
 ```
 

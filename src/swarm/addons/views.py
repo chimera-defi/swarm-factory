@@ -208,7 +208,7 @@ def _merged_diffs(telemetry, entries):
     def _diff(p):
         repo, sha = p
         try:
-            r = subprocess.run(["git", "-C", repo, "diff", "--no-color", sha + "^", sha], capture_output=True, text=True)
+            r = subprocess.run(["git", "-C", repo, "diff", "--no-color", sha + "^", sha], capture_output=True, text=True, errors="replace")
             return r.stdout if r.returncode == 0 else ""
         except OSError: return ""
     cache = {}

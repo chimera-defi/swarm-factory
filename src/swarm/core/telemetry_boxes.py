@@ -1,6 +1,8 @@
 """Agent37 busy-vs-billed time: box create/delete events, recorded box jobs and daily spend; read-only, caller names via `_T`."""
 import datetime as dt, json, pathlib, sqlite3
 
+from swarm.core import tools
+
 _T = None   # telemetry.py's globals, set once when it loads
 
 def _a37_ts(text):
@@ -87,13 +89,14 @@ def box_fill(con, now):
     return n
 
 def hamster_fill(con):
-    """NULL-only: hamster lanes run on the Hamster service, not a sandbox box, so name their provider where no sandbox row did."""
+    """NULL-only: a tool without a checkout may run on its own service (Tool.own_boxes), not in a sandbox box: name that provider where no sandbox row did."""
     lanes = {r[0] for r in con.execute("SELECT DISTINCT lane FROM jobs WHERE box_provider IS NULL").fetchall()}
     n = 0
     for lane in lanes:
         tool = con.execute("SELECT tool FROM lane_hist WHERE lane=? ORDER BY ts DESC LIMIT 1", (lane,)).fetchone()
-        if (tool and tool[0] == "hamster") or lane == "hamster" or str(lane).startswith("hamster-"):
-            n += con.execute("UPDATE jobs SET box_provider='hamster', box_id='hamster' WHERE lane=? AND box_provider IS NULL", (lane,)).rowcount
+        kind = tools.of(tool[0] if tool else str(lane).split("-")[0])
+        if not kind.checkout and (own := kind.own_boxes({})):
+            n += con.execute("UPDATE jobs SET box_provider=?, box_id=? WHERE lane=? AND box_provider IS NULL", (own, own, lane)).rowcount
     return n
 
 def a37_busy_billed_rows(root=None, now=None):
@@ -135,7 +138,9 @@ def a37_busy_billed_rows(root=None, now=None):
 
 def a37_busy_billed(now=None):
     """Write reports/A37_BUSY_BILLED.tsv from recorded Event/Telemetry data; returns the receipt line."""
-    rows = a37_busy_billed_rows(_T["ROOT"], now)
+    root = pathlib.Path(_T["ROOT"])
+    if not ((root / ".a37_boxes.json").exists() or _a37_events(root)[1]): return ""   # no such boxes here
+    rows = a37_busy_billed_rows(root, now)
     path = pathlib.Path(_T["ROOT"]) / "reports" / "A37_BUSY_BILLED.tsv"
     path.parent.mkdir(parents=True, exist_ok=True)
     cols = ("day", "boxes", "billed_box_hours", "busy_box_hours", "busy_pct", "spend_usd", "usd_per_busy_hour")

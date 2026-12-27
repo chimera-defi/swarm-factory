@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
-from swarm.core import queue
+from swarm.core import queue, settings
 
 
-def test_backfill_skips_a_row_with_a_live_or_held_job(tmp_path):
+def test_backfill_skips_a_row_with_a_live_or_held_job(tmp_path, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "site.asks_file", ("ASKS.md", ""))
+    monkeypatch.setitem(settings.SETTINGS, "refill.enabled", (True, ""))
     root = tmp_path / "root"
     (root / "queue").mkdir(parents=True)
     (root / "taken").mkdir()

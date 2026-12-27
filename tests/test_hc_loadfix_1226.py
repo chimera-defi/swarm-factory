@@ -1,4 +1,4 @@
-"""ASKS 868 fix 2: a test-runner raise is recorded beside the host's verdict."""
+"""A test-runner raise is recorded beside the host's verdict."""
 import subprocess
 
 

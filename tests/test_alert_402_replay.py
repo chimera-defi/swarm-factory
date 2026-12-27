@@ -1,4 +1,4 @@
-"""ASKS 936 replay: real STATUS.tsv row shapes whose job names or prose carried 402.
+"""STATUS.tsv row shapes whose job names or prose carried 402.
 
 Hermetic: the alert scan gets injected rows; the runner gets a fake opencode binary. No network,
 model, Telegram or live-state calls.
@@ -9,10 +9,9 @@ import types
 from conftest import healthy_host, lane, mkrepo
 from fixtures_retry import boot, fake_opencode, put_brief, rows_for, states, worker_once
 
-# Shapes copied from STATUS.tsv on 22/26 Dec 2026, with host paths, provider model names and shas
-# reduced to test values. The 402-bearing job names and review prose are the regression input.
+# The 402-bearing job names and review prose are the regression input.
 FALSE_402_STATUS_ROWS = [
-    "23:40Z\tprime\tasks792-gaps-12221515-s1\toffload failed, needs host\tfail rc=1\tbox-tokens in=9993 out=546 cache=29440 cr=29440 cw=0 reason=402 model=prime/test variant=low gen_ms=6246 gen_tok=546 t0=1797982790\t2026-12-22T23:40Z",
+    "23:40Z\tprime\tasks12-gaps-12221515-s1\toffload failed, needs host\tfail rc=1\tbox-tokens in=9993 out=546 cache=29440 cr=29440 cw=0 reason=402 model=prime/test variant=low gen_ms=6246 gen_tok=546 t0=1797982790\t2026-12-22T23:40Z",
     "00:04Z\tfireworks\tfx-fail-402-stop-1226\tok\tcommits=1 sha=0123abc dirty=0 model=fireworks/test patch=/tmp/swarm/out/fx-fail-402-stop-1226.patch\t546s\tfx-fail-402-stop-1226.fireworks.log\t2026-12-26T00:04Z",
     "00:27Z\tvercel\tres-fx-fail-402-stop-1226\tok\tcommits=2 sha=2345def dirty=0 model=vercel/test patch=/tmp/swarm/out/res-fx-fail-402-stop-1226.patch\t664s\tres-fx-fail-402-stop-1226.vercel.log\t2026-12-26T00:27Z",
     "00:43Z\tvercel\trv-res-fx-fail-402-stop-1226\treviewed\tland — the diff fixes the 402 live-probe bypass and graceful-restart kill-at-limit, and the one cause-overwrite hole is now fixed.\t235s\trv-res-fx-fail-402-stop-1226.vercel.log\t2026-12-26T00:43Z",

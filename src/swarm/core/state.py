@@ -1,7 +1,7 @@
 """The ops loop duty bodies; every hook arrives in env."""
-from swarm.core import config as _config, task as _task
+from swarm.core import config as _config, settings as _settings, task as _task
 from swarm.core.paths import CHAIN
-import datetime, fcntl, hashlib, importlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
+import datetime, fcntl, hashlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 _DB = "telemetry" + ".db"   # named apart so this module never writes the owner's file name
 _LANDED_TXT = "landed" + ".txt"
 _LIVE = [None, 0.0, None]   # (lister, read at, names); a failed listing is not kept
@@ -11,7 +11,6 @@ NOT_CODE = re.compile(r"(?:^|/)(?:docs/|test_[^/]*\.py$|[^/]*\.(?:md|tsv)$)")
 LANDING_INTERVAL_S = 30 * 60
 RESTART_DEFERRALS = 3   # after this many passes in a row the drain runs anyway: on a busy queue some job is always young
 ARCHIVE_MAX = 50 * 1024 * 1024
-NOTIFY = str(_config.site_path("notify_op"))
 NOTIFY_GAP_S = 12 * 3600
 BRIEF_FIX = {"cwd_missing": "point cwd: at an absolute directory that exists", "brief_too_large": "shorten it or pin a lane with a bigger brief_max (repeated context goes to a file)", "empty_task": "write the task: what to change and the check to run", "vague_pin": "use lane: any, or a lane that exists", "no_check": "name the one narrow check to run and the file it must produce", "missing_output": "name the output with paths: or collect:", "bad_format": "line 1 cwd: /absolute/dir, line 2 lane: any|NAME, then the task; close any --- frontmatter", "bad_id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'", "duplicate": "use a new id; queue, taken or done already holds this id"}
 
@@ -19,9 +18,8 @@ def health(st, *, env):
     """Keep services and timers up and LAND_READY fresh; report STUCK, red lanes and meters."""
     fixed = []
     if not (env.ROOT / "STOP").exists():
-        units = ("swarm.service", "swarm-tick.timer", "swarm-tune.timer", "swarm-train.timer", "swarm-land.timer", "swarm-nudge.timer", "costbench.timer", "swarm-health-wake.timer")
-        if env.paused(): units = tuple(u for u in units if u != "swarm-nudge.timer")
-        for unit in units:
+        for unit in _settings.get("ops.units"):
+            if env.paused() and "nudge" in unit: continue
             if env.run("systemctl", "--user", "is-active", unit)[1] != "active":
                 if not env.DRY: env.run("systemctl", "--user", "start", unit)
                 state = env.run("systemctl", "--user", "is-active", unit)[1]
@@ -32,7 +30,8 @@ def health(st, *, env):
     if not f.exists() or time.time() - f.stat().st_mtime > 2700:
         env.swarm("land")
         if env.paused(): fixed.append("refreshed LAND_READY; owner nudge paused (NO_NUDGE)")
-        else: env.swarm("nudge"); fixed.append("refreshed LAND_READY, nudged owners")
+        elif env.swarm("nudge")[0] == 0: fixed.append("refreshed LAND_READY, nudged owners")
+        else: fixed.append("refreshed LAND_READY")
     rows = list(env.sw.status_rows(2, True))
     fails = sum(r[3].startswith("fail") for r in rows if len(r) > 3)
     stuck = len(env.read(env.ROOT / "STUCK.md").strip().splitlines())
@@ -41,10 +40,7 @@ def health(st, *, env):
     R = env.sw.load()
     for lane in R.get("tick", {}).get("never_park", []):
         ok, done = env.sw.lane_rate(rows, lane)
-        if R["lanes"][lane]["cap"] and done >= 6 and ok * 2 < done: env.flag(st, f"{lane} {ok}/{done} ok: swarm doctor {lane}")
-    if a37 := R.get("agent37"):
-        n, limit = len(list((env.ROOT / "queue").glob("*.md"))), 50
-        if n and a37.get("pool_max", limit) < limit - 1: env.flag(st, f"agent37.pool_max {a37['pool_max']} is under the account's {limit} boxes while {n} briefs wait")   # one box stays spare
+        if (R["lanes"].get(lane) or {}).get("cap") and done >= 6 and ok * 2 < done: env.flag(st, f"{lane} {ok}/{done} ok: swarm doctor {lane}")
     meters = [l for l in env.read(env.ROOT / "METERS.md").splitlines() if l and not l.startswith("#")][-2:]
     env.runway_flags(st, env.read(env.ROOT / "provider_costs.tsv"))
     invbad = []
@@ -77,26 +73,26 @@ def land_table(*, env):
     return ready, landed24, resrb
 
 def land_rate_line(land=None, *, env):
-    """The land-rate target line: READY, landed in 24 h and the operator target (30 merges a day)."""
+    """READY and landed in 24 h, against ops.land_target when one is set."""
     ready, landed24, _resrb = land or env.land_table()
-    target = 30
-    pct = f" {landed24 * 100 // target}% of target" if target > 0 else ""
-    return f"land rate {landed24}/24h target {target}{pct}, READY {ready}"
+    target = _settings.get("ops.land_target")
+    aim = f" target {target} {landed24 * 100 // target}% of target" if target > 0 else ""
+    return f"land rate {landed24}/24h{aim}, READY {ready}"
 
 def invariants(*, env):
     """{name: failing line} for every broken invariant."""
     out = {}
     try:
-        max_old, hours, old = 20, 2.0, 0
-        for l in env.read(env.land_ready_file(env.ROOT)).splitlines():
+        max_old, hours, old = _settings.get("ops.ready_max"), 2.0, 0
+        for l in env.read(env.land_ready_file(env.ROOT)).splitlines() if max_old else ():
             r = l.split("\t")
             if len(r) > 5 and r[5] == "READY":
                 t = env.git(env.ROOT / "work" / r[1].removeprefix("lane/").removesuffix("-swarm"), "log", "-1", "--format=%ct")
                 if t and time.time() - int(t) > hours * 3600: old += 1
-        if old >= max_old: out["ready-old"] = f"LAND_READY {old} READY rows older than {hours:g} h, cap {max_old}"
+        if max_old and old >= max_old: out["ready-old"] = f"LAND_READY {old} READY rows older than {hours:g} h, cap {max_old}"
     except Exception: pass
     try:
-        min_m = 30
+        min_m = _settings.get("ops.land_target")
         mt = env.merge_train._state(env.ROOT).get("merged_today", {}) or {}
         merges = len(mt.get("branches", [])) if mt.get("date") == time.strftime("%Y-%m-%d", time.gmtime()) else 0
         p = env.landed_file(env.ROOT)
@@ -118,20 +114,10 @@ def invariants(*, env):
             if not back: dropped.append(r[2])
         if len(dropped) > max_d: out["dropped-restart"] = f"dropped on restart 24 h {len(dropped)} > {max_d}: {', '.join(dropped[:3])}"
     except Exception: pass
-    try:
-        pat, lines = "receipt|owner", env.read(env.LEDGER / "OPERATOR_ASKS.md").splitlines()
-        seps = [i for i, l in enumerate(lines) if re.fullmatch(r"\|[\s:\-|]+\|?", l.strip())]
-        header, bad = (seps[0] - 1 if seps else -1), []
-        for i, l in enumerate(lines):
-            if i == header or re.fullmatch(r"\|[\s:\-|]+\|?", l.strip()): continue
-            s = l.strip()
-            if s.startswith("|") and not re.search(pat, s, re.I): bad.append(s[:60])
-        if bad: out["asks"] = f"OPERATOR_ASKS {len(bad)} rows without receipt/owner token, e.g. {bad[0]}"
-    except Exception: pass
     return out
 
 def boxload_read(runner=None):
-    """swarm-box-1 load15/cores/disk-use%/mem-avail over ssh, or None when it fails; runner injects the ssh call (tests)."""
+    """The job server's load15/cores/disk-use%/mem-avail over ssh, or None when it fails; runner injects the ssh call (tests)."""
     host, key = _config.site("box_host"), _config.site("box_key")
     if not host and not runner: return None
     ssh = ["ssh", *(["-i", os.path.expanduser(key), "-o", "IdentitiesOnly=yes"] if key else []), "-o",
@@ -145,24 +131,22 @@ def boxload_read(runner=None):
     except (OSError, subprocess.SubprocessError, IndexError, ValueError): return None
 
 def boxload_alarm(st, *, env, runner=None):
-    """Hourly swarm-box-1 health: one alarm per condition inside the notify gap, twice-running unreachable counts."""
-    if env.DRY: return
+    """Hourly health of the job server (site.box_host): one alarm per condition inside the notify gap, twice-running unreachable counts."""
+    if env.DRY or not (runner or _config.site("box_host")): return   # no box configured: nothing to watch
     now = time.time()
     if now - st.get("boxload_at", 0) < 3300: return
     st["boxload_at"] = now
     got = boxload_read(runner)
     if got is None:
         n = st["boxload_unreach"] = st.get("boxload_unreach", 0) + 1
-        if n >= 2: env.notify_once(st, "boxload-unreach", f"swarm-box-1 unreachable {n} runs in a row")
+        if n >= 2: env.notify_once(st, "boxload-unreach", f"job server unreachable {n} runs in a row")
         return
     st["boxload_unreach"] = 0
     load15, cores, use, mem = got
-    why = []
-    if load15 > cores * 1.5: why.append(f"15-min load {load15:.2f} over cores {cores} x1.5")
-    if use > 90: why.append(f"disk {100 - use:.0f}% free")
-    if why:
-        kind = "boxload-load" if load15 > cores * 1.5 else "boxload-disk"
-        env.notify_once(st, kind, "swarm-box-1 " + "; ".join(why) + f" (mem {mem} MB free)")
+    if load15 > cores * 1.5:
+        env.notify_once(st, "boxload-load", f"job server: 15-min load {load15:.2f} over cores {cores} x1.5 (mem {mem} MB free)")
+    if use > 90:
+        env.notify_once(st, "boxload-disk", f"job server: disk {100 - use:.0f}% free (mem {mem} MB free)")
 
 def quota_probe_tick(st, *, env):
     """Hourly: read plan-lane usage APIs into dated METERS.md lines; no-API lanes go to NO_API.md (Chrome URLs)."""
@@ -183,7 +167,6 @@ def live_ids(root):
 def telemetry_tick(st, *, env):
     """Ingest rows and refresh scorecards; --dry changes nothing."""
     if env.DRY: return "dry: telemetry unchanged"
-    importlib.reload(env.sr)
     tm = env.tele()
     try:
         n = tm.ingest(); tm.observe(); nf = tm.ingest_failures()
@@ -438,27 +421,21 @@ def no_change_streaks(rows, *, env):
             hist.setdefault(re.sub(r"(-cont|-retry|-rq|-r\d+)+$", "", r[2]), []).append(r[4] == "no-change" or r[4].startswith("commits=0"))
     return sorted(k for k, v in hist.items() if len(v) >= 3 and all(v[-3:]))
 
-def deploy_crss(*, env):
-    """Install origin/main of crss unless a deployed file holds something git never saw."""
-    repo = env.WS / _config.site("crss_repo")
+def deploy_companion(*, env):
+    """Run ops.companion_install in a fresh checkout of the companion repo's origin/main, on every pass, so it must be safe to repeat. Its output is logged; exit 1 is reported."""
+    name, install = _settings.get("ops.companion_repo"), _settings.get("ops.companion_install")
+    if not name or not install: return []
+    if env.DRY: return []
+    repo = env.WS / name
     env.git(repo, "fetch", "-q", "origin")
     with tempfile.TemporaryDirectory() as d:
         tree = f"{d}/main"
-        if env.run("git", "-C", str(repo), "worktree", "add", "-q", "--detach", tree, "origin/main")[0]: return ["crss: cannot check out origin/main"]
+        if env.run("git", "-C", str(repo), "worktree", "add", "-q", "--detach", tree, "origin/main")[0]: return [f"{name}: cannot check out origin/main"]
         try:
-            rc, out = env.run("bash", f"{tree}/scripts/install.sh")
-            bad = re.findall(r"^(?:UPDATE|NEW|LINK) (\S+)", out, re.M)
-            live = ("update-ref", "refs/swarm-live/crss", env.git(tree, "rev-parse", "HEAD").strip())   # done_gaps reads it
-            if not bad:
-                if not rc and not env.DRY: env.git(repo, *live)
-                return [f"crss install.sh rc={rc}"] if rc else []
-            local = [p for p in re.findall(r"^--- (/\S+)", out, re.M) if env.run("git", "-C", tree, "cat-file", "-e", env.git(tree, "hash-object", p))[0]]
-            if local: return [f"crss: local edits not in git, not deployed: {', '.join(local)}"]
-            if env.DRY: return [f"crss would deploy {', '.join(bad)}"]
-            rc, out = env.run("bash", f"{tree}/scripts/install.sh", "--apply")
-            if rc or env.run("bash", f"{tree}/scripts/install.sh")[0] or env.run(env.CRSS, "ls", "--json")[0]: return [f"crss deploy failed: {out[-200:]}"]
-            env.git(repo, *live)
-            env.log_line("deploy", f"crss {env.git(tree, 'rev-parse', '--short', 'HEAD')} installed and re-checked: {', '.join(bad)}")
+            rc, out = env.run(*map(os.path.expanduser, install), cwd=tree)
+            if rc: return [f"{name} install failed: {out[-200:]}"]
+            env.git(repo, "update-ref", "refs/swarm-live/companion", env.git(tree, "rev-parse", "HEAD").strip())   # done_gaps reads it
+            if out: env.log_line("deploy", f"{name}: {out[-200:]}")
             return []
         finally: env.run("git", "-C", str(repo), "worktree", "remove", "--force", tree)
 
@@ -482,18 +459,19 @@ def drift_skip(*, env):
     return why
 
 def drift_swarm(st, *, env):
-    skip, dirty = {"DUE.tsv", "FEEDBACK.tsv"}, []
+    skip, dirty, service = {"DUE.tsv", "FEEDBACK.tsv"}, [], _settings.get("ops.service_unit")
     for line in env.git(env.ROOT, "status", "--porcelain").splitlines():
-        if not line.strip(): continue
-        path = line[3:].strip().strip('"')
+        parts = line.split(None, 1)
+        if len(parts) < 2: continue
+        path = parts[1].strip().strip('"')
         if " -> " in path: path = path.split(" -> ", 1)[1].strip().strip('"')
         if path not in skip: dirty.append(path)
     out = [f"swarm checkout has uncommitted code: {' '.join(dirty)[:200]}"] if dirty else []
-    up = env.run("systemctl", "--user", "show", "swarm.service", "-p", "ActiveEnterTimestamp", "--value")[1]; rc, epoch = env.run("date", "-d", up, "+%s")
+    up = env.run("systemctl", "--user", "show", service, "-p", "ActiveEnterTimestamp", "--value")[1]; rc, epoch = env.run("date", "-d", up, "+%s")
     live = env.deploy.running(env.ROOT)   # a runner started from a release follows `swarm deploy`; one started from the checkout follows its HEAD
     target = live and env.deploy.current(env.ROOT) or "HEAD"
     start = live or (env.git(env.ROOT, "rev-list", "-1", "--first-parent", f"--before=@{int(epoch) + 1}", "HEAD").strip() if rc == 0 and up and epoch.strip().isdigit() else "")
-    if start and not env.DRY and env.run("systemctl", "--user", "is-active", "swarm.service")[0] == 0:
+    if start and not env.DRY and env.run("systemctl", "--user", "is-active", service)[0] == 0:
         env.git(env.ROOT, "update-ref", "refs/swarm-live/swarm", start)   # the code the running service started on
     changed = env.git(env.ROOT, "diff", "--name-only", f"{start}..{target}").split() if start else []
     code = sorted({p for p in changed if not NOT_CODE.search(p)})
@@ -512,7 +490,7 @@ def drift_swarm(st, *, env):
     return out
 
 def verify(st, *, env):
-    drift = env.deploy_crss() + env.drift_swarm(st)
+    drift = env.deploy_companion() + env.drift_swarm(st)
     flat = env.no_change_streaks(env.sr.raw_cells(env.status_file(env.ROOT))[-3000:])
     for d in drift: env.flag(st, "drift: " + d)
     if drift and drift != st.get("drift"): env.post(st, _config.site("launcher"), "ops-loop drift, redeploy or explain: " + "; ".join(drift))
@@ -558,13 +536,13 @@ def _gather_base(r0, briefs, *, env):
 def gather(root=None, *, env):
     """What tidy reads outside a worktree. root defaults to ROOT."""
     r0 = pathlib.Path(root) if root is not None else env.ROOT
-    briefs = [f for q in [*r0.glob("queue*"), r0 / "taken", r0 / "haiku1216"] for f in (q.glob("*.md") if q.is_dir() else [q] if q.is_file() else [])]
+    briefs = [f for q in [*r0.glob("queue*"), r0 / "taken"] for f in (q.glob("*.md") if q.is_dir() else [q] if q.is_file() else [])]
     return env._gather_base(r0, briefs)
 
 def gather_live(root=None, *, env):
-    """gather() with live briefs only: queue, taken, queue-duet and runnable parked queues (never queue-merged/rejected or paused)."""
+    """gather() with live briefs only: queue, taken and runnable parked queues (never queue-merged/rejected or paused)."""
     r0 = pathlib.Path(root) if root is not None else env.ROOT
-    dirs = [r0 / "queue", r0 / "taken", r0 / "queue-duet"]
+    dirs = [r0 / "queue", r0 / "taken"]
     try: kids = list(r0.iterdir())
     except OSError: kids = []
     dirs += [d for d in kids if d.is_dir() and not d.is_symlink() and (d.name == "queue-parked" or d.name == "parked" or d.name.startswith("parked-"))]
@@ -704,7 +682,7 @@ def landed_notify(st, *, env):
         lines += [f"{x['id']} {x['verdict']} {x['detail']} {x['lane']} {x['branch']}" for x in show]
         if len(items) > len(show): lines.append(f"... and {len(items) - len(show)} more")
         key = "swarm-landed-" + hashlib.sha1(",".join(ids).encode()).hexdigest()[:16]
-        res = env.land_ready.post_bus("\n".join(lines[:20]), key, to=env.recipient.resolve(to, "", to), sender=sender)
+        res = env.recipient.post_bus("\n".join(lines[:20]), key, to=env.recipient.resolve(to, "", to), sender=sender)
         ok = res.returncode == 0 if hasattr(res, "returncode") else bool(res)
         if not ok: continue
         seen.update({x["id"]: {**x, "at": time.time()} for x in items}); env.jsave(f, cfg); posted += ids
@@ -730,22 +708,25 @@ def status_now(st, *, env):
     return ""
 
 def notify_once(st, cause, text, now=None, *, env):
-    """Send text via notify-op unless this cause went out in the last 12 h. True when sent."""
+    """Send text through site.notify_cmd, or to the log without one, unless this cause went out in the last 12 h. True when sent."""
     now = time.time() if now is None else now
     sent = st.setdefault("notified", {})
     if now - sent.get(cause, 0) < env.NOTIFY_GAP_S or env.DRY: return False
-    rc, _ = env.run(env.NOTIFY, "--subject", "swarm", text, timeout=60)
+    cmd = _settings.alert_cmd("swarm", text)
+    rc = env.run(*cmd, timeout=60)[0] if cmd else 0
+    if not cmd: env.log_line("alert", text)
     if rc == 0: sent[cause] = now
     return rc == 0
 
-def _crss_session(env, name):
-    """True when crss lists session `name`, or the list cannot be read: only a real absence alerts."""
-    crss = getattr(env, "CRSS", "")
-    if not crss: return True
+def _missing_sessions(env, names):
+    """The names site.session_cli does not list; none when the list cannot be read: only a real absence alerts."""
+    cli = _settings.path("site.session_cli")
+    if not names or not cli: return []
     try:
-        rc, out = env.run(crss, "ls", "--json")
-        return rc == 0 and any(s.get("name") == name for s in json.loads(out))
-    except (OSError, ValueError, TypeError, AttributeError): return True
+        rc, out = env.run(str(cli), "ls", "--json")
+        have = {s.get("name") for s in json.loads(out)}
+        return [n for n in names if n not in have] if rc == 0 else []
+    except (OSError, ValueError, TypeError, AttributeError): return []
 
 def watch_causes(st, now=None, *, env):
     """{cause: text} for what needs a human right now."""
@@ -753,23 +734,22 @@ def watch_causes(st, now=None, *, env):
     rows = [r for r in env.sw.status_rows(2) if len(r) > 3]
     def msg(r):   # the status and message cells only: no job id, no paths (a patch=/x/fx-fail-402-stop.patch is not a 402)
         return " ".join(re.sub(r"\S*/\S*", " ", c.replace(r[2], " ") if r[2] not in ("", "-") else c) for c in r[3:])
-    for lane in sorted({r[1] for r in rows if re.search(r"\b401\b|unauthori[sz]ed|invalid api key", msg(r), re.I)}):
+    for lane in sorted({r[1] for r in rows if r[3].startswith(("fail", "quota")) and re.search(r"(?<!=)\b401\b|unauthori[sz]ed|invalid api key", msg(r), re.I)}):
         out[f"key401:{lane}"] = f"swarm: {lane} key fails 401 (STATUS last 2 h); renew the key"
     for lane in sorted({r[1] for r in rows if r[3].startswith(("fail", "quota")) and re.search(r"credit[_ ]depleted|insufficient (credit|balance)|(?<!=)\b402\b", msg(r), re.I)}):
         out[f"credits:{lane}"] = f"swarm: {lane} credits depleted (STATUS last 2 h); top up"
-    # 12-20: the Fireworks account API reports CREDIT_DEPLETED while calls succeed (Pro plan, $0 balance): the flag alone never alerts; only failed calls (402/insufficient) do
-    if env.run("systemctl", "--user", "is-active", "swarm.service")[1] != "active" and not (env.ROOT / "STOP").exists():
-        out["service"] = "swarm: swarm.service is not active"
-    if not (env.ROOT / "STOP").exists():   # ASKS 939: the health owner (session swarm-health, woken by this timer) is critical infrastructure
-        if env.run("systemctl", "--user", "is-active", "swarm-health-wake.timer")[1] != "active":
-            out["health_timer"] = "swarm: swarm-health-wake.timer is not active; the health owner is not being woken"
-        if not _crss_session(env, "swarm-health"):
-            out["health_session"] = "swarm: crss session swarm-health is missing; the health owner is down"
+    # only failed calls alert: a provider's account page can say "depleted" while its calls succeed
+    if not (env.ROOT / "STOP").exists():
+        for unit in _settings.get("ops.units"):
+            if env.paused() and "nudge" in unit: continue
+            if env.run("systemctl", "--user", "is-active", unit)[1] != "active": out[f"unit:{unit}"] = f"swarm: {unit} is not active"
+        for name in _missing_sessions(env, _settings.get("ops.watch_sessions")):
+            out[f"session:{name}"] = f"swarm: session {name} is missing"
     q = bool(list((env.ROOT / "queue").glob("*.md")))
     if q or "queue_seen" not in st: st["queue_seen"] = now
     if not q and now - st["queue_seen"] > 12 * 3600: out["queue_empty"] = "swarm: queue empty for over 12 h"
     du = shutil.disk_usage(env.ROOT)
-    if du.used / du.total > 0.85: out["disk"] = f"swarm: disk {100 * du.used / du.total:.0f}% full (work/ is the usual weight; swarm tidy)"
+    if 100 * du.used > _settings.get("ops.disk_alarm_pct") * du.total: out["disk"] = f"swarm: disk {100 * du.used / du.total:.0f}% full (work/ is the usual weight; swarm tidy)"
     c = [r[3] for r in rows if r[2] != "-" and (r[3] == "ok" or r[3].startswith("fail")) and not re.search(r"rc=-(9|15)\b", r[3])]
     if len(c) >= 10 and c.count("ok") * 2 < len(c):
         st.setdefault("low_ok_since", now)
@@ -799,7 +779,7 @@ def heartbeat(st, now=None, *, env):
     if mins < 90:
         st.get("notified", {}).pop("dead_tick", None)   # healthy again: the next stall pages at once
         return ""
-    sent = env.notify_once(st, "dead_tick", f"swarm: the ops tick finished nothing for {mins} min; systemctl --user status swarm-tick.service swarm-tick.timer", now)
+    sent = env.notify_once(st, "dead_tick", f"swarm: the ops tick finished nothing for {mins} min; check the timer that runs swarm tick", now)
     return f"notified: tick dead {mins} min" if sent else ""
 
 def brief_bounces(st, *, env):

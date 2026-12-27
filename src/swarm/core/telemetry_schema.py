@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, provi
 CREATE INDEX IF NOT EXISTS jobs_lane_ended ON jobs(lane, ended);
 CREATE TABLE IF NOT EXISTS meter (ts TEXT, lane TEXT, window TEXT, used_frac REAL, remaining REAL, spend REAL, PRIMARY KEY (ts, lane, window));
 CREATE TABLE IF NOT EXISTS tune (ts TEXT, lane TEXT, old INTEGER, new INTEGER, reason TEXT, PRIMARY KEY (ts, lane));
-CREATE TABLE IF NOT EXISTS lane_obs (ts TEXT, lane TEXT, running INTEGER, cap INTEGER, queued_for_lane INTEGER, max_parallel_seen INTEGER,
+CREATE TABLE IF NOT EXISTS lane_obs (ts TEXT, lane TEXT, running INTEGER, cap INTEGER, queued_for_lane INTEGER, queue_total INTEGER, max_parallel_seen INTEGER,
   n_429 INTEGER, n_quota_hold INTEGER, n_timeout INTEGER, n_provider_err INTEGER, ok INTEGER, done INTEGER, PRIMARY KEY (ts, lane));
 CREATE TABLE IF NOT EXISTS account_flag (ts TEXT, lane TEXT, flag TEXT, value TEXT, PRIMARY KEY (ts, lane, flag));
 CREATE TABLE IF NOT EXISTS plan (lane TEXT, plan_usd REAL, period TEXT, source TEXT, ts TEXT, PRIMARY KEY (lane, plan_usd, period));
@@ -173,6 +173,7 @@ V_ATTEMPTS_ALL = """SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown
 def _views():
     yield f"CREATE VIEW v_attempts_all AS {V_ATTEMPTS_ALL}"
     yield f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut"
+    yield f"""CREATE VIEW v_box_group AS WITH b AS (SELECT w.win, CASE WHEN coalesce(j.group_id,'')='' THEN 'ungrouped' ELSE 'grouped' END grouping, j.id, CASE WHEN coalesce(j.group_id,'')='' THEN j.id ELSE j.group_id END setup_key, j.setup_s, CASE WHEN j.tok_in_fresh IS NOT NULL OR j.tok_output IS NOT NULL THEN coalesce(j.tok_in_fresh,0)+coalesce(j.tok_output,0) END tok, coalesce(j.landed,0) landed FROM jobs j JOIN {_WIN} w ON j.ended>=w.cut WHERE j.where_run='box' AND coalesce(j.box_provider,'agent37') IN ('ssh','agent37') AND j.group_id IS NOT NULL AND j.setup_s IS NOT NULL), s AS (SELECT win, grouping, setup_key, max(setup_s) setup_s FROM b GROUP BY 1,2,3) SELECT b.win, b.grouping, count(*) jobs, round(1.0*(SELECT sum(s.setup_s) FROM s WHERE s.win=b.win AND s.grouping=b.grouping)/count(*),1) setup_s_per_brief, round(1.0*sum(b.tok)/nullif(sum(b.landed),0)) tokens_per_landed_brief, round(100.0*count(*)/(SELECT count(*) FROM b x WHERE x.win=b.win),1) box_share_pct FROM b GROUP BY b.win, b.grouping"""
     yield _grouped("v_provider", ("win", "provider", "plan", "model", "lane", "brief_type"), (
         "count(*) attempts", "count(sx) n", "count(DISTINCT brief_id) briefs", _pct("sx", "success_pct"),
         "count(CASE WHEN attempt_no=1 THEN sx END) n_first_try", _pct("CASE WHEN attempt_no=1 THEN sx END", "first_try_success_pct"),
@@ -405,7 +406,19 @@ def _m22(con, T=None):
     for name in ("lane_model_day", "lane_hour"): con.execute(f"DROP VIEW IF EXISTS {name}")
     _m13(con, T)
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22]
+def _m23(con, T=None):
+    """Add jobs.group_id/setup_s and the grouped-vs-ungrouped box cost view."""
+    _add_cols(con, "jobs", dict(group_id="TEXT", setup_s="REAL")); con.execute("DROP VIEW IF EXISTS v_box_group"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_box_group ")))
+
+def _m24(con, T=None):
+    """Store the whole queue depth on every lane_obs snapshot (queued_for_lane counts only pinned lanes)."""
+    _add_cols(con, "lane_obs", dict(queue_total="INTEGER"))
+
+def _m25(con, T=None):
+    """Add lands.outcome: NULL is landed (every row before 2026-12-27, never rewritten); 'no change' or 'duplicate' rows do not count as landed."""
+    _add_cols(con, "lands", dict(outcome="TEXT"))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

@@ -18,13 +18,14 @@ def _repo(path):  # a temp git repo with one commit
 
 
 def _swarm():
-    loader = importlib.machinery.SourceFileLoader("swq", str(REPO / "swarm"))
+    loader = importlib.machinery.SourceFileLoader("swq", str(REPO / "src/swarm/cli.py"))
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader("swq", loader)); loader.exec_module(m)
     return m
 
 
 def test_media_step_puts_the_default_artifact_in_the_worktree_and_ships_it(tmp_path, monkeypatch):
-    import run
+    from swarm.app import runner
+    run = runner()
     from swarm.addons import media as media_jobs
     monkeypatch.setattr(run, "OUT", tmp_path / "out"); (tmp_path / "out").mkdir(); monkeypatch.setattr(run, "ROOT", tmp_path)
     repo = _repo(tmp_path / "repo"); wt = tmp_path / "wt"
@@ -84,7 +85,7 @@ def test_budget_missing_day_usd_still_applies_the_zero_day_cap():
 
 
 def test_media_is_in_one_header_key_list_built_from_routing():
-    import routing
+    from swarm.core import config as routing
     from swarm.core import brief as B
     from swarm.core import history as sr
     sw = _swarm()
@@ -99,17 +100,17 @@ def test_media_is_in_one_header_key_list_built_from_routing():
 
 
 def test_a_resolver_is_never_nested_and_never_taken_for_its_parent():
-    import merge_train as M
+    from swarm.core.landing import train as M
     assert M._resolver_id("res-res-foo") == M._resolver_id("foo") == "res-foo"
     assert M._base_tid("res-pp-cont") == "res-pp" and M._base_tid("rb-bar") == "rb-bar"
 
 
 def test_no_resolver_is_queued_for_a_repo_the_train_does_not_land(tmp_path, monkeypatch):
-    import merge_train as M
+    from swarm.core.landing import testrun, train as M
     root = tmp_path / "root"
     for n in ("work", "out", "queue", "done", "taken"): (root / n).mkdir(parents=True)
     (root / "STATUS.tsv").write_text("")
-    monkeypatch.setattr(M, "ROOT", root); monkeypatch.setattr(M, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(M, "ROOT", root); monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
     repo = _repo(tmp_path / "repo"); J = "".join(f"j{i}\n" for i in range(20))
     (repo / "j.txt").write_text(J); _git(repo, "add", "j.txt"); _git(repo, "commit", "-qm", "jbase")
     _git(repo, "checkout", "-q", "-b", "lane/x-swarm", "main")
@@ -132,7 +133,7 @@ def test_host_hold_line_and_save_wip_keep_where_host(tmp_path, monkeypatch):
     fake.box_guards = lambda lane: True
     fake.offload_why = lambda *a, **k: None; fake.host_only = lambda *a, **k: False
     with monkeypatch.context() as mp:
-        mp.setitem(sys.modules, "run", fake)
+        mp.setattr(sw, "runner", lambda: fake)
         subprocess.run(["git", "init", "-q", str(tmp_path / "r")], check=True)
         for n in ("free-1", "blocked-1", "rv-x-1"):
             (tmp_path / "queue" / f"{n}.md").write_text(f"cwd: {tmp_path / 'r'}\nlane: any\nDo it.\n")
@@ -143,7 +144,8 @@ def test_host_hold_line_and_save_wip_keep_where_host(tmp_path, monkeypatch):
     monkeypatch.setattr(sw, "host_held", lambda root: False)
     assert sw.host_hold_line({"lanes": {}}, tmp_path, {}) == ""
 
-    import run
+    from swarm.app import runner
+    run = runner()
     for n in ("queue", "taken", "done", "out", "work", "queue-parked"): (tmp_path / n).mkdir(exist_ok=True)
     monkeypatch.setattr(run, "ROOT", tmp_path)
     for a in ("QUEUE", "TAKEN", "DONE", "OUT", "WORK"): monkeypatch.setattr(run, a, tmp_path / a.lower())

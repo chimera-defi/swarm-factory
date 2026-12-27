@@ -48,7 +48,7 @@ def _runner(swarm_stack):
 
 
 def load_swarm(root):
-    ld = importlib.machinery.SourceFileLoader("swarm", str(REPO / "swarm"))
+    ld = importlib.machinery.SourceFileLoader("swarm", str(REPO / "src/swarm/cli.py"))
     m = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm", ld)); ld.exec_module(m)
     m.ROOT = root
     return m
@@ -189,10 +189,10 @@ def test_add_prints_who_will_wake_it_or_why_not(monkeypatch, capsys):
     for k in ("CRSS_SESSION", "CRSS_SESSION_NAME", "TMUX"):
         monkeypatch.delenv(k, raising=False)
     good = r / "wake1.md"; good.write_text(f"cwd: {repo}\nlane: free\nThe task; run the narrow test.\n")
-    monkeypatch.setenv("BUS_SENDER", "ah_live-1")
+    monkeypatch.setenv("BUS_SENDER", "mux_live-1")
     sw.cmd_add(argparse.Namespace(file=str(good), id="wake1", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
     assert "you will be woken: live-1" in capsys.readouterr().out
-    assert "by: ah_live-1" in (r / "queue" / "wake1.md").read_text()
+    assert "by: mux_live-1" in (r / "queue" / "wake1.md").read_text()
     monkeypatch.delenv("BUS_SENDER")
     other = r / "wake2.md"; other.write_text(f"cwd: {repo}\nlane: free\nAnother task; run the narrow test.\n")
     sw.cmd_add(argparse.Namespace(file=str(other), id="wake2", repo=None, task=None, lane=None, where=None, run=None, model=None, by=None, replace=None))
@@ -251,7 +251,9 @@ def _worker_setup(r, task):
     return real_run
 
 
-def test_host_job_cancel():
+def test_host_job_cancel(monkeypatch):
+    from swarm.core import worker
+    monkeypatch.setattr(worker, "has_scopes", lambda: True)   # the scope is a fake: the test runs the same without systemd
     r = new_root(); repo = r / "repo"; repo.mkdir(); set_root(r)
     state = r / "state"; state.mkdir(); _states.append(state)
     fake = fake_systemd(r / "bin")
@@ -349,7 +351,8 @@ def test_box_job_cancel():
         sandbox_a37.available, sandbox_a37.opencode_cmd, sandbox_a37.delete, run.sandbox_once, run.offload_why, run.A37_SLOTS.free, run.api_key = keep
 
 
-def test_add_never_queues_a_literal_key_and_keeps_a_rejected_brief(capsys):
+def test_add_never_queues_a_literal_key_and_keeps_a_rejected_brief(capsys, monkeypatch):
+    monkeypatch.delenv("TMUX", raising=False)
     r = new_root(); repo = r / "repo"; repo.mkdir(); sw = set_root(r); posts = []
     sw.post_bus = lambda summary, key, **kw: posts.append(key) or True
     key = "sk-live-" + "abcdefgh12345678"
@@ -375,7 +378,7 @@ def test_a_brief_queued_by_a_job_carries_no_literal_key():
     r = new_root(); set_root(r)
     key = "sk-live-" + "abcdefgh12345678"
     f = r / "queue" / "child.md"
-    run.queue_brief(f, f"cwd: {r}\nlane: any\nthe Telegram note said go with {key}\n")
+    run.queue_brief(f, f"cwd: {r}\nlane: any\nread priv_reports/plan.md and go on with {key}\n")
     text = f.read_text()
     assert key not in text and "privacy: private" in text, text
 
@@ -383,8 +386,9 @@ def test_a_brief_queued_by_a_job_carries_no_literal_key():
 def test_brief_fix_adds_default_deliverable_for_non_review_briefs_only():
     r = new_root(); sw = set_root(r)
     build = f"cwd: {r}\nlane: any\nFix the parser and run the narrow test.\n"
-    out, _ = sw.brief_fix(build, "fix-1", root=r, lanes={"any": {}})
+    out, notes = sw.brief_fix(build, "fix-1", root=r, lanes={"any": {}})
     assert out.rstrip().endswith(B.DELIVERABLE_LINE) and out.count("Deliverable:") == 1
+    assert any("Deliverable" in n for n in notes), notes
     assert sw.brief_fix(out, "fix-1", root=r, lanes={"any": {}})[0] == out
     named = f"cwd: {r}\nlane: any\nWrite the report to reports/r.md.\n"
     assert sw.brief_fix(named, "fix-2", root=r, lanes={"any": {}})[0] == named
@@ -467,3 +471,6 @@ def test_cli_caps_model_and_doctor_use_temp_routing(swarm_stack, capsys, monkeyp
     assert len(calls) == 1, calls
     assert calls[-1][:4] == ["claude", "-p", "--model", "haiku-new"], calls
     assert "haiku" in capsys.readouterr().out
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: types.SimpleNamespace(stdout="", stderr="provider offline\n", returncode=0))
+    with pytest.raises(SystemExit): sw.cmd_doctor(argparse.Namespace(lanes=["haiku"]))
+    assert "FAIL" in (out := capsys.readouterr().out) and "provider offline" in out

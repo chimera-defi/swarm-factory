@@ -1,8 +1,10 @@
 """Same-project box groups: claim compatible queued briefs, open their worktrees, and close each grouped run.
 The runner module arrives through configure(); the queue scan only claims briefs this lane could take itself."""
-import os, re, subprocess, time
-from swarm.core import brief as _brief, pools, queue as _queue
+import os, re, time
+from swarm.core import brief as _brief, pools, queue as _queue, settings
 from swarm.core.execute import CommitError
+from . import outputs
+from .pins import kind_prefix
 _run = None
 
 
@@ -12,19 +14,19 @@ def configure(run_module=None):
 
 
 def group_max_jobs():
-    """Most briefs in one sequenced box run (sandbox.group_max, default 3, capped so one box cannot monopolise the queue)."""
-    try: n = int((pools.R.get("sandbox") or {}).get("group_max", 3))
+    """Most briefs in one sequenced box run, capped so one box cannot monopolise the queue."""
+    try: n = int(settings.get("sandbox.group_max", pools.R))
     except (TypeError, ValueError): n = 3
     return max(1, min(6, n))
 
 
-def group_key(cwd, body="", opts=None):
-    private = _run.brief_private(body or "", opts or {})
+def group_key(cwd, body="", opts=None, tid=""):
+    private = _run.brief_private(body or "", opts or {}, tid)
     return _queue.box_project_key(cwd, private, _run.git)
 
 
 def _risky(tid):
-    return _run.base(str(tid or "")).startswith(("rv", "rb-", "rbb-", "res-", "resb-", "split-", "land-", "ulrv-", "hamster-rv"))
+    return str(tid or "").startswith(("rv", "rb-", "rbb-", "res-", "resb-", "split-", "hamster-rv")) or kind_prefix(tid, "land") or kind_prefix(tid, "solo")
 
 
 def _entry(f):
@@ -39,7 +41,7 @@ def _plain(tid, opts):
     return tid == _run.base(tid) and not _risky(tid) and _queue.box_groupable_options(opts)
 
 
-def _eligible(lane, f, key0, haiku_stuck=False):
+def _eligible(lane, f, key0, stuck=False):
     try:
         age = time.time() - f.stat().st_mtime
         if age < 5: return None
@@ -49,14 +51,14 @@ def _eligible(lane, f, key0, haiku_stuck=False):
     headers, body, opts = got
     cwd, want = headers["cwd"], headers.get("lane", "any")
     if want not in ("any", lane) or not _plain(f.stem, opts) or not os.path.isdir(cwd): return None
-    if group_key(cwd, body, opts) != key0: return None
-    if pools.LANES.get(lane, (None, None, False))[2] and _run.public_reason(cwd, body, opts): return None
+    if group_key(cwd, body, opts, f.stem) != key0: return None
+    if pools.LANES.get(lane, (None, None, False))[2] and _run.public_start_reason(f.stem, cwd, body, opts): return None
     if _run.host_only(f.stem, opts, cwd, body): return None   # no box can run it, so it joins no box group
-    if time.time() < _run.cooling.get(f.stem, 0) or _run.skip_reason(f.stem, cwd, body): return None
-    if lane in _run.tried.get(_run.base(f.stem), ()): return None
+    if time.time() < _run.cooling.get(f.stem, 0) or _run.skip_reason(f.stem, cwd, body, commit=opts.get("commit", "")): return None
+    if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return None
     try:
         L = pools.R["lanes"].get(lane, {}); tier = _run.tier_of(f)
-        mine, _diff = _run.lane_brief_mine(lane, want, f.stem, cwd, body, opts, False, tier, age, bool(L.get("pinned_only")), haiku_stuck)
+        mine, _diff = _run.lane_brief_mine(lane, want, f.stem, cwd, body, opts, False, tier, age, bool(L.get("pinned_only")), stuck)
         if not mine or pools.over_go(lane, f.stem, want, cwd, body, opts, False, tier, age): return None
     except Exception: return None
     return {"id": f.stem, "cwd": cwd, "brief": body, "opts": opts, "file": f}
@@ -66,18 +68,18 @@ def group_claim(lane, primary, most=None):
     """Atomically move up to most-1 compatible queued briefs into taken/ beside primary; [] when grouping is off or unsafe."""
     most = group_max_jobs() if most is None else most
     if most <= 1 or _run.draining() or not _plain(primary.get("id"), primary.get("opts") or {}): return []
-    try: key0 = group_key(primary["cwd"], primary.get("brief", ""), primary.get("opts") or {})
+    try: key0 = group_key(primary["cwd"], primary.get("brief", ""), primary.get("opts") or {}, primary["id"])
     except Exception: return []
     out = []
-    try: haiku_stuck = _run.stuck_s() > 30
-    except Exception: haiku_stuck = False
+    try: stuck = _run.stuck_s() > 30
+    except Exception: stuck = False
     try: writes = _run.write_files(primary.get("opts") or {}, primary.get("brief", ""))
     except Exception: return []
     try: files = sorted(_run.QUEUE.glob("*.md"), key=lambda f: (f.stat().st_mtime, f.name))
     except OSError: files = list(_run.QUEUE.glob("*.md"))
     for f in files:
         if len(out) >= most - 1: break
-        try: task = _eligible(lane, f, key0, haiku_stuck)
+        try: task = _eligible(lane, f, key0, stuck)
         except Exception: continue
         if not task or _run.write_targets(task): continue
         try: task_writes = _run.write_files(task["opts"], task["brief"])
@@ -127,18 +129,9 @@ def group_open(lane, tasks):
     return opened
 
 
-def _apply_patch(path, patch):
-    err = ""
-    for flags in (["--binary", "--index"], ["--binary", "--3way"], ["--binary", "--reject"]):
-        r = subprocess.run(["git", "-C", path, "apply", *flags, "-"], input=patch, capture_output=True)
-        if r.returncode == 0: return ""
-        err = r.stderr.decode(errors="replace")[:300]
-    return err or "patch did not apply"
-
-
-def group_finish(lane, specs, results, provider, did, skip=()):
+def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
     """Apply each non-primary result to its own worktree and send it through the normal job finish path.
-    skip: member ids whose result already landed through on_result; they are never finished twice nor released."""
+    A patch that does not apply, or that puts one of keys in a file, leaves no commit. skip: member ids whose result already landed through on_result; they are never finished twice nor released."""
     byid = {str(r.get("id")): r for r in results or ()}
     closed = []
     for spec in (specs or ())[1:]:
@@ -157,12 +150,11 @@ def group_finish(lane, specs, results, provider, did, skip=()):
             task["model_eff"], task["variant_eff"] = spec.get("model"), spec.get("variant")
             _run.write_settings(lane, task, spec.get("model"), spec.get("variant"), "agent37" if provider == "ssh" else provider)
             if files:
-                dest = _run.OUT / f"{tid}.files"; dest.mkdir(exist_ok=True)
-                subprocess.run(["tar", "xzf", "-", "-C", str(dest)], input=files, check=True, capture_output=True)
+                outputs.extract_files(files, _run.OUT / f"{tid}.files")
             patch_err = ""
             if patch.strip():
+                patch_err = outputs.apply_patch(tree[1], patch, keys, _run.reset_tree)
                 (_run.OUT / f"{tid}.patch").write_bytes(patch)
-                patch_err = _apply_patch(tree[1], patch)
                 if patch_err: _run.note(lane, tid, "group patch apply failed", patch_err)
             if tree and _run.git(tree[1], "status", "--porcelain"):
                 own_msg = (((res.get("refs") or {}).get("own") or {}).get("message")) or ""
@@ -188,6 +180,7 @@ def group_finish(lane, specs, results, provider, did, skip=()):
             detail = patch_err if patch_err else _run.receipt(task, tree, lane, state)
             _run._finish(lane, task, state, detail, log.name, start, slot_release=False)
             closed.append(tid)
+        except outputs.KeyInResult: raise   # the whole run is refused, as for a key found before anything is applied
         except CommitError as e:
             try:
                 _run.note(lane, task.get("id", "-"), "commit failed, work left in worktree", str(e)[:160])

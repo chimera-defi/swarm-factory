@@ -32,7 +32,7 @@ def test_review_fixes_brief_tail_decodes_an_oc2_review_log(tmp_path):
     added = []
     git = lambda repo, *a: ".git" if "--git-common-dir" in a else ("abc" if "--verify" in a else "")
     env = types.SimpleNamespace(
-        ROOT=tmp_path, DRY=False, FIX_SINCE=now - 60, FIX_PER_RUN=5,
+        ROOT=tmp_path, DRY=False, FIX_DAYS=7, FIX_PER_RUN=5,
         land_ready=types.SimpleNamespace(review_outcome=ready.review_outcome, wants_fix=ready.wants_fix,
                                          dropped_branches=lambda root: set(), listing=ready.listing,
                                          starting=ready.starting, base_of=lambda repo: "main", git=git),
@@ -67,9 +67,9 @@ def test_feedback_human_marker_reads_an_oc2_draft_log(tmp_path, monkeypatch):
         fb_brief_keys=lambda r: {}, swarm=lambda *a: (0, ""), fb_pick_rows=lambda r, b: [], draft_slot=lambda: False,
         fb_draft_text=lambda p: "", add_brief=lambda name, text: True, fb_set=lambda r, k, **kw: None,
         fb_landed=lambda r, k: (False, ""), fb_note=lambda *a: None, todo=lambda *a: "added",
-        land_ready=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posted.append((summary, key, kw)) or True),
+        recipient=types.SimpleNamespace(post_bus=lambda summary, key, **kw: posted.append((summary, key, kw)) or True),
         said_done=lambda tid: False, flag=lambda st, text: None,
     )
-    monkeypatch.setattr(feedback.config, "role", lambda key: "co-orch" if key == "coordinator" else "")
+    monkeypatch.setattr(feedback.config, "role", lambda key: "coord-a" if key == "coordinator" else "")
     feedback.feedback({}, env=env)
     assert any("needs a person" in s for s, k, kw in posted), posted

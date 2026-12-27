@@ -1,4 +1,4 @@
-"""ASKS 868 fix 1: the job prompt names the test files on the command line."""
+"""The job prompt names the test files on the command line."""
 from conftest import lane
 
 

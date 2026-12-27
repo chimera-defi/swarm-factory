@@ -1,13 +1,13 @@
 """Quota, pool and start rules for the runner: whether a lane may start a job now, given its plan
 quota, pool siblings, holds, boosts and money state. Owns the runner's shared state (R, LANES, cap,
-active, paused, starts, METER*, lock, ...); run.py reads and writes it only as pools.NAME. The runner
+active, paused, starts, METER*, lock, ...); the runner reads and writes it only as pools.NAME. The runner
 module itself (routing, feed, its callbacks and paths) arrives through configure(), never imported."""
 import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
-from swarm.core import config as _config, quota as _quota
+from swarm.core import config as _config, quota as _quota, settings, tools
 from swarm.core.config import _tier_entries
 
-_run = None   # the runner module, injected by run.py: this module may not import a flat module
+_run = None   # the runner module, set by configure: this module may not import it
 
 # Runner state, owned here.
 R, LANES, cap, active = {}, {}, {}, {}
@@ -47,20 +47,19 @@ def clean_env():
                 OPENCODE_DISABLE_CLAUDE_CODE="1", OPENCODE_DISABLE_CLAUDE_CODE_PROMPT="1")
 
 def gateway_conf():
-    g = R.get("gateway") or {}
-    return g.get("url", "http://127.0.0.1:4000/v1"), os.path.expanduser(g.get("key_file", "~/secrets/crss_gateway.key"))
+    """(address, key file) of the user's own proxy, for the lanes with via_gateway."""
+    url, key = settings.get("gateway.url", R), settings.path("gateway.key_file", R)
+    if not url or not key: raise RuntimeError("a lane has via_gateway: set gateway.url and gateway.key_file")
+    return url, str(key)
 
 def pool_key(L):
     if L.get("via_gateway") and not L.get("native"):   # the proxy holds the upstream key; opencode gets only the local gateway master key
         return api_key(gateway_conf()[1])
     return api_key(os.path.expanduser(L["key"]))
 
-OFFLOAD_KEY_LANES = frozenset({"fireworks", "omp", "vercel", "opendesign", "commandcode", "prime", "primepaid"})
-
 def offload_key(lane):
     L = R["lanes"].get(lane, {})
-    if L.get("via_gateway"): return False
-    return bool(L.get("offload_key", lane in OFFLOAD_KEY_LANES))
+    return bool(settings.lane(L, "offload_key") and not L.get("via_gateway"))
 
 def key_forms(lanes=None):
     keys = []
@@ -109,13 +108,17 @@ def zdr_refused(log_name):
     except (OSError, TypeError): return False
     return bool(ZDR_NO_PROVIDERS.search(text))
 
+def lane_row(L):
+    """What LANES holds of a lane: the model when its tool runs any model, the gateway, public briefs only, the cap."""
+    return L["model"] if tools.of(L).any_model else None, L["gateway"], L["privacy"] != "any", L["cap"]
+
 def configure(run_module=None):
-    """Wire the runner module and load its config into R; called once by run.py at import."""
+    """Wire the runner module and load its config into R; called once by the runner."""
     global _run
     if run_module is not None:
         _run = run_module
         R.clear(); R.update(run_module.load())
-        LANES.clear(); LANES.update({k: (l["model"] if l["tool"] == "opencode" else None, l["gateway"], l["privacy"] != "any", l["cap"]) for k, l in R["lanes"].items()})
+        LANES.clear(); LANES.update({k: lane_row(l) for k, l in R["lanes"].items()})
         cap.clear(); cap.update({k: v[3] for k, v in LANES.items()})
         active.clear(); active.update(dict.fromkeys(LANES, 0))
 
@@ -612,8 +615,8 @@ def wants_slot(lane, now):
     """True while this lane may start work: not held, stopped or halted, and it has not just looked and found nothing it may run.
     A lane whose provider is paused, whose quota is spent or that a host-load hold (or a full host, or a restart drain) stops from
     starting host work wants no slot either: its spare share stays lent while it cannot start, and goes back the moment it can."""
-    L = R["lanes"].get(lane) or {}
-    host_stopped = bool(L.get("boxes_only")) or ((_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart") and str(L.get("tool")) not in _run.API_TOOLS) or (str(L.get("tool")) == "devin" and not _run.devin_ok(lane))
+    L = R["lanes"].get(lane) or {}; tool = tools.of(L)
+    host_stopped = bool(L.get("boxes_only")) or (tool.checkout and (_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart")) or (tool.plan_stop and not _run.devin_ok(lane))
     return (now >= gated.get(lane, ("", 0))[1] and now >= look_after.get(lane, 0) and now >= lane_stops.get(lane, 0) and not hold_active(lane, now)
             and not paid_halted(lane) and not used_up(L, lane) and not host_stopped)
 
@@ -655,7 +658,7 @@ def paid_halted(lane):
     if stored_floor is not None:
         if L.get("floor_usd") is None or float(L["floor_usd"]) != float(stored_floor): return False
         return True
-    now_limit = float(L.get("daily_usd", tick.get("daily_usd", 10)))
+    now_limit = daily_limit(L)
     lim = d.get("limit")
     stored_limit = lim.get(lane) if isinstance(lim, dict) else lim
     spend = d.get("spend")
@@ -668,11 +671,13 @@ def paid_halted(lane):
     elif "total" in d and float(d.get("total") or 0) <= now_limit: return False
     return True
 
+def daily_limit(L):
+    """Dollars this lane may spend in a day: its own daily_usd, else tick.daily_usd."""
+    return float(L["daily_usd"] if L.get("daily_usd") is not None else settings.get("tick.daily_usd", R))
+
 def job_cost_cap(lane):
-    """Per-job cost cap in USD for an api* lane (lane.job_usd, default 2); None for every other lane."""
-    if not lane.startswith("api"): return None
-    try: return float(R["lanes"].get(lane, {}).get("job_usd", 2))
-    except (TypeError, ValueError): return 2.0
+    """The lane's job_usd: dollars after which a running job is stopped; None without one."""
+    return float(settings.lane(R["lanes"].get(lane, {}), "job_usd")) or None
 
 def parse_cost(text):
     if not text:
@@ -686,7 +691,7 @@ def parse_cost(text):
     return total if math.isfinite(total) else None
 
 def job_over_cap(lane, log):
-    """(spent, cap) when an api* job's running cost in its log passes its job_usd cap, else None."""
+    """(spent, cap) when a job's running cost in its log passes its lane's job_usd, else None."""
     cap = job_cost_cap(lane)
     if cap is None: return None
     try: spent = parse_cost(log.read_text(errors="replace")) or 0.0
@@ -794,10 +799,10 @@ def pool_yield(lane):
     if lk == "free": return False
     return "share" if pool_yield_targets(lane, now) else False
 
-def prime_can_take(tid, want, cwd, body, opts, rv, tier, age):
-    """True when a prime-pool lane can actually start this brief now."""
+def pool_can_take(pool, tid, want, cwd, body, opts, rv, tier, age):
+    """True when a lane of this pool can actually start this brief now."""
     for k, M in R["lanes"].items():
-        if k in LANES and M.get("pool") == "prime" and not _run.lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age):
+        if k in LANES and M.get("pool") == pool and not _run.lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age):
             return True
     return False
 

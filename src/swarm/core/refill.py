@@ -1,12 +1,12 @@
-"""Refill the queue from open ASKS rows and dropped jobs when it runs low or slots sit idle (ASKS 970).
+"""Refill the queue from the open rows of site.asks_file and from dropped jobs when it runs low or slots sit idle. Off until refill.enabled is set.
 
 Unlike queue.backfill this waits on no model loop. A duty of the ops tick, run before supply so open asks come first.
 An item is never queued while it has a live job, a row never after a job that passed, and refill.json caps the tries."""
-import calendar, json, re, time
+import calendar, json, pathlib, re, time
 
-from swarm.core import config as _config, queue as _queue
+from swarm.core import config as _config, queue as _queue, settings
 
-LOW, FULL, HELD_MIN = 40, 60, 10   # queued briefs: below LOW refill; from FULL never; from HELD_MIN a load hold means "not empty"
+HELD_MIN = 10   # queued briefs from which a load hold means "not empty"
 ROW_CAP, LEFT_CAP = 10, 10
 MAX_TRIES, LEFT_TRIES, RETRY_S, WAKE_S = 3, 2, 6 * 3600, 6 * 3600
 BLOCKED_OWED = re.compile(r"\s*(operator\b|op\b)", re.I)
@@ -15,8 +15,9 @@ PARKED = re.compile(r"BLOCKED-OP|\bPARKED\b|\bSTANDING\b|\bHOLD\b|persistent|ope
 
 def need(queued, running, total, load, load_stop):
     """(refill?, why): a queue held back by host load is full of work, not empty, so nothing is added."""
-    low = int(_config.burn("queue_target", LOW))   # the burn tier moves all three: max fills a held queue too, low stops at its target
-    full, held = max(FULL, low) if low >= LOW else low, max(HELD_MIN, low) if low > LOW else HELD_MIN
+    usual, most = settings.get("refill.low"), settings.get("refill.full")
+    low = int(_config.burn("queue_target", usual))   # the burn tier moves all three: max fills a held queue too, low stops at its target
+    full, held = max(most, low) if low >= usual else low, max(HELD_MIN, low) if low > usual else HELD_MIN
     state = f"queue {queued}/{low}, running {running}/{total}, load {load:.0f}"
     if queued >= full: return False, f"full: {state}"
     if queued >= held and load >= load_stop: return False, f"held, not empty: {state} (stop {load_stop:g})"
@@ -25,7 +26,7 @@ def need(queued, running, total, load, load_stop):
 
 
 def parked(cells, now):
-    """Why an ASKS row must not be queued: operator-owed, parked, or its next check is more than a week off."""
+    """Why an ask row must not be queued: operator-owed, parked, or its next check is more than a week off."""
     if len(cells) < 6: return "malformed"
     if BLOCKED_OWED.match(cells[4]): return "operator"
     if PARKED.search(cells[5][:160]): return "parked"
@@ -59,10 +60,15 @@ def jobs(env):
     return set(live), live_rids - {None}, passed, done_rids - {None}
 
 
+def reports():
+    """Folder of the reports these briefs write."""
+    return pathlib.Path(_config.site("priv_reports")).expanduser() / "refill"
+
+
 def brief(env, rid, words, by, stamp):
-    out = f"{env.LEDGER}/priv_reports/refill/{rid}.md"
+    out = f"{reports()}/{rid}.md"
     return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
-            f"Move ASKS row {rid} forward ({words[:300]}). Read the line starting \"| {rid} |\" in ASKS.md and the files, commits or PRs it names. "
+            f"Move ask {rid} forward ({words[:300]}). Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"
             f"Write {out}, at most 20 lines: line 1 is \"CLOSE <receipt token sha:|merge:|bus:>\", \"NEXT <one concrete step, owner>\" or "
@@ -93,7 +99,7 @@ def unowned_text(text, names):
 
 
 def rows(env, st, now, busy, stamp):
-    """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ASKS rows that have no job; -> ({session: [row]}, ids, skips)."""
+    """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> ({session: [row]}, ids, skips)."""
     live, live_rids, passed, done_rids = busy
     sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
     book, woke, ids, skips = st.setdefault("rows", {}), {}, [], {}
@@ -141,7 +147,7 @@ def leftovers(env, st, now, busy):
 def unlanded(env, st, now, stamp):
     """Once a day: one job that says what blocks each done-but-not-landed branch (a re-run would only duplicate the work)."""
     day, boss = time.strftime("%Y%m%d", time.gmtime(now)), fallback(env)
-    out = env.LEDGER / "priv_reports" / "refill" / f"unlanded-{day}.md"
+    out = reports() / f"unlanded-{day}.md"
     if out.exists(): return []
     live = {f.stem for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
     if any(i.startswith("refill-unlanded-") for i in live): return []
@@ -160,10 +166,11 @@ def unlanded(env, st, now, stamp):
 def run(*, env, now=None):
     """One pass; returns the log line."""
     now = time.time() if now is None else now
-    sched = env.sw.load().get("schedule") or {}
+    R = env.sw.load()
+    if not settings.get("refill.enabled", R): return ""
     queued = env.queued_count(supply=False)   # module passes must not hide a queue with no ask work
     running = len(list((env.ROOT / "taken").glob("*.md")))
-    wanted, why = need(queued, running, int(sched.get("total") or 0), env.load1(), float(sched.get("load_stop") or 18))
+    wanted, why = need(queued, running, settings.get("schedule.total", R), env.load1(), settings.load_stop(R))
     if not wanted: return why
     st = env.jload(env.ROOT / "refill.json", {})
     stamp = time.strftime("%m%d%H%M", time.gmtime(now))
@@ -174,8 +181,8 @@ def run(*, env, now=None):
     sent = st.setdefault("wake", {})
     for who, asked in woke.items():
         if env.DRY or now - sent.get(who, 0) < WAKE_S: continue
-        if env.wake(who, f"swarm refill: queued read-only checks for ASKS rows {', '.join(asked)}. "
-                         f"Reports land in {env.LEDGER}/priv_reports/refill/<row>.md; act on their NEXT lines."):
+        if env.wake(who, f"swarm refill: queued read-only checks for asks {', '.join(asked)}. "
+                         f"Reports land in {reports()}/<row>.md; act on their NEXT lines."):
             sent[who] = now
     env.put("refill.json", json.dumps(st))
     return (f"{why}; rows {len(ids)}: {' '.join(ids) or '-'}; leftovers {len(left)}: {' '.join(left) or '-'}; "

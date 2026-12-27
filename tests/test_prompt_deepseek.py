@@ -4,7 +4,7 @@ import pathlib
 
 from swarm.core import prompt as P
 
-LINE = json.loads((pathlib.Path(__file__).resolve().parents[1] / "frames.json").read_text())["deepseek_line"]
+LINE = json.loads((pathlib.Path(__file__).resolve().parents[1] / "src/swarm/core/frames.json").read_text())["deepseek_line"]
 DEEP = {
     "deepseek": {"model": "opencode/deepseek-v4.1-flash"},
     "free": {"model": "opencode/deepseek-v4.1-flash-free"},
@@ -44,7 +44,7 @@ NON_DEEP = {
 
 
 def _defaults(monkeypatch):
-    monkeypatch.setattr(P, "PATH", pathlib.Path(__file__).resolve().parents[1] / "frames.json")
+    monkeypatch.setattr(P, "PATH", pathlib.Path(__file__).resolve().parents[1] / "src/swarm/core/frames.json")
     monkeypatch.setattr(P._config, "load", lambda: {})
 
 
@@ -70,6 +70,7 @@ def test_deepseek_line_is_never_added_twice(monkeypatch):
     once, _ = P.wrap("task-2", "Do it.", "build", "deepseek", DEEP["deepseek"])
     twice, _ = P.wrap("task-2", once, "build", "deepseek", DEEP["deepseek"])
     assert once == twice and once.count(LINE) == 1
+    monkeypatch.setattr(P._config, "load", lambda: {"frames": {"ab": 0}})   # no frame, so only the line could be added
     pre = f"Do it.\n\n{LINE}\n"
     assert P.wrap("task-2", pre, "build", "deepseek", DEEP["deepseek"])[0] == pre
 

@@ -1,12 +1,17 @@
 """The box's same-path mirror (box/mirror_sync.py writes it, box/samepaths.sh links it into each job's private home):
 whether one host path reads the same on the box. Nothing is assumed: no manifest read from the box means nothing is mirrored."""
 import contextlib, fcntl, hashlib, json, os, pathlib, re, shlex, subprocess, sys, time
-from swarm.core import pools
+from swarm.core import pools, settings
 
-ROOT, HOOK, CONF = "/srv/swarm-mirror", "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
+HOOK, CONF = "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
 JOBCTL = "/usr/local/sbin/jobctl"
 TTL_S = 120
 _seen = {"at": 0.0, "host": None, "m": {}}
+
+
+def root():
+    """The mirror's directory on the box (sandbox.ssh.mirror); "" when there is none."""
+    return str(settings.get("sandbox.ssh.mirror")).rstrip("/")
 
 
 def lane_may(lane):
@@ -18,10 +23,10 @@ def lane_may(lane):
 def manifest(ssh):
     """{"repos": {rel: {"head", "refs"}}, "files": {rel: sha256}} from a box that answers, has the home hook, keeps the mirror closed
     to other users and has the jobctl that grants it per lease; else {}."""
-    if not ssh.available(): return {}
+    if not root() or not ssh.available(): return {}
     if _seen["host"] == ssh.host() and time.time() - _seen["at"] < TTL_S: return _seen["m"]
     try:
-        r = ssh._ssh(None, [f"test -x {HOOK} && grep -q '# samepaths$' {CONF} && grep -q mirror-grant {JOBCTL} && case $(stat -c %a {ROOT}) in *0) cat {ROOT}/MANIFEST.json ;; *) false ;; esac"], "mirror manifest", timeout=20)
+        r = ssh._ssh(None, [f"test -x {HOOK} && grep -q '# samepaths$' {CONF} && grep -q mirror-grant {JOBCTL} && case $(stat -c %a {shlex.quote(root())}) in *0) cat {shlex.quote(root())}/MANIFEST.json ;; *) false ;; esac"], "mirror manifest", timeout=20)
         m = json.loads(r.stdout) if r.returncode == 0 else {}
     except (RuntimeError, ValueError):
         m = {}
@@ -82,7 +87,7 @@ def prelude(ssh, top, home):
 
 
 def entries(text):
-    """Listed (kind, rel) pairs from box/mirror.list; bad, nested or non-relative entries are refused."""
+    """Listed (kind, rel) pairs of the mirror list; bad, nested or non-relative entries are refused."""
     out = []
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"): continue
@@ -174,9 +179,11 @@ SYNC_TIMEOUT_S = 1200
 
 def tick_sync(root, script, home=None):
     """Send the box mirror from its own transient unit when listed sources changed; the sync outlives the tick, records the signature itself; never raise."""
+    listed = settings.path("sandbox.ssh.mirror_list")
+    if not listed: return
     try:
-        script = pathlib.Path(script); root = pathlib.Path(root)
-        sig = sync_signature(script.parent / "mirror.list", pathlib.Path(home) if home else pathlib.Path.home())
+        root = pathlib.Path(root)
+        sig = sync_signature(listed, pathlib.Path(home) if home else pathlib.Path.home())
         state = root / "mirror_sync.json"
         with contextlib.suppress(OSError): print(f"mirror sync failed: {(root / 'mirror_sync.failed').read_text().strip()}", file=sys.stderr)
         if not sync_needed(state, sig) or sync_recent(state): return

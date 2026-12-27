@@ -1,18 +1,18 @@
-"""The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. merge_train.py injects the names this one may not import."""
+"""The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. swarm.app injects the names this one may not import."""
 import os, pathlib, re, shlex, shutil, subprocess, time
 
-from swarm.core import config, history
+from swarm.core import config, history, settings
 from swarm.core.landing import proof, ready as _rd, restack, state as landing_state
 from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
 from swarm.core.landing.testrun import _tested_tids, _tested_verdicts
 from swarm.core.paths import ROOT
 
-# Injected by merge_train.py; each default keeps this module importable and testable on its own.
+# Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}   # routing.load
 _HEADER_KEYS = ()            # routing.HEADER_KEYS
 
-# mergiraf v0.20.0 x86_64-unknown-linux-gnu static binary from codeberg releases; only this exact binary runs as a merge driver
+# the files mergiraf (landing.mergiraf_sha256) merges by syntax
 MERGIRAF_GLOBS = ("*.java","*.properties","*.kt","*.kts","*.rs","*.go","go.mod","go.sum","go.work.sum","*.ini","*.js","*.jsx","*.mjs","*.cjs","*.json","*.yml","*.yaml","pyproject.toml","*.toml","*.html","*.htm","*.xhtml","*.xml","*.c","*.h","*.cc","*.hh","*.cpp","*.hpp","*.cxx","*.hxx","*.c++","*.h++","*.mpp","*.cppm","*.ixx","*.tcc","*.cs","*.dart","*.dts","*.scala","*.sbt","*.scm","*.ts","*.mts","*.cts","*.tsx","*.py","*.php","*.phtml","*.php3","*.php4","*.php5","*.phps","*.phpt","*.sol","*.lua","*.rb","*.ex","*.exs","*.nix","*.sv","*.svh","*.md","*.hcl","*.tf","*.tfvars","*.ml","*.mli","*.hs","*.mk","Makefile","GNUmakefile","*.bzl","*.bxl","*.bazel","*.star","*.sky","BUILD","WORKSPACE","BUCK","PACKAGE","*.cmake","CMakeLists.txt","*.f","*.for","*.f90","*.R","*.r",".Rprofile","requirements.txt","requirements-dev.txt","requirements-docs.txt","requirements-test.txt","*.sh","*.bash","PKGBUILD","*.gleam","*.erl","*.hrl","*.escript","*.m","*.qml")
 MARK = "<!-- merge-train -->"
 
@@ -115,16 +115,16 @@ def _landed_skip(root, repo, main, branch, job_tid):
 def _dropped(root):
     return _rd.dropped_branches(root)
 
-def _undo_blocklist(root, repo=None):
-    """Branches in the operator's undo list: reports/UNDO_BRANCHES_1223.txt under the state root or the repo.
+def _undo_blocklist(root, repo, name):
+    """Branches in the undo list, the file name (landing.undo_file) under the state root or the repo.
     A missing file is an empty blocklist: nothing is refused on a guess."""
     names = set()
     bases = [pathlib.Path(root)]
     if repo:
         bases.append(pathlib.Path(repo))
     for base in bases:
-        p = base / landing_state.UNDO_FILENAME
-        if p.is_file():
+        p = base / name
+        if name and p.is_file():
             names |= landing_state.load_undo_blocklist(p)
     return names
 
@@ -155,10 +155,6 @@ def _resolver_id(tid):
     """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res-...
     Only for naming: jobs may really be called res-x, so the prefix says nothing about whose verdict or review applies."""
     return "res-" + re.sub(r"^(?:res-)+", "", tid)
-
-def _req_id(tid):
-    """The one requirements-row resolver brief for a branch: req-<tid>, never req-req-..."""
-    return "req-" + re.sub(r"^(?:req-)+", "", tid or "")
 
 def _review_header(root, tid):
     """The brief's `review:` header value (none/owner) for tid or its logical base, else ""."""
@@ -243,7 +239,7 @@ def _pr_body(repo, branch):
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
-_POST_HOOK = lambda *a, **kw: False   # land_ready.post_bus, wired by merge_train
+_POST_HOOK = lambda *a, **kw: False   # notify.post_bus, set by swarm.app
 _HOOK_SENT = set()
 
 
@@ -289,23 +285,20 @@ def _hook_files(repo):
     return files
 
 
-_BEHAVIOUR_HOOKS = ("repeat-lint.py", "delegate-guard.py", "compact-rules.py", "compact-open-rows.py",
-                    "symlink-find-hint.py", "precompact-lessons", "chrome-tabs-stop/stop.py")
-
-
-def _behaviour_hook_file(path):
-    """A behaviour hook the owner-lands hold no longer covers: exact file name or trailing path."""
+def _behaviour_hook_file(path, listed):
+    """A hook file listed in landing.behaviour_files, which the owner-lands hold does not cover: exact file name or trailing path."""
     p = str(path).replace(os.sep, "/")
-    for entry in _BEHAVIOUR_HOOKS:
+    for entry in listed:
         if "/" in entry:
             if p == entry or p.endswith("/" + entry): return True
         elif p.rsplit("/", 1)[-1] == entry: return True
     return False
 
 
-def _live_hook_hold(root, repo, branch, main=None, extra="", files=None):
+def _live_hook_hold(root, repo, branch, main=None, extra="", files=None, landing=None):
     if files is None: files = _hook_files(repo)
-    files = {f for f in files if not _behaviour_hook_file(f)}
+    listed = settings.get("landing.behaviour_files", None if landing is None else {"landing": landing}) if files else ()
+    files = {f for f in files if not _behaviour_hook_file(f, listed)}
     if not files: return None
     upstream = _upstream(repo)
     for ref in (branch, extra):
@@ -346,16 +339,18 @@ def _proof_texts(root, tids, repo, branch):
     return "\n".join(texts)
 
 
-def _visual_proof_gap(repo, branch, main, root, tids=()):
-    """Why a change to a user-facing page lacks rendered proof (390/1280 wide, light/dark, built page), else ''."""
+def _visual_proof_gap(repo, branch, main, root, want, tids=()):
+    """Why a change to a user-facing page lacks the rendered proof landing.visual_proof asks for (widths, themes, built page), else ''."""
+    if not want: return ""
     files = git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines()
     pages = [f for f in files if PAGE_FILE.search(f)]
     if not pages: return ""
     text = _proof_texts(root, tids, repo, branch)
     has_render = bool(_PROOF_IMG.search(text))
-    widths = {w for w in ("390", "1280") if re.search(rf"(?<!\d){w}(?!\d)", text)}
-    themes = {t for t in ("light", "dark") if re.search(rf"(?i)\b{t}\b", text)}
-    missing = [f"{w} {t}" for w in ("390", "1280") for t in ("light", "dark") if w not in widths or t not in themes]
+    asked_w, asked_t = ([str(x) for x in want.get(k) or [""]] for k in ("widths", "themes"))   # one left out is not asked for
+    widths = {w for w in asked_w if re.search(rf"(?<!\d){w}(?!\d)", text)}
+    themes = {t for t in asked_t if re.search(rf"(?i)\b{t}\b", text)}
+    missing = [f"{w} {t}".strip() for w in asked_w for t in asked_t if w and w not in widths or t and t not in themes]
     if has_render and not missing: return ""
     why = [] if has_render else ["rendered proof (built-page screenshot or probe output)"]
     if missing: why.append("missing " + ", ".join(missing))

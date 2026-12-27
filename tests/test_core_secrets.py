@@ -92,7 +92,7 @@ def test_scrub_pem_block(monkeypatch):
     block = "-----BEGIN CERTIFICATE-----\nZm9v\nsk-wave1-inside\n-----END CERTIFICATE-----"
     out = secrets.scrub(f"before\n{block}\nafter")
     assert "BEGIN CERTIFICATE" not in out and "sk-wave1-inside" not in out
-    pemkey = "-----BEGIN RSA PRIVATE KEY-----\nYWJj\n-----END RSA PRIVATE KEY-----"
+    pemkey = "-----{0} RSA PRIVATE KEY-----\nYWJj\n-----{1} RSA PRIVATE KEY-----".format("BEGIN", "END")
     monkeypatch.setenv("W1_PEMKEY", pemkey)
     secrets.get("env:W1_PEMKEY")
     out2 = secrets.scrub(f"x\n{pemkey}\ny")

@@ -1,16 +1,14 @@
 """Supply: module passes queued while a paid plan is under half its month. Every runtime hook arrives in `env`, as in core.queue."""
 import hashlib, os, re, time
 
-from swarm.core import config as _config
+from swarm.core import config as _config, settings
 from swarm.core.queue import _hdr, _landed_set, base, lanes_with_room, queue_target
 
 SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol)$")
-SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|research[^/]*|studies|desk/lanes|artifacts|archive|examples|docs|results|evidence|legacy|data|paper_lines|sld|bench/(problems|agentic))/|(^|/)test_|[._-](test|spec)\.|\.min\."
-                         r"|(^|[/_-])(research|study|studies)([/_.-]|$)"
-                         r"|broker|order|trad(e|ing)|wallet|holdout|credential|secret|ibkr|execut|strateg|sizing|mev|scalp|alpha|sharpe|optimiz|fills|gateway|(^|/)scripts/run_|(^|[/_-])(bus|exits?)([/_.-]|$)", re.I)   # trading code and bus infrastructure
-# first lines that mark a copied or generated file (a bare SPDX line does not: our own contracts carry it)
+SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|artifacts|archive|examples|docs)/|(^|/)test_|[._-](test|spec)\.|\.min\.", re.I)   # tests, vendored and built files; the rest is site.supply_words
+# first lines that mark a copied or generated file (a bare SPDX line does not: hand-written files carry it)
 SUPPLY_VENDOR_HEAD = r"copyright \(c\)|@license|sha256 of the original|vendored (from|unchanged)|@generated|do not edit"
-SUPPLY_DAYS, SUPPLY_OPEN, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 6, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts
+SUPPLY_DAYS, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts
 SUPPLY_BRANCH_DAYS, SUPPLY_RETAKE_DAYS = 2, 3   # unmerged lanes hold a module for 2 days; a pass older than 3 days blocks only until the module changes again
 SUPPLY_FLOOR_RETAKE_S = 6 * 3600   # below the queue floor a finished pass may be retaken after 6 h, not 3 days
 SUPPLY_GATES = {}
@@ -83,7 +81,7 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
     hit = lambda b: any(_landed_passes(b, landed))
     # Below capacity, completed passes still reserve their paths but only live work consumes room.
     judged = sorted((t, b) for b, (t, open_, _) in passes.items() if not open_ and now - t >= SUPPLY_JUDGE_S)[-SUPPLY_DRY:]
-    room = (10**6 if floor else int(_config.burn("supply_open", SUPPLY_OPEN))) - sum(open_ or (not (refill or floor) and now - t < SUPPLY_JUDGE_S and not hit(b)) for b, (t, open_, _) in passes.items())
+    room = (10**6 if floor else int(_config.burn("supply_open", settings.get("fill.supply_open")))) - sum(open_ or (not (refill or floor) and now - t < SUPPLY_JUDGE_S and not hit(b)) for b, (t, open_, _) in passes.items())
     base = env.tidy_base(repo)
     if not base: _gate("base", 1); return [], 0
     if room <= 0: _gate("room", 1); return [], 0
@@ -104,7 +102,7 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
     v = env.vendored(repo, base, [p for _, p in tree])
     taken |= v
     _gate("vendored", len(v))
-    only, ours = _config.site("supply_only").get(os.path.basename(repo), ""), "|".join(_config.site("supply_words")) or r"(?!)"
+    only, ours = _config.site("supply_only").get(os.path.basename(repo), ""), "|".join([*_config.site("supply_words"), *settings.get("fill.skip_words")]) or r"(?!)"
     for meta, path in tree:
         size = meta.split()[-1]
         if not (size.isdigit() and (512 if (refill or floor) else 2000) <= int(size) <= 400_000): _gate("size", 1); continue
@@ -127,14 +125,15 @@ def supply(st, now=None, *, env):
     SUPPLY_GATES.clear()
     now = now or time.time()
     R = env.sw.load()
-    most = int((R.get("fill") or {}).get("surge_max", 6))
+    most = int(settings.get("fill.surge_max", R))
+    if most <= 0: return ""
     queued = env.queued_count()
-    slots = int((R.get("schedule") or {}).get("total", 20))
-    tier, most_queued = int(_config.burn("queue_target", 40)), int(_config.burn("supply_max", 60))   # the burn tier sets the floor and the most supply fills to
+    slots = int(settings.get("schedule.total", R))
+    tier, most_queued = int(_config.burn("queue_target", min(40, 10 * slots))), int(_config.burn("supply_max", 60))   # the burn tier sets the floor and the most supply fills to
     target = min(max(queue_target(R, env=env), tier), max(most_queued, tier) if most_queued < 60 else 10**6)
     floor = queued < target and bool(lanes_with_room(R, now, env=env))
-    want = min(max(most, slots + 1 - queued), target - queued) if most > 0 else 0
-    if floor and most > 0: want = max(want, min(most_queued, target) - queued)
+    want = min(max(most, slots + 1 - queued), target - queued)
+    if floor: want = max(want, min(most_queued, target) - queued)
     lanes = env.supply_lanes(R, now) if want > 0 else None
     if not lanes:
         _gate("lanes" if want > 0 else "want", sum(len(v or []) for v in [(R.get("landing") or {}).get("auto"), (R.get("landing") or {}).get("pr_only")] if v))

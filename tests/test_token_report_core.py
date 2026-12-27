@@ -124,6 +124,7 @@ def test_collect_and_render(tmp_path):
     assert data["claude"] and data["claude"][0]["lane"] == "claude-sonnet-5-6"
     text = R.token_render(data, "telemetry.db")
     assert text.startswith("# Token report — 2026-12-22")
+    assert "## Changes since 2026-12-16" in text and "## Changes since 2026-12-20" in R.token_render(data, "telemetry.db", "2026-12-20")
     assert "**Result:**" in text and "prior 7 d" in text
     assert "## Spend by provider / plan / model / route / effort" in text
     assert "| fireworks | fireworks $8/month | deepseek-v4.1-flash | agent37 | high |" in text

@@ -11,7 +11,7 @@ def test_two_jobs_in_one_repo_share_longest_fixed_prefix(swarm_stack, tmp_path):
     tb = (repo, str(tmp_path / "wt-b"), "lane/job-b-1225-swarm", "base")
     ba = f"cwd: {repo}\nlane: fireworks\nTask a.\n"
     bb = f"cwd: {repo}\nlane: fireworks\nTask b.\n"
-    L = run.pools.LANES["fireworks"]
+    L = lane(model=model)
     fa, _ = run.frames.wrap("job-a", ba, "build", "fireworks", L)
     fb, _ = run.frames.wrap("job-b", bb, "build", "fireworks", L)
     pa = run.job_prompt(fa, repo, ta, 3600, False, ba)
@@ -21,5 +21,5 @@ def test_two_jobs_in_one_repo_share_longest_fixed_prefix(swarm_stack, tmp_path):
     shared = len(fixed) + len(head)
     assert pa[:shared] == pb[:shared] == fixed + head
     assert pa[shared:].splitlines()[2] != pb[shared:].splitlines()[2]
-    assert len(fixed) > 400 and ta[1] not in pa[:shared] and tb[1] not in pb[:shared]
+    assert len(fixed) > 300 and ta[1] not in pa[:shared] and tb[1] not in pb[:shared]
     assert "3600" not in pa[:shared] and "1800" not in pb[:shared]

@@ -5,7 +5,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 
 
 def _fill():
-    spec = importlib.util.spec_from_file_location("fill_why_probe", REPO / "fill.py")
+    spec = importlib.util.spec_from_file_location("fill_why_probe", REPO / "src/swarm/fill.py")
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     m.REFUSED.clear(); m.WHY.clear()
     return m

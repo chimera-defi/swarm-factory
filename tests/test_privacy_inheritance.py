@@ -82,10 +82,10 @@ def test_derived_helper_marks_private_sources_and_leaves_public_sources_public(t
     ("job-s1", "Split part one of the source job."),
 ])
 def test_swarm_add_marks_every_derived_id_from_a_private_source(swarm_stack, tmp_path, tid, extra):
-    import swarm_cli
+    from swarm import cli as swarm_cli
 
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -99,10 +99,10 @@ def test_swarm_add_marks_every_derived_id_from_a_private_source(swarm_stack, tmp
 
 
 def test_swarm_add_leaves_a_review_of_a_public_source_public(swarm_stack, tmp_path):
-    import swarm_cli
+    from swarm import cli as swarm_cli
 
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -116,7 +116,8 @@ def test_swarm_add_leaves_a_review_of_a_public_source_public(swarm_stack, tmp_pa
 
 def test_queue_review_marks_private_sources_and_leaves_public_sources_public(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     from swarm.core import reviews
 
@@ -155,7 +156,8 @@ def test_resolver_and_archive_writes_inherit_source_privacy(swarm_stack, tmp_pat
 
 def test_queue_brief_continuation_inherits_source_privacy(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -171,7 +173,8 @@ def test_legacy_headerless_review_is_refused_on_prime_and_taken_by_a_private_cap
         "prime": lane(tool="opencode", model="test/pub", gateway="test", cap=1, privacy="public"),
         "deepseek": lane(tool="opencode", model="test/any", gateway="test", cap=1, privacy="any"),
     }, repos={"safe": [str(tmp_path / "pubrepo")]})
-    import run
+    from swarm.app import runner
+    run = runner()
     point_root(st.root, run)
     monkeypatch.setattr(run, "skip_reason", lambda *a, **k: "")
     repo = mkrepo(tmp_path / "pubrepo")
@@ -227,7 +230,7 @@ def test_hamster_review_of_a_private_source_is_private_and_not_pinned_to_hamster
         return ""
 
     monkeypatch.setattr(feedback, "git", fake_git)
-    picks = list(feedback.hamster_reviews(set(), root))
+    picks = list(feedback.hamster_reviews(set(), root, "hamster"))
     assert len(picks) == 1
     _key, _stem, text = picks[0]
     assert "privacy: private" in text[:400]
@@ -235,10 +238,10 @@ def test_hamster_review_of_a_private_source_is_private_and_not_pinned_to_hamster
 
 
 def test_oversized_split_parts_and_merge_inherit_source_privacy(swarm_stack, tmp_path):
-    import swarm_cli
+    from swarm import cli as swarm_cli
 
     st = swarm_stack({"free": lane(brief_max=500)})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -254,10 +257,10 @@ def test_oversized_split_parts_and_merge_inherit_source_privacy(swarm_stack, tmp
 
 
 def test_split_brief_itself_marks_parts_when_called_without_cmd_add(swarm_stack, tmp_path):
-    import swarm_cli
+    from swarm import cli as swarm_cli
 
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -270,10 +273,10 @@ def test_split_brief_itself_marks_parts_when_called_without_cmd_add(swarm_stack,
 
 
 def test_batch_brief_inherits_through_members_and_their_branches(swarm_stack, tmp_path):
-    import swarm_cli
+    from swarm import cli as swarm_cli
 
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()

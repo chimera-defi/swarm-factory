@@ -1,7 +1,7 @@
-"""Read-only Hetzner sysstat/sar history into host_meter rows (load, cpu, memory, disk and job slot use)."""
-import datetime as dt, pathlib, re, subprocess
+"""Read-only sysstat/sar history of this machine into host_meter rows (load, cpu, memory, disk and job slot use)."""
+import datetime as dt, pathlib, re, socket, subprocess
 
-from swarm.core import config as _config
+from swarm.core import config as _config, settings as _settings
 
 COLS = ("host", "ts", "load1", "load5", "load15", "cpu_pct", "mem_pct", "disk_pct", "disk_io_pct", "slots_used", "source")
 
@@ -89,9 +89,10 @@ def _run_sar(path, runner=None):
     return text + "\n" + one(["sar", "-f", str(path), "-F"])
 
 
-def ingest(con, root=None, now=None, sar_dir=None, host="hetzner", runner=None):
+def ingest(con, root=None, now=None, sar_dir=None, host=None, runner=None):
     """Read-only ingest of sar files in sar_dir into host_meter; returns rows inserted (0 when sar/files are absent)."""
     now = now or dt.datetime.now(dt.timezone.utc)
+    host = host or _settings.get("site.host_name") or socket.gethostname()
     if now.tzinfo is None: now = now.replace(tzinfo=dt.timezone.utc)
     d = pathlib.Path(sar_dir or _config.site_path("sysstat_dir") or "/var/log/sysstat")
     if not d.is_dir(): return 0

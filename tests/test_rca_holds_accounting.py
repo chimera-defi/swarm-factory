@@ -17,7 +17,7 @@ def test_structured_hold_blocks_while_active_and_logs(swarm_stack, tmp_path):
     """An active structured hold keeps the repo out of the train and names owner, reason and waiters (Rule 5)."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "held")
     make_branch(repo, "h1", [("h.txt", "held\n")])
@@ -38,7 +38,7 @@ def test_expired_structured_hold_lapses_and_train_proceeds(swarm_stack, tmp_path
     """A structured hold whose until is in the past lapses on its own; the train merges as if it were never set (Rule 6)."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "expired")
     make_branch(repo, "e1", [("e.txt", "go\n")])
@@ -57,7 +57,7 @@ def test_legacy_string_hold_still_blocks(swarm_stack, tmp_path):
     """A plain repo-name hold (the pre-Rule-6 shape) is still honoured."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "legacy")
     make_branch(repo, "l1", [("l.txt", "held\n")])
@@ -75,7 +75,7 @@ def test_branch_hold_blocks_only_that_branch_and_its_rv_branch(swarm_stack, tmp_
     """A hold entry with branch leaves the repo's other branches landing; its line names the held branch and why."""
     st = _stack(swarm_stack)
     root = st.root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "branchheld")
     make_branch(repo, "held", [("held.txt", "held\n")])
@@ -94,7 +94,7 @@ def test_branch_hold_blocks_only_that_branch_and_its_rv_branch(swarm_stack, tmp_
 
 
 def test_branch_hold_matches_rv_and_leaves_repo_hold_unchanged():
-    import merge_train as mt
+    from swarm.core.landing import train as mt
     now = 1_000_000.0
     holds = mt._active_holds([{"repo": "/tmp/r", "owner": "o", "until": now + 10, "why": "w",
                                "branch": "lane/x-swarm"},
@@ -120,7 +120,7 @@ def test_landed_set_returns_landed_branch_names(tmp_path):
 
 def test_active_holds_normalizes_shapes_and_expiry():
     """_active_holds takes a list, a single structured dict or a legacy {repo: why} mapping, and an epoch until."""
-    import merge_train as mt
+    from swarm.core.landing import train as mt
     now = 1_000_000.0
 
     assert set(mt._active_holds(["/tmp/legacy"], now)) == {"/tmp/legacy"}

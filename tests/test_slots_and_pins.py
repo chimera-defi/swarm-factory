@@ -229,7 +229,7 @@ def test_nothing_private_reaches_a_box(repo):
     repo_dir, run = repo
     home = repo_dir.parent; (home / "private").mkdir()
     for name, text in ((".netrc", "machine a login b"), (".npmrc", "x"), ("a.toml", 'api_key = "abcdefghijklmnop"'), ("b.txt", "glpat-abcdefgh"), ("private/n.md", "x"), ("c.txt", "password hunter2"),
-                       ("prod.env", "A=1"), ("secrets.py", "x"), ("f.py", 'SECRET_KEY = "abcdef123456"'), ("h.py", 'JWT_SECRET: str = "abcdefgh123456"'), ("i.py", 'DB_PASS = "hunter2xyz"'), ("g.md", "AWS_SECRET_ACCESS_KEY=abcdef123456"), ("d.yaml", "db_password: hunter2xyz"), ("e.json", '{"PASSWD": "hunter2xyz"}')):
+                       ("prod.env", "A=1"), ("secrets.py", "x"), ("f.py", 'SECRET_KEY = ' + '"abcdef123456"'), ("h.py", 'JWT_SECRET: str = ' + '"abcdefgh123456"'), ("i.py", 'DB_PASS = "hunter2xyz"'), ("g.md", "AWS_SECRET_ACCESS_KEY=" + "abcdef123456"), ("d.yaml", "db_password: hunter2xyz"), ("e.json", '{"PASSWD": "hunter2xyz"}')):
         (home / name).write_text(text); assert not run.box_ships_file(home / name), name
     for name, ok in ((".sessions", True), (".claude/worktrees", True), (".claude/projects", False), (".config", False)):
         (home / name).mkdir(parents=True); (home / name / "r.md").write_text("plain"); assert run.box_ships_file(home / name / "r.md") is ok, name
@@ -270,7 +270,7 @@ def test_a_secret_or_private_file_never_ships_to_a_build_job(repo):
 def test_a_denied_repo_file_stays_on_the_host(repo):
     repo_dir, run = repo
     home = repo_dir.parent
-    for name, url in (("trading-kit", ""), ("clean-repo", "git@h:o/trading-kit.git")):
+    for name, url in (("secrets-kit", ""), ("clean-repo", "git@h:o/secrets-kit.git")):
         d = home / name; d.mkdir()
         git(d, "init", "-q")
         if url: git(d, "remote", "add", "origin", url)
@@ -330,11 +330,11 @@ def test_slot_line_counts_only_minutes_with_waiting_work(tmp_path):
     now = dt.datetime(2026, 12, 23, 12, 0, tzinfo=dt.timezone.utc); t = lambda m: pulse.iso(now - dt.timedelta(minutes=m))
     con = sqlite3.connect(":memory:"); con.execute("CREATE TABLE jobs (lane, queued, started, ended)")
     con.executemany("INSERT INTO jobs VALUES (?,?,?,?)", [("a", t(40), t(40), t(10)), ("a", t(40), t(20), t(5)), ("b", t(300), t(300), t(200))])
-    s = pulse.slot_stats(con, tmp_path, {"schedule": {"total": 2}, "lanes": {"a": {"cap": 2}}}, now)
+    s = pulse.slot_stats(con, tmp_path, {"schedule": {"total": 2}, "lanes": {"a": {"cap": 2}}, "pulse": {"targets": {"slot_pct": 90}}}, now)
     assert s["h1"] == (1.0, 20) and s["h24"] == (1.0, 20), "one of two slots ran in the 20 minutes the second job waited"
     assert "1h 1.0/2 (50% LOW)" in pulse.slot_line(s, now.timestamp())
-    s = pulse.slot_stats(con, tmp_path, {"schedule": {"total": 30}}, now)
-    assert "1h 1.0/2 (50% LOW)" in pulse.slot_line(s, now.timestamp()), "28 slots no brief waited for are not counted as missed"
+    s = pulse.slot_stats(con, tmp_path, {"schedule": {"total": 30}}, now); line = pulse.slot_line(s, now.timestamp())
+    assert "1h 1.0/2 (50%)" in line and "target" not in line, "no target is shown until one is set; 28 slots no brief waited for are not counted as missed"
 
 
 def test_a_ref_listing_brief_a_box_cannot_see_stays_on_the_host(repo):
@@ -363,16 +363,16 @@ def test_a_forbidden_file_is_neither_needed_nor_written(repo):
 def test_a_path_named_only_in_a_prohibition_does_not_pin(repo):
     repo_dir, run = repo
     home = repo_dir.parent
-    for rel in ("research-artifacts", ".local/bin", "workspace", ".sessions"):
+    for rel in ("data-archive", ".local/bin", "workspace", ".sessions"):
         (home / rel).mkdir(parents=True, exist_ok=True)
     hostfile = lambda body: run.host_file_brief({"id": "rv-path", "cwd": str(repo_dir), "brief": body})
     need = lambda body: run.host_need("rv-path", str(repo_dir), body, {"where": "host"})
-    for body in ("do not write under ~/research-artifacts", "do not install to ~/.local/bin", "no search across ~/workspace or ~/.sessions"):
+    for body in ("do not write under ~/data-archive", "do not install to ~/.local/bin", "no search across ~/workspace or ~/.sessions"):
         assert not hostfile(body), body
-    assert not need("do not write under ~/research-artifacts/new"), "the host_need write scan uses the same allowed text"
-    assert hostfile("Reference only (do not edit): ~/research-artifacts"), "a reference-only path is still read"
-    assert hostfile("Read ~/research-artifacts")
-    assert need("write under ~/research-artifacts/new") == "writes a host path"
+    assert not need("do not write under ~/data-archive/new"), "the host_need write scan uses the same allowed text"
+    assert hostfile("Reference only (do not edit): ~/data-archive"), "a reference-only path is still read"
+    assert hostfile("Read ~/data-archive")
+    assert need("write under ~/data-archive/new") == "writes a host path"
 
 
 def test_the_job_repo_root_is_a_same_path_even_with_an_untracked_shared_checkout(repo, monkeypatch):
@@ -454,10 +454,10 @@ def test_a_read_only_live_data_notice_does_not_pin_a_brief_that_never_asks_for_i
     (home / ".config/crss").mkdir(parents=True); (home / ".config/crss/routing.json").write_text("{}\n")
     footer = f"\nLive data is under {repo_dir} (telemetry.db, STATUS.tsv, routing at ~/.config/crss/routing.json): read only. Touch only what this task names.\n"
     need = lambda body: run.host_file_brief({"id": "fx-a", "cwd": str(repo_dir), "brief": body})
-    assert not need("ASKS 839: check main has a test that a stale branch cannot revert newer files; add one if it does not." + footer)
-    assert need("ASKS 902: report from telemetry whether it has been measured." + footer), "the brief asks for telemetry data"
-    assert need("ASKS 871: read the live result from telemetry.db." + footer)
-    assert need("ASKS 763: list every setting in routing.json." + footer)
+    assert not need("ASKS 139: check main has a test that a stale branch cannot revert newer files; add one if it does not." + footer)
+    assert need("ASKS 192: report from telemetry whether it has been measured." + footer), "the brief asks for telemetry data"
+    assert need("ASKS 171: read the live result from telemetry.db." + footer)
+    assert need("ASKS 163: list every setting in routing.json." + footer)
 
 
 def test_box_cost_line_shows_pace_days_left_and_cost_per_landed_job(tmp_path, monkeypatch):
@@ -511,12 +511,12 @@ def test_devin_load_floor(swarm_stack, monkeypatch):
     r.active["devinhaiku"] = 3
     assert r.host_slot("devin", "fourth") is False, "a fourth is held"
     r.active.update(devin=0, devinhaiku=0)
-    monkeypatch.setattr(r, "mem_avail", lambda: 1_000_000)
+    monkeypatch.setattr(r, "mem_avail", lambda: 1_000)
     assert r.host_hold("devin") is True, "low memory still holds"
 
 
 def test_haiku_pin_takes_at_once_and_other_lanes_leave_it_alone(swarm_stack, monkeypatch):
-    st = swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1),
+    st = swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1, reserve=True, keep_pins="wait"),
                       "deepseek": lane(tool="opencode", model="ds/m", gateway="ds", cap=1)})
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
@@ -542,14 +542,14 @@ def test_haiku_pin_takes_at_once_and_other_lanes_leave_it_alone(swarm_stack, mon
 
 
 def test_stuck_haiku_ignores_load_hold_and_review_stall_limit(swarm_stack, monkeypatch):
-    st = swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1),
+    st = swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1, reserve=True),
                       "free": lane(tool="opencode", model="f/m", gateway="g", cap=1)})
     r = st.load("run")
     monkeypatch.setattr(r, "host_busy", lambda: True)
     monkeypatch.setattr(r, "mem_avail", lambda: 9_000_000)
     monkeypatch.setattr(r, "stuck_s", lambda now=None: 31)
     assert not r.host_hold("haiku") and r.host_hold("free")
-    monkeypatch.setattr(r, "mem_avail", lambda: 1_000_000)
+    monkeypatch.setattr(r, "mem_avail", lambda: 1_000)
     assert r.host_hold("haiku"), "low memory still holds"
     monkeypatch.setattr(r, "mem_avail", lambda: 9_000_000)
     monkeypatch.setattr(r, "stuck_s", lambda now=None: 5)
@@ -775,19 +775,19 @@ def test_a_starved_pool_peer_that_cannot_take_a_brief_does_not_block_it(swarm_st
     assert r.take("ahead")["id"] == "b1"
 
 
-def test_prime_can_take_requires_a_prime_plan_lane_with_a_free_slot_and_quota(swarm_stack, tmp_path, monkeypatch):
+def test_pool_can_take_requires_a_lane_of_the_pool_with_a_free_slot_and_quota(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"prime": lane(model="prime/m", gateway="prime", cap=1, pool="prime", reset="daily", billing="plan"),
                       "deepseek": lane(model="opencode/deepseek-v4-flash", gateway="zen", pool="dsflash", reset="daily", billing="payg")})
     r = st.load("run")
     repo = mkrepo(tmp_path / "repo")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
     args = ("b1", "any", str(repo), "Do the thing.", {}, False, 1, 700)
-    assert r.prime_can_take(*args) is True
+    assert r.pool_can_take("prime", *args) is True
     r.active["prime"] = 1
-    assert r.prime_can_take(*args) is False, "a full prime lane cannot take"
+    assert r.pool_can_take("prime", *args) is False, "a full prime lane cannot take"
     r.active["prime"] = 0
     monkeypatch.setattr(r.pools, "used_up", lambda M, k: k == "prime")
-    assert r.prime_can_take(*args) is False, "a prime lane with no quota left cannot take"
+    assert r.pool_can_take("prime", *args) is False, "a prime lane with no quota left cannot take"
 
 
 def test_a_pay_as_you_go_lane_takes_nothing_while_a_plan_lane_is_only_held_by_host_load(swarm_stack, monkeypatch):
@@ -1129,7 +1129,7 @@ def test_box_block_reason_names_the_cli_or_key_that_blocks_the_box(swarm_stack):
     r = st.load("run")
     assert r.box_block_reason("dev") == "lane cannot run on box: devin CLI needs sign-in"
     assert r.box_block_reason("cl") == "lane cannot run on box: claude CLI needs sign-in"
-    assert r.box_block_reason("sub") == "lane cannot run on box: subq is not opencode"
+    assert r.box_block_reason("sub") == "lane cannot run on box: subq has no box support"
     assert r.box_block_reason("keyed") == "lane cannot run on box: lane key stays on host"
     assert r.box_block_reason("gw") == "lane cannot run on box: local gateway"
     assert r.box_block_reason("ok") == ""
@@ -1174,8 +1174,8 @@ def test_an_api_lane_does_not_take_a_verdictless_review_retry(swarm_stack, tmp_p
     f = st.root / "queue" / "rv-x-retry.md"
     f.write_text(f"cwd: {repo}\nlane: any\n{body}")
     os.utime(f, (time.time() - 60,) * 2)
-    assert r.lane_refuses_brief("hamster", "rv-x-retry", "any", str(repo), body, {}, True, 1, 60) == "api review retry"
-    assert r.take("hamster") is None and r.refuse_why.get("hamster") == "api review retry"
+    assert r.lane_refuses_brief("hamster", "rv-x-retry", "any", str(repo), body, {}, True, 1, 60) == "needs a lane with a checkout"
+    assert r.take("hamster") is None and r.refuse_why.get("hamster") == "needs a lane with a checkout"
     assert r.lane_refuses_brief("hamster", "rv-x", "any", str(repo), body, {}, True, 1, 60) == "", "a first-run review is unchanged"
     assert r.take("free")["id"] == "rv-x-retry"
 
@@ -1202,7 +1202,7 @@ def test_hamster_skips_any_builds_and_no_first_look_hold(swarm_stack, tmp_path, 
     git(repo, "commit", "-qm", "add a.py")
     st = swarm_stack(
         {
-            "hamster": lane(tool="hamster", model="h/m", gateway="h", privacy="public", cap=2),
+            "hamster": lane(tool="hamster", model="h/m", gateway="h", privacy="public", cap=2, keep_pins="wait"),
             "free": lane(tool="opencode", model="f/m", gateway="g", privacy="public", cap=2),
         },
         repos={"safe": [str(repo)]},
@@ -1240,6 +1240,138 @@ def test_hamster_skips_any_builds_and_no_first_look_hold(swarm_stack, tmp_path, 
     assert taken and taken["id"] == "pin-a", "hamster must still claim explicit lane: hamster briefs"
 
 
+@pytest.fixture
+def hamster_queue(swarm_stack, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+    st = swarm_stack(
+        {
+            "hamster": lane(tool="hamster", model="h/m", gateway="h", privacy="public", cap=1, sandbox=True, keep_pins="wait"),
+            "free": lane(tool="opencode", model="f/m", gateway="g", privacy="public", cap=1),
+        },
+        repos={"public": [str(repo)]},
+    )
+    r = st.load("run")
+    from swarm.boxes import hamster
+    monkeypatch.setattr(hamster, "call", lambda tool, args, *a: {"repositories": [
+        {"fullName": "Owner/Repo", "cloneUrl": "https://github.com/Owner/Repo.git"}]})
+    return st, r, repo
+
+
+@pytest.mark.parametrize("block", ["used_up", "hold_active", "lane_stop"])
+@pytest.mark.parametrize("want, age", [("any", 60), ("hamster", 660)])
+def test_hamster_sandbox_blocked_leaves_any_build_to_peer(hamster_queue, monkeypatch, block, want, age):
+    st, r, repo = hamster_queue
+    if block == "lane_stop":
+        monkeypatch.setitem(r.pools.lane_stops, "hamster", time.time() + 300)
+    elif block == "used_up":
+        monkeypatch.setattr(r.pools, block, lambda cfg, lane: lane == "hamster")
+    else:
+        monkeypatch.setattr(r.pools, block, lambda lane, now: lane == "hamster")
+    body = "Edit a.txt to say done.\n"
+    f = st.root / "queue" / "fix-a.md"
+    f.write_text(f"cwd: {repo}\nlane: {want}\n{body}")
+    os.utime(f, (time.time() - age,) * 2)
+    assert r.lane_brief_mine("free", "any", "fix-a", str(repo), body, {}, False, 1, 60, False)[0]
+    assert not r.lane_refuses_brief("free", "fix-a", "any", str(repo), body, {}, False, 1, 60)
+    assert r.take("free")["id"] == "fix-a"
+
+
+@pytest.mark.parametrize("age", [60, 660])
+def test_hamster_sandbox_pin_survives_host_load(hamster_queue, monkeypatch, age):
+    st, r, repo = hamster_queue
+    worker = st.load("swarm.core.worker")
+    monkeypatch.setattr(r, "host_hold", lambda lane: True)
+    monkeypatch.setattr(r, "host_full", lambda: True)
+    r.SPACING = 30
+    host_due = r.start_due["host"] = time.time() + 30
+    f = st.root / "queue" / "ham926-f-1226.md"
+    f.write_text(f"cwd: {repo}\nlane: hamster\nFind a small defect, fix it and run tests.\n")
+    os.utime(f, (time.time() - age,) * 2)
+    assert r.take("free") is None
+    assert "lane: hamster" in f.read_text()
+    task = worker._claim("hamster", "h")
+    assert task and task["id"] == f.stem
+    assert "lane: hamster" in task["file"].read_text()
+    assert r.start_due["host"] == host_due
+    assert r.start_due["h"] > time.time()
+
+
+def test_hamster_sandbox_takes_public_connected_any_build_under_host_load(hamster_queue, monkeypatch):
+    st, r, repo = hamster_queue
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: True)
+    monkeypatch.setattr(r, "host_busy", lambda: True)
+    monkeypatch.setattr(r, "host_full", lambda: True)
+    body = "Edit a.txt to say done and run the full test suite.\n"
+    f = st.root / "queue" / "fix-a.md"
+    f.write_text(f"cwd: {repo}\nlane: any\n{body}")
+    os.utime(f, (time.time() - 60,) * 2)
+    assert r.lane_refuses_brief("hamster", "fix-a", "any", str(repo), body, {}, False, 1, 60) == "", "host load must not hold a sandbox hamster build"
+    assert r.take("free") is None, "another lane must leave a hamster sandbox build while hamster has a free slot"
+    taken = r.take("hamster")
+    assert taken and taken["id"] == "fix-a", "hamster must take the public connected any build first"
+    assert not taken["opts"].get("edit"), "sandbox builds do not need the named-files/bad-words edit path"
+    assert r.take("free") is None
+    for t in (st.root / "taken").glob("*.md"): t.unlink()
+    r.running.clear(); r.active.update({k: 0 for k in r.active})
+    r.SPACING = 0; r.look_after.clear(); r.start_due.clear()
+    f2 = st.root / "queue" / "fix-b.md"
+    f2.write_text(f"cwd: {repo}\nlane: any\n{body}")
+    os.utime(f2, (time.time() - 60,) * 2)
+    w = st.load("swarm.core.worker")
+    task = w._claim("hamster", "h")
+    assert task and task["id"] == "fix-b", "a load-held host must not stop a sandbox hamster start"
+
+
+def test_hamster_sandbox_leaves_private_unowned_and_unconnected_builds_alone(swarm_stack, tmp_path, monkeypatch):
+    from swarm.boxes import hamster
+    cases = [("priv", {"private": None}, "Owner/Repo", "Edit a.txt.\n"),
+             ("unowned", {"unowned": ["repo"]}, "Owner/Repo", "Edit a.txt.\n"),
+             ("unconn", {}, "Other/Thing", "Edit a.txt.\n")]
+    for name, repos, full, body in cases:
+        repo = mkrepo(tmp_path / name)
+        git(repo, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+        rp = {"public": [str(repo)]}
+        for k, v in repos.items(): rp[k] = [str(repo)] if v is None else v
+        st = swarm_stack(
+            {
+                "hamster": lane(tool="hamster", model="h/m", gateway="h", privacy="public", cap=1, sandbox=True),
+                "free": lane(tool="opencode", model="f/m", gateway="g", privacy="any", cap=1),
+            },
+            repos=rp,
+        )
+        r = st.load("run")
+        monkeypatch.setattr(hamster, "call", lambda tool, args, *a, full=full: {"repositories": [
+            {"fullName": full, "cloneUrl": "https://github.com/" + full + ".git"}]})
+        monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+        f = st.root / "queue" / f"fix-{name}.md"
+        f.write_text(f"cwd: {repo}\nlane: any\n{body}")
+        os.utime(f, (time.time() - 60,) * 2)
+        assert r.take("hamster") is None, f"{name} build must not go to hamster"
+        taken = r.take("free")
+        assert taken and taken["id"] == f"fix-{name}", f"{name} build must stay available to other lanes"
+
+
+def test_hamster_sandbox_off_leaves_any_builds_alone(swarm_stack, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/Owner/Repo.git")
+    st = swarm_stack(
+        {"hamster": lane(tool="hamster", model="h/m", gateway="h", privacy="public", cap=1),
+         "free": lane(tool="opencode", model="f/m", gateway="g", privacy="public", cap=1)},
+        repos={"public": [str(repo)]},
+    )
+    r = st.load("run")
+    from swarm.boxes import hamster
+    monkeypatch.setattr(hamster, "call", lambda tool, args, *a: {"repositories": [
+        {"fullName": "Owner/Repo", "cloneUrl": "https://github.com/Owner/Repo.git"}]})
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    f = st.root / "queue" / "fix-a.md"
+    f.write_text(f"cwd: {repo}\nlane: any\nEdit a.txt.\n")
+    os.utime(f, (time.time() - 60,) * 2)
+    assert r.take("hamster") is None, "sandbox off keeps hamster off any builds"
+    assert r.take("free")["id"] == "fix-a"
+
+
 def test_static_queue_watchdog_posts_the_gate_holding_it_not_just_an_alert(tmp_path, monkeypatch):
     import types
     from swarm.core import queue as core_queue
@@ -1263,12 +1395,60 @@ def test_static_queue_watchdog_posts_the_gate_holding_it_not_just_an_alert(tmp_p
     out = core_queue.pinned_watchdog(st, now=now, env=env)
     assert out == "stalls posted: queue-static" and posted, out
     to, text, key = posted[0]
-    assert to == "launcher" and key == "stalled-queue-old-brief"
+    assert to == "launcher" and key.startswith("stalled-queue-old-brief-")
     assert "queue static 50 min" in text and "1 queued" in text and "diagnosis:" in text
     assert "queue waits: 3 on lane caps" in text and "held: host load 9" in text and "idle lanes: free held: provider 2m" in text
     assert core_queue.pinned_watchdog(st, now=now, env=env) == ""
     (root / "live" / "new.start").write_text("x\n")   # a start just happened: queue is not static
     assert core_queue.pinned_watchdog({}, now=now, env=env) == ""
+
+def test_static_queue_watchdog_posts_again_after_a_new_start(tmp_path, monkeypatch):
+    import types
+    from swarm.core import queue as core_queue
+    root = tmp_path
+    (root / "queue").mkdir(); (root / "live").mkdir(); (root / "taken").mkdir()
+    f = root / "queue" / "old-brief.md"
+    f.write_text("cwd: /tmp\nlane: free\nDo it.\n")
+    now = time.time()
+    os.utime(f, (now - 50 * 60,) * 2)
+    monkeypatch.setattr(core_queue._config, "site", lambda k: "launcher")
+    posted = []
+    env = types.SimpleNamespace(
+        ROOT=root,
+        sw=types.SimpleNamespace(pinned_stalls=lambda **k: [], load=lambda: {},
+                                 queue_waits_line=lambda r: "", host_hold_line=lambda c, r, n: ""),
+        jload=lambda p, d: {},
+        post=lambda st, to, text, key=None: (posted.append(key), st.setdefault("posted", []).append(key), True)[2],
+    )
+    st = {}
+    assert core_queue.pinned_watchdog(st, now=now, env=env) == "stalls posted: queue-static"
+    started = root / "live" / "new-job.start"
+    started.write_text("x\n"); os.utime(started, (now - 50 * 60, now))
+    assert core_queue.pinned_watchdog(st, now=now + 3 * 3600, env=env) == "stalls posted: queue-static"
+    assert len(posted) == 2 and posted[0] != posted[1]
+
+def test_static_queue_watchdog_skips_entries_that_vanished(tmp_path, monkeypatch):
+    import types
+    from swarm.core import queue as core_queue
+    root = tmp_path
+    (root / "queue").mkdir(); (root / "live").mkdir(); (root / "taken").mkdir()
+    f = root / "queue" / "old-brief.md"
+    f.write_text("cwd: /tmp\nlane: free\nDo it.\n")
+    now = time.time()
+    os.utime(f, (now - 50 * 60,) * 2)
+    (root / "queue" / "gone.md").symlink_to(root / "queue" / "missing.md")
+    (root / "taken" / "gone.md").symlink_to(root / "taken" / "missing.md")
+    monkeypatch.setattr(core_queue._config, "site", lambda k: "launcher")
+    posted = []
+    env = types.SimpleNamespace(
+        ROOT=root,
+        sw=types.SimpleNamespace(pinned_stalls=lambda **k: [], load=lambda: {},
+                                 queue_waits_line=lambda r: "", host_hold_line=lambda c, r, n: ""),
+        jload=lambda p, d: {},
+        post=lambda st, to, text, key=None: (posted.append(key), st.setdefault("posted", []).append(key), True)[2],
+    )
+    assert core_queue.pinned_watchdog({}, now=now, env=env) == "stalls posted: queue-static"
+    assert len(posted) == 1
 
 def test_provider_starts_are_spaced_never_burst(swarm_stack, monkeypatch):
     st = swarm_stack({k: lane(gateway="g", cap=2) for k in ("a", "b")}, schedule={"total": 8})

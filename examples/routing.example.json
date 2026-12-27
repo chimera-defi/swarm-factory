@@ -7,6 +7,8 @@
    "privacy": "any",
    "cap": 1,
    "time_limit_s": 3600,
+   "billing": "plan",
+   "job_usd": 2,
    "cost": "your plan"
   }
  },
@@ -28,7 +30,11 @@
   "private": [],
   "shared_dirs": []
  },
+ "tick": {
+  "daily_usd": 10
+ },
  "quota": {
+  "target_pct": 25,
   "go_stop_percent": {}
  },
  "schedule": {
@@ -53,20 +59,7 @@
   "bus": "",
   "owners": {},
   "desks": {},
-  "base_owners": [],
   "workspace_roots": [],
-  "private_paths": [],
-  "routing_docs": [],
-  "retired": {},
-  "own_sessions": [],
-  "repeats": "",
-  "dup_lint": "",
-  "weekly_limit": "",
-  "supply_only": {},
-  "supply_words": [],
-  "first_repos": [],
-  "first_jobs": [],
-  "usual_places": [],
-  "project_prefixes": []
+  "private_paths": []
  }
 }

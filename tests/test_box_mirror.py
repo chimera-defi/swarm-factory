@@ -6,6 +6,7 @@ import pytest
 from conftest import mkrepo
 
 from swarm.boxes import mirror
+from swarm.core import config
 
 
 def git(repo, *a):
@@ -18,8 +19,14 @@ def box(manifest):
 
 
 @pytest.fixture(autouse=True)
-def fresh(monkeypatch):
+def fresh(monkeypatch, tmp_path):
     monkeypatch.setattr(mirror, "_seen", {"at": 0.0, "host": None, "m": {}})
+    configure(monkeypatch, tmp_path)
+
+
+def configure(monkeypatch, tmp_path, **ssh):
+    p = tmp_path / "mirror-routing.json"
+    p.write_text(json.dumps({"sandbox": {"ssh": {"mirror": "/srv/mirror", **ssh}}})); monkeypatch.setattr(config, "PATH", p)
 
 
 @pytest.fixture
@@ -34,6 +41,15 @@ def test_nothing_is_mirrored_without_the_manifest(world):
     home, repo, _ = world
     assert not mirror.holds(box(None), repo / "a.txt", "", "", home)
     assert mirror.prelude(box(None), home / "own", home) == ""
+
+
+def test_without_a_configured_mirror_nothing_is_asked_or_sent(world, tmp_path, monkeypatch, fake_bin, capsys):
+    home, repo, m = world
+    log = tmp_path / "started"; fake_bin.add("systemd-run", f"touch {log}\n")
+    configure(monkeypatch, tmp_path, mirror="")
+    assert mirror.manifest(box(m)) == {}
+    mirror.tick_sync(tmp_path, "mirror_sync.py", home)
+    assert not log.exists() and capsys.readouterr() == ("", "")
 
 
 def test_a_mirrored_path_holds_only_while_it_reads_the_same(world):
@@ -65,7 +81,7 @@ def test_the_prelude_links_the_host_path_of_the_tree(world, tmp_path):
 def test_only_a_lane_that_reads_private_code_is_granted_the_mirror(monkeypatch):
     monkeypatch.setattr(mirror.pools, "LANES", {"any": (None, "g", False, 1), "pub": (None, "g", True, 1)})
     assert mirror.lane_may("any") and not mirror.lane_may("pub") and not mirror.lane_may("unknown")
-    import sandbox_ssh
+    from swarm.boxes import ssh as sandbox_ssh
     asked = []
     monkeypatch.setattr(sandbox_ssh, "host", lambda: "box")
     monkeypatch.setattr(sandbox_ssh, "_jobctl", lambda *a, **k: asked.append(a) or "job1")
@@ -86,8 +102,8 @@ def test_a_public_lane_never_leaves_the_host_for_a_mirrored_path(monkeypatch):
 
 @pytest.fixture
 def sync():
-    script = pathlib.Path(__file__).parent.parent / "box" / "mirror_sync.py"
-    if not script.exists(): pytest.skip("this copy has no box/ folder")
+    script = pathlib.Path(__file__).parents[1] / "scripts" / "box" / "mirror_sync.py"
+    if not script.exists(): pytest.skip("this copy has no scripts/box folder")
     spec = importlib.util.spec_from_file_location("mirror_sync", script)
     m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
     return m
@@ -124,9 +140,8 @@ def test_the_sync_keeps_its_state_on_this_host_and_forgets_it_when_a_send_fails(
     monkeypatch.setattr(sync, "sync_recent", lambda *a: False)
     monkeypatch.setattr(sync, "admin", lambda *a, **k: "")
     monkeypatch.setattr(sync, "send", lambda *a: None)
-    (tmp_path / "box").mkdir()
-    (tmp_path / "box" / "mirror.list").write_text("file c.txt\n")
-    monkeypatch.setattr(sync, "HERE", tmp_path / "box")
+    (tmp_path / "mirror.list").write_text("file c.txt\n")
+    configure(monkeypatch, tmp_path, mirror_list=str(tmp_path / "mirror.list"))
     state = tmp_path / "mirror_sync.json"
     assert sync.main(state_root=tmp_path) == 0 and state.exists()
     monkeypatch.setattr(sync, "send", lambda *a: (_ for _ in ()).throw(SystemExit("send failed")))
@@ -150,8 +165,9 @@ def test_everything_not_listed_and_passing_is_removed_from_the_box(sync, tmp_pat
 
 def _tick_env(tmp_path, monkeypatch):
     home = tmp_path / "home"; repo = mkrepo(home / "sib"); (home / "c.txt").write_text("one")
-    root = tmp_path / "root"; (root / "box").mkdir(parents=True)
-    (root / "box" / "mirror.list").write_text("repo sib\nfile c.txt\n")
+    root = tmp_path / "root"; (root / "scripts" / "box").mkdir(parents=True)
+    (root / "scripts" / "box" / "mirror.list").write_text("repo sib\nfile c.txt\n")
+    configure(monkeypatch, tmp_path, mirror_list=str(root / "scripts" / "box" / "mirror.list"))
     (root / "ops_loop.py").write_text("")
     log = tmp_path / "sent.log"
     body = (
@@ -160,7 +176,7 @@ def _tick_env(tmp_path, monkeypatch):
         "rc = int(os.environ.get('FAKE_MIRROR_RC', '0'))\n"
         "if rc: sys.stderr.write(os.environ.get('FAKE_MIRROR_ERR', 'boom') + '\\n')\n"
         "sys.exit(rc)\n")
-    (root / "box" / "mirror_sync.py").write_text(body)
+    (root / "scripts" / "box" / "mirror_sync.py").write_text(body)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("FAKE_MIRROR_LOG", str(log))
     monkeypatch.delenv("FAKE_MIRROR_RC", raising=False)
@@ -168,7 +184,7 @@ def _tick_env(tmp_path, monkeypatch):
     repo_root = pathlib.Path(__file__).resolve().parents[1]
     monkeypatch.setenv("FAKE_MIRROR_ROOT", str(root))
     monkeypatch.setenv("REPO_SRC", str(repo_root / "src"))
-    ld = importlib.machinery.SourceFileLoader("swarm_mirror_tick_mod", str(repo_root / "swarm"))
+    ld = importlib.machinery.SourceFileLoader("swarm_mirror_tick_mod", str(repo_root / "src/swarm/cli.py"))
     sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_mirror_tick_mod", ld))
     ld.exec_module(sw)
     sw.ROOT = root
@@ -181,7 +197,7 @@ def _tick_env(tmp_path, monkeypatch):
 
 
 SRUN = ('while [ $# -gt 0 ]; do case "$1" in --user|--quiet) shift;; --unit|-p|--property) shift 2;; --) shift; break;; -*) shift;; *) break;; esac; done\n'
-        '"$@"\nrc=$?\ncase $rc in 0|2) python3 -c \'import os,pathlib,sys;sys.path.insert(0,os.environ["REPO_SRC"]);from swarm.boxes import mirror;root=pathlib.Path(os.environ["FAKE_MIRROR_ROOT"]);mirror.sync_record(root/"mirror_sync.json",mirror.sync_signature(root/"box"/"mirror.list",pathlib.Path.home()))\'\n;; esac\nexit 0\n')
+        '"$@"\nrc=$?\ncase $rc in 0|2) python3 -c \'import os,pathlib,sys;sys.path.insert(0,os.environ["REPO_SRC"]);from swarm.boxes import mirror;root=pathlib.Path(os.environ["FAKE_MIRROR_ROOT"]);mirror.sync_record(root/"mirror_sync.json",mirror.sync_signature(root/"scripts"/"box"/"mirror.list",pathlib.Path.home()))\'\n;; esac\nexit 0\n')
 
 
 def test_tick_syncs_only_when_a_listed_branch_or_file_changes(tmp_path, monkeypatch, fake_bin):

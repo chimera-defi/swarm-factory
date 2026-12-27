@@ -46,7 +46,7 @@ def ref(repo, name):
 
 
 def test_undo_blocklist_refuses_damaged_branches(tmp_path):
-    path = tmp_path / "UNDO_BRANCHES_1223.txt"
+    path = tmp_path / "UNDO_BRANCHES.txt"
     path.write_text(
         "# damaged branches, never land these\n"
         "lane/bad-one-swarm\n"
@@ -118,7 +118,7 @@ def test_reused_id_drop_keeps_old_done(tmp_path):
     import json, shutil
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    import merge_train as M
+    from swarm.core.landing import train as M
 
     T = tmp_path / "root"
     T.mkdir()

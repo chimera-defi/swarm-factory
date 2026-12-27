@@ -1,26 +1,29 @@
-"""Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. merge_train.py injects the names this one may not import and forwards every moved name back."""
+"""Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
 import base64, os, pathlib, re, shlex, shutil, subprocess, threading, time
 
 from swarm.boxes import agent37, job
 from swarm.core import history
-from swarm.core import pools
+from swarm.core import pools, settings
 from swarm.core.landing import proof, ready, restack, state as landing_state
 from swarm.core.landing.resolve import _git, _review_refs, _run   # the train's git helpers, one copy in the package
 from swarm.core.landing.testcmd import _tests_for, _uv_pytest
 from swarm.core.paths import ROOT
 
-# Injected by merge_train.py; each default keeps this module importable and testable on its own.
+# Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
 _ROUTING_PATH = None                                                  # routing.PATH
 _A37 = agent37                                                        # the flat sandbox_a37 module (a box job's backend)
-_SSH = None                                                           # sandbox_ssh, the flat-cost ssh box backend
-_WORKTREE = lambda *a, **k: None                                      # merge_train._worktree
-_LANDED_SKIP = lambda *a, **k: False                                  # merge_train._landed_skip
-_STALE_BASE = lambda *a, **k: None                                    # merge_train._stale_base
-_SET = lambda st, branch, **kw: st.setdefault("branches", {}).setdefault(branch, {}).update(kw)   # merge_train._set
-_BASE_TID = lambda tid: tid or ""                                     # merge_train._base_tid
+_SSH = None                                                           # boxes.ssh, the flat-cost ssh box backend
+_WORKTREE = lambda *a, **k: None                                      # branch._worktree
+_LANDED_SKIP = lambda *a, **k: False                                  # branch._landed_skip
+_STALE_BASE = lambda *a, **k: None                                    # branch._stale_base
+_SET = lambda st, branch, **kw: st.setdefault("branches", {}).setdefault(branch, {}).update(kw)   # branch._set
+_BASE_TID = lambda tid: tid or ""                                     # branch._base_tid
 
-SANDBOX_TEST_LIMIT = 1200   # seconds a box test may go without progress (a slow upload/boot/test keeps beating): then free the box, not tested
+GRACE_S = 300   # seconds beyond landing.test_timeout_s that a box may go without progress (a slow upload/boot/test keeps beating): then free the box, not tested
+
+def _limit():
+    return settings.get("landing.test_timeout_s")
 
 def _train_has_lane_commits(repo, main, train, candidate, fork):
     base = fork or _git(repo, "merge-base", main, candidate) or main
@@ -66,7 +69,7 @@ def _box_setup(cmd, wt, backend):
 def _box_cmd(cmd, wt):
     cmd = re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd); box_cmd, rp = cmd, pathlib.Path(_ROUTING_PATH) if _ROUTING_PATH else None   # a box's system python3 has no pytest and sees none of the synced .venv; uv is on every box and sees both
     try:
-        if rp and rp.is_file(): b64, dest = base64.b64encode(rp.read_bytes()).decode(), f"~/.config/crss/{rp.name}"; box_cmd = f"mkdir -p ~/.config/crss && printf %s {shlex.quote(b64)} | base64 -d > {dest} && export SWARM_ROUTING={dest}; {cmd}"
+        if rp and rp.is_file(): b64, dest = base64.b64encode(rp.read_bytes()).decode(), f"~/.config/swarm/{rp.name}"; box_cmd = f"mkdir -p ~/.config/swarm && printf %s {shlex.quote(b64)} | base64 -d > {dest} && export SWARM_ROUTING={dest}; {cmd}"
     except OSError: pass
     return box_cmd
 
@@ -92,7 +95,7 @@ def _run_tests_ssh(cmd, wt):
     did = prepared = None
     try:
         branches, prepared = _box_setup(cmd, wt, _SSH); did = _SSH.create("merge-train")   # no repo mirror grant for test runs
-        rc, text, _, _ = job.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", 900, backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+        rc, text, _, _ = job.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", _limit(), backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
         return _box_verdict(rc, text)
     finally:
         for clean in (lambda: did and _SSH.cleanup(did), lambda: prepared and prepared["snap"].cleanup()):   # a lease is not recorded in the train process, so always clean it up; one failed cleanup does not skip the other
@@ -100,13 +103,15 @@ def _run_tests_ssh(cmd, wt):
             except Exception: pass
         _SSH.release_slot()
 
-def _run_tests_boxrun(cmd, wt):
-    try: r = subprocess.run(["boxrun", str(wt), _box_cmd(cmd, wt)], capture_output=True, text=True, timeout=1200, env={**os.environ, "BOXRUN_TIMEOUT": "900", "BOXRUN_WAIT": "120"})   # a full box falls back to the host
-    except subprocess.TimeoutExpired: raise RuntimeError("boxrun transport timeout")
+def _run_tests_remote(cmd, wt):
+    """landing.remote_tests_cmd: it exits as the test did, 124 on a timeout; 2, 3, 75, 126, 127 and signals mean it could not run the test."""
+    argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in settings.get("landing.remote_tests_cmd")], _limit()
+    try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S)   # a full machine falls back to the host
+    except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
     if not r.returncode: return True, tail
-    if r.returncode == 124: return None, "box test timeout 900 s"
-    if r.returncode in (2, 3, 75) or r.returncode >= 128: raise RuntimeError(f"boxrun unavailable (rc {r.returncode})")
+    if r.returncode == 124: return None, f"box test timeout {limit} s"
+    if r.returncode in (2, 3, 75, 126, 127) or r.returncode >= 128: raise RuntimeError(f"remote tests unavailable (rc {r.returncode})")
     return False, tail + _failed_lines(r.stderr + r.stdout)
 
 def _run_tests_sandbox(cmd, wt):
@@ -115,21 +120,21 @@ def _run_tests_sandbox(cmd, wt):
         branches, prepared = _box_setup(cmd, wt, _A37); did = _A37.create("merge-train"); box_cmd = _box_cmd(cmd, wt)
         orig_direct, res = _A37.DIRECT, {}
         def _job():
-            try: res["ok"] = job.run_job(did, "train", str(wt), box_cmd, "", 900, backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+            try: res["ok"] = job.run_job(did, "train", str(wt), box_cmd, "", _limit(), backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
             except BaseException as e: res["err"] = e
         try:
             _A37.DIRECT = min(orig_direct, 200_000)
             active = getattr(_A37, "ACTIVE", None)
             if active is not None: active[did] = time.time()
-            t = threading.Thread(target=_job, daemon=True); t.start(); started = time.time()
+            t = threading.Thread(target=_job, daemon=True); t.start(); started, stall = time.time(), _limit() + GRACE_S
             while t.is_alive():
-                t.join(min(0.05, max(0.005, SANDBOX_TEST_LIMIT / 10)))
+                t.join(min(0.05, max(0.005, stall / 10)))
                 if not t.is_alive(): break
                 last = active.get(did, started) if active is not None else started
-                if time.time() - max(started, last) >= SANDBOX_TEST_LIMIT:
+                if time.time() - max(started, last) >= stall:
                     try: _A37.delete(did)
                     except Exception: pass
-                    return None, f"box test no progress for {SANDBOX_TEST_LIMIT} s (not tested)"
+                    return None, f"box test no progress for {stall} s (not tested)"
             if "err" in res: raise res["err"]
             rc, text, _, _ = res["ok"]
         finally:
@@ -147,8 +152,9 @@ def _run_tests_sandbox(cmd, wt):
     return _box_verdict(rc, text)
 
 def _run_tests_host(cmd, wt):
-    try: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=900)
-    except subprocess.TimeoutExpired: return False, "timeout 900 s"
+    limit = _limit()
+    try: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit)
+    except subprocess.TimeoutExpired: return False, f"timeout {limit} s"
     lines = (r.stdout + r.stderr).strip().splitlines()
     tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
     return r.returncode == 0, (tail if r.returncode == 0 else tail + _failed_lines(r.stdout + r.stderr))
@@ -164,8 +170,8 @@ def _box_gap(note):
 
 def _run_tests(cmd, wt):
     box = ""   # a real box failure is kept beside the host's verdict
-    root_repo = proof.repo_key(wt) == proof.repo_key(ROOT)
-    for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("boxrun", root_repo and shutil.which("boxrun"), _run_tests_boxrun), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then boxrun for our own repo, then Agent37
+    root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), settings.get("landing.remote_tests_cmd")
+    for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box
         if not enabled: continue
         try:
             ok, tail = run(cmd, wt)
@@ -188,9 +194,9 @@ def _review_changes_code(repo, ref, tip):
 
 def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
-    Returns (branches in stack order, their tree hashes); a branch outside it, or whose tree differs later, gets its own test."""
-    stack, base = [], _git(repo, "rev-parse", main)
-    if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, main): return [], set()
+    Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test."""
+    stack, ran, base = [], set(), _git(repo, "rev-parse", main)
+    if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, main): return [], {}
     size = st.setdefault("stack_max", {})   # repo -> stack size: halved when a stack's test gave no answer (timeout), doubled when it passed whole
     limit = min(limit, size.get(name, limit))
     for branch, job_tid, _, _ in ready:
@@ -210,7 +216,9 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
     def test(n):
         if _run(wt, "checkout", "-q", "--detach", stack[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None
         ok, tail = _run_tests(" && ".join(dict.fromkeys(c for _, _, c in stack[:n])), wt)
-        return None if ok is None or not ok and tail.startswith("timeout") else ok
+        if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != stack[n - 1][1]: return None   # no answer, or the command moved off what it tested
+        if ok: ran.add(_git(repo, "rev-parse", f"{stack[n - 1][1]}^{{tree}}"))
+        return ok
     good, bad, n = 0, len(stack) + 1, len(stack)
     while len(stack) > 1 and bad - good > 1 and (n == len(stack) or time.monotonic() < deadline):
         ok = test(n)
@@ -218,7 +226,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline):
         if ok is None: break
         good, bad = (n, bad) if ok else (good, n); n = (good + bad) // 2
     _run(wt, "checkout", "-q", "--detach", base)
-    return [b for b, _, _ in stack[:good]], {_git(repo, "rev-parse", f"{h}^{{tree}}") for _, h, _ in stack[:good]}
+    return [b for b, _, _ in stack[:good]], {t: t in ran for _, h, _ in stack[:good] if (t := _git(repo, "rev-parse", f"{h}^{{tree}}"))}
 
 def _tested_tids(branch, v):
     tids = []

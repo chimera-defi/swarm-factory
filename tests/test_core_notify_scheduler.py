@@ -1,4 +1,4 @@
-"""Wave 4: core/notify.notify_once helpers.
+"""core/notify and core/scheduler.
 
 Run: python3 -m pytest tests/test_core_notify_scheduler.py -q"""
 import pathlib
@@ -10,14 +10,14 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 import swarm.core.notify as notify          # noqa: E402
-import swarm.core.secrets as secrets        # noqa: E402
+from swarm.core import settings             # noqa: E402
 
 
 def _retired_routing(tmp_path, monkeypatch, status=None):
     import json
     from swarm.core import config
 
-    site = {"retired": {"swarm-build": "swarm-coorch"}}
+    site = {"retired": {"desk-status": "desk-coord"}}
     if status: site["status"] = status
     routing = tmp_path / "routing.json"
     routing.write_text(json.dumps({"site": site}))
@@ -25,65 +25,10 @@ def _retired_routing(tmp_path, monkeypatch, status=None):
     return config
 
 
-def test_notify_once_delivers_once_then_skips_duplicate(tmp_path):
-    db = tmp_path / "t.db"
-    calls = []
-
-    def deliver(recipient, kind, text):
-        calls.append((recipient, kind, text))
-        return True
-
-    assert notify.notify_once(db, "t-1", "operator", "digest", "hello", deliver_fn=deliver) is True
-    assert calls == [("operator", "digest", "hello")]
-    assert notify.notify_once(db, "t-1", "operator", "digest", "again", deliver_fn=deliver) is False
-    assert len(calls) == 1
-    assert notify.notify_once(db, "t-1", "operator", "nudge", "hi", deliver_fn=deliver) is True
-    assert len(calls) == 2
-
-
-def test_notify_once_not_marked_when_delivery_fails(tmp_path):
-    db = tmp_path / "t.db"
-    calls = []
-
-    def returns_false(recipient, kind, text):
-        calls.append(text)
-        return False
-
-    def raises(recipient, kind, text):
-        calls.append(text)
-        raise RuntimeError("send broke")
-
-    def good(recipient, kind, text):
-        calls.append(text)
-        return True
-
-    assert notify.notify_once(db, "t-2", "operator", "digest", "x", deliver_fn=returns_false) is False
-    with pytest.raises(RuntimeError):
-        notify.notify_once(db, "t-2", "operator", "digest", "x", deliver_fn=raises)
-    assert notify.notify_once(db, "t-2", "operator", "digest", "x", deliver_fn=good) is True
-    assert calls == ["x", "x", "x"]
-    assert notify.notify_once(db, "t-2", "operator", "digest", "x", deliver_fn=good) is False
-    assert len(calls) == 3
-
-
-def test_notify_once_scrubs_secrets_before_delivery(tmp_path, monkeypatch):
-    db = tmp_path / "t.db"
-    monkeypatch.setenv("W4_NOTIFY_KEY", "sk-wave4-notify-secret")
-    secrets.get("env:W4_NOTIFY_KEY")
-    seen = []
-
-    def deliver(recipient, kind, text):
-        seen.append(text)
-        return True
-
-    notify.notify_once(db, "t-3", "operator", "digest", "token sk-wave4-notify-secret end", deliver_fn=deliver)
-    assert "sk-wave4-notify-secret" not in seen[0] and "[redacted]" in seen[0]
-
-
 def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
     p = tmp_path / "seen.json"; cp = notify.subprocess.CompletedProcess
     assert notify.notify_load(p, {"empty": True}) == {"empty": True}
-    notify.notify_save(p, {"a": {"bus": True}}, indent=1); assert notify.notify_load(p) == {"a": {"bus": True}} and not (tmp_path / "seen.json.tmp").exists()
+    notify.notify_save(p, {"a": {"bus": True}}, indent=1); assert notify.notify_load(p) == {"a": {"bus": True}} and [x.name for x in tmp_path.iterdir()] == ["seen.json"]
     p.write_text("{broken"); assert notify.notify_load(p, {}) == {}
     repo = tmp_path / "repo"; repo.mkdir(); notify.subprocess.run(["git", "init", "-q", str(repo)], check=True)
     assert notify.git(tmp_path, "rev-parse", "--is-inside-work-tree")[0] != 0 and notify.git(repo, "rev-parse", "--is-inside-work-tree") == (0, "true")
@@ -108,24 +53,22 @@ def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
 
 
 def _ack_spy(monkeypatch, tmp_path, calls, rc=0):
-    bus = tmp_path / "bin" / "coordination_bus_cli.py"
+    bus = tmp_path / "bin" / "bus_cli.py"
     monkeypatch.setattr(notify._config, "site_path", lambda key: bus if key == "bus" else None)
     monkeypatch.setattr(notify, "run_notice", lambda cmd, **kw: calls.append(cmd) or notify.subprocess.CompletedProcess(cmd, rc, stdout="{}", stderr=""))
     return bus
 
 
 def test_landing_bus_recipient_strips_tmux_prefix_without_registry(tmp_path, monkeypatch):
-    import land_ready
-
     calls = []
-    monkeypatch.setattr(land_ready, "BUS", _ack_spy(monkeypatch, tmp_path, calls))
+    monkeypatch.setattr(notify, "BUS", _ack_spy(monkeypatch, tmp_path, calls))
     monkeypatch.setattr(notify, "mailboxes", lambda: None)
-    session = "ah_worker-1226"
-    assert land_ready.post_bus("host-tools landed", "land-host-tools", to=session)
+    session = "mux_worker-1226"
+    assert notify.post_bus("tools-repo landed", "land-tools-repo", to=session)
     assert notify.ack_bus("msg-1", session)
     assert [cmd[cmd.index("--recipient") + 1] for cmd in calls] == ["worker-1226"] * 2
     assert notify._target(session, None)["bus_to"] == "worker-1226"
-    assert notify.mailbox_of("desk-ah_backup") == "desk-ah_backup"
+    assert notify.mailbox_of("desk-mux_backup") == "desk-mux_backup"
 
 
 def test_deliver_acks_the_bus_row_only_after_a_successful_wake(tmp_path, monkeypatch):
@@ -193,10 +136,10 @@ def test_deliver_suppresses_the_crss_mirror_only_when_a_bus_row_was_posted():
 
 
 def test_status_recipient_maps_a_retired_status_seat(tmp_path, monkeypatch):
-    config = _retired_routing(tmp_path, monkeypatch, "swarm-build")
-    assert config.successor("swarm-build") == "swarm-coorch"
+    config = _retired_routing(tmp_path, monkeypatch, "desk-status")
+    assert config.successor("desk-status") == "desk-coord"
     assert config.successor("live-seat") == "live-seat"
-    assert config.status_recipient() == "swarm-coorch"
+    assert config.status_recipient() == "desk-coord"
 
 
 def test_notify_watch_add_maps_a_retired_recipient(tmp_path, monkeypatch, capsys):
@@ -204,9 +147,9 @@ def test_notify_watch_add_maps_a_retired_recipient(tmp_path, monkeypatch, capsys
 
     _retired_routing(tmp_path, monkeypatch)
     watches = {"watch": []}
-    changed = notify.watch_command(watches, "add", "sw-", "swarm-build", "swarm", as_json=True)
-    assert changed["watch"] == [{"prefix": "sw-", "to": "swarm-coorch", "sender": "swarm"}]
-    assert json.loads(capsys.readouterr().out)["to"] == "swarm-coorch"
+    changed = notify.watch_command(watches, "add", "sw-", "desk-status", "swarm", as_json=True)
+    assert changed["watch"] == [{"prefix": "sw-", "to": "desk-coord", "sender": "swarm"}]
+    assert json.loads(capsys.readouterr().out)["to"] == "desk-coord"
 
 
 def test_landed_notify_maps_an_existing_retired_watch_recipient(tmp_path, monkeypatch):
@@ -214,7 +157,7 @@ def test_landed_notify_maps_an_existing_retired_watch_recipient(tmp_path, monkey
     from swarm.core import state
 
     _retired_routing(tmp_path, monkeypatch)
-    (tmp_path / "notify.json").write_text(json.dumps({"watch": [{"prefix": "watched-", "to": "swarm-build", "sender": "swarm"}], "seen": {}}))
+    (tmp_path / "notify.json").write_text(json.dumps({"watch": [{"prefix": "watched-", "to": "desk-status", "sender": "swarm"}], "seen": {}}))
     posts = []
 
     def jload(path, default):
@@ -227,18 +170,17 @@ def test_landed_notify_maps_an_existing_retired_watch_recipient(tmp_path, monkey
         status_file=lambda root: root / "STATUS.tsv",
         sr=types.SimpleNamespace(raw_cells=lambda path: [["t", "free", "watched-1", "ok", "commits=1 sha=abc"]]),
         _landed_info=lambda tid, cells: {"id": tid, "lane": cells[1], "verdict": "ok", "commits": "1", "sha": "abc", "detail": "commits=1 sha=abc", "branch": "lane/x"},
-        land_ready=types.SimpleNamespace(post_bus=lambda text, key, **kw: posts.append(kw) or True),
-        recipient=types.SimpleNamespace(resolve=lambda who, text, fallback: who),
+        recipient=types.SimpleNamespace(post_bus=lambda text, key, **kw: posts.append(kw) or True, resolve=lambda who, text, fallback: who),
     )
     assert state.landed_notify({}, env=env).startswith("posted 1")
-    assert posts and posts[0]["to"] == "swarm-coorch"
+    assert posts and posts[0]["to"] == "desk-coord"
 
 
 def test_frame_ab_keep_frames_goes_to_audit(tmp_path, monkeypatch):
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     rows = [("free", "build", "off", 30, 20, 0, 0, 1000, 10), ("free", "build", "rv-batch", 30, 30, 10, 0, 1000, 10)]
     con = types.SimpleNamespace(execute=lambda *a, **kw: types.SimpleNamespace(fetchall=lambda: rows))
     posted = []
@@ -261,7 +203,7 @@ def test_frame_ab_says_nothing_when_no_arm_beats_off(tmp_path, monkeypatch):
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     # the free 12-26 line: identical stats on both arms, 43 vs 43 jobs
     rows = [("free", "build", "off", 43, 28, 10, 0, 1000, 10),
             ("free", "build", "build-frame", 43, 28, 10, 0, 1000, 10)]
@@ -274,21 +216,21 @@ def test_frame_ab_reports_the_frames_lose_outcome_when_landed_favours_off(tmp_pa
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     # the vercel 12-26 line: ok 98/95 for rv-frame, landed 8/28 against it
     rows = [("vercel", "rv", "off", 40, 38, 11, 0, 1000, 10),
             ("vercel", "rv", "rv-frame", 40, 39, 3, 0, 1000, 10)]
     posted = []
     out = scheduler.frame_ab({}, _ab_con(rows), "2026-12-20T00:00Z", env=_ab_env(posted))
     assert out == "vercel/rv:off", out
-    assert posted and posted[0][0] == "swarm-coorch" and "frames lose here, turn frames off for this lane" in posted[0][1], posted
+    assert posted and posted[0][0] == "desk-coord" and "frames lose here, turn frames off for this lane" in posted[0][1], posted
 
 
 def test_frame_ab_never_compares_arms_across_job_kinds(tmp_path, monkeypatch):
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     rows = [("vercel", "build", "off", 40, 24, 12, 0, 1000, 10),
             ("vercel", "rv", "rv-frame", 40, 39, 3, 0, 1000, 10)]
     posted = []
@@ -300,7 +242,7 @@ def test_frame_ab_posts_a_same_kind_winner(tmp_path, monkeypatch):
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     rows = [("free", "build", "off", 40, 24, 4, 0, 1000, 10),
             ("free", "build", "build-frame", 40, 36, 12, 0, 1000, 10)]
     posted = []
@@ -313,7 +255,7 @@ def test_frame_ab_ties_landed_no_arm_reaches_and_decides_on_ok(tmp_path, monkeyp
     import types
     from swarm.core import scheduler
 
-    _retired_routing(tmp_path, monkeypatch, "swarm-build")
+    _retired_routing(tmp_path, monkeypatch, "desk-status")
     rows = [("vercel", "rv", "off", 40, 38, 1, 0, 1000, 10),
             ("vercel", "rv", "rv-frame", 40, 39, 1, 0, 1000, 10)]
     posted = []
@@ -520,7 +462,7 @@ def test_a_review_without_a_build_tells_its_asker_and_one_with_a_build_stays_sil
 def test_nudge_wakes_only_a_working_owner_never_a_parked_finished_or_desk_session(tmp_path, monkeypatch, live, woken):
     monkeypatch.setattr(notify, "OWNER", {"ann": ["repo"]})
     monkeypatch.setattr(notify, "BASE_OWNERS", {"ann"})
-    monkeypatch.setattr(notify, "DESK", {})
+    monkeypatch.setattr(notify, "DESK", {"ann": "ann-desk"})
     monkeypatch.setattr(notify, "FALLBACK", "nobody")
     monkeypatch.setattr(notify, "crss_live", lambda *a, **k: ({x["name"] for x in live}, live))
     monkeypatch.setattr(notify, "wake_failures", lambda *a: None)
@@ -592,7 +534,7 @@ def test_sweep_line_flags_only_the_largest_day_on_day_rise(tmp_path, monkeypatch
 
     def env_with(daily):
         st = {"exceptions": []}
-        env = types.SimpleNamespace(ROOT=tmp_path, SWEEP_INTERVAL_S=0, SWEEP_WORK_CACHE_S=1, GIB=1, SWEEP_WORK_FLAG_BYTES=1,
+        env = types.SimpleNamespace(ROOT=tmp_path, SWEEP_INTERVAL_S=0, SWEEP_WORK_CACHE_S=1, GIB=1,
                                     DRY=True, sw=types.SimpleNamespace(load=lambda: {}), sweep_queue_counts=lambda: dict(total=0, any=0, rb=0, rv=0, res=0),
                                     pulse=types.SimpleNamespace(running_counts=lambda *a, **k: {}, ready_count=lambda *a: 0),
                                     sweep_paid=lambda: (False, "no PAID_STOP", []), sweep_work_bytes=lambda *a, **k: 0,
@@ -675,14 +617,14 @@ def test_a_review_job_with_no_build_wakes_the_status_seat(tmp_path, monkeypatch)
 
 
 def test_live_submitter_with_no_mailbox_is_woken(tmp_path, monkeypatch):
-    wakes, posts = _push_case(tmp_path, monkeypatch, "ah_live-1", "cwd: /w/repo\nlane: free\nDo the work.\n")
+    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_live-1", "cwd: /w/repo\nlane: free\nDo the work.\n")
     assert wakes == ["live-1"], wakes
     assert posts == [], "a live queuing session without a mailbox is woken directly"
-    assert notify._target("ah_live-1", frozenset({"live-1"}))["live_s"] == "live-1"
+    assert notify._target("mux_live-1", frozenset({"live-1"}))["live_s"] == "live-1"
 
 
 def test_gone_submitter_is_not_woken_and_falls_back_to_owner(tmp_path, monkeypatch):
-    wakes, posts = _push_case(tmp_path, monkeypatch, "ah_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n")
+    wakes, posts = _push_case(tmp_path, monkeypatch, "mux_gone-1", "cwd: /w/repo\nlane: free\nby: owner-1\nDo the work.\n")
     assert wakes == ["owner-1"], wakes
     assert notify._target("gone-1", frozenset({"owner-1"})) is None
     ask = "cwd: /w/repo\nlane: free\nby: owner-1\nDo it.\n"
@@ -693,6 +635,31 @@ def test_gone_submitter_is_not_woken_and_falls_back_to_owner(tmp_path, monkeypat
     assert notify.wake_line(ask) == "no wake: owner-1 is not a live session"
 
 
+def test_queue_under_ten_for_ten_minutes_wakes_the_listed_sessions_once(tmp_path, monkeypatch):
+    import types
+    import swarm.core.scheduler as scheduler
+
+    (tmp_path / "queue").mkdir()
+    def fill(n):
+        for p in (tmp_path / "queue").glob("*.md"): p.unlink()
+        for i in range(n): (tmp_path / "queue" / f"b{i}.md").write_text("")
+    woken = []
+    env = types.SimpleNamespace(ROOT=tmp_path, DRY=False, wake=lambda s, msg: woken.append(s) or True)
+    st, t0 = {}, 1_700_000_000
+    monkeypatch.setitem(settings.SETTINGS, "ops.queue_low_wake", (["desk-a", "desk-b"], ""))
+    fill(3)
+    assert scheduler.queue_low_wake(st, now=t0, env=env) == ""
+    assert scheduler.queue_low_wake(st, now=t0 + 599, env=env) == "" and woken == []
+    assert scheduler.queue_low_wake(st, now=t0 + 600, env=env) == "woke desk-a, desk-b: queue 3 under 10"
+    assert woken == ["desk-a", "desk-b"]
+    assert scheduler.queue_low_wake(st, now=t0 + 1200, env=env) == "" and woken == ["desk-a", "desk-b"]
+    fill(10)
+    assert scheduler.queue_low_wake(st, now=t0 + 1300, env=env) == "" and "queue_low_woke" not in st
+    fill(2)
+    scheduler.queue_low_wake(st, now=t0 + 1400, env=env)
+    assert scheduler.queue_low_wake(st, now=t0 + 2000, env=env) != "" and woken[2:] == ["desk-a", "desk-b"]
+
+
 def _automated_asker(monkeypatch, recorded):
     monkeypatch.setattr(notify, "is_automated", lambda tid: True)
     monkeypatch.setattr(notify, "recorded_of", lambda tid, base: recorded)
@@ -701,9 +668,9 @@ def _automated_asker(monkeypatch, recorded):
 
 def test_asker_of_maps_a_retired_seat_to_its_successor(tmp_path, monkeypatch):
     _retired_routing(tmp_path, monkeypatch)
-    _automated_asker(monkeypatch, "swarm-build")
-    monkeypatch.setattr(notify, "mailboxes", lambda: frozenset({"swarm-coorch"}))
-    assert notify.asker_of("j1", "j1") == "swarm-coorch"
+    _automated_asker(monkeypatch, "desk-status")
+    monkeypatch.setattr(notify, "mailboxes", lambda: frozenset({"desk-coord"}))
+    assert notify.asker_of("j1", "j1") == "desk-coord"
 
 
 def test_asker_of_leaves_a_seat_not_in_the_retired_map(tmp_path, monkeypatch):
@@ -713,8 +680,19 @@ def test_asker_of_leaves_a_seat_not_in_the_retired_map(tmp_path, monkeypatch):
     assert notify.asker_of("j1", "j1") == "live-seat"
 
 
-def test_the_production_bus_guard_keeps_the_legacy_name_and_the_configured_bus():
-    assert notify._prod_notice(["python3", "/anywhere/bin/coordination_bus_cli.py", "post"])
-    assert notify._prod_notice(["python3", "bin/coordination_bus_cli.py"])
-    assert notify._prod_notice(["python3", notify._BUS_HOMES[-1] + "/bin/" + notify._BUS_NAMES[-1]])
+def test_the_production_bus_guard_covers_the_configured_bus(monkeypatch):
+    monkeypatch.setattr(notify, "_BUS_HOMES", ["/srv/bus"]); monkeypatch.setattr(notify, "_BUS_NAMES", ["bus_cli.py"])
+    assert notify._prod_notice(["python3", "/anywhere/bin/bus_cli.py", "post"])
+    assert notify._prod_notice(["python3", "bin/bus_cli.py"])
+    assert notify._prod_notice(["python3", "/srv/bus/bin/other.py"])
     assert notify._prod_notice(["crss", "send"]) and not notify._prod_notice(["git", "status"])
+
+
+def test_without_a_bus_a_notice_runs_the_configured_command_or_goes_to_the_log(tmp_path, monkeypatch, capsys):
+    out = tmp_path / "out"
+    monkeypatch.setattr(notify, "BUS", None)
+    assert notify.post_bus("a {to} b", "k1", to="ann") and "notice for ann: a {to} b" in capsys.readouterr().err
+    monkeypatch.setitem(settings.SETTINGS, "site.notify_cmd", (["sh", "-c", 'printf "%s|%s|%s" "$1" "$2" "$3" > "$4"', "sh", "{to}", "{subject}", "{text}", str(out)], ""))
+    assert notify.post_bus("a {to} b", "k1", to="ann") and out.read_text() == "ann|k1|a {to} b"
+    monkeypatch.setitem(settings.SETTINGS, "site.notify_cmd", (["false"], ""))
+    assert notify.post_bus("x", "k2", to="ann") is False

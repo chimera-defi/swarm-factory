@@ -1,4 +1,5 @@
 """Routine job notices go out together; anything needing a decision goes at once."""
+import threading
 import time
 
 import pytest
@@ -113,3 +114,28 @@ def test_register_on_done_marks_the_session_wait(tmp_path):
     notify.register_on_done(tmp_path, ["j1"], "alice", lambda tid: "queue" if (tmp_path / "queue" / f"{tid}.md").exists() else None,
                             lambda who, text, owner, fallback=None: who)
     assert notify.on_done_waiting(tmp_path, "j1", "j1")
+    assert p.read_text() == "cwd: /tmp\nlane: free\nDo work\n", "a worker may be taking the brief: it is never rewritten"
+    with pytest.raises(SystemExit, match="already names asker alice"):
+        notify.register_on_done(tmp_path, ["j1"], "bob", lambda tid: "queue", lambda who, text, owner, fallback=None: who)
+
+
+def test_on_done_registrations_made_at_the_same_time_are_all_kept(tmp_path, monkeypatch):
+    save, second = notify.notify_save, []
+
+    def slow_save(p, d, indent=None):
+        if not second:
+            second.append(threading.Thread(target=notify.mark_on_done, args=(tmp_path, "b", "bob")))
+            second[0].start(); second[0].join(0.2)
+        save(p, d, indent=indent)
+
+    monkeypatch.setattr(notify, "notify_save", slow_save)
+    notify.mark_on_done(tmp_path, "a", "alice")
+    second[0].join(5)
+    assert [notify.on_done_who(tmp_path, t) for t in ("a", "b")] == ["alice", "bob"]
+
+
+def test_a_job_with_no_asker_wakes_the_session_that_waits_for_it(tmp_path, monkeypatch):
+    from test_core_notify_scheduler import _push_case
+    notify.mark_on_done(tmp_path, "demo-job", "alice")
+    wakes, _ = _push_case(tmp_path, monkeypatch, "rv", "cwd: /w/repo\nlane: free\nDo the work.\n", mailboxes=("alice",), live=("alice",))
+    assert wakes == ["alice"] and not notify.on_done_waiting(tmp_path, "demo-job")

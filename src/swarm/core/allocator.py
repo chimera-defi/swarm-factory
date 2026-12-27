@@ -4,11 +4,12 @@ Pay-as-you-go, parked, held, spent and off lanes never receive extra slots. `all
 it returns `(new_caps, moves_with_reasons, unplaceable_slots)`."""
 import collections, contextlib, fcntl, json, re, sys, time
 from dataclasses import dataclass
+from pathlib import Path
 
+from swarm.core import settings
 from swarm.core.rules import _u, _val
 
-DEFAULTS = dict(live=False, ceiling=8, band=10, moves=3, reversal_s=1800, stale_s=21600,
-                landed_hours=24, idle_s=300)
+SRC = Path(__file__).resolve().parents[2]   # the folder that holds the swarm package
 SPIKE_N, SPIKE_S = 4, 20 * 60
 SPIKE = re.compile(r"fail rc=\d|stuck|stalled|refused")   # quota and rate limits already hold the lane; "nothing to change" is the brief, not the lane
 
@@ -357,7 +358,7 @@ def lane_facts(st, R, cfg, now, waiting, stuck, *, env):
     names = [n for n, v in L.items() if B.get(n, [0, 0])[1] and not (v.get("fallback") or env.is_paid(n, v) or runmod.boost_of(v, now))]
     holds, view = jload(env.ROOT / "pauses.json", {}).get("holds", {}), jload(env.ROOT / "live/idle_lanes.json", {})
     behind, rows1, rows2 = jload(env.ROOT / "LAND_DEGRADED.json", {}), list(env.sw.status_rows(1)), list(env.sw.status_rows(2))
-    zeroed, never_park = set(st.get("zeroed", ())), R.get("tick", {}).get("never_park", [])
+    zeroed, never_park = set(st.get("zeroed", ())), settings.get("tick.never_park", R)
     lane_of = {r[2]: r[1] for r in env.sw.status_rows(6) if len(r) > 3}
     busy = collections.Counter(lane_of.get(p.stem) for p in (env.ROOT / "taken").glob("*.md"))
     started = {r[1] for r in rows2 if len(r) > 3 and r[3] == "start" and (env.sr.row_stamp(r)[0] or 0) > now - cfg["idle_s"]}
@@ -385,13 +386,18 @@ def lane_facts(st, R, cfg, now, waiting, stuck, *, env):
             if to >= was: hi = min(hi, max(1, cap - max(1, cap // 3)))   # gives up a third, once per reversal_s
         facts[n] = Lane(cap, min(lo, cap) if tried else lo, max(lo, min(hi, cfg["ceiling"], _onset(n, env) or hi)), off, stay, stuck and busy[n] < cap and n not in started,
                         waiting and busy[n] >= cap, quota_ahead(R, n, now, cfg["stale_s"], env=env), landed.get(n, 0), v.get("plan_usd") or 0,
-                        runmod.LANES[n][2] if n in runmod.LANES else False, (to > was) - (to < was))
+                        runmod.LANES[n][2] if n in runmod.LANES else False, (to > was) - (to < was), active=busy[n])
     return facts
+
+
+def conf(R):
+    """The rebalance.* settings of config R."""
+    return {k: settings.get(f"rebalance.{k}", R) for k in ("live", "ceiling", "band", "moves", "reversal_s", "stale_s", "landed_hours", "idle_s")}
 
 
 def rebalance(st, now=None, *, env):
     """The only code that moves shares; until config rebalance.live is true it only logs to REBALANCE.tsv what it would do beside what is."""
-    now = _now(now); R = env.sw.load(); cfg = {**DEFAULTS, **R.get("rebalance", {})}
+    now = _now(now); R = env.sw.load(); cfg = conf(R)
     try: age = now - (env.ROOT / "live/idle_lanes.json").stat().st_mtime
     except OSError: age = None
     if age is None or age > 600: return ""   # the runner is down or restarting: its view of the lanes is old
@@ -403,7 +409,7 @@ def rebalance(st, now=None, *, env):
     total = cap_total(R, facts)
     private = any("\nprivacy: private" in t or not env.swarm_run.public_brief(t.split("\n", 1)[0].removeprefix("cwd:").strip(), t) for t in briefs)
     orig = {n: x.cap for n, x in facts.items()}
-    caps, why, unplaced = allocate(facts, total, cfg["band"], cfg["moves"], private)
+    caps, why, unplaced = allocate(facts, total, cfg["band"], cfg["moves"], private, max_cap=cfg["ceiling"])
     new = {n: (c, why.get(n, "")) for n, c in caps.items() if c != orig.get(n)}
     moves = _moves_line({n: (facts[n].cap, c, w) for n, (c, w) in new.items()})
     held = "; ".join([f"{n} cannot grow: {x.stay or 'no fresh quota reading'}" for n, x in facts.items() if not x.off and (x.stay or x.ahead is None)]
@@ -440,9 +446,8 @@ def lift_holds(st, now=None, *, env):
     env.sync_docs(st)
     R = env.sw.load(); L, B = R["lanes"], R.get("bounds", {})
     rows2 = list(env.sw.status_rows(2))
-    meter_lanes = R.get("tick", {}).get("meter_lanes") or ["devin"]
-    meter_bad = [n for n in meter_lanes if n in B and env.run(sys.executable, "-c", f"import run,sys; sys.exit(0 if run.devin_ok({n!r}) else 1)", cwd=env.CODE)[0] != 0]
-    never_park = R.get("tick", {}).get("never_park", [])
+    meter_bad = [n for n in settings.get("tick.meter_lanes", R) if n in B and env.run(sys.executable, "-c", f"import sys; from swarm.app import runner; sys.exit(0 if runner().devin_ok({n!r}) else 1)", cwd=SRC)[0] != 0]
+    never_park = settings.get("tick.never_park", R)
     answers = ask_held(st, [n for n in B if n in L and (_waits(rows2, n, env) or (n in meter_bad) or (n in never_park and not L[n]["cap"]))], env=env)
     out = []
     for lane in B:
@@ -454,7 +459,7 @@ def lift_holds(st, now=None, *, env):
 
 
 def tune(*, env):
-    """`ops_loop.py --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour."""
+    """`swarm ops --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour."""
     with open(env.ROOT / ".tune.lock", "w") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return

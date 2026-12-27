@@ -78,7 +78,8 @@ def test_take_end_requeue_land_fills_the_task_tables(swarm_stack, tmp_path):
     assert (root / "STATUS.tsv").read_text() == ""
 
     # 5. the id merge_train passes to land_task and archive_land passes to archive_task folds onto the same row
-    import merge_train, archive_land
+    from swarm.core.landing import train as merge_train
+    from swarm.core.landing import archive as archive_land
     from swarm.core.landing import restack as rebase
     branch = "lane/foo-retry-swarm"
     merge_id = merge_train._base_tid(rebase.tid(branch))     # merge_train: _task.land_task(db, tid, ...)

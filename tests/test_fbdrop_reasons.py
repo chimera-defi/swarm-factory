@@ -46,8 +46,8 @@ def test_superseded_by_accepts_local_origin_rv_and_pr_refs_in_the_brief_repo(swa
 
 
 def test_landed_sha_in_another_configured_repo_is_accepted_and_recorded(swarm_stack, tmp_path):
-    root = _root(swarm_stack, tmp_path, repos={"workspace": str(tmp_path), "public": ["repo", "host-tools"]})
-    repo, other = mkrepo(tmp_path / "repo"), mkrepo(tmp_path / "host-tools")
+    root = _root(swarm_stack, tmp_path, repos={"workspace": str(tmp_path), "public": ["repo", "tools-repo"]})
+    repo, other = mkrepo(tmp_path / "repo"), mkrepo(tmp_path / "tools-repo")
     git(other, "checkout", "-qb", "lane/host-fix-swarm", "main")
     sha = commit(other, "host fix", 1700000000)
     git(other, "checkout", "-q", "main")
@@ -55,7 +55,7 @@ def test_landed_sha_in_another_configured_repo_is_accepted_and_recorded(swarm_st
     _brief(root, "queue", "cs932", repo)
     r = _drop(root, "cs932", "landed:" + sha)
     assert r.returncode == 0, (r.stdout, r.stderr)
-    assert "host-tools" in (root / "dropped.tsv").read_text()
+    assert "tools-repo" in (root / "dropped.tsv").read_text()
     assert f"landed:{sha}" in (root / "dropped.tsv").read_text()
     _brief(root, "queue", "unknown-sha", repo)
     r = _drop(root, "unknown-sha", "landed:" + "0" * 40)

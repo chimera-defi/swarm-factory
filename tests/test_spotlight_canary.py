@@ -106,7 +106,8 @@ def test_config_validation():
     assert errs({"spotlight": {"share": 0.5, "repos": ["a"], "types": ["build"]}}) == []
 
 
-def test_armed_job_loads_the_plugin_for_that_job_only(monkeypatch):
+def test_armed_job_loads_the_plugin_for_that_job_only(monkeypatch, configure):
+    configure({"spotlight.url": "https://rank.example/v1", "spotlight.key": ""})
     _wire(monkeypatch, btype="build")
     swarm_dir = pathlib.Path("/tmp/swarm-spotlight-test")
     L = lane(spotlight={"share": 1.0, "repos": ["repox"], "types": ["build"]})
@@ -116,11 +117,11 @@ def test_armed_job_loads_the_plugin_for_that_job_only(monkeypatch):
     assert env["SPOTLIGHT_ROOT"] == "/tmp/x/repox"
     assert env["SPOTLIGHT_LOG"] == str(swarm_dir / "spotlight.jsonl")
     assert env["SPOTLIGHT_STOP"] == str(swarm_dir / "spotlight.STOP")
-    assert "SPOTLIGHT_ALL" not in env and "SPOTLIGHT_URL" not in env
+    assert env["SPOTLIGHT_URL"] == "https://rank.example/v1" and "SPOTLIGHT_ALL" not in env and "SPOTLIGHT_KEY_FILE" not in env
     cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
     assert cfg["plugin"] == [str(pools.SPOTLIGHT_PLUGIN)]
     assert pools.SPOTLIGHT_PLUGIN.exists()
-    assert cmd == execute.opencode_argv(L["model"], None, "/tmp/x/repox", "do it", None)
+    assert cmd == worker._opencode_attempt({"tool": "opencode", "model": L["model"]}, None, {}, {"id": "job-1", "opts": {}}, "/tmp/x/repox", "do it")[2]
 
 
 def test_codemode_wins_and_spotlight_is_off(monkeypatch):

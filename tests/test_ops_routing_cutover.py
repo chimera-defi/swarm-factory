@@ -1,6 +1,6 @@
 """Wave A4 cutover: routing.py and ops_loop.py delegate their duplicated helpers to swarm.core.
 
-routing.secret_value now calls swarm.core.secrets.file_value (an exact former duplicate); the
+privacy.secret_value now calls swarm.core.secrets.file_value (an exact former duplicate); the
 ops_loop dead wrappers quota_used_pct / tidy_dirty are gone and its internal _fixf_iso reuses
 insight_since. Run: python3 -m pytest tests/test_ops_routing_cutover.py -q"""
 import pathlib
@@ -14,24 +14,24 @@ from conftest import isolate, lane  # noqa: E402
 
 FIX = isolate({"free": lane(gateway="test")})
 
-import routing  # noqa: E402
-import ops_loop  # noqa: E402
+from swarm.core import config as routing, privacy  # noqa: E402
+from swarm import ops_loop  # noqa: E402
 
 sys.path.insert(0, str(REPO / "src"))
 import swarm.core.secrets as secrets  # noqa: E402
 
 
 def test_routing_delegates_secret_value_to_core():
-    assert routing._secrets is secrets
+    assert privacy._secrets is secrets
     samples = ["sk-raw-token==", "W1_NAME=sk-named\n", "W1_EMPTY=\n", "  quoted \"'sk-q'\"  ", ""]
     for text in samples:
-        assert routing.secret_value(text) == secrets.file_value(text)
+        assert privacy.secret_value(text) == secrets.file_value(text)
 
 
 def test_secret_value_keeps_padding_and_unwraps_named():
-    assert routing.secret_value("sk-raw-token==") == "sk-raw-token=="
-    assert routing.secret_value("W1_NAME=sk-named") == "sk-named"
-    assert routing.secret_value("W1_EMPTY=") == ""
+    assert privacy.secret_value("sk-raw-token==") == "sk-raw-token=="
+    assert privacy.secret_value("W1_NAME=sk-named") == "sk-named"
+    assert privacy.secret_value("W1_EMPTY=") == ""
 
 
 def test_routing_load_and_atomic_save_round_trip():

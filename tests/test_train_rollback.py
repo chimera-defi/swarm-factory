@@ -4,7 +4,7 @@ import json, os, pathlib, subprocess, sys
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-import merge_train as M
+from swarm.core.landing import testrun, train as M
 from swarm.core import execute
 from swarm.core.landing import restack as rebase
 
@@ -14,7 +14,7 @@ LANES = {"l": {"trailer": "T <t@t>"}}
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     for k, v in dict(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t").items(): monkeypatch.setenv(k, v)
-    monkeypatch.setattr(M, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
     for d in ("work", "out", "queue", "done"): (tmp_path / d).mkdir()
     r = tmp_path / "repo"; r.mkdir()
     git(r, "init", "-q", "-b", "main")
@@ -163,7 +163,7 @@ def test_box_fail_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, mon
         tmp_path, str(repo), wt, "main", st, ready, 4, {"repo": "true"}, "repo", time.monotonic() + 60,
     )
     assert branches == []
-    assert trees == set()
+    assert not trees
     assert len(calls) == 1
     assert st["stack_max"]["repo"] == 2
 
@@ -202,21 +202,24 @@ def test_box_test_failure_retries_on_host_once(tmp_path, repo, monkeypatch):
         pass
 
 
-def test_boxrun_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatch):
+def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatch):
     from types import SimpleNamespace
+    from swarm.core import settings
     from swarm.core.landing import testrun
 
     monkeypatch.setattr(testrun, "ROOT", repo)
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
     monkeypatch.setattr(testrun, "_SSH", None)
-    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/boxrun" if name == "boxrun" else None)
+    monkeypatch.setitem(settings.SETTINGS, "landing.remote_tests_cmd", (["elsewhere", "--in", "{dir}", "{cmd}"], ""))
+    monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
     host, box = [], []
     monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
 
     real_run = testrun.subprocess.run
 
     def fake_run(cmd, **kw):
-        if cmd and cmd[0] == "boxrun":
+        if cmd and cmd[0] == "elsewhere":
             box.append((cmd, kw))
             return fake_run.reply
         return real_run(cmd, **kw)
@@ -227,10 +230,12 @@ def test_boxrun_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
     assert f"{testrun._uv_pytest(repo)} tests -q" in boxcmd
     fake_run.reply = SimpleNamespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")
     assert testrun._run_tests(cmd, repo) == (True, "1 passed in 0.1s")
-    assert not host and box[0][0] == ["boxrun", str(repo), boxcmd]
-    assert box[0][1]["timeout"] > 900 + int(box[0][1]["env"]["BOXRUN_WAIT"]) and box[0][1]["env"]["BOXRUN_TIMEOUT"] == "900"
+    assert not host and box[0][0] == ["elsewhere", "--in", str(repo), boxcmd]
+    assert box[0][1]["timeout"] > 70
+    fake_run.reply = SimpleNamespace(returncode=124, stdout="", stderr="")
+    assert testrun._run_tests(cmd, repo) == (None, "box test timeout 70 s")
 
-    fake_run.reply = SimpleNamespace(returncode=75, stdout="", stderr="boxrun: could not get a job user on the box (exit 255), run here or retry\n")
+    fake_run.reply = SimpleNamespace(returncode=75, stdout="", stderr="could not get a job user on the box (exit 255), run here or retry\n")
     assert testrun._run_tests(cmd, repo) == (True, "host pass") and host == [cmd]
 
     host.clear()

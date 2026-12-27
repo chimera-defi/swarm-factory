@@ -1,4 +1,4 @@
-"""Job-finish branch state (ASKS 915): the finishing job records open-with-owner, landed or archived-with-reason per branch it creates."""
+"""Job-finish branch state: the finishing job records open-with-owner, landed or archived-with-reason per branch it creates."""
 import pathlib
 
 from conftest import git, mkrepo

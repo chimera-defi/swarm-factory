@@ -131,7 +131,7 @@ These are our defaults. Each one is a setting.
 | One build job per repo at a time | Let several run side by side (`repos.parallel`) |
 | Every branch is reviewed | Skip it for small text changes (`review: none`) |
 
-[Exact settings for each](docs/FEATURES.md#choices-you-can-change).
+[Exact settings for each](docs/FEATURES.md#choices-you-can-change). Everything about your installation is in one file, `~/.config/crss/routing.json`. `SWARM_ROUTING` names another file and `SWARM_ROOT` another state folder.
 
 ## ⚠️ Know before you run it
 
@@ -148,7 +148,7 @@ uv sync --frozen
 uv run --frozen pytest -q
 ```
 
-Name one test file on the command line while you work, for example `uv run --frozen pytest -q tests/test_land_share.py`. The rest of the suite checks the landing, sandbox and CLI paths in temporary directories.
+Name one test file on the command line while you work, for example `uv run --frozen pytest -q tests/test_land_share.py`. The rest of the suite checks the landing, sandbox and CLI paths in temporary directories. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change, [SECURITY.md](SECURITY.md) how to report a leak or a hole.
 
 ## 📚 Docs
 
@@ -158,6 +158,7 @@ Name one test file on the command line while you work, for example `uv run --fro
 | [Agent skill](skills/swarm/SKILL.md) | Your agent, every day: how to brief well and not waste quota |
 | [Features](docs/FEATURES.md) | Everything it does |
 | [Sandboxes and servers](docs/SANDBOXES.md) | Running jobs somewhere else |
+| [Add a tool](docs/ADAPTERS.md) | Running a program the swarm does not know yet |
 | [How it works](docs/HOW_IT_WORKS.md) | The life of a brief |
 | [Reference](docs/REFERENCE.md) | Commands, brief headers, config keys |
 | [Architecture](docs/ARCHITECTURE.md) | Working on the code |

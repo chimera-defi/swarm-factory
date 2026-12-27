@@ -143,7 +143,7 @@ def test_pool_decisions_match_old_run(swarm_stack):
     run.METER_RESET = {}
     run.STOPPING = [False]
     run.hold_causes = {}
-    from routing import reset_window
+    from swarm.core.quota import reset_window
     cur = reset_window("rolling:18000", NOW)[0]
     run.starts = {"go": [cur, 2], "fw": [cur, 3]}
 
@@ -186,8 +186,8 @@ def test_importing_run_inside_the_runner_keeps_the_live_state(tmp_path):
     """`swarm run` wires the runner; rebase and done_push then import run. That must be the same module, not a
     second copy that configures pools again and forgets the running jobs."""
     code = """
-import swarm_cli
-m = swarm_cli.script().runner()
+from swarm.app import runner
+m = runner()
 m.active["fw"] = 3
 import run
 assert run is m and m.active["fw"] == 3 and m.pools._run is m
@@ -238,7 +238,7 @@ def test_cmd_zdr_header_guard_and_422_retry(swarm_stack, tmp_path):
                       "base_url": "https://api.fireworks.ai/inference/v1", "key": str(sec / "fw.key")},
     }
     st = swarm_stack(lanes)
-    routing, r = st.load("routing"), st.load("run")
+    routing, r = st.load("swarm.core.config"), st.load("run")
     L, F = r.R["lanes"]["commandcode"], r.R["lanes"]["fireworks"]
     assert r.zdr_lane(L) and not r.zdr_lane(F)
 
@@ -372,7 +372,7 @@ def test_an_error_quoted_from_another_model_is_not_this_lanes_quota(swarm_stack)
 
 
 def test_a_spent_devin_quota_blocks_until_the_reading_goes_stale(swarm_stack, monkeypatch):
-    st = swarm_stack({"devin": lane(model="claude-x", gateway="devin")})
+    st = swarm_stack({"devin": lane(tool="devin", model="claude-x", gateway="devin", quota_windows=[{"kind": "daily"}])})
     r = st.load("run")
     monkeypatch.setattr(r, "live_ok", lambda lane: False)
     stamp = lambda t: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
@@ -406,7 +406,7 @@ def test_paid_stop_blocks_only_its_lane_and_a_stale_file_blocks_nobody(swarm_sta
     assert halted(day="2020-01-01") is False, "yesterday's day limit"
     assert halted(limit=4, spend={"paid": 6}) is False, "the ceiling in the config changed"
     assert halted(limit=5, spend={"paid": 5}) is False, "spend is not over the ceiling"
-    assert (run.job_cost_cap("apix"), run.job_cost_cap("apiy"), run.job_cost_cap("paid")) == (0.5, 2.0, None)
+    assert (run.job_cost_cap("apix"), run.job_cost_cap("apiy"), run.job_cost_cap("paid")) == (0.5, None, None), "no limit unless the lane sets one"
 
 
 def test_three_provider_errors_in_a_row_clear_the_boost_and_other_failures_do_not(swarm_stack):

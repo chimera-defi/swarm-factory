@@ -1,0 +1,17 @@
+# Tools to install on your job server, one per line: name|version|method|source|command that prints the version
+# Copy this file, keep the tools you use, and name the copy in sandbox.ssh.tools. push.sh installs, parity.sh compares both ends.
+# Version "-" means the version on this machine; a sha256 "-" is taken from this machine's file.
+#   apt npm pip uv    source = the package name
+#   copy              this machine's binary of that name; source = its sha256
+#   tree              a tool installed as <version>/bin/<name>, copied whole; source = the sha256 of the tar
+#   rust              rustup (source = sha256 of rustup-init), rustc (source = components;targets), rustc-<version> for more toolchains
+#   base              already on the server, compared only
+#   warn              compared, a difference does not fail
+#   absent            not there on purpose; source = why
+jq|-|apt|jq|jq --version
+shellcheck|-|apt|shellcheck|shellcheck --version
+yarn|-|npm|yarn|yarn --version
+pytest|-|pip|pytest|python3 -m pytest --version 2>&1
+gitleaks|-|copy|-|gitleaks version
+git|-|base|-|git --version
+python3|-|base|-|python3 --version

@@ -1,21 +1,21 @@
 """Is the output good enough: the ok gate, the check runner and the no-work decisions.
 
 accept() asks here whether an ok job met its output/check contract, and the runner asks whether a finished job
-really changed nothing; run.py reaches it through configure(). Landed and review checks come from core.reviews."""
+really changed nothing; the runner reaches it through configure(). Landed and review checks come from core.reviews."""
 from __future__ import annotations
 
 import os, pathlib, re, shutil, subprocess, tempfile
 
-from swarm.core import history as _history
+from swarm.core import config as _config, history as _history, settings
 from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
 
-_run = None   # the runner module, injected by run.py: this module may not import a flat module
+_run = None   # the runner module, set by configure: this module may not import it
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
 
 
 def configure(run_module=None):
-    """Wire the runner module and its config; called once by run.py at import."""
+    """Wire the runner module and its config; called once by the runner at import."""
     global _run, RULINGS
     if run_module is not None:
         _run = run_module
@@ -112,6 +112,16 @@ def blocked_report(text, tree, head):
 READ_ONLY_REVIEW = re.compile(r"""(?is)\b(?:nothing was executed|commands? run:\s*none\b|no checkout\b|\b(?:has|have|with)\s+no (?:git|python3?|checkout)\b|\b(?:ran|run|runs) no tests?\b|\bno tests? (?:were |was )?(?:run|executed)\b|\bnothing (?:was )?(?:run|executed)\b)""")
 
 
+def _note_only(task, log):
+    """A land on code from a lane with no checkout is kept as a note: mark its log so landing skips it, and ask once for a lane that can run the tests."""
+    tid, _, lane = log.removesuffix(".log").partition(".")
+    if _run.land_ready.config.has_checkout(_run.pools.R["lanes"].get(lane, {})) or _reviews.lands_only_prose(task["cwd"], tid, task.get("brief", "")): return False
+    (_run.OUT / (log.removesuffix(".log") + _run.land_ready.NOTE_ONLY)).write_text("")
+    if not tid.endswith("-retry"):
+        requeue_once(task, f"The land from {lane} is a note only: it has no checkout and this diff changes code. It needs a lane with a checkout that runs the tests.")
+    return True
+
+
 def report_review(task, log):
     """Write reports/<id>.md (last VERDICT: line + log tail) for a finished rv job and return the verdict, else None.
     A review that could not read its diff has no verdict, never a 'fix first' against the branch; one that ran nothing is marked read only."""
@@ -123,6 +133,7 @@ def report_review(task, log):
     if vs and READ_ONLY_REVIEW.search(text):   # only a plain land is marked, and only while it still reads as land
         marked = re.sub(r"(?i)(\bland\b)", r"\1 (read only)", vs[0], count=1)
         if [_run.land_ready.review_outcome(x)[0] for x in (vs[0], marked)] == ["land", "land"]: vs[0] = marked
+    if vs and _run.land_ready.review_outcome(vs[0])[0] == "land" and _note_only(task, log): vs[0] = re.sub(r"(?i)(\bland\b)", r"\1 (note only, no checkout)", vs[0], count=1)
     if vs: (_run.ROOT / "reports").mkdir(exist_ok=True); (_run.ROOT / "reports" / f"{task['id']}.md").write_text(vs[0] + "\n\n" + "\n".join(text.splitlines()[-20:]) + "\n")
     return re.sub(r"(?i)^.*?\bVERDICT:\s*", "", vs[0])[:200] if vs else None
 
@@ -155,8 +166,9 @@ LEAVE_BEHIND = "Leave behind something usable: a commit on your branch or the na
 def report_commit_line(tree, brief="", output=""):
     """The brief line that pins a read-only audit/report brief's commit to the job's own worktree, never the brief's cwd or another checkout; a private report is not committed at all."""
     lead = "\n" + LEAVE_BEHIND
-    if "priv_reports" in f"{brief}\n{output or ''}":
-        return lead + (f"\nThe output path of this job is {output}." if output else "") + "\nA report under priv_reports is private: write it only to that full path, with no copy and no commit in this worktree. Commit any other report with `git add -f`."
+    private = _config.site_path("priv_reports").name
+    if private in f"{brief}\n{output or ''}":
+        return lead + (f"\nThe output path of this job is {output}." if output else "") + f"\nA report under {private} is private: write it only to that full path, with no copy and no commit in this worktree. Commit any other report with `git add -f`."
     if output: return lead + output_line(tree, output)
     if tree:
         return lead + f"\nA read-only audit/report brief must commit its report with `git add -f` inside this worktree only: {tree[1]}; never commit in the brief's cwd or any other checkout."
@@ -236,7 +248,7 @@ def committed_report(task, path):
     The copy the prompt asks for (reports/<name>) wins; a private report never counts."""
     tree = task.get("tree"); start = task.get("start") or (tree and tree[3])
     if not start: return None
-    added = [f for f in (_run.git(tree[1], "diff", "--no-renames", "--diff-filter=A", "--name-only", f"{start}..HEAD") or "").splitlines() if f.endswith(path.suffix) and "priv_reports/" not in f]
+    added = [f for f in (_run.git(tree[1], "diff", "--no-renames", "--diff-filter=A", "--name-only", f"{start}..HEAD") or "").splitlines() if f.endswith(path.suffix) and _config.site_path("priv_reports").name + "/" not in f]
     want = f"reports/{path.name}"
     added = [f for f in added if f == want] or [f for f in added if f.lower() == want.lower()] or [f for f in added if _run.merge_train.REPORT_FILE.search(f)]
     if len(added) != 1: return None
@@ -389,9 +401,14 @@ def report_noop(log_name, pat=NOOP_REPORT):
     return bool(re.search(pat, "\n".join(report if report else lines[-10:])))
 
 
+def empty_ok(tid):
+    """True for the sweeps and resolvers whose brief says "none: stop and report none": a no-diff ending is their answer, not a stall."""
+    return _run.base_all(tid).startswith(("hunt-", "sec-", "res-", "resb-", *settings.get("site.noop_ok_prefixes")))
+
+
 def noop_task(task):
     """A brief that asked for edits, files or a report and left nothing (not a review, resolved conflict, satisfied output or read-only sweep)."""
-    if task["id"].startswith(("rv", "split-")) or _run.noop_expected(_run.base(task["id"])) or _run.NO_DIFF_OK.match(_run.base_all(task["id"])) or named_output(task): return False
+    if task["id"].startswith(("rv", "split-")) or _run.noop_expected(_run.base(task["id"])) or empty_ok(task["id"]) or named_output(task): return False
     if _run.routing.report_only(_run.base_all(task["id"]), task.get("brief", "")): return False   # report-only/read-only brief: no-change is its answer
     if _run.NOCHANGE_OK.search(task.get("brief", "")): return False
     if named_report_file(task): return True   # named report file absent: a silent ok no-change, even on a scan/plan brief
@@ -434,5 +451,5 @@ def no_work_brief(task, got):
     """True when the job finished with commits=0 on a code brief: not a doc pass, not a read-only audit/report brief."""
     if not (got or "").startswith(("no-change", "commits=0")): return False
     if task["id"].startswith(("doc", "docs")): return False
-    if named_output(task) or _run.NO_DIFF_OK.match(_run.base_all(task["id"])): return False
+    if named_output(task) or empty_ok(task["id"]): return False
     return True

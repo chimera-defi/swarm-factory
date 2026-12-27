@@ -1,5 +1,6 @@
 """Which briefs may run off this host: what a brief names that only this host holds, the files and done reports a box may be sent, and why a pin stays. The runner module arrives through configure()."""
 import functools, os, pathlib, re, time
+from swarm.core import settings
 from swarm.core.brief import allowed_text
 from . import mirror
 _run = None
@@ -17,7 +18,10 @@ PRIVACY_HEADER = re.compile(r"(?im)^privacy:\s*private\b")
 def host_tool_hit(body):
     """First host-only tool in the brief: a branch merge a box can do itself is not one."""
     return HOST_TOOLS.search(BRANCH_MERGE.sub("", body or ""))
-READ_ONLY = ("rv", "sec-", "hunt-")
+SCAN_ID = re.compile(r"(?:hunt|sec)-.+-(?:[rt]\d+|\d{8})(?:-|$)")   # the scans the swarm queues itself
+def kind_prefix(tid, kind):
+    """The id starts with a prefix the config gives this kind of work (brief.kind_prefixes)."""
+    return str(tid or "").startswith(tuple(settings.get("brief.kind_prefixes").get(kind) or ()))
 SECRET_PATH = re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|priv_reports|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
 SHIP_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
@@ -42,7 +46,8 @@ def box_ships_file(p, orig=None):
         _shippable[key] = ok; return ok
     except OSError: return False
 def read_only_job(tid):
-    return _run.base(str(tid or "")).startswith(READ_ONLY)
+    """A review or a scan: it looks and changes nothing."""
+    tid = str(tid or ""); return bool(tid.startswith("rv") or SCAN_ID.match(tid) or kind_prefix(tid, "read_only"))
 def output_outside(cwd, opts):
     """True when output: is an absolute path outside the brief's repo: only this host writes there."""
     out = os.path.expanduser((opts or {}).get("output") or "")

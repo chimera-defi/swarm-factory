@@ -1,4 +1,4 @@
-"""ASKS 903: box setup reply without a marker names why, and Agent37 keeps the real exit code and stderr."""
+"""Box setup reply without a marker names why, and Agent37 keeps the real exit code and stderr."""
 import pathlib
 import subprocess
 import sys

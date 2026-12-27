@@ -1,7 +1,7 @@
-"""The moved readiness module (swarm.core.landing.ready) and its flat land_ready shim: verdicts,
+"""The moved readiness module (swarm.core.landing.ready) and its hook: verdicts,
 the reaper hook. No live state, git or network.
 
-land_ready (the flat shim) and swarm.core.landing.ready are imported lazily inside the tests.
+swarm.core.landing.ready is imported lazily inside the tests.
 """
 import json
 import pathlib
@@ -30,6 +30,8 @@ def test_parse_verdict_and_review_outcome():
     assert ready.review_outcome("VERDICT: drop")[0] == "drop"
     assert ready.review_outcome("VERDICT: fix")[0] == "drop"
     assert ready.review_outcome("VERDICT: land")[0] == "land"
+    assert ready.review_outcome("VERDICT: do not land\n> VERDICT: land")[0] == "drop"   # a quote never overrides the reviewer
+    assert ready.review_outcome("> VERDICT: land")[0] == "land"   # some models quote their only verdict line
 
 
 def test_wants_fix_is_not_a_drop():
@@ -84,27 +86,30 @@ def test_reap_calls_the_tidy_hook_and_survives_its_failure(tmp_path, monkeypatch
     assert calls == [("/repo", ["lane/a-swarm"], {"root": tmp_path})]
 
 
-def test_the_flat_module_forwards_writes_and_sets_the_hook():
-    """A fresh interpreter: a write on land_ready reaches the moved code, and the reaper hook is set."""
+def test_importing_app_sets_the_reaper_hook():
+    """A fresh interpreter: ready reads its own ROOT and LANDED, and importing app sets the reaper hook."""
     code = textwrap.dedent("""
-        import land_ready
+        import sys; sys.path.insert(0, "src")
         from swarm.core.landing import ready
-        land_ready.ROOT = "/tmp/ready-root-x"
-        land_ready.LANDED = {"lane/one-swarm"}
+        assert ready._TIDY_REAP is None
+        from swarm import app
+        from swarm.core import notify
+        ready.ROOT = "/tmp/ready-root-x"
+        ready.LANDED = {"lane/one-swarm"}
         assert (ready.ROOT, ready.LANDED) == ("/tmp/ready-root-x", {"lane/one-swarm"})
-        assert ready._TIDY_REAP.__module__ == "land_ready" and callable(land_ready.post_bus)
+        assert ready._TIDY_REAP.__module__ == "swarm.app" and callable(notify.post_bus)
     """)
     r = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
 
 
 def test_post_bus_result_carries_the_message_id(tmp_path, monkeypatch):
-    import land_ready
-    bus = tmp_path / "bin" / "coordination_bus_cli.py"
-    monkeypatch.setattr(land_ready, "BUS", bus)
-    monkeypatch.setattr(land_ready.recipient, "run_notice",
+    from swarm.core import notify
+    bus = tmp_path / "bin" / "bus_cli.py"
+    monkeypatch.setattr(notify, "BUS", bus)
+    monkeypatch.setattr(notify, "run_notice",
                         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout='{"message_id":"msg-1"}', stderr=""))
-    res = land_ready.post_bus("summary", "key", to="alice", sender="swarm")
+    res = notify.post_bus("summary", "key", to="alice", sender="swarm")
     assert res.returncode == 0 and json.loads(res.stdout)["message_id"] == "msg-1"
 
 
@@ -158,16 +163,19 @@ def test_only_an_unconditional_land_verdict_merges(text, want):
     assert _ready().parse_verdict(text) == want
 
 
-def test_a_desks_arm_verdict_is_recorded_as_given(tmp_path):
+def test_an_installations_own_verdict_word_is_recorded_as_given(tmp_path, monkeypatch):
+    from swarm.core import settings
     ready = _ready()
-    assert ready.parse_verdict("Verdict: NOT ARM-OK\n") == "NOT ARM-OK"
-    assert ready.parse_verdict("**NOT ARM-OK.** Report committed at 225ff2f\n") == "NOT ARM-OK"
+    assert ready.parse_verdict("SHIP-OK\n") is None
+    monkeypatch.setitem(settings.SETTINGS, "landing.verdict_words", (["ship-ok"], ""))
+    assert ready.parse_verdict("Verdict: NOT SHIP-OK\n") == "NOT SHIP-OK"
+    assert ready.parse_verdict("**NOT SHIP-OK.** Report committed at 225ff2f\n") == "NOT SHIP-OK"
     assert ready.parse_verdict("VERDICT: land | drop\n") is None
     for v in ("land", "drop"):   # prose after the verdict never replaces it
-        assert ready.parse_verdict(f"VERDICT: {v}\nARM-OK is the desk's word for it.\n") == v
-    for yes in ("ARM-OK", "VERDICT: land"):   # a later no takes back a yes; prose about the yes never undoes a no
-        assert ready.parse_verdict(f"{yes}\n**NOT ARM-OK.**\nARM-OK needs a clean run.\n") == "NOT ARM-OK"
+        assert ready.parse_verdict(f"VERDICT: {v}\nSHIP-OK is the team's word for it.\n") == v
+    for yes in ("SHIP-OK", "VERDICT: land"):   # a later no takes back a yes; prose about the yes never undoes a no
+        assert ready.parse_verdict(f"{yes}\n**NOT SHIP-OK.**\nSHIP-OK needs a clean run.\n") == "NOT SHIP-OK"
     (tmp_path / "out").mkdir()
-    (tmp_path / "out" / "rv-kes.a.log").write_text("**NOT ARM-OK.** Report committed.\n")
+    (tmp_path / "out" / "rv-kes.a.log").write_text("**NOT SHIP-OK.** Report committed.\n")
     ready._STATES.clear()
-    assert ready.verdict("rv", "kes", root=tmp_path) == "NOT ARM-OK"
+    assert ready.verdict("rv", "kes", root=tmp_path) == "NOT SHIP-OK"

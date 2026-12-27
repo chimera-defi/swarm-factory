@@ -1,9 +1,16 @@
 """Where the swarm's code is (CODE) and where its state is (ROOT): queue, history and logs live in ROOT.
-The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory; SWARM_ROOT overrides both."""
-import json, os, pathlib, re, shutil
+The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory. Installed as a wheel, CODE is the
+package folder and ROOT is swarm-factory in the user's state folder. SWARM_ROOT overrides all of them."""
+import json, os, pathlib, re, shutil, sys, threading
 
-CODE = pathlib.Path(__file__).resolve().parents[3]
-CHAIN = re.compile(r"(-cont|-retry|-rq)+$")
+_PKG = pathlib.Path(__file__).resolve().parents[1]
+WHEEL = _PKG.parent.name != "src"   # a checkout, a release and a box copy all hold src/swarm
+CODE = _PKG if WHEEL else _PKG.parents[1]
+if os.environ.get("SWARM_TEST") or os.path.basename(sys.argv[0]).startswith("test_") or "pytest" in sys.modules:   # no test reaches the live queue
+    sys.path.append(str(CODE / "tests"))
+    try: import testguard; testguard.install()
+    except ModuleNotFoundError: pass   # a test copied only some files, or a wheel
+CHAIN = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
 
 
 def state_root(code=CODE):
@@ -12,7 +19,8 @@ def state_root(code=CODE):
     try:
         return pathlib.Path((code / "STATE_ROOT").read_text().strip())
     except OSError:
-        return code
+        if not WHEEL: return code
+    return pathlib.Path(os.environ.get("XDG_STATE_HOME") or pathlib.Path.home() / ".local" / "state") / "swarm-factory"
 
 
 ROOT = state_root()
@@ -53,7 +61,8 @@ def job_config_home():
 
 def tool(name, root=None):
     """Path of one of our own scripts. Another root (a test's temp dir) gets its own path even when nothing is there: never our script on our state."""
-    return CODE / name if root is None or pathlib.Path(root) == ROOT else pathlib.Path(root) / name
+    if root is not None and pathlib.Path(root) != ROOT: return pathlib.Path(root) / name
+    return pathlib.Path(sys.executable).with_name(name) if WHEEL and name == "swarm" else CODE / name   # a wheel's command sits beside its python
 
 
 def json_load(path, default=None):
@@ -63,6 +72,7 @@ def json_load(path, default=None):
 
 
 def json_save(path, data, indent=2, sort_keys=True):
-    """Write JSON atomically (tmp beside path, then replace)."""
-    p = pathlib.Path(path); tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=indent, sort_keys=sort_keys) + "\n"); tmp.replace(p)
+    """Write JSON atomically (a temp file of this process and thread beside path, then replace)."""
+    p = pathlib.Path(path); tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try: tmp.write_text(json.dumps(data, indent=indent, sort_keys=sort_keys) + "\n"); tmp.replace(p)
+    finally: tmp.unlink(missing_ok=True)

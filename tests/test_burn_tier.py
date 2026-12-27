@@ -45,7 +45,7 @@ def test_supply_fills_to_the_tier(tier, monkeypatch):
     monkeypatch.setattr(supply, "lanes_with_room", lambda *a, **k: ["l"])
     asked = []
     def env(queued):
-        return SimpleNamespace(sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30}, "lanes": {}}), queued_count=lambda: queued,
+        return SimpleNamespace(sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30}, "fill": {"surge_max": 6}, "lanes": {}}), queued_count=lambda: queued,
                                supply_lanes=lambda R, now: asked.append(queued) or [])
     line = lambda q: supply.supply({}, env=env(q))
     assert line(39).startswith("queue 39/40 below floor") and "below floor" not in line(40)

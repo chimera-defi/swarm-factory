@@ -72,7 +72,7 @@ def test_afnf_arm_briefs_reuse_configured_frame(tmp_path, monkeypatch):
 
 
 def test_shipped_research_templates_apply_to_generated_briefs(tmp_path):
-    raw = json.loads((REPO / "frames.json").read_text())
+    raw = json.loads((REPO / "src/swarm/core/frames.json").read_text())
     assert {"research_relay", "research_arm", "research_referee"} <= set(raw["templates"])
     saved = P.conf
     P.conf = lambda: {"enabled": True, "ab": None, "off_lanes": [], "frames": raw,

@@ -17,6 +17,7 @@ for _p in (str(SRC), str(REPO)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from swarm.core import settings
 from swarm.core import history as H  # noqa: E402
 
 
@@ -255,7 +256,9 @@ def test_news_display_groups_three_lines(tmp_path):
     assert H.news_display(tmp_path, n=2) == "A\nB\nC\n\nD\nE\nF"
 
 
-def test_requirements_flag_with_injected_hooks():
+def test_requirements_flag_with_injected_hooks(monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "landing.requirements_file", ("REQUIREMENTS.md", ""))
+
     class R:
         def __init__(self, out="", rc=0):
             self.stdout, self.returncode = out, rc
@@ -282,9 +285,18 @@ def test_requirements_flag_with_injected_hooks():
     assert H.requirements_flag(".", "a", "b", run=hang) == ""   # a slow git never stops a review from being queued
 
 
-def test_requirements_stale_refuses_review_and_build_brief_updates_doc(tmp_path, monkeypatch):
+REQ_LINE = "If this repo has REQUIREMENTS.md, update it"
+
+
+@pytest.fixture
+def requirements_file(monkeypatch):
+    from swarm.core import settings
+    monkeypatch.setitem(settings.SETTINGS, "landing.requirements_file", ("REQUIREMENTS.md", ""))
+
+
+def test_requirements_flag_is_a_note_and_build_brief_updates_doc(requirements_file, tmp_path, monkeypatch):
     from swarm.core import prompt as P
-    assert "drop" in H.REQ_FLAG.lower()
+    assert "not a reason to refuse or drop" in H.REQ_FLAG.lower() and "drop until" not in H.REQ_FLAG.lower()
     repo = tmp_path / "repo"; repo.mkdir()
     (repo / "REQUIREMENTS.md").write_text("doc\n")
     frames = tmp_path / "frames.json"
@@ -292,25 +304,25 @@ def test_requirements_stale_refuses_review_and_build_brief_updates_doc(tmp_path,
     monkeypatch.setattr(P, "PATH", frames)
     brief = f"cwd: {repo}\nlane: any\nFix feature.\n"
     out, _ = P.wrap("t-1", brief, "build", "free")
-    assert P.REQ_UPDATE in out
+    assert REQ_LINE in out
     again, _ = P.wrap("t-1", out, "build", "free")
-    assert again.count(P.REQ_UPDATE) == 1
-    assert P.REQ_UPDATE not in P.wrap("rv-1", brief, "review", "free")[0]
+    assert again.count(REQ_LINE) == 1
+    assert REQ_LINE not in P.wrap("rv-1", brief, "review", "free")[0]
     empty = tmp_path / "empty"; empty.mkdir()
-    assert P.REQ_UPDATE not in P.wrap("t-2", f"cwd: {empty}\nlane: any\nFix.\n", "build", "free")[0]
+    assert REQ_LINE not in P.wrap("t-2", f"cwd: {empty}\nlane: any\nFix.\n", "build", "free")[0]
 
 
-def test_requirements_note_reaches_a_body_only_brief(tmp_path):
+def test_requirements_note_reaches_a_body_only_brief(requirements_file, tmp_path):
     from swarm.core import prompt as P
     repo = tmp_path / "repo"; repo.mkdir()
     (repo / "REQUIREMENTS.md").write_text("doc\n")
     body = "lane: any\nFix feature.\n"   # header-stripped body, as claim.py passes it: no cwd: line
-    assert P.REQ_UPDATE not in P.wrap("t-3", body, "build", "free")[0]
+    assert REQ_LINE not in P.wrap("t-3", body, "build", "free")[0]
     out, _ = P.wrap("t-3", body, "build", "free", cwd=str(repo))
-    assert P.REQ_UPDATE in out
-    assert P.REQ_UPDATE not in P.wrap("rv-3", body, "review", "free", cwd=str(repo))[0]
+    assert REQ_LINE in out
+    assert REQ_LINE not in P.wrap("rv-3", body, "review", "free", cwd=str(repo))[0]
     empty = tmp_path / "empty"; empty.mkdir()
-    assert P.REQ_UPDATE not in P.wrap("t-4", body, "build", "free", cwd=str(empty))[0]
+    assert REQ_LINE not in P.wrap("t-4", body, "build", "free", cwd=str(empty))[0]
 
 
 def test_current_session_env_and_validation(monkeypatch):
@@ -353,14 +365,15 @@ def test_history_stays_within_budget():
 def test_by_header_routes_owner_and_keeps_following_headers():
     import importlib.machinery
     import importlib.util
-    import merge_train
+    from swarm import app  # noqa: F401  (sets the hook)
+    from swarm.core.landing import branch
     from swarm.core import notify as recipient
 
     brief = "cwd: /tmp\nlane: any\nby: merge_train:desk-b\nreview: none\npri: 7\nDo it.\n"
     assert recipient.source_of(brief) == "desk-b"
     assert H.brief_owner("x-1", brief) == "desk-b"
-    assert "by" in merge_train.HEADER_KEYS
-    loader = importlib.machinery.SourceFileLoader("sw_by_hdr", str(REPO / "swarm"))
+    assert "by" in branch._HEADER_KEYS
+    loader = importlib.machinery.SourceFileLoader("sw_by_hdr", str(REPO / "src/swarm/cli.py"))
     sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("sw_by_hdr", loader))
     loader.exec_module(sw)
     h, body = sw.header(brief)
@@ -372,7 +385,7 @@ def test_status_date_windows_and_ts_helpers(tmp_path):
     import importlib.util
     import time
 
-    loader = importlib.machinery.SourceFileLoader("swarm_status_date", str(REPO / "swarm"))
+    loader = importlib.machinery.SourceFileLoader("swarm_status_date", str(REPO / "src/swarm/cli.py"))
     sw = importlib.util.module_from_spec(importlib.util.spec_from_loader("swarm_status_date", loader))
     loader.exec_module(sw)
     sw.ROOT = tmp_path
@@ -402,7 +415,7 @@ def test_swarm_news_display_caps_at_ten_entries(tmp_path):
     out = H.news_display(tmp_path)
     assert out.startswith("e0 changed\ndo 0\nwho 0\n\ne1") and "who 9" in out and "e10" not in out, out
 
-def test_requirements_note_reaches_worktree_cont_and_review_fix_briefs(tmp_path):
+def test_requirements_note_reaches_worktree_cont_and_review_fix_briefs(requirements_file, tmp_path):
     from swarm.core import prompt as P
     from swarm.core.telemetry import brief_type
     repo = tmp_path / "repo"; repo.mkdir()
@@ -415,11 +428,11 @@ def test_requirements_note_reaches_worktree_cont_and_review_fix_briefs(tmp_path)
     git("checkout", "-q", "main")
     wt = tmp_path / "wt"
     subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(wt), "old"], check=True)
-    assert P.REQ_UPDATE in P.wrap("t-wt", f"cwd: {wt}\nlane: any\nFix it.\n", "build", "free", cwd=str(wt))[0]
+    assert REQ_LINE in P.wrap("t-wt", f"cwd: {wt}\nlane: any\nFix it.\n", "build", "free", cwd=str(wt))[0]
     fix = f"cwd: {repo}\nlane: any\nby: review-fix\nA review said fix first for lane/x-swarm. Fix it.\n"
     assert brief_type("fx-x", fix) == "build"
-    assert P.REQ_UPDATE in P.wrap("fx-x", fix, brief_type("fx-x", fix), "free")[0]
+    assert REQ_LINE in P.wrap("fx-x", fix, brief_type("fx-x", fix), "free")[0]
     orig = f"cwd: {repo}\nlane: any\nFix the parser after the review.\n"
     cont = f"cwd: {repo}\nlane: any\nContinue x: your worktree holds the commits.\nOriginal brief:\n{orig}"
     assert brief_type("x-cont", cont) == "build"
-    assert P.REQ_UPDATE in P.wrap("x-cont", cont, brief_type("x-cont", cont), "free")[0]
+    assert REQ_LINE in P.wrap("x-cont", cont, brief_type("x-cont", cont), "free")[0]

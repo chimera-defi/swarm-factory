@@ -3,7 +3,7 @@ import types
 
 def _setup(monkeypatch, heavy="big brief", host_file=False, blocked=""):
     from swarm.boxes import offload
-    run = types.SimpleNamespace(API_TOOLS=("subq", "hamster"), HEAVY_BYTES=10_000_000, git=lambda *a, **k: "", status_rows=lambda *a, **k: [])
+    run = types.SimpleNamespace(HEAVY_BYTES=10_000_000, git=lambda *a, **k: "", status_rows=lambda *a, **k: [])
     monkeypatch.setattr(offload, "_run", run)
     monkeypatch.setattr(offload.pools, "R", {"lanes": {"free": {"tool": "opencode"}, "subq": {"tool": "subq"}, "keyed": {"tool": "opencode", "key": "~/k"}}, "tick": {}})
     monkeypatch.setattr(offload.pools, "LANES", {"free": ("m", "g", True, 1), "subq": ("m", "g", True, 1), "keyed": ("m", "g", True, 1)})
@@ -68,7 +68,21 @@ def test_a_box_that_stays_unreachable_holds_the_brief_only_for_the_wait_limit(mo
     task = {"id": "x-7", "opts": {}, "brief": "run the whole test suite"}
     run = lambda: offload.offload("free", task, ("r", "r", None, None), task["brief"], 60)
     assert run() == ("held", "-", "-")
-    now[0] += offload.BOX_WAIT_S - 1
+    now[0] += offload.settings.get("sandbox.box_wait_s") - 1
     assert run() == ("held", "-", "-") and len(rows) == 2
     now[0] += 1
     assert run() is None and task["host_reason"] == "other: boxes unavailable", "past the limit it starts on the host"
+
+
+def test_render_and_headless_browser_briefs_are_heavy():
+    from swarm.boxes import offload
+    for brief in ("Render the film with ffmpeg and chrome-headless (swiftshader).",
+                  "Run playwright against the built page and record frames.",
+                  "Produce the video render for the ask and commit the mp4.",
+                  "Use puppeteer to render the animation."):
+        assert offload.brief_heavy({"brief": brief}) == "heavy render", brief
+    for brief in ("Fix the parser bug and commit.",
+                  "Check the rendered proof screenshot on the built page.",
+                  "Do not run ffmpeg here; only update the notes.",
+                  "Render proof missing; add a screenshot test."):
+        assert offload.brief_heavy({"brief": brief}) == "", brief

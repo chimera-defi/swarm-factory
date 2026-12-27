@@ -176,7 +176,7 @@ def test_lane_facts_cuts_a_spiking_lane_and_restores_its_bound_when_it_stops(tmp
             WAITS=re.compile(r"rate limit|quota"), is_paid=lambda n, v: False, jload=lambda p, d: d,
             read=lambda p: "", telemetry_file=lambda root: tmp_path / "missing.db", ROOT=tmp_path,
         )
-        return A.lane_facts({}, R, {**A.DEFAULTS, "ceiling": 8}, time.time(), False, False, env=env)
+        return A.lane_facts({}, R, A.conf({}), time.time(), False, False, env=env)
     cut = facts(rows(1, 4))
     assert cut["a"].hi == 4 and "4/5 bad in 20 min" in cut["a"].stay, cut
     back = facts([])
@@ -270,3 +270,25 @@ def test_caps_tune_within_bounds_by_success_rate_limits_and_queue(tmp_path):
                               taken=("j1", "j2"), briefs=(("cwd: /x\nDo it.\n", 3600),))
     A.rebalance({}, now=time.time(), env=env2)
     assert saved2[-1]["busy"][1] == 3 and saved2[-1]["idle"][1] == 1, saved2
+
+
+def test_an_idle_lane_never_gives_away_the_slots_of_its_running_jobs(tmp_path):
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"giver": {"cap": 4}, "taker": {"cap": 4}}, "bounds": {"giver": [1, 8], "taker": [1, 8]}}
+    jobs = [("giver", f"g{i}") for i in range(3)] + [("taker", f"t{i}") for i in range(4)]
+    env, _ = _rebal_env(tmp_path, R, rows6=[("", ln, j, "ok") for ln, j in jobs], taken=[j for _, j in jobs],
+                        briefs=(("cwd: /x\nDo it.\n", 3600),))
+    A.rebalance({}, now=time.time(), env=env)
+    assert {n: v["cap"] for n, v in R["lanes"].items()} == {"giver": 3, "taker": 5}
+
+
+def test_parked_lane_restores_to_one_when_rebalance_is_live_and_rebalance_grows_it(tmp_path):
+    R = {"lanes": {"a": {"cap": 0}, "b": {"cap": 1}}, "bounds": {"a": [0, 5], "b": [1, 5]},
+         "schedule": {"total": 4}, "rebalance": {"live": True}}
+    env, _saved = _rebal_env(tmp_path, R)
+    env.telemetry_file = lambda root: tmp_path / "no.db"
+    now = time.time(); st = {"provider_park": {"a": {"cap": 3, "until": now - 1}}}
+    out = A.provider_park(st, now=now, env=env)
+    assert "0->1" in out and R["lanes"]["a"]["cap"] == 1, (out, R)
+    A.rebalance(st, now=now, env=env)
+    assert R["lanes"]["a"]["cap"] > 1, R

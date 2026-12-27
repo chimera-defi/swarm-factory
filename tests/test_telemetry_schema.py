@@ -3,6 +3,7 @@
 The expected values were recorded once from git main's telemetry.py. They are data here: this test never calls git
 and never opens the live telemetry.db.
 """
+import datetime as dt
 import hashlib
 import json
 import pathlib
@@ -19,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 22
-EXPECTED_MASTER_ROWS = 67
+EXPECTED_VERSION = 25
+EXPECTED_MASTER_ROWS = 68
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "c5fc77e50c65d82a8d9f7e4441fa9cedea5ca79e810a81d0d8ba8b187292982f"
+EXPECTED_MASTER_SHA256 = "8243b995372316c6e86084ded715e3c1b79ab8f625a8f18b92411b349b4f3e71"
 
 
 def master_snapshot(db):
@@ -138,3 +139,20 @@ def test_v21_upgrade_excludes_split_landing_from_build_nochange(isolated_root):
             assert con.execute(f"SELECT nochange FROM {name}").fetchall() == [(1,)]
     con.close()
     assert_golden(isolated_root / "telemetry.db")
+
+def test_box_group_view_amortises_one_setup_over_the_group(isolated_root):
+    con = T.connect()
+    ended = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    rows = [
+        ("1", "g-one", "fw", ended, "box", "agent37", "g-one", 90.0, 100, 50, 1),
+        ("2", "g-two", "fw", ended, "box", "agent37", "g-one", 90.0, 200, 100, 0),
+        ("3", "solo", "fw", ended, "box", "ssh", "", 30.0, 50, 25, 1),
+        ("4", "devin", "fw", ended, "devin", "devin", "", 30.0, 50, 25, 1),
+        ("5", "old", "fw", ended, "box", "agent37", None, 30.0, 50, 25, 1),
+    ]
+    con.executemany("INSERT INTO jobs (id,job,lane,ended,where_run,box_provider,group_id,setup_s,tok_in_fresh,tok_output,landed) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.commit()
+    got = {r[1]: r for r in con.execute("SELECT win, grouping, jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct FROM v_box_group WHERE win='24h'")}
+    assert got["grouped"][1:] == ("grouped", 2, 45.0, 450.0, 66.7)
+    assert got["ungrouped"][1:] == ("ungrouped", 1, 30.0, 75.0, 33.3)
+    con.close()

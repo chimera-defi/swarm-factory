@@ -1,6 +1,7 @@
 """What a brief or prompt may be shown to: private markers, repo privacy and redaction of literal keys/tokens.
 Stdlib plus swarm.core.secrets; the config loader and the routing file path arrive through configure(), never an import."""
 import functools
+import ipaddress
 import os
 import pathlib
 import re
@@ -8,6 +9,7 @@ import re
 from swarm.core import brief as _brief
 from swarm.core import config as _config
 from swarm.core import secrets as _secrets
+from swarm.core import settings
 
 _load = None   # () -> config dict; wired by the composition root (routing) at import
 _path = None   # () -> routing file path; wired by the composition root at import
@@ -23,22 +25,30 @@ def configure(load=None, path=None):
         _path = path if callable(path) else (lambda: path)
 
 
+_ADDRESS = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?!\w|\.\d)|(?<![\w:.])(?:[0-9a-f]{1,4}:+){2,7}[0-9a-f]{0,4}(?![\w:])", re.I)
+_LOGIN = re.compile(r"(?<![\w.+-])[\w.+-]+@\d{1,3}(?:\.\d{1,3}){3}|\b(?:ssh|scp|sftp|rsync)\b[^\n]*?(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+")
+_KEY_FILE = re.compile(r"\.ssh/([\w.-]*\w)")
+_PLAIN_KEYS = {"authorized_keys", "known_hosts", "config", "id_ed25519", "id_rsa", "id_ed25519.pub", "example_key", "example_key.pub"}
+
+
+def host_literals(line):
+    """True when a line of code writes out a routable address, a user@address login or the name of an own ssh key."""
+    def routable(s):
+        try: a = ipaddress.ip_address(s)
+        except ValueError: return False
+        return a.is_global and not a.is_multicast
+    return bool(_LOGIN.search(line)) or any(routable(s) for s in _ADDRESS.findall(line)) or any(k not in _PLAIN_KEYS for k in _KEY_FILE.findall(line))
+
+
 # Private markers a brief or "swarm ask" prompt may hold: one stdlib-re family per row.
-# A hit marks the text private; names only are ever reported, never the matched value.
+# A hit marks the text private; names only are ever reported, never the matched value. privacy.markers in the config adds more.
 PRIVACY_MARKERS = (
-    ("operator-chat", re.compile(r"(?i)\boperator[ -]chat\b")),
-    ("ledger-row", re.compile(r"\|\s*\d{1,4}[a-zA-Z]?\s*\|\s*~?\d{2}-\d{2}\b")),   # a pasted ASKS row: operator asks and status notes
-    ("telegram", re.compile(r"(?i)\btelegram\b")),
-    ("money-figure", re.compile(r"(?:\$|\u20ac|\u00a3)\s?\d[\d,]*(?:\.\d+)?|\b\d{1,3}(?:,\d{3}){2,}\b")),
-    ("money-word", re.compile(r"(?i)\b(?:cash|nav|balances?|positions?|stakes?|aum|equity|pnl|notional|collateral)\b(?![A-Za-z0-9-])[^\n]{0,40}?\d[\d,.]*")),
-    ("broker-number", re.compile(r"(?i)\b(?:ibkr|questrade|interactive\s+brokers?)\b[^\n]{0,60}?\d|\bU\d{6,}\b|\baccount\s*(?:no|number|#|num)?\s*[:=]?\s*#?\d[\d\- ]{6,}\b")),
-    ("wallet", re.compile(r"\b0x[a-fA-F0-9]{40}\b|\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b")),
     ("email", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")),
     ("key-token", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}|(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}|(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{10,}|(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{8,}|(?<![A-Za-z0-9])(?:github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{15,}|xai-[A-Za-z0-9]{20,}|fw_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{30,})|(?i:\bbearer\s+)(?=[A-Za-z0-9._-]*\d)[A-Za-z0-9._-]{20,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     # NAME = VALUE with a literal value: OPENAI_API_KEY=…, "password": "…". A path, a call, a dotted or upper-case name is where a key is, not a key.
     ("key-assign", re.compile(r"(?:(?i:(?:api[_-]?key|secret(?:[_-]access[_-]key)?|passphrase|private[_-]?key|access[_-]?key(?:[_-]?id)?|token|password|passwd))[\"'`]?\s{0,3}(?:[:=]|=>)\s{0,3}|\b(?i:api[_ -]?key|secret(?:[_ -]?key)?|passphrase|private[_ -]?key|access[_ -]?token|auth[_ -]?token|password)\b[^\n:=]{0,30}[:=]\s{0,3})[\"'`]?(?=[A-Za-z0-9_\-+/=]*\d)(?=[\d_\-+/=]*[A-Za-z])(?![~/.$]|[A-Z][A-Z0-9_]*\b(?![\-+/=])|[\w-]*(?:/[\w-]+)*\.\w|\w+\()[A-Za-z0-9_\-+/=]{12,}")),
     ("jwt", re.compile(r"(?i)\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")),
-    ("secret-path", re.compile(r"(?:~|/home/[^/\s]+)/secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/|~/[^/\s]+/agents/[^/\s]+/private|[^/\s]+/agents/[^/\s]+/private" + "".join("|" + p for p in _config.site("private_paths")))),
+    ("secret-path", re.compile(r"(?:~|/(?:home|Users)/[^/\s]+)/(?:\.config/swarm/)?secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/" + "".join("|" + p for p in _config.site("private_paths")))),
 )
 PRIVACY_UNSAFE = {"key-token", "key-assign", "jwt"}   # a literal key/token cannot be made safe by marking private
 
@@ -105,13 +115,17 @@ def private_repo_marker(conf=None):
     return rx
 
 
+def markers(conf=None):
+    """The built-in markers and the config's own (privacy.markers), as ((name, pattern), ...)."""
+    own = settings.get("privacy.markers", conf)
+    return (*PRIVACY_MARKERS, *((n, re.compile(p)) for n, p in own.items())) if own else PRIVACY_MARKERS
+
+
 def privacy_scan(text, conf=None):
     """[(line number, marker name)] every private marker in brief/prompt text, in order; values are never returned.
     A repo listed private or extra_private in the config, named as a path in the text, counts as private."""
     rx = private_repo_marker(conf)
-    return list(_privacy_scan(text or "", rx.pattern if rx else "", _coauthor_required(text or "")))
-
-
+    return list(_privacy_scan(text or "", (*markers(conf), *([("private-repo", rx)] if rx else [])), _coauthor_required(text or "")))
 
 
 def _coauthor_required(text):
@@ -128,12 +142,11 @@ def _coauthor_required(text):
 
 
 @functools.lru_cache(maxsize=1024)   # every lane thread scans every queued brief on every look
-def _privacy_scan(text, repo_pat="", coauthor_rule=False):
-    markers = PRIVACY_MARKERS if not repo_pat else (*PRIVACY_MARKERS, ("private-repo", re.compile(repo_pat)))
+def _privacy_scan(text, marks, coauthor_rule=False):
     write_files = _brief.body_write_files(text)
     out = []
     for i, line in enumerate(text.split("\n"), 1):
-        for name, rx in markers:
+        for name, rx in marks:
             for m in rx.finditer(line):
                 coauthor = False
                 if name == "email" and coauthor_rule and (ca := re.search(r"(?i)co-authored-by:", line)) and m.start() > ca.end():
@@ -178,7 +191,7 @@ def redact(text, conf=None):
         text = PEM_BLOCK.sub("[redacted:key-token]", text)
     out = []
     for line in text.split("\n"):
-        for name, rx in PRIVACY_MARKERS:
+        for name, rx in markers(conf):
             if name in names:
                 line = rx.sub(f"[redacted:{name}]", line)
         out.append(line)

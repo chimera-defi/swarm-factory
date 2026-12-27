@@ -4,10 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const URL_ = process.env.SPOTLIGHT_URL || "https://cloud.stencil.so/v1/spotlight";
-// key path comes from the fleet routing table; the file is read only at call time
-const keyPath = () => JSON.parse(fs.readFileSync(process.env.SWARM_ROUTING || os.homedir() + "/.config/crss/routing.json", "utf8")).lanes.omp.key.replace(/^~/, os.homedir());
-const ROOT = process.env.SPOTLIGHT_ROOT || os.homedir() + "/.sessions/spotlight-trial"; // only clones under here may be sent (public repos)
+const URL_ = process.env.SPOTLIGHT_URL; // spotlight.url in the config; without it nothing is sent
+const KEY_FILE = process.env.SPOTLIGHT_KEY_FILE; // spotlight.key; read only at call time. Unset: the URL is a local proxy that adds the key
+const ROOT = process.env.SPOTLIGHT_ROOT; // only clones under here may be sent (public repos)
 const STOP = process.env.SPOTLIGHT_STOP || ROOT + "/STOP"; // written on any billing/limit signal; stops every later call
 const LOG = process.env.SPOTLIGHT_LOG || ROOT + "/spotlight.jsonl";
 const ALL = process.env.SPOTLIGHT_ALL === "1"; // sandboxed public-repo runs only: rank any shell output, test logs too
@@ -143,7 +142,7 @@ export async function rank(lines, opts = {}) {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(20000),
-      headers: { authorization: "Bearer " + (process.env.SPOTLIGHT_URL ? "dummy" : fs.readFileSync(keyPath(), "utf8").trim()), "content-type": "application/json" }, // override URL = local proxy that adds the key
+      headers: { authorization: "Bearer " + (KEY_FILE ? fs.readFileSync(KEY_FILE.replace(/^~/, os.homedir()), "utf8").trim() : "dummy"), "content-type": "application/json" },
       body: JSON.stringify({ model: "whiskers-latest", state: { intent }, source, items: lines.map((l) => l.slice(0, 400)),
         questions: { q: { probe } }, thinking: "low" }),
     });
@@ -193,7 +192,7 @@ export async function shrink(opts) {
   try {
     const dir = fs.realpathSync(directory);
     log({ event: "seen", dir, tool, chars: typeof full === "string" ? full.length : 0 });
-    if (!(dir === ROOT || dir.startsWith(ROOT + "/")) || !TOOLS.has(tool) || typeof full !== "string" || full.length < MIN_CHARS) return null;
+    if (!URL_ || !ROOT || !(dir === ROOT || dir.startsWith(ROOT + "/")) || !TOOLS.has(tool) || typeof full !== "string" || full.length < MIN_CHARS) return null;
     // reading a saved full output back: never cut it again
     if (full.includes(".spotlight/") || JSON.stringify(args).includes(".spotlight")) return null;
     if (!(ALL && tool === "bash") && !safe(tool, args, dir)) { log({ event: "skip_unsafe", dir, tool }); return null; }

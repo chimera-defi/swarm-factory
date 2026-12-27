@@ -20,7 +20,7 @@ def _commit_file(repo, rel, text, msg, when):
 
 def test_swarm_unlanded_lists_the_counted_jobs_and_unmerged_rv_branches(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
-    import ops_loop  # noqa: F401
+    from swarm import ops_loop  # noqa: F401
     from swarm.core import telemetry as T
     from swarm.addons import pulse, reports as rep
     root = tmp_path / "swarm"

@@ -23,11 +23,11 @@ from dataclasses import dataclass, field
 from swarm.core import config as _config
 
 # One header-key list (routing.HEADER_KEYS, which is core.config's). `timeout:` is honoured by the
-# runner, so it must be recognised here too (REQUIREMENTS.md:40).
+# runner, so it must be recognised here too.
 KEYS = _config.HEADER_KEYS
 MAX_BRIEF = 64 * 1024
 PRIV_REPORT = _config.site_path("priv_reports")
-PRIV_REPORT_REL = re.compile(r"(?<![\w./-])(?:\./)?priv_reports/[^\s\"'`]+")
+PRIV_REPORT_REL = re.compile(rf"(?<![\w./-])(?:\./)?{re.escape(PRIV_REPORT.name)}/([^\s\"'`]+)" if PRIV_REPORT else r"$^")
 SESSION_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 # Named reasons and the exact wording `brief_reason` uses.
@@ -56,7 +56,7 @@ FIXES = {
     FEWER_LINES: "write cwd:, lane: and the task (3 lines minimum)",
     CWD_NOT_DIR: "point cwd: at a directory that exists",
     EMPTY_TASK: "write the task: what to change and the check to run",
-    BAD_SESSION: "use a crss session name: [a-z0-9][a-z0-9-]*",
+    BAD_SESSION: "use a session name: [a-z0-9][a-z0-9-]*",
     "brief too large": "shorten it: repeated context goes to a file referenced by path, or pin a lane with a bigger brief_max",
     "unknown lane": "use lane: any or a lane that exists",
     "missing output": "name the output with paths: or collect:",
@@ -207,7 +207,7 @@ def options(headers: dict[str, str]) -> dict[str, str]:
 
 def review_sha(text: str) -> str:
     """The commit a review brief explicitly says it reviews, else ''."""
-    for p in (r"(?m)^commit:\s*([0-9a-f]{7,40})\b", r"\b(?:at )?head\s+([0-9a-f]{7,40})\b", r"\bcommit\s+([0-9a-f]{7,40})\b"):
+    for p in (r"(?m)^commit:\s*([0-9a-f]{7,40})\b", r"\b(?:at )?head\s+([0-9a-f]{7,40})\b", r"\bcommit\s+([0-9a-f]{7,40})\b", r"\bat\s+([0-9a-f]{40})\b", r"\.\.([0-9a-f]{7,40})\b"):
         if m := re.search(p, text or "", re.I): return m[1]
     return ""
 
@@ -254,7 +254,7 @@ def second_line(line: str) -> str:
     return f"{SECOND_LINE}:, got {_key(line)} (first two lines are cwd: then lane:)"
 
 def session_reason(sess: str) -> str:
-    return "" if SESSION_RE.fullmatch(sess or "") else f"{BAD_SESSION}: {sess!r} must match [a-z0-9][a-z0-9-]* (a crss session name)"
+    return "" if SESSION_RE.fullmatch(sess or "") else f"{BAD_SESSION}: {sess!r} must match [a-z0-9][a-z0-9-]* (a session name)"
 
 def findings(text: str, *, check_cwd: bool = True) -> list[tuple[int, str, str]]:
     """[(line number, exact line, named reason)] a runner's take() would refuse, in order."""
@@ -310,10 +310,15 @@ def fix(reason):
 
 DELIVERABLE_RE = re.compile(r"(?i)\b(commit\w*|report\w*|verdict|output|reports/|diff|patch)\b")
 DELIVERABLE_LINE = "Deliverable: commit your change on your branch, or write a named report file; end with its path."
-def with_deliverable_line(text: str, review: bool) -> str:
-    """Append one default deliverable line to a non-review brief that names none."""
-    if not text or review or DELIVERABLE_RE.search(text): return text
-    return text.rstrip("\n") + "\n" + DELIVERABLE_LINE + "\n"
+REPORT_DELIVERABLE_LINE = "Deliverable: give the answer in your final reply, or write a named report file; end with its path."
+def with_deliverable_line(text: str, review="build") -> str:
+    """Append one default deliverable line to a non-review brief that names none; scan, plan and report-only text get a report line with no commit."""
+    kind = "review" if review is True else ("build" if review is False else str(review))
+    if not text or kind == "review": return text
+    report_only = kind in ("scan", "plan") or bool(_config.REPORT_ONLY_TEXT.search(text) or _config.WRITES_NOTHING.search(text))
+    if (re.search(r"(?i)(?:reports?/|\.(?:md|tsv|csv|json|txt)\b|\b(?:report|output)\s*:)", text) if report_only else DELIVERABLE_RE.search(text)): return text
+    line = REPORT_DELIVERABLE_LINE if report_only else DELIVERABLE_LINE
+    return text if line in text or (report_only and DELIVERABLE_LINE in text) else text.rstrip("\n") + "\n" + line + "\n"
 def deliverable_warning(text: str) -> str:
     """Warn (never refuse) when a brief does not say what to leave behind: a commit or the named report file."""
     if DELIVERABLE_RE.search(text or ""): return ""
@@ -334,7 +339,7 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     cwd = pathlib.Path(headers.get("cwd", "").strip())
     for m in PRIV_REPORT_REL.finditer(text or ""):
         rel = m.group(0).rstrip(".,;:()[]{}")
-        err.append(f"{rel} is relative; write the report to {PRIV_REPORT / rel.split('/', 1)[1]}")
+        err.append(f"{rel} is relative; write the report to {PRIV_REPORT / m[1].rstrip('.,;:()[]{}')}")
     if not cwd.is_absolute():
         err.append(f"cwd {headers.get('cwd')!r} is not an absolute path")
     elif check_cwd and not cwd.is_dir() and not any(x.startswith(CWD_NOT_DIR) for x in err):

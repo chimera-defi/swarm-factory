@@ -216,7 +216,7 @@ def ops(env, swarm_stack, monkeypatch):
     """The wired tidy (real pinning and consume rules) on the same temp root."""
     from conftest import lane
     swarm_stack({"plain": lane()})
-    import ops_loop as o
+    from swarm import ops_loop as o
     root, repo, _ = env
     monkeypatch.setattr(o, "ROOT", root)
     monkeypatch.setattr(o.sw, "load", lambda: {"lanes": {}})
@@ -374,6 +374,44 @@ def test_tidy_never_sweeps_the_host_tmp(env):
         sentinel.unlink(missing_ok=True)
 
 
+def test_tmp_sweep_leaves_what_it_did_not_create_unless_listed(env, monkeypatch, tmp_path):
+    root, _, e = env
+    tmp = tmp_path / "tmp"; tmp.mkdir()
+    monkeypatch.setattr(clean, "TMP", os.path.realpath(tmp))
+    logged = []; e.log_line = lambda *a: logged.append(" ".join(a))
+    def old_dir(name, mode=0o755):
+        d = tmp / name; d.mkdir(); d.chmod(mode); (d / "notes.txt").write_text("x"); age(d, time.time() - 9 * 86400); return d
+    foreign = [old_dir("tmpab12cd34", 0o700), old_dir("job-thesis"), old_dir("sync-photos"), old_dir("opencode"), old_dir("work-1.res"), old_dir("feed-me")]
+    (tmp / "tmpempty000").mkdir(mode=0o700); age(tmp / "tmpempty000", time.time() - 9 * 86400)
+    own = [old_dir(n) for n in ("swarm-ask-1", ".spawn-t1-ab", "snap-12-ab")]
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert all((p / "notes.txt").exists() for p in foreign) and (tmp / "tmpempty000").exists()
+    assert not any(p.exists() for p in own)
+    assert all(any(str(p) in line for line in logged) for p in own), "every removed path is in the log"
+    clean.tidy({}, dry=False, conf={**CONF, "tmp_globs": ["job-*", "sync-*/other.txt"]}, env=e)
+    assert [p.name for p in foreign if not p.exists()] == ["job-thesis"], "a listed pattern, and its inner file, decide"
+
+
+def test_disk_guard_needs_both_a_small_share_and_little_space(env, monkeypatch):
+    from types import SimpleNamespace
+    from swarm.core import history
+    root, _, e = env
+    size = lambda total, free: monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(total=total * clean.GIB, free=free * clean.GIB, used=0))
+    size(4000, 200)
+    assert history.disk_hold(root) == "" and not clean._tidy_pressure(clean.tidy_conf({}), e)[2]
+    size(200, 10)
+    assert "tidy.min_free_gb 20" in history.disk_hold(root) and clean._tidy_pressure(clean.tidy_conf({}), e)[2]
+    monkeypatch.setattr(history._config, "_parsed", lambda p: {})
+    assert "held: disk has 10 GB free" in history.saved_work_disk(root)
+    size(20, 10)
+    assert history.disk_hold(root) == "", "half of a small disk is free"
+
+
+LISTED = {**CONF, "tmp_dirs": ["opencode"], "tmp_globs": [
+    "fx-job-*", "fx-one-*", "work-*.res", "work-*.err", "uv-*.lock", "job-*", "abc-*", "bg[0-9]*", "testguard-*", "tmp*", "cancel-*/STATUS.tsv", "feed-*/pricing.json",
+    "feed-*/feed.xml", "com.google.Chrome.*/SingletonCookie", ".com.google.Chrome.??????", "portfolio-*.lock", "sync-*/T.md", "sync-*/frontend"]}
+
+
 def test_tidy_tmp_sweep_removes_only_old_owned_unopen_matched_entries(env, monkeypatch, tmp_path):
     root, repo, e = env
     tmp = tmp_path / "tmp"; tmp.mkdir()
@@ -385,7 +423,7 @@ def test_tidy_tmp_sweep_removes_only_old_owned_unopen_matched_entries(env, monke
         "fx-job-a.log", "fx-one-a.base", "work-a.res", "work-a.err", "uv-a.lock",
         "job-abc-0123456789abcdef.log", "job-x-0123456789abcdef", "abc-0123456789abcdef.patch",
         "abc-0123456789abcdef-1-0123abcd.err", "bg1798248462123456", "swarm-ask-x",
-        "boxrefs-x", "snap-1-x", "sw-check-base-x", "campaign-plan-x", "testguard-x", ".spawn-x")]
+        "boxrefs-x", "snap-1-x", "sw-check-base-x", "campaign-plan-x", "testguard-x", ".spawn-x-y")]
     young = put(tmp / "fx-job-young.log", now - 3600)
     unmatched = put(tmp / "mystery.log", old)
     claude = put(tmp / "claude-old", old)
@@ -404,23 +442,23 @@ def test_tidy_tmp_sweep_removes_only_old_owned_unopen_matched_entries(env, monke
     oc_young = put(oc / "new", now - 2 * 86400)
     oc_claude = put(oc / "claude-x", old)
     try:
-        line = clean.tidy({}, dry=True, conf=CONF, env=e)
+        line = clean.tidy({}, dry=True, conf=LISTED, env=e)
         tsv = (root / "out" / "tidy-dry.tsv").read_text()
         assert all(str(p) + "\ttmp swarm leftover\t" in tsv for p in gone_files + [young_dir_old_file.parent])
         assert str(oc_old) + "\topencode tmp old\t" in tsv
         assert "(0.00 GB)" not in line
-        clean.tidy({}, dry=False, conf=CONF, env=e)
+        clean.tidy({}, dry=False, conf=LISTED, env=e)
         assert all(not p.exists() for p in gone_files) and not oc_old.exists() and not young_dir_old_file.parent.exists()
         assert young.exists() and unmatched.exists() and claude.exists() and link.is_symlink() and target.exists()
         assert openp.exists() and held_lock.exists() and oc_young.exists() and oc_claude.exists()
         assert old_dir_young_file.exists() and old_dir_young_file.parent.exists()
     finally:
         fh.close(); lfh.close()
-    clean.tidy({}, dry=False, conf=CONF, env=e)
+    clean.tidy({}, dry=False, conf=LISTED, env=e)
     assert not openp.exists() and not held_lock.exists()
 
 
-def test_tmp_sweep_inventory_fixture_removes_writer_leftovers_and_keeps_look_alikes(env, monkeypatch, tmp_path):
+def test_tmp_sweep_checks_the_inner_file_of_a_listed_pattern(env, monkeypatch, tmp_path):
     root, repo, e = env
     tmp = tmp_path / "tmp"; tmp.mkdir()
     monkeypatch.setattr(clean, "TMP", os.path.realpath(tmp))
@@ -432,69 +470,37 @@ def test_tmp_sweep_inventory_fixture_removes_writer_leftovers_and_keeps_look_ali
         for f in files: put(d / f, when)
         age(d, when); return d
     gone = [
-        tree("tmp0076ljlz", ["routing.json", "STATUS.tsv", "done/c1.md"]),
         tree("cancel-00p7iaph", ["STATUS.tsv", "done/x", "live/STOP"]),
         tree("feed-01VWCR", ["pricing.json"]),
-        tree("refresh-fail-1nMsaa", ["scripts/run.sh", "data/activity.json", "bin/x"]),
         tree("com.google.Chrome.00tukm", ["SingletonCookie", "SingletonSocket"]),
         put(tmp / ".com.google.Chrome.00sU49", old),
-        put(tmp / "private-price-cache-00586d1912811a2d8045.lock", old, ""),
-        put(tmp / "private-book-paper-track.lock", old, ""),
-        tree("crss-no-live-model.009wWs", ["claude", "codex", "agy", "devin"]),
-        tree("wr-redirects-01xZV2", ["frontend/scripts/build-redirects.js", "frontend/redirects/test.json"]),
-        tree("ct-01KQcr", ["a.css"]),
+        put(tmp / "portfolio-price-cache-00586d1912811a2d8045.lock", old, ""),
         tree("sync-0AnasJ", ["T.md"]),
         tree("sync-all-0CbNJf", ["scripts/x", "data/x", "frontend/x"]),
-        tree("refresh-json-00T6LO", ["bin/x", "data/x", "scripts/x"]),
-        tree("apply-activity-0NMFJv", ["data/x", "frontend/x", "scripts/x"]),
         tree("feed-race-04EQL0", ["feed.xml", "pricing-0.json"]),
-        tree("tmp1mktb8qt", ["c.csv", "d.json", "monthly.csv", "o.csv"]),
-        tree("tmpo3te4_nu", ["bin/m.log", "w/package.json", "m.log"]),
-        tree("tmpratojua9", ["ARMS.csv", "QUEUE.md", "STATUS.json", "out.md"]),
-        tree("tmpyyxooeko", ["boxes.json"]),
-        tree("tmps6jhhyd8", ["A37_BOXES.tsv", "boxes.json", "boxes.json.lock"]),
-        tree("tmpnttx59s7", [".a37_peak", "AGENT37_WATCH.log"]),
-        tree("tmp9frahyrv", ["LANE_BENCH.tsv", "LANE_BENCH.md", "lane_bench.json"]),
     ]
     chrome = tree("com.google.Chrome.dangling", [])
     (chrome / "SingletonCookie").symlink_to("missing")
     age(chrome, old)
     gone.append(chrome)
-    empty = [tree(n, []) for n in ("tmp-old", "feed-old", "com.google.Chrome.chrome_Unpacker_BeginUnzipping.0ES04O")]
-    kept = {  # look-alikes: name or signature does not match a writer, or too young
-        "tmp-empty": tree("tmp-empty", [], when=now),
-        "tmp-bin": tree("tmp-bin", ["bin/m.log"]),
-        "tmp9xq_1f": put(tmp / "tmp9xq_1f", old),
-        "feed-00zHY4": tree("feed-00zHY4", [], when=now),
+    kept = {  # look-alikes: the name or the inner file does not match, or too young
+        "feed-00zHY4": tree("feed-00zHY4", []),
         "feed-new": tree("feed-new", ["pricing.json"], when=now - 3600),
         "com.google.Chrome.dl": tree("com.google.Chrome.dl", ["component.bin"]),
-        "com.google.Chrome.chrome_busy.0A1b2C": tree("com.google.Chrome.chrome_busy.0A1b2C", ["x"]),
-        ".com.google.Chrome.short": put(tmp / ".com.google.Chrome.short", old),
-        "crss-no-live-model.look": tree("crss-no-live-model.look", ["claude", "codex"]),
-        "wr-redirects-look": tree("wr-redirects-look", ["frontend/index.html"]),
-        "ct-look": tree("ct-look", ["other.css"]),
+        ".com.google.Chrome.short12": put(tmp / ".com.google.Chrome.short12", old),
         "sync-look": tree("sync-look", ["notes.md"]),
-        "refresh-json-look": tree("refresh-json-look", ["data/x", "scripts/x"]),
-        "apply-activity-look": tree("apply-activity-look", ["data/x", "frontend/x"]),
-        "tmp-look": tree("tmp-look", ["c.csv", "d.json"]),
-        "sync-git": tree("sync-git", ["T.md", ".git/HEAD"]),
         "cancel-notes.txt": put(tmp / "cancel-notes.txt", old),
         "portfolio-price-cache.json": put(tmp / "portfolio-price-cache.json", old),
         "claude-tmp": tree("claude-tmp", ["routing.json", "STATUS.tsv"]),
     }
-    clean.tidy({}, dry=True, conf=CONF, env=e)
+    kept["sync-linked"] = tree("sync-linked", ["T.md", ".git"])
+    clean.tidy({}, dry=True, conf=LISTED, env=e)
     rows = dict(l.split("\t")[:2] for l in (root / "out" / "tidy-dry.tsv").read_text().splitlines()[1:])
-    assert all(rows.get(str(p)) == "tmp empty" for p in empty)
     assert all(rows.get(str(p)) == "tmp swarm leftover" for p in gone)
     assert sum(r == "tmp swarm leftover" for r in rows.values()) == len(gone)
-    assert rows[str(kept["tmp-empty"])] == rows[str(kept["feed-00zHY4"])] == "tmp recent"
-    assert rows[str(kept["tmp-bin"])] == rows[str(kept["tmp9xq_1f"])] == rows[str(kept["com.google.Chrome.dl"])] == "tmp no writer signature"
-    assert rows[str(kept["feed-new"])] == "tmp recent"
-    assert rows[str(kept["cancel-notes.txt"])] == "tmp no writer signature"
-    assert rows[str(kept["sync-git"])] == "tmp no writer signature"
-    assert not any(str(kept[k]) in rows for k in ("portfolio-price-cache.json", "claude-tmp"))
-    clean.tidy({}, dry=False, conf=CONF, env=e)
-    assert not any(p.exists() for p in gone + empty)
+    assert rows[str(kept["feed-new"])] == "tmp recent" and rows[str(kept["sync-linked"])] == "tmp linked worktree"
+    clean.tidy({}, dry=False, conf=LISTED, env=e)
+    assert not any(p.exists() for p in gone)
     assert all(p.exists() for p in kept.values())
 
 
@@ -557,15 +563,15 @@ def test_tmp_private_and_empty_guards(env, monkeypatch, tmp_path):
     expected = {ok: "tmp mkdtemp", local: "tmp mkdtemp", remote: "tmp git remote",
                 linked: "tmp linked worktree", nested: "tmp linked worktree", large: "tmp over 50 MB",
                 shared: "tmp no writer signature", recent: "tmp recent", opened: "tmp open",
-                named: "tmp live brief", wrong: "tmp no writer signature", race: "tmp empty", held: "tmp open"}
+                named: "tmp live brief", wrong: None, race: "tmp empty", held: "tmp open"}
     fd = os.open(held, os.O_RDONLY)
     try:
         with (opened / "plan.json").open():
-            clean.tidy({}, dry=True, conf=CONF, env=e)
+            clean.tidy({}, dry=True, conf={**CONF, "tmp_globs": ["tmp" + "[a-z0-9_]" * 8, "feed-*"]}, env=e)
             rows = dict(l.split("\t")[:2] for l in (root / "out/tidy-dry.tsv").read_text().splitlines()[1:])
             assert str(foreign) not in rows
             assert {p: rows.get(str(p)) for p in expected} == expected
-            clean.tidy({}, dry=False, conf=CONF, env=e)
+            clean.tidy({}, dry=False, conf={**CONF, "tmp_globs": ["tmp" + "[a-z0-9_]" * 8, "feed-*"]}, env=e)
     finally:
         os.close(fd)
     assert not ok.exists() and not local.exists()

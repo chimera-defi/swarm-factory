@@ -1,5 +1,5 @@
 """requeue_needs: a dry run lists each row once; a -cont is never pinned to a lane with no slots."""
-import ops_loop  # noqa: F401  (wires the requeue hooks, as in test_core_dropped)
+from swarm import ops_loop  # noqa: F401  (wires the requeue hooks, as in test_core_dropped)
 from swarm.core import requeue as rq
 
 

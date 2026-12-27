@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 import pytest
 
@@ -160,7 +161,7 @@ def test_service_stop_saves_uncommitted_work_and_requeues_once(swarm_stack, tmp_
                      (str(repo), str(wt), "lane/s-stop-swarm", base)))
     monkeypatch.setattr(run.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
     try:
-        run.on_term(15, None)   # the real service-stop handler
+        run.on_term(15, None); run._execute.stop_all()   # the real service stop
     except SystemExit:
         pass
     finally:
@@ -264,11 +265,11 @@ def test_groom_folds_exact_duplicates_keeps_every_asker_and_never_requeues_a_dro
                                                                                  fake_bin):
     stack = swarm_stack(LANES)
     root, run = boot(stack, fake_bin)
-    o = stack.load("ops_loop")
+    o = stack.load("swarm.ops_loop")
     repo = mkrepo(tmp_path / "repo")
     body = "Find one real bug in the parser and fix it."
     put_brief(root / "queue", "audit-aaa-1223", repo, body)
-    put_brief(root / "queue", "audit-bbb-1223", repo, body)   # exact duplicate (same brief_key)
+    put_brief(root / "queue", "audit-bbb-1223", repo, body)   # exact duplicate
     put_brief(root / "queue", "hunt-ccc-1223", repo, "Hunt for bugs in the parser.")
     put_brief(root / "queue", "hunt-ccc-1223-cont", repo, "Continue hunt-ccc-1223.")
 
@@ -284,6 +285,18 @@ def test_groom_folds_exact_duplicates_keeps_every_asker_and_never_requeues_a_dro
     before = sorted(p.name for p in (root / "queue").glob("*.md"))
     run.recover_taken()   # a dropped brief must not be requeued by the recovery pass
     assert sorted(p.name for p in (root / "queue").glob("*.md")) == before, "a dropped brief came back"
+
+
+def test_two_briefs_with_one_text_and_different_commands_are_two_jobs(swarm_stack, tmp_path, fake_bin):
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    repo, body = mkrepo(tmp_path / "repo"), "Run the command and report what it prints."
+    put_brief(root / "queue", "audit-a-1", repo, body, extra="where: sandbox\nrun: make a\n")
+    put_brief(root / "queue", "audit-b-1", repo, body, extra="where: sandbox\nrun: make b\n")
+    put_brief(root / "queue", "audit-c-1", repo, body, extra="where: sandbox\nrun: make b\npriority: 3\n")   # only its place in the queue differs
+    stack.load("swarm.ops_loop").groom({}, dry=False, conf={})
+    left = {p.stem for p in (root / "queue").glob("*.md")}
+    assert "audit-a-1" in left and len(left & {"audit-b-1", "audit-c-1"}) == 1, left
 
 
 def test_blocked_brief_at_the_queue_head_does_not_stop_later_briefs(swarm_stack, tmp_path, fake_bin):
@@ -331,7 +344,7 @@ def test_sigterm_requeues_oom_requeues_once_and_scope_oom_maps_rc(swarm_stack, f
     run.STOPPING[0] = 0
     run.SPACING = 0
     monkeypatch.setattr(run, "host_busy", lambda: False)
-    monkeypatch.setattr(run, "claude_meter", lambda: 0)
+    monkeypatch.setattr(run, "plan_used", lambda lane: 0)
     monkeypatch.setattr(run, "go_ok", lambda: True)
     run.cap["free"], run.stepped["free"] = 1, 1e12
     run.tried.clear()
@@ -363,13 +376,13 @@ def test_sigterm_requeues_oom_requeues_once_and_scope_oom_maps_rc(swarm_stack, f
 
 def test_provider_outage_and_credit_depletion_pause_only_no_operator_row(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({
-        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
-        "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1),
+        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1, billing="payg"),
+        "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1, billing="payg"),
     })
     root, run = boot(stack, fake_bin)
-    ops_loop = stack.load("ops_loop")
+    ops_loop = stack.load("swarm.ops_loop")
     monkeypatch.setattr(ops_loop, "LEDGER", root)
-    (root / "OPERATOR_TODO.md").write_text("# Operator to-do\n## ONE SITTING\n")
+    (root / "TODO.md").write_text("# Operator to-do\n## Next\n")
 
     def set_out(out, rc=1):
         fake_bin.add("opencode", f'echo "{out}"; exit {rc}')
@@ -388,19 +401,19 @@ def test_provider_outage_and_credit_depletion_pause_only_no_operator_row(swarm_s
     state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state == "quota" and run.paused["deepseek"] > time.time() + 4 * 3600 and run.paused.get("zen", 0) <= time.time(), (state, run.paused)
     run.run("deepseek", {"id": "tcr2", "cwd": str(root), "brief": "x\n", "opts": {}})
-    todo = (root / "OPERATOR_TODO.md").read_text()
+    todo = (root / "TODO.md").read_text()
     assert "zen credit" not in todo and "top up" not in todo, todo
 
 
 def test_credit_depleted_paid_lane_pauses_only_itself_and_lets_siblings_work(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({
-        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
-        "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1),
+        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1, billing="payg"),
+        "zen": lane(tool="opencode", model="opencode/zen", gateway="zen", cap=1, billing="payg"),
     })
     root, run = boot(stack, fake_bin)
-    ops_loop = stack.load("ops_loop")
+    ops_loop = stack.load("swarm.ops_loop")
     monkeypatch.setattr(ops_loop, "LEDGER", root)
-    (root / "OPERATOR_TODO.md").write_text("# Operator to-do\n## ONE SITTING\n")
+    (root / "TODO.md").write_text("# Operator to-do\n## Next\n")
     fake_bin.add("opencode", 'echo "Error: CREDIT_DEPLETED"; exit 1')
     state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state == "quota", state
@@ -408,15 +421,17 @@ def test_credit_depleted_paid_lane_pauses_only_itself_and_lets_siblings_work(swa
     fake_bin.add("opencode", "echo ok")
     state2, _, _ = run.run("zen", {"id": "tok", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state2 == "ok", state2
-    todo = (root / "OPERATOR_TODO.md").read_text()
+    todo = (root / "TODO.md").read_text()
     assert "credit" not in todo.lower() and "top up" not in todo.lower(), todo
 
 
-def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_path):
+def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_path, monkeypatch):
     stack = swarm_stack({"free": lane(cap=3)})
     root = stack.root
     run = stack.load("run")
     point_root(root, run)
+    from swarm.core import config
+    monkeypatch.setattr(config, "_block", lambda name, real=config._block: {**real(name), "noop_ok_prefixes": ["ul-", "oprepeat-", "bundle-", "prep-land", "surge-prep-land", "land-"]} if name == "site" else real(name))
 
     resolve = {"id": "rb-swarm-fix-statusdate-1221-2",
                "brief": "resolve conflicts of lane/x onto main, keep both intents, run tests\nOn your worktree rebase lane/x onto main, resolve every conflict and commit. Last line: REPORT: sha.",
@@ -430,10 +445,10 @@ def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_pat
     assert run.build_noop(build, "commits=0 sha=abc", "") is True
     assert run.build_noop(build, "commits=1 sha=abc dirty=0", "REPORT: made no changes to other files") is False
     assert run.build_noop(build, "commits=0 sha=abc", "REPORT: nothing changed") is True
-    assert run.noop_task({"id": "ul-sw-coorch-1a-1221", "brief": "Bring lane/a onto main.\n", "opts": {}}) is False
+    assert run.noop_task({"id": "ul-sw-desk-1a-1221", "brief": "Bring lane/a onto main.\n", "opts": {}}) is False
 
     for sweep in ("bundle-repo-a-12210934", "bundle-repo-b-12211034-rq", "oprepeat-20261221T063000Z",
-                  "oprepeat-20261221T063000Z-rq", "res-sec-portfolio-app-t122103",
+                  "oprepeat-20261221T063000Z-rq", "res-sec-shop-app-t122103",
                   "res-slim-bench-cont-cont", "resb-x-1221", "sec-remote-r3-1221c", "sec-remote-r3-1221c-rq-cont"):
         t = {"id": sweep, "brief": "Fix the parser bug.\n", "opts": {}}
         assert run.noop_task(t) is False, sweep
@@ -442,7 +457,7 @@ def test_noop_expected_for_resolvers_sweeps_and_maintenance(swarm_stack, tmp_pat
     for jid, fname, text in (
         ("bundle-repo-a-12210934", "bundle.log", "REPORT: merged=none skipped=all 7\n"),
         ("oprepeat-20261221T063000Z", "oprep.log", "REPORT: already carry the pointer\n"),
-        ("res-sec-portfolio-app-t122103", "resse.log", "REPORT: already merged\n"),
+        ("res-sec-shop-app-t122103", "resse.log", "REPORT: already merged\n"),
         ("sec-remote-r3-1221c", "sec.log", "REPORT: sec-remote nothing to do\n"),
     ):
         (root / "out" / fname).write_text(text)
@@ -570,7 +585,7 @@ def test_split_on_fail_is_dropped(swarm_stack, fake_bin, monkeypatch):
     run.STOPPING[0] = 0
     run.SPACING = 0
     monkeypatch.setattr(run, "host_busy", lambda: False)
-    monkeypatch.setattr(run, "claude_meter", lambda: 0)
+    monkeypatch.setattr(run, "plan_used", lambda lane: 0)
     monkeypatch.setattr(run, "go_ok", lambda: True)
     run.cap["free"], run.stepped["free"] = 1, 1e12
     run.tried.clear()
@@ -678,7 +693,7 @@ def test_a_job_worktree_is_never_clobbered_and_held_is_never_a_base(swarm_stack,
 def test_a_stale_job_is_requeued_once_then_reported_stuck(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack(LANES)
     root, _ = boot(stack, fake_bin)
-    import ops_loop as o
+    from swarm import ops_loop as o
     point_root(root, o)
     stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
     for tid in ("st1", "st2-rq"):
@@ -704,7 +719,7 @@ def test_a_stale_job_is_requeued_once_then_reported_stuck(swarm_stack, fake_bin,
 def test_a_stalled_review_is_requeued_once_then_reported_stuck(swarm_stack, tmp_path, monkeypatch):
     stack = swarm_stack(LANES)
     root = stack.root
-    import ops_loop as o
+    from swarm import ops_loop as o
     point_root(root, o)
     stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
     for tid in ("rv-st", "rv-two-rq"):
@@ -728,7 +743,7 @@ def test_a_stalled_review_is_requeued_once_then_reported_stuck(swarm_stack, tmp_
 
 def test_a_stalled_review_is_not_requeued_while_its_original_is_taken(swarm_stack, tmp_path, monkeypatch):
     stack = swarm_stack(LANES)
-    root, run, o = stack.root, stack.load("run"), stack.load("ops_loop")
+    root, run, o = stack.root, stack.load("run"), stack.load("swarm.ops_loop")
     point_root(root, run); point_root(root, o)
     stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
     body = f"cwd: {tmp_path}\nlane: any\nIndependent review of commits main..HEAD.\n"
@@ -783,11 +798,31 @@ def test_service_stop_saves_the_other_jobs_when_one_save_fails(swarm_stack, tmp_
     monkeypatch.setattr(run.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
     try:
         with pytest.raises(SystemExit):
-            run.on_term(15, None)
+            run._execute.stop_all()
     finally:
         proc.kill(); proc.wait()
     assert (root / "queue" / "good-cont.md").exists(), "one broken save must not abandon the next job's work"
     assert (root / "queue" / "bad.md").exists(), "the job whose save failed goes back to the queue"
+
+
+def test_a_stop_signal_returns_at_once_and_one_stuck_save_does_not_cost_the_other_jobs(swarm_stack, tmp_path, fake_bin, monkeypatch):
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    stuck, saved = threading.Event(), []
+    for tid in ("a-stuck", "good1", "good2"):
+        (root / "taken" / f"{tid}.md").write_text(f"cwd: {tmp_path}\nlane: any\nFix the bug.\n")
+        run.live.append((types.SimpleNamespace(wait=lambda timeout: 0), "laneA", {"id": tid}, None))
+    monkeypatch.setattr(run, "kill_job", lambda *a: None)
+    monkeypatch.setattr(run._execute, "stop_job", lambda lane_, task, tree: stuck.wait(20) if task["id"] == "a-stuck" else saved.append(task["id"]))
+    monkeypatch.setattr(run.os, "_exit", lambda code: None)
+    try:
+        run.on_term(15, None)
+        assert run.pools.STOPPING[0] and not saved, "the handler only asks for the stop"
+        run._execute.stop_all(budget=0.5)
+        assert sorted(saved) == ["good1", "good2"]
+        assert (root / "taken" / "a-stuck.md").exists(), "a save that is still running is left to the next start"
+    finally:
+        stuck.set(); run.pools.STOPPING[0] = False; run.live.clear()
 
 
 def test_core_tick_runs_with_every_operator_addon_off(swarm_stack, tmp_path, fake_bin):
@@ -818,19 +853,29 @@ def test_core_tick_runs_with_every_operator_addon_off(swarm_stack, tmp_path, fak
     assert called == []
 
 
-def test_the_tick_queues_no_filler_probe_brief():
-    """Operator 21 Dec: real work only. The filler-probe enqueue is deleted and the tick no longer calls it."""
+def test_the_tick_queues_no_filler_probe_brief(tmp_path, monkeypatch):
+    """Operator 21 Dec: real work only. The filler-probe enqueue is deleted and a tick on an empty stack queues nothing."""
+    import argparse
     import inspect
-    import feed
+    from swarm.addons import feed
     import swarm.cli as cli
     assert not hasattr(feed, "enqueue_probes") and not hasattr(feed, "PROBE_TASK"), "the filler-probe path must stay deleted"
     assert "enqueue_probes" not in inspect.getsource(cli.cmd_tick)
     assert "enqueue_probes" not in inspect.getsource(cli._cmd_tick)
+    for d in ("queue", "taken", "done", "queue-parked", "live", "out"):
+        (tmp_path / d).mkdir()
+    sw = cli
+    for name, value in {"ROOT": tmp_path, "load": lambda: {"tick": {}, "lanes": {}}, "cmd_land": lambda a: None, "cmd_nudge": lambda a: None, "cmd_status": lambda a: None}.items():
+        monkeypatch.setattr(sw, name, value)
+    monkeypatch.setattr(sw.mirror, "tick_sync", lambda *a, **k: None)
+    monkeypatch.setattr(sw.subprocess, "run", lambda *a, **k: None)
+    sw.cmd_tick(argparse.Namespace(json=False))
+    assert list((tmp_path / "queue").iterdir()) == []
 
 
 def test_a_balance_402_holds_the_lane_or_gateway_even_with_a_live_probe_marker(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({
-        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1),
+        "deepseek": lane(tool="opencode", model="opencode/deepseek", gateway="zen", cap=1, billing="payg"),
         "free": lane(tool="opencode", model="opencode/free", gateway="free", cap=1, cost="free"),
     })
     root, run = boot(stack, fake_bin)
@@ -872,7 +917,7 @@ def test_a_zen_free_limit_stream_error_holds_the_free_gateway_for_the_balance_ho
 def test_stale_retry_skips_failures_but_allows_restart_kills(swarm_stack, monkeypatch):
     stack = swarm_stack({**LANES, "laneC": lane(tool="opencode", model="test/c", gateway="test", cap=1, privacy="any")})
     root = stack.root
-    import ops_loop as o
+    from swarm import ops_loop as o
     point_root(root, o)
     stamp = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).strftime("%Y-%m-%dT%H:%MZ")
     (root / "done" / "fix-cont.md").write_text(f"cwd: {root}\nlane: any\nFix the parser bug.\n")

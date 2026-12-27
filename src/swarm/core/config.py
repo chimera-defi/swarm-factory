@@ -14,10 +14,17 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+from . import tools
+
 ROUTING_NAME = "routing.json"   # filename only, for callers that recognise a swarm dir
 
 def _env_path():
-    return pathlib.Path(os.environ.get("SWARM_ROUTING") or pathlib.Path(os.environ.get("CRSS_HOME") or "~/.config/crss").expanduser() / "routing.json")
+    """SWARM_ROUTING, else ~/.config/swarm/routing.json; an installation that only has the older folder keeps using it."""
+    if named := os.environ.get("SWARM_ROUTING"): return pathlib.Path(named)
+    if home := os.environ.get("CRSS_HOME"): return pathlib.Path(home).expanduser() / ROUTING_NAME
+    old = pathlib.Path("~/.config/crss").expanduser() / ROUTING_NAME
+    new = pathlib.Path("~/.config/swarm").expanduser() / ROUTING_NAME
+    return old if old.exists() and not new.exists() else new
 
 PATH = _INIT_PATH = _env_path()
 LANE_KEYS = {"tool", "model", "gateway", "privacy", "cap", "time_limit_s", "cost"}
@@ -26,11 +33,11 @@ HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier
 OPTIONAL_KEYS = HEADER_KEYS - {"cwd", "lane"}   # header lines that may follow the cwd:/lane: pair
 # Scheduler/tool tuning knobs live in routing.json "tuning" (or the matching schedule/limits/tick key); these are only fallbacks for older configs.
 TUNING_DEFAULTS = {
-    "skip_superseded_reviews": True, "job_token_cap": 54_000_000,
+    "skip_superseded_reviews": True, "job_token_cap": 0,
     "max_attempts": 4, "rate_attempts": 4, "go_max_age_s": 5 * 3600, "meter_retry_s": 300,
     "mem_reserve_kb": 1_000_000, "heavy_bytes": 10_000_000, "hamster_max": 26000,
     "default_priority": 5, "provider_retry_s": 60, "after_grace_s": 120, "stream_quiet_s": 20,
-    "stall_work_s": 300, "stall_review_s": 900, "stall_devin_s": 1800,
+    "stall_work_s": 300, "stall_review_s": 900,
 }
 
 GIT_CACHE = {}   # (tag, repo, args) -> (ts, (rc, value)): read-only git repeats within one process, cleared before any mutating call
@@ -38,10 +45,9 @@ _FILE_CACHE = {}   # (path, mtime_ns, size) -> text: a file's bytes are cached w
 _GIT_WRITE_CMDS = frozenset("checkout switch merge rebase cherry-pick cherry commit push fetch pull update-ref tag stash clean restore apply am gc prune worktree symbolic-ref mv rm reset revert replace notes filter-branch bisect bundle".split())
 _BRANCH_WRITE_FLAGS = ("-d", "-D", "-f", "-m", "-M", "--force", "--delete", "--move", "--set-upstream", "--set-upstream-to", "--edit-description", "--unset-upstream")
 
-BUILD_RETRY_STRONG = ("fireworks", "godeepseek", "commandcode")
 NOOP_RETRY_LINE = ("A previous attempt on {lane} made no changes; if you still find nothing to change, "
                    "say exactly why with file:line evidence.")
-NOOP_EXPECTED_KINDS = ("rv", "res-", "resb-", "rb-", "rbb-", "ul-", "bundle-", "prep-land", "surge-", "probe-", "split-", "supply-", "land-", "landprep-", "landhost-", "tri-")
+GENERATED_NOOP_IDS = ("rv", "res-", "resb-", "rb-", "rbb-", "split-", "surge-", "supply-", "landprep-", "landhost-")   # ids the swarm gives jobs that may end without a change
 REPORT_ONLY_TEXT = re.compile(r"(?im)(?:^[ \t]*(?:(?:report|read)[-_ ]?only|readonly)[ \t]*:|^[ \t]*(?:mode|type|task)[ \t]*[:=][ \t]*(?:report|read)[-_ ]?only\b|\bthis (?:is|brief is) (?:a )?(?:report|read)[-_ ]?only\b|\b(?:report|read)[-_ ]?only (?:task|scan|audit|analysis|brief|report|sweep|reconciliation)\b|\bwrite (?:the |a |an )?(?:tsv|report|verdict|backlog|reconciliation)\b[^\n]{0,80}\.(?:tsv|csv|md)\b|\bdo not\s+(?:delete\s+or\s+move|delete|move|change|modify|touch)\s+any\s+(?:ref|refs|branch|branches)\b|\breport only\b[^\n]{0,40}\bno (?:code|files?|repo) (?:change|edit)|\bno code change\b|\bno (?:files?|repo) changes?\b(?! (?:outside|other than|except|beyond|besides|to|in)\b)|\bchange no (?:code|files?)\b|\bcommit nothing\b|\bwrite nothing\b(?! (?:outside|other than|else|except|beyond|besides|but)\b)|\ba check only(?=[ \t]*(?:[.;,)]|$))|\bcheck[- ]only (?:job|task|brief)\b|\bno files? (?:written|changed)\b|\bread[- ]only\b[^\n]{0,30}\b(?:task|scan|audit|analysis|review|triage|report|sweep|reconciliation|brief)\b|\b(?:task|scan|audit)\s*[:(-]\s*read[- ]only\b|\b(?:analysis|review|triage|brief)\b[^\n]{0,10}\bread[- ]only\b|\bread only\b[,;:]?[^\n]{0,20}\b(?:one )?report\b|\bif (?:the )?(?:finding|point|problem|issue|gain)\b[^\n]{0,60}\b(?:does not reproduce|not reproduce|negligible)\b)")
 # the brief itself is said to write nothing, as its own statement; "no code change" or "write nothing in src/" is what a docs build says
 WRITES_NOTHING = re.compile(r"(?im)(?:^[ \t]*(?:(?:report|read)[-_ ]?only|readonly)[ \t]*:|^[ \t]*(?:mode|type|task)[ \t]*[:=][ \t]*(?:report|read)[-_ ]?only\b|(?:^|[.;:][ \t]+)[ \t]*(?:this is )?(?:an? |one )?(?:report|read)[-_ ]?only (?:task|scan|audit|analysis|brief|report|sweep|reconciliation|review|triage)\b|\b(?:commit|write) nothing(?=[ \t]*(?:[.;,)]|$))|\ba check only(?=[ \t]*(?:[.;,)]|$))|\bcheck[- ]only (?:job|task|brief)(?=[ \t]*(?:[.;,)]|$)))")
@@ -50,20 +56,18 @@ _REQUIRED_HOLD_KEYS = ("repo", "owner", "until", "why")
 
 # Everything about one installation (session names, the bus, its own paths) is the routing file's "site" block; these are the neutral values.
 SITE_NEUTRAL = {
-    "audit": "audit",   # ignored by mailbox-watch
+    "audit": "audit",
     "launcher": "launcher", "coordinator": "coordinator", "status": "swarm-status", "fallback": "swarm-status",
     "org": "", "bus": "",   # path of the message-bus CLI; empty posts nothing
     "owners": {}, "desks": {}, "base_owners": [],
     "priv_reports": "~/.swarm/priv_reports", "rulings": "~/.swarm/rulings", "workspace_roots": [],
-    "opencode_key": "~/secrets/opencode_api.key", "token_usage": "", "private_paths": [], "routing_docs": [],
-    "crss_repo": "claude-remote-session-skill",
-    "notify_op": "~/.local/bin/notify-op", "mergiraf_bin": "~/.local/bin/mergiraf",
-    "mailbox_usage": "~/.local/state/agent-host-mailbox-watch/usage.json",
-    "opencode_db": "~/.local/share/opencode/opencode.db", "omp_key": "~/secrets/omp_api.key",
-    "agent37_key": "~/secrets/agent37_api.key", "hamster_secrets": "~/secrets/tryhamster",
-    "doctor_cache": "~/.cache/swarm-doctor", "mailbox_registry": "~/.config/agent-host/mailbox-owners.json",
-    "meters_file": "~/.config/crss/meters.json", "sysstat_dir": "/var/log/sysstat",
-    "secrets_dir": "~/secrets", "local_state": "~/.local/state", "ledger": "", "drafts": "",
+    "opencode_key": "~/.config/swarm/secrets/opencode.key", "token_usage": "", "private_paths": [], "routing_docs": [],
+    "mergiraf_bin": "~/.local/bin/mergiraf", "mailbox_usage": "",
+    "opencode_db": "~/.local/share/opencode/opencode.db", "omp_key": "~/.config/swarm/secrets/omp.key",
+    "agent37_key": "~/.config/swarm/secrets/agent37.key", "hamster_secrets": "~/.config/swarm/secrets/hamster",
+    "doctor_cache": "~/.cache/swarm-doctor", "mailbox_registry": "",
+    "meters_file": "~/.config/swarm/meters.json", "sysstat_dir": "/var/log/sysstat",
+    "local_state": "~/.local/state", "ledger": "", "drafts": "",
     "hamster_instance": "", "hamster_org": "",
     "retired": {},   # seat that is gone -> the successor that reads its mail
     "own_sessions": [],   # name prefixes of the sessions restarted last
@@ -74,19 +78,14 @@ SITE_NEUTRAL = {
     "usual_places": [], "project_prefixes": [],
     "box_host": "", "box_key": "",   # ssh target and key of the CPU box the load alarm reads; empty host skips it
 }
-_ROLE_WARNED = set()
 
 
 def role(key):
-    """Configured session name for a swarm role (launcher, coordinator, swarm desk = site.desks.swarm else fallback) or site key (org); empty, with one log line naming the missing key, when unset. Retired seats map to their successor."""
+    """Configured session name for a swarm role (launcher, coordinator, swarm desk = site.desks.swarm else fallback) or site key (org); empty when unset: whoever asks skips that step. Retired seats map to their successor."""
     desks = site("desks") or {} if key == "swarm" else {}
     value, label = (desks.get("swarm") or site("fallback"), "desks.swarm" if desks.get("swarm") else "fallback") if key == "swarm" else (site(key), key)
     value = str(value or "").strip()
-    if not value or value == SITE_NEUTRAL.get(label):
-        if label not in _ROLE_WARNED:
-            _ROLE_WARNED.add(label); print(f"config: site.{label} is missing", file=sys.stderr)
-        return ""
-    return successor(value)
+    return "" if value == SITE_NEUTRAL.get(label) else successor(value)
 
 
 _CFG_CACHE = {}   # (path, mtime_ns, size) -> parsed config: site() is read for every queued brief on every tick
@@ -111,7 +110,7 @@ def _block(name):
 
 
 def burn(key, default):
-    """A number of the burn tier in force (burn-tier beside the config, written by the burn-tier tool); default when no tier is set or it has ended."""
+    """A number of the burn tier in force: an optional file burn-tier beside the config, {"numbers": {...}, "until": epoch}; default when there is none or it has ended."""
     try:
         rec = json.loads(_env_path().with_name("burn-tier").read_text())
         ended = rec.get("until") is not None and time.time() >= rec["until"]
@@ -137,14 +136,18 @@ def status_recipient():
 
 
 def review_rule():
-    """(two reviews must agree, a reviewer must not use the model of the build or of the other review): the config's `review` block; off by default."""
+    """(two reviews, another model reviews): the `review` block, off by default. Both say land, but after a change one land on the current content is enough."""
     r = _block("review")
     return r.get("count", 1) == 2, r.get("other_model", False) is True
 
 
+def has_checkout(lane_conf):   # can it open the repo and run tests? a one-prompt API tool cannot
+    return lane_conf.get("checkout", tools.of(lane_conf).checkout)
+
+
 def review_shrink():
-    """True when ASKS 974 skips reviews of low-risk docs-only diffs and shrinks tiny code reviews: review.shrink_low_risk, on unless false."""
-    return _block("review").get("shrink_low_risk", True) is not False
+    """True when low-risk docs-only diffs skip their review and tiny code reviews are shortened: review.shrink_low_risk."""
+    return _block("review").get("shrink_low_risk", False) is True
 
 
 def site_path(key):
@@ -256,6 +259,7 @@ SECTION_RULES = {
     "frames": (
         ("enabled", bool, None, "frames.enabled must be true or false"),
         ("ab", "number?", lambda v: v is None or 0 <= v <= 1, "frames.ab must be a number 0..1"),
+        ("eval_gate", bool, None, "frames.eval_gate must be true or false"),
         ("off_lanes", list, None, "frames.off_lanes must be a list of lanes"),
         ("build_good", bool, None, "frames.build_good must be true or false"),
     ),
@@ -281,18 +285,24 @@ def _validate_sections(cfg, errors):
             bag = cfg[section]
             if isinstance(bag, dict): errors.extend(_violations(bag, rules))
             else: errors.append(f"{section} must be an object")
+    bag = lambda section, key: (cfg.get(section) if isinstance(cfg.get(section), dict) else {}).get(key)
+    marks = bag("privacy", "markers")
+    for key, patterns in (("privacy.markers", list(marks.values()) if isinstance(marks, dict) else marks), ("review.sensitive", bag("review", "sensitive"))):
+        try: [re.compile(p) for p in patterns or []]
+        except (re.error, TypeError) as e: errors.append(f"{key}: not a regular expression: {e}")
 
 
 def _validate_lane(name, l, errors):
     err = errors.append
+    if tools.ready() and not tools.of(l).needs_model: l.setdefault("model", None)
     if not LANE_KEYS <= set(l): err(f"lane {name} lacks {sorted(LANE_KEYS - set(l))}")
     if l.get("privacy") not in ("public", "safe", "any"): err(f"lane {name} privacy")
     if "sandbox" in l and not isinstance(l.get("sandbox"), bool): err(f"lane {name} sandbox must be true or false")
-    if l.get("tool") not in ("grok", "subq") and not l.get("model"): err(f"lane {name} needs a model")
+    if why := tools.problem(l): err(f"lane {name} {why}")
     if "pool" in l and str(l.get("reset", "")).partition(":")[0] not in ("rolling", "daily", "weekly", "monthly"): err(f"lane {name} pool needs reset")
     if "key" in l and "base_url" not in l: err(f"lane {name} key needs base_url")
     if (max_cap := l.get("max_cap")) is not None:
-        if msg := _number_problem(max_cap, f"lanes.{name}.max_cap", 0, 8): err(msg)
+        if msg := _number_problem(max_cap, f"lanes.{name}.max_cap", 0, None): err(msg)
         cap = l.get("cap")
         if _is_number(max_cap) and _is_number(cap) and cap > max_cap:
             err(f"lanes.{name}.cap must be <= max_cap (got {cap} > {max_cap})")
@@ -323,8 +333,8 @@ def _validate_lane(name, l, errors):
 
 def _validate_routing(cfg):
     errors = []
-    errors.extend(f"{k}: required section must be an object" for k in ("lanes", "kinds", "repos", "quota", "schedule") if not isinstance(cfg.get(k), dict))
-    if isinstance(cfg.get("schedule"), dict) and (msg := _number_problem(cfg["schedule"].get("total"), "schedule.total", 0, 30, required=True)):
+    errors.extend(f"{k}: required section must be an object" for k in ("lanes", "kinds", "repos", "schedule") if not isinstance(cfg.get(k), dict))
+    if isinstance(cfg.get("schedule"), dict) and (msg := _number_problem(cfg["schedule"].get("total"), "schedule.total", 0, None, required=True)):
         errors.append(msg)
     lanes = cfg["lanes"] if isinstance(cfg.get("lanes"), dict) else {}
     for name, l in lanes.items():
@@ -334,7 +344,7 @@ def _validate_routing(cfg):
         if not isinstance(order, (list, tuple, set)) or not set(order) <= set(lanes):
             errors.append(f"kind {kind} names an unknown lane")
     repos = cfg.get("repos") if isinstance(cfg.get("repos"), dict) else {}
-    errors.extend(f"repos.{k}" for k in ("workspace", "public", "safe", "private", "shared_dirs") if k not in repos)
+    errors.extend(f"repos.{k}: required" for k in ("workspace", "public", "safe", "private", "shared_dirs") if k not in repos)
     si = repos.get("shared_inputs")
     if si is not None:
         if not isinstance(si, dict) or not all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) and x for x in v) for k, v in si.items()):
@@ -342,16 +352,17 @@ def _validate_routing(cfg):
     if "parallel" in repos and not (isinstance(repos["parallel"], bool) or _str_list(repos["parallel"])):
         errors.append("repos.parallel must be true or a list of repo dirs")
     _validate_sections(cfg, errors)
-    frame_keys = {"head", "tail", "name", "version", "measure", "next", "share", "append", "lanes", "kinds", "ids", "requires"}
-    for section in ("frames", "templates"):
-        bag = cfg.get(section) if isinstance(cfg.get(section), dict) else {}
+    frame_keys = {"head", "tail", "name", "version", "measure", "next", "share", "salt", "append", "lanes", "kinds", "ids", "requires"}
+    part = lambda bag, key: bag[key] if isinstance(bag.get(key), dict) else {}
+    frames = part(cfg, "frames")
+    for section, bag in (("frames", {k: v for k, v in frames.items() if k not in ("salts", "templates")}), ("frames.templates", part(frames, "templates")), ("templates", part(cfg, "templates"))):
         for k, v in bag.items():
             if isinstance(v, dict) and not set(v) <= frame_keys: errors.append(f"{section}.{k} keys")
             if isinstance(v, dict) and isinstance(v.get("next"), dict) and not set(v["next"]) <= frame_keys: errors.append(f"{section}.{k}.next keys")
     if "tuning" in cfg:
         t = cfg.get("tuning")
         if not isinstance(t, dict): errors.append("tuning must be an object")
-        else: errors.extend(f"tuning.{k} must be a non-negative number" for k, v in t.items() if not (_is_number(v) and v >= 0))
+        else: errors.extend(f"tuning.{k} must be a non-negative number or true/false" for k, v in t.items() if not (isinstance(v, bool) or _is_number(v) and v >= 0))
     if "review" in cfg:
         r = cfg["review"] if isinstance(cfg["review"], dict) else {"count": 0}
         if type(r.get("count", 1)) is not int or r.get("count", 1) not in (1, 2) or not isinstance(r.get("other_model", False), bool) or not isinstance(r.get("shrink_low_risk", True), bool): errors.append("review must be {count: 1 or 2, other_model: true or false, shrink_low_risk: true or false}")
@@ -376,6 +387,7 @@ def _read(path):
     errors = validate(r)
     if errors:
         raise SystemExit(f"routing file {path} is bad: " + "; ".join(errors))
+    r["repos"]["workspace"] = os.path.expanduser(r["repos"].get("workspace") or "~")
     return r
 
 
@@ -540,14 +552,22 @@ def reexec_uv(script):
     except OSError: pass
 
 
+def noop_ids():
+    """Id prefixes of jobs that may end without a change: the swarm's own and site.noop_ok_prefixes."""
+    return tuple(dict.fromkeys((*GENERATED_NOOP_IDS, *(_block("site").get("noop_ok_prefixes") or ()))))
+
+
+NOOP_EXPECTED_KINDS = noop_ids()   # for the SQL views, fixed at start
+
+
 def noop_expected(jid):
     """True for resolver/merge/maintenance/landing briefs whose no-diff ending is their answer, never a lane no-op."""
-    return bool(jid) and jid.startswith(NOOP_EXPECTED_KINDS)
+    return bool(jid) and jid.startswith(noop_ids())
 
 
 def report_only(jid="", text=""):
     """True for landing/read-only/report-only and conflict/rebase briefs whose no-change ending is the requested answer, never a lane no-op."""
-    return bool((jid and jid.startswith(("land-", "landprep-", "landhost-"))) or (text and (REPORT_ONLY_TEXT.search(text) or CONFLICT_OR_REBASE.search(text) or re.search(r"(?m)^run:", text))))
+    return bool((jid and jid.startswith(tuple(p for p in noop_ids() if p.startswith("land")))) or (text and (REPORT_ONLY_TEXT.search(text) or CONFLICT_OR_REBASE.search(text) or re.search(r"(?m)^run:", text))))
 
 
 ALREADY_DONE_TEXT = re.compile(
@@ -619,14 +639,14 @@ def allow_nochange_answered(brief, log_text=""):
 
 
 def rulings_wanted(jid, brief):
-    """How many branches a residue-*/rnl-* brief asks a ruling for; 0 for any other brief."""
+    """How many branches a brief asks a ruling for (it says "one row per branch, all N", or names a rulings/*.tsv file and lists the branches); 0 for any other brief."""
     m = re.search(r"one row per branch, all (\d+)", brief or "")
-    want = int(m[1]) if m else len(re.findall(r"^- \S+ [0-9a-f]{7,40}\b", brief or "", re.M))
-    return want if jid and jid.startswith(("residue-", "rnl-")) else 0
+    if m: return int(m[1])
+    return len(re.findall(r"^- \S+ [0-9a-f]{7,40}\b", brief, re.M)) if re.search(r"/rulings/[\w.-]+\.tsv", brief or "") else 0
 
 
 def rulings_done(jid, brief, log_text="", rulings_dir=None):
-    """True when a residue-*/rnl-* brief returned a ruling row for every branch it names, in its RULINGS file or log TSV block."""
+    """True when such a brief returned a ruling row for every branch it names, in its RULINGS file or log TSV block."""
     brief = brief or ""
     if not (want := rulings_wanted(jid, brief)): return False
     named = re.search(r"/rulings/([\w.-]+\.tsv)", brief)   # the file name can differ from the id (case, a redo of an earlier batch)
@@ -639,18 +659,36 @@ def rulings_done(jid, brief, log_text="", rulings_dir=None):
     return len({tuple(l.split("\t")[:key]) for l in rows if l.count("\t") >= 2 and not l.lower().startswith(("branch\t", "repo\t"))}) >= want
 
 
+FAST_NOWORK_S = 30      # a no_work this fast never really tried: it spends no lane attempt (12-26 blood-pkgv)
+FAST_NOWORK_BOUNCE = 2   # free bounces per base before the lane spends attempts again
+
+def fast_nowork_row(c):
+    """True for a no_work STATUS row that ended in under FAST_NOWORK_S: too fast to have tried."""
+    return len(c) > 5 and c[3] == "no_work" and re.match(r"^(\d+)s$", c[5] or "") and int(c[5][:-1]) < FAST_NOWORK_S
+
 def failed_attempt(c):
-    """Restart kills do not spend a lane attempt."""
+    """Restart kills and fast no_work do not spend a lane attempt."""
+    if fast_nowork_row(c): return False
     return len(c) > 3 and (c[3].startswith("fail") or c[3] in ("noop", "no_work")) and not re.search(r"rc=-(9|15)\b", c[3])
 
 
 def retry_lane(conf, lane, tried=()):
-    """A different build lane for a one-time -rq retry: a stronger lane in the build order first
-    (fireworks, godeepseek, commandcode), else the next lane in build order; skips lane and tried."""
-    lanes = conf.get("lanes", {})
-    order = [x for x in (conf.get("kinds", {}).get("build") or list(lanes)) if x in lanes]
+    """A different build lane for a one-time -rq retry: a lane marked strong first, else the next lane in build order; skips lane and tried."""
+    order = build_order(conf)
     cands = [x for x in order if x not in {lane, *tried}]
-    if strong := next((x for x in BUILD_RETRY_STRONG if x in cands), None): return strong
+    return pick_retry(conf, lane, order, cands)
+
+
+def build_order(conf):
+    """The build lanes in the order they are tried."""
+    lanes = conf.get("lanes") or {}
+    return [x for x in ((conf.get("kinds") or {}).get("build") or list(lanes)) if x in lanes]
+
+
+def pick_retry(conf, lane, order, cands):
+    """The candidate a second try goes to: a lane marked strong, else the next one after lane in order."""
+    lanes = conf.get("lanes") or {}
+    if strong := next((x for x in cands if isinstance(lanes[x], dict) and lanes[x].get("strong")), None): return strong
     if lane in order:
         i = order.index(lane)
         if nxt := next((x for x in order[i + 1:] + order[:i] if x in cands), None): return nxt

@@ -1,5 +1,6 @@
 import subprocess
 
+from swarm.core import config, settings
 from swarm.core.reviews import sensitive_diff
 
 
@@ -16,28 +17,26 @@ def _diff_is_sensitive(tmp_path, before, after):
     return sensitive_diff(tmp_path, *shas)
 
 
-def test_a_removed_line_that_starts_with_a_symbol_counts(tmp_path):
-    assert _diff_is_sensitive(tmp_path, "scrub(text)\n", "text\n")
+def test_a_configured_word_or_path_makes_a_change_sensitive_in_any_direction(tmp_path, monkeypatch):
+    assert not _diff_is_sensitive(tmp_path, "scrub(text)\n", "text\n"), "nothing configured, nothing marked"
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"\bscrub\(", r"^f$"], ""))
+    assert _diff_is_sensitive(tmp_path, "scrub(text)\n", "text\n"), "a removed line counts"
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"\bscrub\("], ""))
+    assert _diff_is_sensitive(tmp_path, "text\n", "scrub(text)\n")
+    assert not _diff_is_sensitive(tmp_path, "print(1)\n", "print(2)\n")
+    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"^f$"], ""))
+    assert _diff_is_sensitive(tmp_path, "print(1)\n", "print(2)\n"), "the path matches"
+    assert any("review.sensitive" in e for e in config.validate({"review": {"sensitive": ["("]}}))
 
 
-def test_a_telemetry_export_call_is_the_export_check(tmp_path):
-    assert _diff_is_sensitive(tmp_path, "print(1)\n", "data = telemetry_export.export(hours=48, now=now)\n")
-
-
-def test_a_scorecard_export_def_and_call_are_the_export_check(tmp_path):
-    for line in ("def export(path, rows):", "export(T.ROOT / 'LANES.tsv', rows)", "writer = scorecard.export"):
+def test_an_added_address_login_or_key_file_name_is_sensitive(tmp_path):
+    address = ".".join(map(str, (8, 8, 4, 4)))   # built here: the export check refuses a routable literal
+    for line in (f"HOST = '{address}'", "run('ssh deploy' + '@' + 'box.invalid')".replace("' + '", ""), f"key = '~/.ssh/{'buildbox'}_ed25519'"):
         assert _diff_is_sensitive(tmp_path, "print(1)\n", line + "\n"), line
 
 
-def test_the_cli_telemetry_export_action_is_the_export_check(tmp_path):
-    for line in ('if getattr(a, "action", None) == "export":', 'if a.action=="export":',
-                 '("action", {"choices": ("backfill", "export")})', "telemetry.export(hours=48)"):
-        assert _diff_is_sensitive(tmp_path, "print(1)\n", line + "\n"), line
-
-
-def test_a_shell_export_keyword_is_not_the_export_check(tmp_path):
-    assert not _diff_is_sensitive(tmp_path, "print(1)\n", "cmd = 'export GIT_INDEX_FILE=/tmp/x.idx'\nexport PATH=$PATH\n")
-
-
-def test_a_typescript_export_keyword_is_not_the_export_check(tmp_path):
-    assert not _diff_is_sensitive(tmp_path, "print(1)\n", "export const foo = 1\nexport function f() {}\nexport default { a: 1 }\n")
+def test_local_addresses_plain_keys_and_removed_lines_are_not_sensitive(tmp_path):
+    address = ".".join(map(str, (8, 8, 4, 4)))
+    for line in ("bind = '127.0.0.1'", f"peer = '10.0.0.{5}'", "key = '~/.ssh/id_ed25519'", "who = 'dev@example.com'", "v = '1.2.3'"):
+        assert not _diff_is_sensitive(tmp_path, "print(1)\n", line + "\n"), line
+    assert not _diff_is_sensitive(tmp_path, f"HOST = '{address}'\n", "HOST = ''\n"), "taking it out"

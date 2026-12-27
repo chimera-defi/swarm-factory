@@ -19,7 +19,7 @@ def _reviewed_branch(root, repo, tid, path):
 
 def test_ready_branches_with_reviews_stack_into_one_test(swarm_stack, tmp_path):
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     runs = tmp_path / "runs"
@@ -33,7 +33,7 @@ def test_ready_branches_with_reviews_stack_into_one_test(swarm_stack, tmp_path):
 def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, tmp_path):
     """A stack keeps scanning past branches that conflict with main so clean READY branches still share one test."""
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     runs = tmp_path / "runs"
@@ -56,7 +56,7 @@ def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, t
 
 def test_a_fast_repo_does_not_wait_behind_a_slow_one_when_the_budget_is_spent(swarm_stack, tmp_path):
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     slow, fast = mkrepo(tmp_path / "a-slow"), mkrepo(tmp_path / "z-fast")
     runs = tmp_path / "runs"
@@ -75,7 +75,7 @@ def test_a_fast_repo_does_not_wait_behind_a_slow_one_when_the_budget_is_spent(sw
 def test_fifteen_ready_branches_merge_in_one_pass_at_the_default_per_tick(swarm_stack, tmp_path):
     """The default per-repo slot count serves a hand-batch-sized stack: 15 READY branches merge in one pass."""
     root = swarm_stack({}).root
-    import merge_train
+    from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
     runs = tmp_path / "runs"

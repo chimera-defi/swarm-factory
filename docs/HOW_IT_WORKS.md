@@ -24,7 +24,7 @@ The code is in `src/swarm`. An arrow means "imports from".
 - **boxes** runs a job, or a test command, in a remote sandbox. It is optional.
 - **addons** builds reports and feedback views.
 - **adapters** reads how much model quota is left, so lanes can pause.
-- **entry scripts** (`swarm`, `run.py`, `merge_train.py`, `ops_loop.py` and others) wire the modules together.
+- **entry points**: `swarm` at the root calls `src/swarm/cli.py`, and `src/swarm/app.py` wires the modules together.
 
 ## The landing pass
 

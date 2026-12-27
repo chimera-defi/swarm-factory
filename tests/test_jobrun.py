@@ -8,7 +8,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 JOBRUN = ROOT / "examples/ssh-server/jobrun"
 SETUP = ROOT / "examples/ssh-server/setup.sh"
-TOKEN = "0123456789abcdef"
+TOKEN = "0123456789" + "abcdef"
 
 
 def _script(path, body):

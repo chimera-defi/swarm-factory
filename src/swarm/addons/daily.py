@@ -1,0 +1,97 @@
+"""The per-day readback under the weekly pulse line: seven UTC days, one line each, plus the plain-words line."""
+from __future__ import annotations
+import datetime as dt
+import re
+import sqlite3
+import subprocess
+
+UTC = dt.timezone.utc
+TEST_PATH = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$")
+
+
+def _git(root, *args):
+    try: r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired): return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _merged_lines(root, now, days):
+    """{UTC day: [commits, net non-test lines, net test lines]} for commits on the default branch of the swarm's own repo; None when git cannot read it."""
+    since = (now - dt.timedelta(days=days)).strftime("%Y-%m-%dT00:00Z")
+    branch = (_git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or "main"
+    out = _git(root, "log", "--no-merges", "--numstat", "--format=\x01%ct", f"--since={since}", branch, "--")
+    if out is None: return None
+    per = {}
+    for block in out.split("\x01")[1:]:
+        lines = block.splitlines()
+        if not lines: continue
+        day = dt.datetime.fromtimestamp(int(lines[0].strip()), UTC).strftime("%Y-%m-%d")
+        c = per.setdefault(day, [0, 0, 0]); c[0] += 1
+        for ln in lines[1:]:
+            p = ln.split("\t")
+            if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
+                c[2 if TEST_PATH.search(p[2]) else 1] += int(p[0]) - int(p[1])
+    return per
+
+
+def _landed_by_day(con, root, now, days):
+    """{day: (own repo landed, other repos landed)} from lands rows that count as landed (outcome NULL); None when the store cannot say."""
+    try:
+        own = (_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir") or "").strip()
+        since = (now - dt.timedelta(days=days)).strftime("%Y-%m-%dT00:00Z")
+        out = {}
+        for ts, repo in con.execute("SELECT substr(ts,1,10), repo FROM lands WHERE outcome IS NULL AND ts>=?", (since,)).fetchall():
+            o, x = out.get(ts, (0, 0)); out[ts] = (o + (repo == own), x + (repo != own))
+        return out
+    except sqlite3.Error: return None
+
+
+def _jobs_by_day(con, now, days):
+    """{day: (build briefs run, fresh tokens of jobs ended that day)}; None when the store lacks the columns."""
+    try:
+        since = (now - dt.timedelta(days=days)).strftime("%Y-%m-%dT00:00Z")
+        return {d: (b, t) for d, b, t in con.execute("SELECT substr(ended,1,10), sum(brief_type='build'), sum(coalesce(tok_in_fresh,0)+coalesce(tok_output,0)) FROM jobs WHERE ended>=? GROUP BY 1", (since,)).fetchall()}
+    except sqlite3.Error: return None
+
+
+def daily_rows(con, root, now, days=7):
+    """One dict per UTC day, oldest first: commits and net code/test lines merged here, builds run, share landed, landed own vs other, tokens per landed job, and the figures that are missing."""
+    merged, landed, jobs = _merged_lines(root, now, days), _landed_by_day(con, root, now, days), _jobs_by_day(con, now, days)
+    out = []
+    for i in range(days - 1, -1, -1):
+        day = (now - dt.timedelta(days=i)).strftime("%Y-%m-%d")
+        m = merged.get(day, [0, 0, 0]) if merged is not None else None
+        lo, lx = landed.get(day, (0, 0)) if landed is not None else (None, None)
+        b, tok = jobs.get(day, (0, 0)) if jobs is not None else (None, None)
+        n = None if lo is None else lo + lx
+        share = None if b in (None, 0) or n is None else n / b
+        tpl = None if tok is None or not n else tok / n
+        miss = [k for k, v in (("git", merged), ("lands", landed), ("jobs", jobs)) if v is None]
+        out.append(dict(day=day, commits=m and m[0], code=m and m[1], test=m and m[2], builds=b, landed=n, own=lo, other=lx, share=share, tok_per_land=tpl, missing=miss))
+    return out
+
+
+def _day_line(d):
+    f = lambda v, fmt="{}": "-" if v is None else fmt.format(v)
+    k = lambda v: "-" if v is None else f"{v / 1000:.0f}k"
+    share = "-" if d["share"] is None else f"{100 * d['share']:.0f}% ({d['landed']}/{d['builds']})"
+    miss = f" | MISSING {', '.join(d['missing'])}: no data for this figure" if d["missing"] else ""
+    return (f"-- day {d['day']} -- commits {f(d['commits'])} net code {f(d['code'], '{:+d}')} test {f(d['test'], '{:+d}')} lines | builds run {f(d['builds'])} | "
+            f"share landed {share} | landed own repo {f(d['own'])} vs other {f(d['other'])} | tok per landed {k(d['tok_per_land'])}{miss}")
+
+
+def _rising_line(days):
+    """Plain words when code and commits rose over the last 3 days against the 3 before and landed jobs did not. Information only."""
+    last, prev = days[-3:], days[-6:-3]
+    if any(d[k] is None for d in days for k in ("commits", "code", "landed")): return None
+    s = lambda rows, k: sum(r[k] for r in rows)
+    if not (s(last, "commits") > s(prev, "commits") and s(last, "code") > s(prev, "code")) or s(last, "landed") > s(prev, "landed"): return None
+    return (f"-- plain words -- code and commits rose over the last 3 days (commits {s(prev, 'commits')}->{s(last, 'commits')}, net code lines {s(prev, 'code'):+d}->{s(last, 'code'):+d}), "
+            f"but landed jobs did not ({s(prev, 'landed')}->{s(last, 'landed')}). Information only: nothing is held, refused or queued.")
+
+
+def daily_lines(days):
+    """One line per day, then the plain-words line when it applies."""
+    out = [_day_line(d) for d in days]
+    if days and (r := _rising_line(days)): out.append(r)
+    return out

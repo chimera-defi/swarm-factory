@@ -1,16 +1,16 @@
 """The landing pass, the one path that merges lane branches: gather items, order repos, then for each branch resolve state, stale base,
-bring it up to date with main, test, read its review state, merge or mark it tested, tidy. merge_train.py holds the entry points.
+bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
-import os, pathlib, time, types
+import fcntl, os, pathlib, time, types
 
-from swarm.core import history, task as task_store
-from swarm.core.landing import proof, ready as _rd, restack, reject as _rej
+from swarm.core import history, settings, task as task_store
+from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
 from swarm.core.landing.branch import (_active_holds, _hold_for, _hook_files, _live_hook_hold, _append_landed, _base_tid, _drop_job_reports, _drop_swarm_work, _dropped, _fork, _landed_skip, _main_ref, _moved_elsewhere, _ok_jobs, _park, _prep_repo,
-                                       _proof, _ready_rows, _report_only_branch, _resolver_id, _review_none, _review_owner, _req_id, _save, _set, _stale_base, _state, _tree_gate,
+                                       _proof, _ready_rows, _report_only_branch, _resolver_id, _review_none, _review_owner, _save, _set, _stale_base, _state, _tree_gate,
                                        _repo_owner, _undo_blocklist, _upstream, _UP, _visual_proof_gap, _worktree, _write_landing, _g, git)
 from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_count, _conflict_hash, _conflict_text, _dropped_landed, _had_brief, _how, _main_intent,
-                                        _enqueue, _queue_req_resolve, _queue_resolve, _queue_rv_resolve, _rebase_fresh_brief, _report_only_rv_conflict, _resolver_live, _review_branches,
+                                        _enqueue, _queue_resolve, _queue_rv_resolve, _rebase_fresh_brief, _report_only_rv_conflict, _resolver_live, _review_branches,
                                         _review_refs, _rv_conflict_needs_resolve, _take_review_commits, _task_text)
 from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
@@ -18,16 +18,15 @@ from swarm.core.landing.testrun import (_batch_green, _box_gap, _dirty_tracked, 
                                         _train_has_lane_commits)
 from swarm.core.paths import ROOT
 
-# Injected by merge_train.py; each default keeps this module importable and testable on its own.
+# Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                  # routing.load
-_ARCHIVE = lambda root, only: None                          # archive_land.hook
+_ARCHIVE = lambda root, only: None                          # archive.hook
 _TIDY_REAP = lambda repo, branches, root: None              # ops_loop.tidy_reap
 _DB_PATH = lambda root: None                                # telemetry db_path
 
 OPERATIONAL = ("res-", "resb-", "rb-", "rbb-", "req-", "prep-land", "surge-prep-land", "probe-", "split-")   # maintenance branches are inputs to their parent branch, not separately reviewable work
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
-TRAILER = "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 def _note_files(brst):
     """The conflicting files a waiting row's note names ('conflict: a,b'); empty when the note names none."""
@@ -61,8 +60,12 @@ class Pass:
         self.local = tuple(os.path.realpath(os.path.expanduser(str(x))) + os.sep for x in cfg.get("local_auto", []))
         self.pr_only = {os.path.realpath(os.path.expanduser(str(x))) for x in cfg.get("pr_only", [])}
         self.tests = cfg.get("tests", {}) or {}
-        self.per_tick = cfg.get("per_tick", 15)
+        self.per_tick = self.opt("landing.per_tick")
         self.tested_any = False
+
+    def opt(self, key):
+        """A landing.* setting from the config this pass was given."""
+        return settings.get(key, {"landing": self.cfg})
 
     def is_auto(self, repo):   # local_auto: job repos under these dirs with no remote can never get an owner PR
         p = os.path.realpath(repo)
@@ -93,11 +96,6 @@ class Pass:
     def _listed(self, branch):
         return any(branch == it[0] for items in self.by_repo.values() for it in items)
 
-    def _req_attempted(self, rid, brst):
-        if brst.get("req_id") == rid: return True
-        return any((self.root / d / f"{rid}.md").exists() or list((self.root / d).glob(f"{rid}-*.md"))
-                   for d in ("queue", "taken", "done", "queue-merged", "queue-parked"))
-
     def _close_dead_waiting(self, dropped):
         """A waiting-resolver row that no gather lists and whose branch is gone, dropped or already on main gets a terminal state,
         so it stops holding a place in the queue of waits; a row that is still open stays as it is."""
@@ -117,8 +115,7 @@ class Pass:
         even when its branch is no longer listed in LAND_READY/work/."""
         root = self.root
         for branch, brst in list(self.st["branches"].items()):
-            req = brst.get("state") == "requirements-stale" and brst.get("res_kind") == "requirements" and bool(brst.get("res_id"))
-            if brst.get("state") != "resolving" and not (brst.get("state") == "rv-conflict" and brst.get("res_id")) and not req: continue
+            if brst.get("state") != "resolving" and not (brst.get("state") == "rv-conflict" and brst.get("res_id")): continue
             rid = brst.get("res_id", "")
             if not rid or not _brief_done(root, rid): continue
             repo = brst.get("repo")
@@ -139,9 +136,6 @@ class Pass:
                 _set(self.st, resolv, parent=branch)
                 self.by_repo.setdefault(repo, []).append((resolv, rid, name, not _review_owner(root, job_tid) and not _review_owner(root, rid)))
             if not git(repo, "rev-parse", "--verify", "-q", branch):
-                if req:
-                    self.say(name, branch, f"gone (requirements resolver {rid} done; parent branch deleted)", state="gone", note=f"requirements resolver {rid} done; parent branch deleted")
-                    continue
                 if trainable and branch not in dropped:   # never drop the family while the resolver's output can still land
                     self.say(name, branch, f"parked (branch deleted; resolver output {resolv} is trained)", state="parked", note=f"branch deleted; resolver {rid} output {resolv} is trained")
                     train_output()
@@ -155,7 +149,7 @@ class Pass:
             verdicts, changed = _rd.standing(repo, _main_ref(repo), branch, _base_tid(tid), root)
             land = "land" in verdicts
             if not (land or (not verdicts and not changed and (job_tid in ok_jobs or tid in ok_jobs))):
-                if trainable and not req and not verdicts and not changed:   # no verdict exists and none is coming: land the resolver's output itself
+                if trainable and not verdicts and not changed:   # no verdict exists and none is coming: land the resolver's output itself
                     self.say(name, branch, f"parked (resolver {rid} output {resolv} is trained)", state="parked", note=f"resolver {rid} done; parent not READY, its output {resolv} is trained")
                     train_output()
                 else:
@@ -170,17 +164,17 @@ class Pass:
         served = st.setdefault("repo_served", {})
         rpass = st.setdefault("repo_pass", {})
         pass_no = st["pass_seq"] = st.get("pass_seq", 0) + 1
-        holds = _active_holds(self.cfg.get("hold", []), self.now)   # RCA Rule 6: a hold names its owner, why and until; an expired one lapses
+        holds = _active_holds(self.cfg.get("hold", []), self.now)   # a hold names its owner, why and until; an expired one lapses
         repos = []
         for repo, items in sorted(_rd.owned(self.by_repo).items(), key=lambda kv: _repo_key(kv[0], kv[1], pass_no, rpass, served, self.auto)):
             h = holds.get(os.path.realpath(repo))
             if h:
-                self.results.append(f"{items[0][2]} held by {h['owner']}: {h['why']}; {len(items)} candidate(s) wait: {', '.join(it[0] for it in items)}")   # RCA Rule 5: name the hold, never drop it silently
+                self.results.append(f"{items[0][2]} held by {h['owner']}: {h['why']}; {len(items)} candidate(s) wait: {', '.join(it[0] for it in items)}")   # name the hold, never drop it silently
                 self.reported.update(it[0] for it in items)
                 continue
             keep, hooks = [], _hook_files(repo)
             for it in items:
-                bh = _hold_for(holds, repo, it[0]) or _live_hook_hold(self.root, repo, it[0], files=hooks)
+                bh = _hold_for(holds, repo, it[0]) or _live_hook_hold(self.root, repo, it[0], files=hooks, landing=self.cfg)
                 if bh:
                     self.say(it[2], it[0], f"held branch {bh.get('branch') or it[0]} by {bh['owner']}: {bh['why']}; candidate waits")
                 else:
@@ -197,11 +191,11 @@ class Pass:
         st["repo_served"][repo] = st["serve_seq"]
         st["repo_pass"][repo] = st["pass_seq"]
         name = items[0][2]
-        blocked = _undo_blocklist(self.root, repo)   # a branch on the operator's undo list never merges
+        blocked = _undo_blocklist(self.root, repo, self.opt("landing.undo_file"))   # a branch on the undo list never merges
         if blocked:
             for it in items:
                 if is_blocked_undo(it[0], blocked):
-                    self.say(name, it[0], "refused (undo-839)", state="refused-undo", note="undo-839")
+                    self.say(name, it[0], "refused (on the undo list)", state="refused-undo", note="on the undo list")
             items = [it for it in items if not is_blocked_undo(it[0], blocked)]
         refused = []
         for it in items:
@@ -236,7 +230,7 @@ class Pass:
             return (0, age, br)
         items = sorted(items, key=item_key)
         self.runs[repo] = run = types.SimpleNamespace(
-            repo=repo, name=name, is_pr=is_pr, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green=set(),
+            repo=repo, name=name, is_pr=is_pr, main=base_ref, base_ref=base_ref, wt=self.root / "work" / f"train-{name}", count=0, passed=[], green={}, pending=[],
             approved=[x for x in items if x[3]], untested=[x for x in items if not x[3]])
         return run
     # ---- pick
@@ -269,9 +263,12 @@ class Pass:
             if self.is_auto(repo):
                 run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline)
             run.approved.sort(key=lambda x: run.passed.index(x[0]) if x[0] in run.passed else len(run.passed))   # stack order, so each merge gives a tree already tested
-            while run.approved and run.count < self.per_tick:
-                if run.count and time.monotonic() >= deadline and not self._main_moved(run.approved[0]) and run.approved[0][0] not in run.passed: break
-                self.branch(run, run.approved.pop(0))
+            while run.pending or run.approved and run.count < self.per_tick:
+                nxt = run.approved[0] if run.approved and run.count < self.per_tick else None
+                if run.count and time.monotonic() >= deadline and nxt and not self._main_moved(nxt) and nxt[0] not in run.passed: nxt = None
+                if run.pending and (not nxt or nxt[0] not in run.passed): self.settle(run)   # may put branches back at the front
+                elif not nxt: break
+                else: self.branch(run, run.approved.pop(0))
         for repo in repos:   # then the untested; each repo's first one always runs, so approved work cannot starve them
             if any(x[3] and self._main_moved(x) for x in self.by_repo[repo]): continue   # a main-moved branch goes before new work, next pass
             run = self._repo(repo) if any(not x[3] for x in self.by_repo[repo]) else None
@@ -298,11 +295,12 @@ class Pass:
                 self.say(name, branch, "already landed", state="")
                 return
         b = types.SimpleNamespace(run=run, repo=repo, name=name, branch=branch, job_tid=job_tid, tid=_base_tid(job_tid), approved=approved,
-                                  main=run.base_ref, is_pr=run.is_pr, wt=run.wt)
+                                  item=item, is_pr=run.is_pr, wt=run.wt)
         b.ids = dict(repo=str(repo), tid=b.tid, job_tid=job_tid)
         b.brst = self.st["branches"].setdefault(branch, {})
         b.retried = False
         while True:
+            b.main = run.base_ref   # the merges still waiting for the stack's tested tree, else main
             for step in (self.resolve_state, self.skip_unchanged, self.stale_base, self.bring_up_to_date, self.gates, self.test, self.land):
                 r = step(b)
                 if r:
@@ -341,8 +339,7 @@ class Pass:
         b.source = brst["candidate"] if brst.get("candidate") and git(repo, "rev-parse", "--verify", "-q", brst["candidate"]) else branch
         b.candidate = branch
         b.rv_resolve = brst.get("state") == "rv-conflict" and bool(brst.get("res_id"))
-        b.req_resolve = brst.get("state") == "requirements-stale" and brst.get("res_kind") == "requirements" and bool(brst.get("res_id"))
-        resolving = brst.get("state") == "resolving" or b.rv_resolve or b.req_resolve
+        resolving = brst.get("state") == "resolving" or b.rv_resolve
         b.from_resolver = False
         if resolving:
             rid = brst.get("res_id", "")
@@ -352,22 +349,13 @@ class Pass:
                 b.brst = st["branches"].setdefault(branch, {})
                 b.rv_resolve = resolving = False
             elif not rid or not _brief_done(self.root, rid):
-                self.say(b.name, branch, f"waiting (requirements row {rid})" if b.req_resolve else f"resolving ({rid})")
+                self.say(b.name, branch, f"resolving ({rid})")
                 return True
         if resolving:
             for rb in [f"lane/{rid}-swarm"] + ([f"lane/{b.tid}-rs"] if rid.startswith("rb-") else []):
                 if git(repo, "rev-parse", "--verify", "-q", rb):
                     b.candidate, b.from_resolver = rb, True
                     break
-            if b.req_resolve and b.from_resolver:
-                base = brst.get("req_base") or b.source
-                files = git(repo, "diff", "--no-renames", "--name-only", base, b.candidate).splitlines()
-                bad = [f for f in files if f != "REQUIREMENTS.md"]
-                if bad:
-                    self.say(b.name, branch, "refused REQUIREMENTS.md resolver changed files beyond REQUIREMENTS.md: " + ", ".join(bad)[:120] + " (needs a new review)",
-                             state="requirements-stale", res_id=None, res_kind=None, req_id=rid,
-                             note="refused: resolver diff not REQUIREMENTS.md-only; needs a new review: " + ", ".join(bad)[:200])
-                    return True
         else:
             b.candidate = b.source
 
@@ -378,7 +366,7 @@ class Pass:
         b.rvkey = brst.get("rv", "") if b.rv_resolve and b.from_resolver else ",".join(sha for _, sha in b.reviews)
         b.sha_main = git(repo, "rev-parse", main)
         b.cand_sha = git(repo, "rev-parse", b.candidate)
-        b.loc = git(repo, "rev-parse", _main_ref(repo)) if b.is_pr else b.sha_main   # run.py train_tested compares "main" to the local tip
+        b.loc = git(repo, "rev-parse", _main_ref(repo)) if b.is_pr else b.sha_main   # the runner's train_tested compares "main" to the local tip
         b.pair = [b.cand_sha, b.sha_main]
         b.fork = _fork(repo, b.candidate, main) if b.is_pr else main
         b.mbase = b.fork if b.is_pr else None
@@ -553,20 +541,16 @@ class Pass:
             self.say(b.name, branch, f"refused {why}", train=train, src=b.src, note="refused: " + why, **b.ids); return True
         if dropped:
             self.say(b.name, branch, "job report files kept off main: " + ", ".join(dropped), train=train, src=b.src)
-        if history.requirements_stale(repo, b.sha_main, train):
-            rid = _req_id(b.tid)
-            if not b.from_resolver and not self._req_attempted(rid, brst):
-                created = _queue_req_resolve(self.root, wt, b.tid, branch, rid, _task_text(self.root, b.tid), False,
-                                             review="owner" if _review_owner(self.root, b.tid) else "none")
-                self.stats["spawned" if created is not False else "folded"] += 1
-                self.say(b.name, branch, f"refused REQUIREMENTS.md stale -> resolving {rid}", state="requirements-stale",
-                         train=train, src=b.src, main=b.loc, base=b.sha_main, rv=b.rvkey, res_id=rid, res_kind="requirements",
-                         req_id=rid, req_base=b.src, note="refused: REQUIREMENTS.md not updated in the branch", **b.ids)
-            else:
-                note = brst.get("note") if "new review" in brst.get("note", "") else "refused: REQUIREMENTS.md not updated in the branch"
-                self.say(b.name, branch, "refused REQUIREMENTS.md stale (update the row in the branch)", state="requirements-stale",
-                         train=train, src=b.src, main=b.loc, base=b.sha_main, rv=b.rvkey, res_id=None, res_kind=None, req_id=rid, note=note, **b.ids)
+        if leaks.scanned(repo, self.opt("landing.scan_repos")) and (hits := leaks.found(repo, b.sha_main, train, private_files=self.opt("landing.scan_private_files"))):
+            what = "; ".join(hits[:5]) + (f"; {len(hits) - 5} more" if len(hits) > 5 else "")
+            self.say(b.name, branch, f"refused private value in added lines: {what}", state="leak",
+                     train=train, src=b.src, main=b.loc, base=b.sha_main, rv=b.rvkey, note="refused: private value in added lines: " + what, **b.ids)
+            b.run.count -= 1   # nothing was tested: the slot goes to the next branch
             return True
+        req_file = self.opt("landing.requirements_file")
+        if req_file and history.requirements_stale(repo, b.sha_main, train, name=req_file):
+            b.req_note = f"{req_file} row is missing: the lander can add it for this change"
+            self.say(b.name, branch, "note: " + b.req_note)
         branch_base = git(repo, "merge-base", main, branch)
         ahead = int(git(repo, "rev-list", "--count", f"{branch_base}..{branch}") or 0) if branch_base else 0
         # commits that add up to no change (their content is already on main): merging them only moves main, and every other branch is retested
@@ -575,7 +559,7 @@ class Pass:
                      main=b.loc, base=b.sha_main, rv=b.rvkey, note="no change against main")
             b.run.count -= 1   # nothing was tested: the slot goes to the next branch
             return True
-        if self.is_auto(repo) and (gap := _visual_proof_gap(repo, train, main, self.root, (b.tid, b.job_tid))):
+        if self.is_auto(repo) and (gap := _visual_proof_gap(repo, train, main, self.root, self.opt("landing.visual_proof"), (b.tid, b.job_tid))):
             owner = _repo_owner(repo)
             self.say(b.name, branch, f"refused auto-merge, handed to {owner}: rendered proof missing ({gap})", state="visual-proof",
                      train=train, src=b.src, main=b.loc, base=b.sha_main, rv=b.rvkey, owner=owner, note="missing rendered proof: " + gap, **b.ids)
@@ -619,15 +603,20 @@ class Pass:
         """Test the train tree; a tree already tested green (the batch stack, or this branch on this main) is not tested again."""
         repo, wt, branch, train, brst = b.repo, b.wt, b.branch, b.train, b.brst
         b.tcmd = tcmd = _tests_for(repo, wt, b.sha_main, train, self.tests, b.name)   # a sha: a test box has no origin/<default>
-        tree = git(repo, "rev-parse", f"{train}^{{tree}}")
+        b.sha = git(repo, "rev-parse", train)
+        tree = git(repo, "rev-parse", f"{b.sha}^{{tree}}")
         proven = brst.get("tested") == b.src and (brst.get("base") == b.sha_main and git(repo, "rev-parse", f"{brst.get('sha')}^{{tree}}") == tree
             or not self.is_auto(repo) and brst.get("rv", "") == b.rvkey and _moved_elsewhere(repo, b.src, brst.get("base"), b.sha_main))   # an owner PR: main moved only in other files
+        b.certain = proven or b.run.green.get(tree, True)   # False: only a later tree of the stack was tested, so main may not stop here
         if tree in b.run.green or proven: ok, tail = True, ""
+        elif b.run.pending:   # the stack broke before this branch
+            self.settle(b.run)
+            return "rebuild"
         else:
             b.run.passed = []   # off the stack: the rest need their own tests, inside the pass budget
             ok, tail = _run_tests(tcmd, wt)
-        b.sha = git(repo, "rev-parse", train)
-        b.tag = f" ({b.rr} rerere-resolved)" if b.rr else ""
+            if ok and (git(repo, "rev-parse", train), git(wt, "rev-parse", "HEAD")) != (b.sha, b.sha): ok, tail = False, "the test command moved the train branch: what passed is not what was built (host)"
+        b.tag = (f" ({b.rr} rerere-resolved)" if b.rr else "") + (f" ({b.req_note})" if getattr(b, "req_note", "") else "")
         where = dict(rv=b.rvkey, train=train, sha=b.sha, src=b.src, main=b.loc, base=b.sha_main)
         if ok is None:
             self.say(b.name, branch, f"not tested {tail}", state="test-timeout", tested="", failed_at=self.now, note=f"NOT TESTED `{tcmd}`: {tail}{b.tag}", **where)
@@ -637,65 +626,93 @@ class Pass:
             self.say(b.name, branch, f"blocked test {note}", state="test-failed", tested="", failed_at=self.now, note=note, **where)
             return True
         cand_tid = b.candidate.removeprefix("lane/").removesuffix("-swarm") if b.candidate.startswith("lane/") else b.tid
-        _set(self.st, branch, state="tested", tested=b.src, repo=str(repo), tid=b.tid, candidate=b.candidate, review_tid=cand_tid, note="test pass" + b.tag, **where)
+        b.record = dict(state="tested", tested=b.src, repo=str(repo), tid=b.tid, candidate=b.candidate, review_tid=cand_tid, note="test pass" + b.tag, **where)
+        if b.certain: _set(self.st, branch, **b.record)
 
     def land(self, b):
-        """Merge an approved branch of an auto repo into main with --no-ff; anything else stays tested."""
-        repo, wt, main, branch, train, sha, tag = b.repo, b.wt, b.main, b.branch, b.train, b.sha, b.tag
+        """Merge an approved branch of an auto repo into main as a merge commit; anything else stays tested."""
+        main, branch, train = b.main, b.branch, b.train
         if _review_owner(self.root, b.job_tid) or _review_owner(self.root, b.tid):
             return self.say(b.name, branch, f"tested, waits for its owner ({train})", note="waits for its owner")
         if not b.approved:
             return self.say(b.name, branch, f"tested, awaiting review ({train})")
-        if not self.is_auto(repo):
-            return self.say(b.name, branch, f"tested, ready for owner PR ({train}{f' off {main}' if b.is_pr else ''}){tag}")
-        mwt = _main_worktree(repo, main)
-        borrowed = mwt is None
-        if borrowed:
-            rc, o = _g(wt, "checkout", "-q", main)
-            if rc:
-                return self.say(b.name, branch, f"merge failed (checkout {main}: {o[-60:]})", state="merge-failed", train=train, sha=sha, note="checkout main: " + o[-80:])
-            mwt = wt
-        try:
-            return self.merge(b, mwt)
-        finally:   # a borrowed main checkout is released so the train worktree never holds main
-            if borrowed:
-                _g(wt, "checkout", "-q", "--detach")
+        if not self.is_auto(b.repo):
+            return self.say(b.name, branch, f"tested, ready for owner PR ({train}{f' off {main}' if b.is_pr else ''}){b.tag}")
+        return self.merge(b)
 
-    def merge(self, b, mwt):
-        repo, main, branch, train, sha = b.repo, b.main, b.branch, b.train, b.sha
-        changed = git(b.wt, "diff", "--name-only", f"{main}..{train}").splitlines()
-        overlap = sorted(set(changed) & _dirty_tracked(mwt))
-        failed = dict(state="merge-failed", train=train, sha=sha)
-        if overlap:
-            return self.say(b.name, branch, f"refused merge (dirty tracked overlap: {', '.join(overlap)})", state="dirty-overlap", train=train, sha=sha, note="tracked dirty: " + ",".join(overlap))
-        if git(repo, "rev-parse", main) != b.sha_main:
-            deadline = getattr(self, "deadline", None)
-            if getattr(b, "retried", False) or (deadline is not None and time.monotonic() >= deadline):
-                return self.say(b.name, branch, "refused merge (main moved during run)", state="main-moved", train=train, sha=sha, note="main moved during run")
-            return "rebuild"   # rebuild the tree on the new main and test it again, in this same pass
-        if gone := _dropped(self.root) & {branch, b.candidate}:   # drops and holds read at the start of the pass are minutes old by now
-            return self.say(b.name, branch, f"dropped during the pass ({', '.join(sorted(gone))}), not merged", state="dropped", note="closed by swarm drop during the pass")
+    def _stopped(self, b):
+        """Why this branch may not merge after all: drops and holds read at the start of the pass are minutes old by now. (message, state) or None."""
+        repo, branch = b.repo, b.branch
+        if gone := _dropped(self.root) & {branch, b.candidate}:
+            return f"dropped during the pass ({', '.join(sorted(gone))}), not merged", dict(state="dropped", note="closed by swarm drop during the pass")
         holds = _active_holds((_ROUTING_LOAD().get("landing") or {}).get("hold", []), time.time())
-        h = _hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate)) or _live_hook_hold(self.root, repo, branch, main, train)
-        if h:
-            return self.say(b.name, branch, f"held branch {h.get('branch') or branch} by {h['owner']} during the pass: {h['why']}, not merged")
-        msg = f"Merge {branch}\n\nTested: {' '.join(b.tcmd.split())} pass\n{TRAILER}"
-        rc, o = _g(mwt, "merge", "--no-ff", "-q", "-m", msg, train)
-        if rc:
-            _g(mwt, "merge", "--abort")
-            return self.say(b.name, branch, f"merge failed {o[-80:]}", note=o[-120:], **failed)
-        if _g(repo, "merge-base", "--is-ancestor", sha, main)[0] != 0:
-            return self.say(b.name, branch, f"merge failed (tip not ancestor of {main})", note="merged tip not ancestor of " + main, **failed)
-        self.tidy(b)
+        h = _hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate)) or _live_hook_hold(self.root, repo, branch, b.main, b.train, landing=self.cfg)
+        if h: return f"held branch {h.get('branch') or branch} by {h['owner']} during the pass: {h['why']}, not merged", {}
+
+    def merge(self, b):
+        """Make the merge commit of the tested commit, then move main to it. In a stack whose later tree is the tested one, main waits for that tree."""
+        repo, run, branch, sha = b.repo, b.run, b.branch, b.sha
+        mwt = _main_worktree(repo, run.main)
+        at = dict(train=b.train, sha=sha)
+        overlap = sorted(set(git(repo, "diff", "--name-only", b.sha_main, sha).splitlines()) & _dirty_tracked(mwt)) if mwt else []
+        if overlap:
+            return self.say(b.name, branch, f"refused merge (dirty tracked overlap: {', '.join(overlap)})", state="dirty-overlap", note="tracked dirty: " + ",".join(overlap), **at)
+        if git(repo, "rev-parse", run.main) != (run.pending[0].sha_main if run.pending else b.sha_main):
+            self.unstack(run)
+            if b.retried or time.monotonic() >= self.deadline:
+                return self.say(b.name, branch, "refused merge (main moved during run)", state="main-moved", note="main moved during run", **at)
+            return "rebuild"   # rebuild the tree on the new main and test it again, in this same pass
+        if stop := self._stopped(b): return self.say(b.name, branch, stop[0], **stop[1])
+        trailer = self.opt("landing.trailer")
+        msg = f"Merge {branch}\n\nTested: {' '.join(b.tcmd.split())} pass" + (f"\n{trailer}" if trailer else "")
+        rc, b.merged = _g(repo, "commit-tree", f"{sha}^{{tree}}", "-p", b.sha_main, "-p", sha, "-m", msg)   # by sha: the tested tree, whatever the train branch says now
+        why = b.merged if rc else ""
+        if not why and not b.certain:
+            run.pending.append(b); run.base_ref = b.merged
+            return
+        if why := why or self._move_main(run, b.merged):
+            self.unstack(run)
+            return self.say(b.name, branch, f"merge failed {why[-80:]}", state="merge-failed", note=why[-120:], **at)
+        self._landed(run, b)
+
+    def _move_main(self, run, new):
+        """Fast-forward main, and the checkout that has it, to new; "" or why not."""
+        mwt = _main_worktree(run.repo, run.main)
+        if not mwt:
+            why = _worktree(run.repo, run.wt, run.main)
+            rc, o = (1, why) if why else _g(run.wt, "checkout", "-q", run.main)
+            if rc: return f"checkout {run.main}: {o[-80:]}"
+        rc, o = _g(mwt or run.wt, "merge", "--ff-only", "-q", new)
+        if not mwt: _g(run.wt, "checkout", "-q", "--detach")   # the train worktree never keeps main
+        return "" if not rc and git(run.repo, "rev-parse", run.main) == new else o or f"{run.main} is not at the merge"
+
+    def _landed(self, run, *last):
+        done, run.pending, run.base_ref = [*run.pending, *last], [], run.main
+        for b in done: self.tidy(b)
+
+    def settle(self, run):
+        """The stack ended before its tested tree: main moves to the merges made so far only when their own tree passes."""
+        if not run.pending: return
+        ok = not _worktree(run.repo, run.wt, run.base_ref) and _run_tests(" && ".join(dict.fromkeys(p.tcmd for p in run.pending)), run.wt)[0]
+        if ok and not any(self._stopped(p) for p in run.pending) and git(run.repo, "rev-parse", run.main) == run.pending[0].sha_main and not self._move_main(run, run.base_ref):
+            self._landed(run)
+        else: self.unstack(run)
+
+    def unstack(self, run):
+        """Forget the merges main never got; their branches are served again, each with its own test."""
+        run.approved[:0] = [p.item for p in run.pending]
+        run.count -= len(run.pending)
+        run.pending, run.base_ref, run.passed, run.green = [], run.main, [], {t: True for t, tested in run.green.items() if tested}
 
     def tidy(self, b):
-        """Record the merge (saved first: the proof reads this row, and a pass cut short must not forget a merge), then reap."""
-        st, root, repo, main, branch, sha = self.st, self.root, b.repo, b.main, b.branch, b.sha
-        msha = git(repo, "rev-parse", "--short", main)
+        """Record a merge main holds (saved first: the proof reads this row, and a pass cut short must not forget a merge), then reap."""
+        st, root, repo, main, branch, sha = self.st, self.root, b.repo, b.run.main, b.branch, b.sha
+        msha = git(repo, "rev-parse", "--short", b.merged)
+        _set(st, branch, **b.record)
         _set(st, branch, state="merged", train=b.train, sha=msha, note="merged" + b.tag)
         _save(root, st)
         try:   # also record the landing atomically in the unified task table; never blocks a merge
-            task_store.land_task(_DB_PATH(root), b.job_tid, source_sha=sha, landed_sha=git(repo, "rev-parse", main), branch=branch)
+            task_store.land_task(_DB_PATH(root), b.job_tid, source_sha=sha, landed_sha=b.merged, branch=branch)
         except Exception:
             pass
         if not _append_landed(root, branch, repo, sha, main): _set(st, branch, note="merged; no-change, not landed" + b.tag)
@@ -734,3 +751,17 @@ def run_pass(root, cfg=None, now=None, only_repo=None, only_branch=None):
     p.gather(only_repo, only_branch)
     p.run()
     return p.finish()
+
+
+def run_tick(root=None, cfg=None, now=None, dry=False, only_repo=None, only_branch=None, wait=0):
+    root = pathlib.Path(root or ROOT)
+    if dry:
+        return "dry: unchanged"
+    with open(root / ".train.lock", "w") as lock:   # the kernel drops it when the process dies
+        deadline = time.monotonic() + max(0, float(wait or 0))
+        while True:
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except OSError:
+                if time.monotonic() >= deadline: return "train: skipped, another pass is running"
+                time.sleep(0.25)
+        return run_pass(root, cfg, now, only_repo, only_branch)

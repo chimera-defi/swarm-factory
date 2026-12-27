@@ -12,9 +12,32 @@ import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys,
 from swarm.addons import bench
 from swarm.boxes import hamster
 from swarm.core.config import default_branch
-from swarm.core import config, secrets, telemetry, telemetry_parse as _tp
+from swarm.core import config, secrets, settings, telemetry, telemetry_parse as _tp
 
-# ---- 6 upgrades (daily, quiet hours)
+def _conf(env):
+    """The loaded config; {} when it is unreadable, which leaves every optional duty off."""
+    try: return env.sw.load() or {}
+    except SystemExit: return {}
+
+
+def _quiet(hour, conf):
+    """hour (UTC) is inside ops.quiet_hours: from the first up to the last, over midnight when the first is later."""
+    a, b = settings.get("ops.quiet_hours", conf)
+    return a <= hour < b if a <= b else hour >= a or hour < b
+
+
+def _hours(conf):
+    return "{:02d}-{:02d}Z".format(*settings.get("ops.quiet_hours", conf))
+
+
+def notify(text, subject="", *, env):
+    """Send text with site.notify_cmd; None when none is set, else True when the command succeeded."""
+    cmd = settings.get("site.notify_cmd", _conf(env))
+    if not cmd: return None
+    return env.DRY or env.run(*(c.replace("{subject}", subject).replace("{text}", text) for c in cmd))[0] == 0
+
+
+# ---- 6 upgrades (daily, quiet hours): host changes, each off until its ops setting is true
 def restartable(sessions, version, protect, todo, used_chrome, idle_s):
     """Idle, stale, unprotected sessions; owners of this loop last."""
     ok = [s for s in sessions if s["status"] == "idle" and s["version"] and s["version"] != version and not re.search(protect, s["name"])
@@ -45,9 +68,8 @@ def reboot(st, sessions, now=None, *, env):
     if not pathlib.Path("/var/run/reboot-required").exists() or "linux-image" not in env.read("/var/run/reboot-required.pkgs"):
         st.pop("reboot_announced", None); st.pop("reboot_log_only", None); return ""
     if (env.ROOT / "NO_REBOOT").exists(): return "; reboot pending, vetoed by NO_REBOOT"
-    try: ops = env.sw.load().get("ops") or {}
-    except SystemExit: ops = {}
-    if ops.get("apt_reboot") is not True:   # default off: an unattended kernel reboot is opt-in, never automatic
+    conf = _conf(env)
+    if settings.get("ops.apt_reboot", conf) is not True:   # default off: an unattended kernel reboot is opt-in, never automatic
         if not st.get("reboot_log_only"):
             st["reboot_log_only"] = True
             env.log_line("reboot", "new kernel installed; reboot held (routing ops.apt_reboot is not true)")
@@ -56,10 +78,10 @@ def reboot(st, sessions, now=None, *, env):
     if "reboot_announced" not in st:
         if not env.DRY:
             if not (to := config.role("launcher")): return "; reboot pending, site.launcher missing"
-            st["reboot_announced"] = now; env.post(st, to, f"ops-loop: new kernel installed. Host reboots in the first idle 01-05Z window after 24 h (no busy session, no swarm job). Veto: touch {env.ROOT}/NO_REBOOT")
+            st["reboot_announced"] = now; env.post(st, to, f"ops-loop: new kernel installed. Host reboots in the first idle {_hours(conf)} window after 24 h (no busy session, no swarm job). Veto: touch {env.ROOT}/NO_REBOOT")
         return "; reboot pending, announced"
     busy = [s["name"] for s in sessions if s["status"] == "busy"]
-    if now - st["reboot_announced"] < 86400 or not 1 <= time.gmtime(now).tm_hour < 5 or busy or any((env.ROOT / "taken").glob("*.md")):
+    if now - st["reboot_announced"] < 86400 or not _quiet(time.gmtime(now).tm_hour, conf) or busy or any((env.ROOT / "taken").glob("*.md")):
         return f"; reboot pending ({'busy: ' + ', '.join(busy) if busy else 'waiting for an idle window'})"
     env.log_line("reboot", "idle window: rebooting for the new kernel")
     if not env.DRY:
@@ -67,52 +89,62 @@ def reboot(st, sessions, now=None, *, env):
     return "; rebooting"
 
 def upgrades(st, *, env):
+    """Security updates, session restarts and dependency briefs, once a day in the quiet hours; nothing runs until its ops setting allows it."""
+    conf = _conf(env)
+    apt, restart, boot = (settings.get(f"ops.{k}", conf) is True for k in ("apt_upgrade", "session_restart", "apt_reboot"))
+    if not (apt or restart or boot or settings.get("ops.deps_refresh", conf)): return ""
     day, hour = time.strftime("%F", time.gmtime()), time.gmtime().tm_hour
-    rc, js = env.run(env.CRSS, "ls", "--json")
-    error = ""
-    try:
-        if rc: raise ValueError(js)
-        sessions = json.loads(js or "[]")
-    except ValueError:
-        sessions = []
-        error = "crss ls --json unreadable; restarted nothing"
-    pending = env.reboot(st, sessions)
-    daily_wait = (st.get("daily") == day or not 1 <= hour < 5) and not env.DRY
-    if env.paused():
-        prefix = error + "; " if error else ""
-        if daily_wait: return prefix + "paused (NO_NUDGE): no Claude session restarts or upgrades; daily part waits for 01-05Z" + pending
-        sec = env.apt_security()
-        st["daily"] = day
-        return prefix + f"paused (NO_NUDGE): no Claude session restarts or upgrades; {sec}{pending}"
-    if error: return error + pending
-    if daily_wait: return "daily part waits for 01-05Z" + pending
-    version = env.run("claude", "--version")[1].split(" ")[0]
-    m = re.search(r"CRSS_PROTECT_NAMES=(.+)", env.read(env.HOME / ".config/crss/config.sh"))
-    if not m or not re.fullmatch(r"\d+\.\d+\.\d+", version): return f"crss ls / protect list / claude version unreadable; restarted nothing"
-    todo = "\n".join(l for l in env.read(env.LEDGER / "OPERATOR_TODO.md").splitlines() if l.startswith("- [ ]"))
+    sessions, error = [], ""
+    if restart or boot:   # both must know which sessions are busy
+        rc, js = env.run(env.CRSS, "ls", "--json")
+        try:
+            if rc: raise ValueError(js)
+            sessions = json.loads(js or "[]")
+        except ValueError: error = "session list unreadable; restarted nothing"
+    pending = "" if error else env.reboot(st, sessions)
+    if error and restart: return error
+    if (st.get("daily") == day or not _quiet(hour, conf)) and not env.DRY: return f"daily part waits for {_hours(conf)}{pending}"
+    out = [error] if error else []
+    if env.paused(): out.append("paused (NO_NUDGE): no session restarts, no dependency briefs")
+    elif restart:
+        line, ok = _restart_stale(sessions, conf, env)
+        out.append(line)
+        if not ok: return "; ".join(out)
+    if apt: out.append(env.apt_security())
+    if not env.paused(): out.append(f"deps {env.deps_brief(st)}")
+    st["daily"] = day
+    return "; ".join(out) + pending
+
+
+def _restart_stale(sessions, conf, env):
+    """(line, done): restart up to three idle sessions that run an older agent version."""
+    version, protect = env.run("claude", "--version")[1].split(" ")[0], settings.get("ops.restart_protect", conf)
+    if not protect or not re.fullmatch(r"\d+\.\d+\.\d+", version): return "ops.restart_protect unset or agent version unreadable; restarted nothing", False
+    f = settings.path("site.todo_file", conf)
+    todo = "\n".join(l for l in (env.read(f).splitlines() if f else ()) if l.startswith("- [ ]"))
     def chrome(s):
         t = env.transcript(s)
         return t is None or '"name":"mcp__claude-in-chrome__' in env.read(t)
-    stale = env.restartable(sessions, version, m[1].strip(), todo, chrome, lambda s: time.time() - env.transcript(s).stat().st_mtime)
+    stale = env.restartable(sessions, version, protect, todo, chrome, lambda s: time.time() - env.transcript(s).stat().st_mtime)
     done = [s["name"] for s in stale[:3] if env.DRY or env.run(env.CRSS, "restart", s["name"], "--wait-idle", timeout=600)[0] == 0]
-    sec = env.apt_security()
-    dep = env.deps_brief(st)
-    st["daily"] = day
-    return f"claude {version}: {'would restart' if env.DRY else 'restarted'} {', '.join(done) or 'none'} of {len(stale)} eligible; {sec}; deps {dep}{pending}"
+    return f"claude {version}: {'would restart' if env.DRY else 'restarted'} {', '.join(done) or 'none'} of {len(stale)} eligible", True
+
 
 def deps_brief(st, *, env):
-    """At most one deps brief a day, only for a repo whose default-branch CI is green, each repo once a week."""
-    R = env.sw.load()["repos"]
-    for name in dict.fromkeys(R["public"] + R["private"]):
+    """At most one deps brief a day, for a repo in ops.deps_refresh whose default-branch CI is green, each repo once a week."""
+    conf = _conf(env)
+    for name in dict.fromkeys(settings.get("ops.deps_refresh", conf)):
         repo = env.WS / name
         lock = next((l for l in ("uv.lock", "package-lock.json") if (repo / l).exists()), None)
         if not lock or time.time() - st.setdefault("deps", {}).get(name, 0) < 7 * 86400: continue
         head = default_branch(repo, pr_only=True).removeprefix("origin/")
         rc, out = env.run("gh", "run", "list", "-b", head, "-L", "1", "--json", "conclusion", cwd=repo)
         if rc or '"success"' not in out: continue
-        cmd = "uv lock --upgrade, then uv run pytest -n 2" if lock == "uv.lock" else "npm update (lock file only, no new majors), then npm test"
+        update, tests = ("uv lock --upgrade", "uv run pytest") if lock == "uv.lock" else ("npm update (lock file only, no new majors)", "npm test")
+        landing = (conf.get("landing") or {}).get("tests")
+        tests = settings.get("ops.deps_tests", conf) or (landing.get(name) if isinstance(landing, dict) else landing) or tests
         bid = f"deps-{name}-{time.strftime('%m%d')}"
-        if env.add_brief(bid, f"cwd: {repo}\nlane: any\nDependency refresh: {cmd}. Commit the lock file only, and only if tests pass as on the base commit.\nLast line: REPORT: sha, packages changed, test result.\n"):
+        if env.add_brief(bid, f"cwd: {repo}\nlane: any\nDependency refresh: {update}, then {tests}. Commit the lock file only, and only if tests pass as on the base commit.\nLast line: REPORT: sha, packages changed, test result.\n"):
             st["deps"][name] = time.time(); return bid
     return "none due"
 
@@ -120,23 +152,23 @@ def deps_brief(st, *, env):
 LOCKS = {"uv.lock", "package-lock.json"}
 
 def deps_merge(st, *, env):
-    """A deps branch that touches only lock files is pushed as a PR and merged once its checks pass."""
-    run = env.run
+    """A deps branch of a repo in ops.deps_refresh that touches only lock files becomes a pull request; ops.deps_merge also merges it once its checks pass."""
+    run, conf = env.run, _conf(env)
+    repos, footer = settings.get("ops.deps_refresh", conf), settings.get("ops.deps_footer", conf)
     out = []
     for name, seen_at in list(st.get("deps", {}).items()):
+        if name not in repos: continue
         repo, branch = env.WS / name, f"lane/deps-{name}-{time.strftime('%m%d', time.localtime(seen_at))}-swarm"
         files = set(env.git(repo, "diff", "--name-only", f"origin/HEAD...{branch}").split())
         if not files or not files <= env.LOCKS or env.DRY: continue
         state = run("gh", "pr", "view", branch, "--json", "state", "-q", ".state", cwd=repo)[1]
         if state == "MERGED" or state == "CLOSED": continue
         if state != "OPEN":
-            if not (org := config.role("org")): out.append(f"{name} PR skipped: site.org missing"); continue
             env.git(repo, "push", "-q", "-u", "origin", branch)
-            body = (f"Dependency lock refresh by the swarm; merged only when checks pass.\n\n— Written by ops_loop (swarm automation), on behalf of {org}\n\n"
-                    "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
+            body = "Dependency lock refresh by the swarm; merged only when checks pass." + (f"\n\n{footer}" if footer else "")
             rc, text = run("gh", "pr", "create", "--head", branch, "--title", f"deps: refresh {name} lock", "--body", body, cwd=repo)
             out.append(f"{name} PR {'opened' if not rc else 'failed: ' + text[-80:]}")
-        elif run("gh", "pr", "checks", branch, cwd=repo)[0] == 0:
+        elif settings.get("ops.deps_merge", conf) is True and run("gh", "pr", "checks", branch, cwd=repo)[0] == 0:
             rc, text = run("gh", "pr", "merge", branch, "--merge", "--body", "Tested: gh pr checks pass", cwd=repo)
             out.append(f"{name} deps {'merged' if not rc else 'merge failed: ' + text[-80:]}")
     return ", ".join(out)
@@ -156,14 +188,14 @@ def self_improve(st, *, env):
 
 
 def _auto_brief_off(kind, *, env):
-    """Config/env off switch for auto-generated swarm briefs (selfcheck, fixf) per SWARM_NEON_INBOX_1223."""
+    """True unless tick.self_fix lets the swarm write briefs against its own code (selfcheck, fixf); tick.auto_briefs_off or the environment then switches single kinds off."""
     off = (os.environ.get("SWARM_AUTO_BRIEFS_OFF") or "").strip().lower()
     if off in ("1", "true", "all") or kind in {x.strip() for x in off.split(",") if x.strip()}:
         return True
-    try:
-        val = (env.routing.load().get("tick") or {}).get("auto_briefs_off")
-    except Exception:
-        val = None
+    try: conf = env.routing.load()
+    except (Exception, SystemExit): return True
+    if settings.get("tick.self_fix", conf) is not True: return True
+    val = (conf.get("tick") or {}).get("auto_briefs_off")
     if val is True or val == "all":
         return True
     if isinstance(val, (list, tuple, set)):
@@ -200,18 +232,19 @@ def _self_improve(st, *, env):
 
 # ---- 7 remember to do
 def todo(key, text=None, *, env):
-    """Add one unchecked ONE SITTING line naming key, or (text None) remove it because its check passes again."""
-    f = env.LEDGER / "OPERATOR_TODO.md"
-    lines = env.read(f).splitlines(keepends=True)
+    """Add one unchecked line naming key to site.todo_file, under its heading, or (text None) remove it because its check passes again."""
+    f = settings.path("site.todo_file", _conf(env))
+    if f is None: return "" if text is None else "no site.todo_file"
+    lines, heading = env.read(f).splitlines(keepends=True), settings.get("site.todo_heading", _conf(env))
     mine = [l for l in lines if l.startswith("- [ ]") and key.lower() in l.lower()]
     if text is None:
         if not mine: return ""
-        new = [l for l in lines if l not in mine]; what = "removed from OPERATOR_TODO"
+        new = [l for l in lines if l not in mine]; what = f"removed from {f.name}"
     else:
-        if mine: return "already on OPERATOR_TODO"
-        at = next((i for i, l in enumerate(lines) if l.startswith("#") and "ONE SITTING" in l), None)
-        if at is None: return "no ONE SITTING heading"
-        new = lines[:at + 1] + [f"- [ ] {text}\n"] + lines[at + 1:]; what = "added to OPERATOR_TODO"
+        if mine: return f"already on {f.name}"
+        at = next((i for i, l in enumerate(lines) if l.startswith("#") and heading in l), None)
+        if at is None: return f"no heading {heading!r} in {f.name}"
+        new = lines[:at + 1] + [f"- [ ] {text}\n"] + lines[at + 1:]; what = f"added to {f.name}"
     if not env.DRY: f.write_text("".join(new))
     return what
 
@@ -228,12 +261,6 @@ def credit_todo_clear(st=None, now=None, *, env):
     return f"removed credit rows: {', '.join(sorted(set(gone)))}" if gone else ""
 
 
-# A DUE.tsv row may only run a registered duty. Self-improvement writes new rule rows; they stay inert until a
-# person reviews the command and adds its key here, so a bad draft cannot run arbitrary shell as the agent user.
-DUE_DUTIES = frozenset({"passes-1219", "backlog-1220", "go-reset-1221", "claude-login", "hamster-empty",
-                        "rule-1", "rule-2", "rule-3", "rule-4", "rule-5", "rule-6", "rule-60", "lane-parity-1221", "go-plan-1227"})
-
-
 def _append_ask(f, body, text):
     f.parent.mkdir(parents=True, exist_ok=True)
     with open(f, "a+") as fh:
@@ -248,27 +275,29 @@ def _append_ask(f, body, text):
 
 
 def _due_ask(st, key, *, env):
-    """One ASKS row a day for a DUE.tsv key outside DUE_DUTIES (the check is skipped, never run)."""
+    """One log line, and one row in site.asks_file, a day for a DUE.tsv key outside ops.due_duties (the check is skipped, never run)."""
     day = time.strftime("%F", time.gmtime())
     seen = st.setdefault("due_skipped", {})
     if seen.get(key) == day or env.DRY: return
     seen[key] = day
-    env.log_line("due", f"{key}: skipped, not a registered duty")
-    f = env.LEDGER / "ASKS.md"
-    _append_ask(f, env.read(f), f"DUE.tsv row {key} is not in the duty allowlist; review its command and register it or remove the row")
+    env.log_line("due", f"{key}: skipped, not in ops.due_duties")
+    if f := settings.path("site.asks_file", _conf(env)):
+        _append_ask(f, env.read(f), f"DUE.tsv row {key} is not in ops.due_duties; review its command, then add the key there or remove the row")
 
 
 def due(st, now=None, *, env):
     """DUE.tsv: when (ISO UTC, fires once; * = checked every run) / who / key / shell check.
     Output means act; silence with rc 0 means fine (an operator line is then removed); rc != 0 is a broken check.
-    Only keys in DUE_DUTIES run; anything else is logged, skipped and opens one ASKS row a day."""
+    Only keys in ops.due_duties run: a drafted row stays inert until a person has read its command and added its key, so a bad draft
+    cannot run shell. A * entry is told once a day, or every hour into its session when it is in ops.due_hourly."""
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    conf = _conf(env); allowed, hourly = settings.get("ops.due_duties", conf), settings.get("ops.due_hourly", conf)
     fired, asked, needs, out = st.setdefault("due", {}), st.setdefault("asked", {}), [], []
     for line in env.read(env.ROOT / "DUE.tsv").splitlines():
         if not line.strip() or line.startswith("#"): continue
         when, who, key, cmd = line.split("\t", 3)
         if env.DRY or (when != "*" and (now < when or fired.get(key) == when)): continue
-        if key not in env.DUE_DUTIES:
+        if key not in allowed:
             env._due_ask(st, key); continue
         rc, text = env.run("bash", "-c", cmd, cwd=env.ROOT)
         if rc: env.flag(st, f"DUE {key}: check failed rc={rc} {text[-120:]}"); continue
@@ -281,9 +310,9 @@ def due(st, now=None, *, env):
             needs.append(text)
             if key not in asked:   # once per episode: a ticked line is not re-added until the check has passed again
                 asked[key] = now; out.append(f"{key}: {env.todo(key, text)}: {text}")
-        elif text and fired.get(key) != (now[:13 if key == "rule-3" else 10] if when == "*" else None):
-            if when == "*": fired[key] = now[:13 if key == "rule-3" else 10]   # idle slots are told again each hour, not each day
-            if key == "rule-3": env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
+        elif text and fired.get(key) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
+            if when == "*": fired[key] = slot
+            if key in hourly: env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
             if who != "-": env.post(st, who, f"ops-loop due {key}: {text}")
             out.append(f"{key}: {text[:200]}")
     st["needs"] = needs
@@ -345,35 +374,23 @@ def write_pulse(now=None, st=None, *, env):
     return text
 
 
-def timer_drift(max_lines=80, *, env):
-    """Live timers.py check text for the digest: rc 1 is drift, not a tool error."""
-    rc, out = env.run(sys.executable, str(env.LEDGER / "timers.py"), "check", timeout=60)
-    lines = out.splitlines()
-    if len(lines) > max_lines: lines = lines[:max_lines] + [f"... {len(lines) - max_lines} more"]
-    text = "\n".join(lines) or "(no output)"
-    if rc == 0: return text
-    if rc == 1: return "drift:\n" + text
-    return f"timers check unavailable (rc {rc}):\n{text}"
-
-
-def daily_digest_text(now, cost, drift, d, body, loops="", *, env):
-    """The dated operator-facing digest. Cost and drift are data sections here, never separate Telegram noise."""
+def daily_digest_text(now, cost, d, body, loops="", *, env):
+    """The dated operator-facing digest. Cost is a data section here, never a separate message."""
     cost = cost or "cost unavailable"
     return (f"# Swarm daily digest {now:%Y-%m-%d}\n"
-            f"Answer: {env.pulse_summary(d)}. Cost and timer drift are below; zero model tokens.\n\n"
-            f"Generated {d['now']} from {env.digest_sources} and `timers.py check`.\n\n"
-            f"## Cost\n{cost}\n\n## Land rate\n{env.land_rate_line()}\n\n## Timer drift\n{drift}\n\n"
+            f"Answer: {env.pulse_summary(d)}. Cost is below; zero model tokens.\n\n"
+            f"Generated {d['now']} from {env.digest_sources}.\n\n"
+            f"## Cost\n{cost}\n\n## Land rate\n{env.land_rate_line()}\n\n"
             + (f"## Loops\n{loops}\n\n" if loops else "")
             + f"## Swarm pulse\n```text\n{body}\n```\n")
 
 
 def write_daily_digest(now=None, loops="", *, env):
-    """Write DIGEST.md, its dated copy and a fresh PULSE.md; return the digest. No Telegram and no model tokens."""
+    """Write DIGEST.md, its dated copy and a fresh PULSE.md; return the digest. No message and no model tokens."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     d, body, pulse_text = env.pulse_artifact(now)
     env.atomic_put("PULSE.md", pulse_text)
-    drift = "(dry: timers check skipped)" if env.DRY else env.timer_drift()
-    text = env.daily_digest_text(now, env.cost_line(now.strftime("%Y-%m-%d")), drift, d, body, loops)
+    text = env.daily_digest_text(now, env.cost_line(now.strftime("%Y-%m-%d")), d, body, loops)
     env.atomic_put("DIGEST.md", text)
     env.atomic_put(f"reports/DIGEST_{now:%Y-%m-%d}.md", text)
     return text
@@ -404,12 +421,13 @@ def lane_bench(st, now=None, *, env):
 
 
 def digest(st, now=None, *, env):
-    """Keep DIGEST.md current; at 07:00 CET (06Z) Telegram only items that need a human, never cost/stat lines."""
+    """Keep DIGEST.md current; at ops.digest_hour send only the items that need a person, never cost or stat lines."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     day = f"{now:%F}"
+    at = settings.get("ops.digest_hour", _conf(env))
     missing = not (env.ROOT / "DIGEST.md").exists()
-    file_due = missing or (now.hour >= 6 and st.get("digest_file") != day)
-    alert_due = now.hour == 6 and st.get("digest") != day
+    file_due = missing or (now.hour >= at and st.get("digest_file") != day)
+    alert_due = now.hour == at and st.get("digest") != day
     if not file_due and not alert_due: return "not due"
     loops = env.loop_line(st)
     if loops: env.write_daily_digest(now, loops=loops)
@@ -417,17 +435,17 @@ def digest(st, now=None, *, env):
     needs = st.get("needs") or []
     sent = 0
     if needs and alert_due:
-        msg = f"Needs you ({len(needs)}): " + " | ".join(needs)[:600] + " (OPERATOR_TODO, ONE SITTING) — Claude"
-        rc = 0 if env.DRY else env.run(str(env.HOME / ".local/bin/notify-op"), msg)[0]
-        if rc: env.flag(st, "daily digest: notify-op failed"); return "digest written; send failed"
-        sent = len(needs)
+        msg = f"Needs you ({len(needs)}): " + " | ".join(needs)[:600]
+        ok = notify(msg, "swarm digest", env=env)
+        if ok is False: env.flag(st, "daily digest: site.notify_cmd failed"); return "digest written; send failed"
+        sent = len(needs) if ok else 0
         st["digest"] = day
     if file_due: st["digest_file"] = day
     return "wrote digest" + (f"; sent {sent} operator alert(s)" if sent else "; no operator alert")
 
 
 def _ask_repeat(f, duty, detail, *, env):
-    """Update in place the one open ASKS row for the same duty failure with the same message filed within 6h; True when done."""
+    """Update in place the one open row of site.asks_file for the same duty failure with the same message filed within 6h; True when done."""
     now = time.time()
     hit = ""
     for line in env.read(f).splitlines():
@@ -445,21 +463,21 @@ def _ask_repeat(f, duty, detail, *, env):
         c[2] = f" {time.strftime('%m-%d %H:%MZ', time.gmtime())} "
         c[6] = c[6].rstrip() + " repeat"
         return "|".join(c)
-    return env.edit_ledger("ASKS.md", hit, bump)
+    return env.edit_ledger(f, hit, bump)
 
 
 def ask_row(st, duty, err, *, env):
-    """Self-heal: one ASKS row per failure key (duty + error type) per day, owned by the coordinator; guard_duty decides the day.
-    A second failure of the same duty with the same message within 6h updates the existing FEEDBACK/ASKS row instead of adding one."""
+    """Self-heal: one row of site.asks_file per failure key (duty + error type) per day, owned by the coordinator; guard_duty decides the day.
+    A second failure of the same duty with the same message within 6h updates that row instead of adding one."""
     if env.DRY: return
+    f = settings.path("site.asks_file", _conf(env))
     key = f"{time.strftime('%F')} {duty} {type(err).__name__}".replace("|", "/").replace("\n", " ")
-    f = env.LEDGER / "ASKS.md"
     detail = str(err)[:120].replace("|", "/").replace("\n", " ")
     failed = st.setdefault("failed", [])
     if key in failed:
-        env._ask_repeat(f, duty, detail)
+        if f: env._ask_repeat(f, duty, detail)
         return
-    if not env._ask_repeat(f, duty, detail):
+    if f and not env._ask_repeat(f, duty, detail):
         _append_ask(f, env.read(f), f"ops_loop duty failed: {key[11:]}: {detail}")
     env.fb.fb_file(f"ops_loop duty {duty} failed: {str(err)[:200]}", "bug", "swarm-ops", root=env.ROOT)
     st["failed"] = (failed + [key])[-100:]
@@ -468,7 +486,7 @@ def ask_row(st, duty, err, *, env):
 def reload_touched(e, *, env):
     """importlib.reload of the modules a race failure touched: a merge or restart that landed between the import and the
     call left names on disk that the running modules do not have yet, so one reload picks them up before one retry."""
-    ops_module_name = getattr(env, "ops_module_name", "ops_loop")
+    ops_module_name = getattr(env, "ops_module_name", "swarm.ops_loop")
     names = set(re.findall(r"from '([^']+)'", str(e))) | set(re.findall(r"No module named '([^']+)'", str(e)))
     names |= set(re.findall(r"module '([^']+)' has no attribute", str(e)))
     tb = e.__traceback__
@@ -500,7 +518,7 @@ NEVER_QUARANTINE = {"paid_guard"}   # the money stop keeps trying, whatever fail
 
 
 def guard_duty(st, duty, day=None, *, env):
-    """Run one duty. The same failure (duty, type, last traceback frame) opens one ASKS row a day; the third failing run
+    """Run one duty. The same failure (duty, type, last traceback frame) opens one ledger row a day; the third failing run
     in a row quarantines the duty until a swarm file in its traceback changes or another release is deployed (logged once). A success clears the streak.
     ImportError/AttributeError/FileNotFoundError get one retry after importlib.reload of the touched modules."""
     day = day or time.strftime("%F", time.gmtime())
@@ -529,7 +547,7 @@ def guard_duty(st, duty, day=None, *, env):
     if rec["date"] != day:
         rec["date"] = day
         try: env.ask_row(st, name, e)
-        except Exception as e2: env.flag(st, f"could not open an ASKS row: {e2}")
+        except Exception as e2: env.flag(st, f"could not open a ledger row: {e2}")
     env.flag(st, f"{name} failed: ERROR {type(e).__name__}: {e}")
     if rec["streak"] >= 3 and name not in env.NEVER_QUARANTINE:
         files, tb = {str(src)}, err.__traceback__   # the fix may land in a module the duty calls, not in this file
@@ -619,7 +637,7 @@ def drops_neverland(st, now=None, *, env):
             if not isinstance(ts, (int, float)) or ts < now - 30 * 86400: d.pop(k, None)
     return "drops " + ", ".join(f"{k} {counts.get(k, 0)}" for k in env.drops_audit.CLASSES) + "; " + ("; ".join(acts) if acts else "nothing requeued")
 # ---- review fixes: a "fix first" review gets one fix brief; without it the branch just sits
-FIX_SINCE = 1797811200   # 2026-12-21T00:00Z, when verdicts started being lost
+FIX_DAYS = 7   # an older review is not turned into a brief: its branch has moved on
 FIX_PER_RUN = 6
 
 def on_base(repo, base, branch, *, env):
@@ -634,12 +652,12 @@ def landed_branch(repo, branch, *, env):
 
 def review_fixes(st, now=None, *, env):
     """Queue fx-<job> for each unlanded swarm branch whose latest review asks for a fix."""
-    logs, latest = [], {}
+    logs, latest, since = [], {}, (time.time() if now is None else now) - env.FIX_DAYS * 86400
     for p in (env.ROOT / "out").glob("rv*.log"):
         m = re.match(r"rv2?-(.+?)(?:-cont|-retry|-rq)*\.[\w-]+\.log$", p.name)   # the lane name may carry digits (hy4free)
         if not m or p.name.endswith(".box.log"): continue
         t = p.stat().st_mtime
-        if t >= env.FIX_SINCE: logs.append((t, m[1], p))
+        if t >= since: logs.append((t, m[1], p))
     for t, tid, p in sorted(logs, key=lambda x: x[0], reverse=True):   # newest first: a job's older logs are never read once one has an outcome
         if tid in latest: continue
         text = _tp.oc2_plain(p.read_text(errors="replace"))
@@ -679,7 +697,9 @@ def review_fixes(st, now=None, *, env):
                     out.append(f"dropped {rvn} (superseded-by:fx-{tid})")
     return "; ".join(out)   # unreviewed built branches are groom_unreviewed's job now
 
-# ---- 10 paid guard: the day's billed cost_usd over tick.daily_usd (default 10) stops paid lanes until the total is at or under the ceiling or the UTC day ends
+DAILY_USD = settings.get("tick.daily_usd", {})   # for a day limit that is not a number
+
+# ---- 10 paid guard: the day's billed cost_usd over tick.daily_usd stops paid lanes until the total is at or under the ceiling or the UTC day ends
 def day_spend(con, day, lanes=None, *, env):
     """{lane: cost_usd} for the UTC day from the telemetry store jobs; unknown-cost jobs on a payg lane are estimated at that lane's average known cost/job (today's, else its last 50 priced jobs). Plan, promo and free lanes never extrapolate list-price spend."""
     if lanes is None:
@@ -722,7 +742,7 @@ def cost_line(day, *, env):
         cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
         est = con.execute("SELECT coalesce(sum(cost_usd),0) FROM jobs WHERE substr(ended,1,10)=? AND cost_source='estimated'", (day,)).fetchone()[0] if "cost_source" in cols else 0
     finally: con.close()
-    limit = float(conf.get("tick", {}).get("daily_usd", 10))
+    limit = float(settings.get("tick.daily_usd", conf))
     paid = sorted(l for l in lanes if env.is_paid(l, lanes[l], spent))
     total = sum(spent.get(l, 0) for l in paid)
     return f"cost {day}: paid ${total:.2f}/${limit:g} ({','.join(paid) or 'none'}), estimated ${est:.2f}, all ${sum(spent.values()):.2f}"
@@ -769,7 +789,7 @@ def paid_stops(lanes, spent, tick, root, *, env):
         if not env.is_paid(lane, L, spent): continue
         d = L.get("daily_usd")
         if d is None: d = tick.get("daily_usd")
-        s, lim = spent.get(lane, 0), env._usd(d, 10)
+        s, lim = spent.get(lane, 0), env._usd(d, DAILY_USD)
         low = env.under_floor(L, lane, root)
         if low or (low is None and s > lim): out[lane] = (s, lim)
     return out
@@ -780,8 +800,8 @@ def paid_guard(st, now=None, *, env):
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
     conf = env.sw.load(); lanes = conf["lanes"]; tick = dict(conf.get("tick") or {})
     if (cap := config.burn("paid_usd_day", None)) is not None:   # a burn tier only lowers a day limit, the shared one and each lane's own
-        lower = lambda block: {**block, "daily_usd": min(env._usd(block["daily_usd"], 10), cap)} if block.get("daily_usd") is not None else block
-        tick, lanes = lower({**tick, "daily_usd": env._usd(tick.get("daily_usd"), 10)}), {name: lower(lane) for name, lane in lanes.items()}
+        lower = lambda block: {**block, "daily_usd": min(env._usd(block["daily_usd"], DAILY_USD), cap)} if block.get("daily_usd") is not None else block
+        tick, lanes = lower({**tick, "daily_usd": env._usd(tick.get("daily_usd"), DAILY_USD)}), {name: lower(lane) for name, lane in lanes.items()}
     promo_limit = tick.get("promo_usd")
     if not env.telemetry_file(env.ROOT).exists(): return ""
     con = env.tele().connect(ro=True)
@@ -823,7 +843,6 @@ def paid_guard(st, now=None, *, env):
 
 # ---- provider spend and balances -> provider_costs.tsv (swarm costbench); runway warnings for ops_loop
 PRIME_WALLET = "https://api.primeintellect.ai/api/v1/billing/wallet?limit=1"
-PRIME_KEY = "~/secrets/prime_api.key"
 RUNWAY_DAYS = 3   # a prepaid balance under this many days at its 7-day burn raises an EXCEPTION line
 
 
@@ -858,10 +877,10 @@ def latest(text, provider, metric, now):
 
 
 def runway_warnings(text, now):
-    """Prepaid balances (agent37, hamster) under RUNWAY_DAYS at their burn: 7-day spend / days observed per day.
-    Zero burn or no fresh data is no warning. Zen has no balance API (see README), so it is not checked here."""
+    """Prepaid balances under RUNWAY_DAYS at their burn: 7-day spend / days observed per day.
+    Zero burn or no fresh data is no warning. A provider without a balance API is not checked."""
     out = []
-    for prov in ("agent37", "hamster"):
+    for prov in sorted({p[1] for p in (l.split("\t") for l in text.splitlines()) if len(p) == 5}):
         bal, burn, days = (latest(text, prov, m, now) for m in ("balance_usd", "spend_7d_usd", "days_observed_7d"))
         if None in (bal, burn, days) or days <= 0 or burn <= 0: continue
         if bal / (pd := burn / days) < RUNWAY_DAYS:
@@ -869,11 +888,20 @@ def runway_warnings(text, now):
     return out
 
 
-def prime_key_path():
-    """The key file the routing config names for lanes.primepaid, else ~/secrets/prime_api.key; read only when the wallet is."""
-    try: k = (config.load() or {}).get("lanes", {}).get("primepaid", {}).get("key")
-    except (Exception, SystemExit): k = None
-    return pathlib.Path(os.path.expanduser(k or PRIME_KEY))
+def configured_providers(cfg):
+    """{provider: reads its key} of the usage APIs this installation has: behind a lane's gateway, or a rented box."""
+    lanes = [L for L in (cfg.get("lanes") or {}).values() if isinstance(L, dict)]
+    gateways = {L.get("gateway") for L in lanes}
+    keyed = sorted((L for L in lanes if L.get("gateway") == "prime" and L.get("key")), key=lambda L: L.get("billing") != "payg")
+    def text(p): return secrets.file_value(pathlib.Path(p).expanduser().read_text())
+    out = {}
+    if "go" in gateways: out["opencode"] = lambda: text(config.site_path("opencode_key"))
+    if "agent37" in (cfg.get("sandbox") or {}).get("provider", ()): out["agent37"] = lambda: text(config.site_path("agent37_key"))
+    if keyed:
+        ref = keyed[0]["key"]
+        out["prime"] = lambda: secrets.get(ref) if ref.startswith(("env:", "file:")) else text(ref)
+    if "hamster" in gateways: out["hamster"] = lambda: ""
+    return out
 
 
 def costbench(root, summary):
@@ -891,19 +919,25 @@ def _append_costs(out, ts, name, got, source):
 def zen_spend_rows(root, ts, out):
     """Daily spend rows for the pay-as-you-go provider with no balance API (zen), appended to provider_costs.tsv from served jobs."""
     if not telemetry.db_path(root).exists(): return
-    try: _append_costs(out, ts, "zen", usage_rows(telemetry.zen_days(root), _when(ts)), telemetry.db_path(root).name)
+    try:
+        now = _when(ts); days, unpriced = telemetry.zen_days(root), telemetry.zen_unpriced_days(root)
+        if not (days or unpriced): return
+        cutoff = (now.date() - datetime.timedelta(days=7)).isoformat()
+        got = {**usage_rows(days, now), "unpriced_jobs_7d": sum(n for d, n in unpriced if d > cutoff)}
+        _append_costs(out, ts, "zen", got, telemetry.db_path(root).name)
     except (SystemExit, Exception) as e:
         print(f"costbench: zen not read: {type(e).__name__}", file=sys.stderr)
 
 def read_providers(ts, out):
-    """Read-only usage and billing API calls, 1.5 s apart, appended to provider_costs.tsv. Keys are never printed."""
+    """Read-only usage and billing API calls of the configured providers, 1.5 s apart, appended to provider_costs.tsv. Keys are never printed."""
+    keys = configured_providers(config.load() or {})
     def get(url, key):
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key, "User-Agent": "swarm-meter"})
         return json.load(urllib.request.urlopen(req, timeout=30))
     go, a37, use = "https://opencode.ai/inference/go/v1/usage", "https://api.agent37.com/v1/billing", "https://api.agent37.com/v1/usage"
     def ham(tool): return hamster.call(tool, {"organizationId": hamster.ORG}, url=hamster.ACCOUNT, key="token.json")
     now = _when(ts)
-    a37_get = lambda u: get(u, config.site_path("agent37_key").read_text().strip())
+    a37_get = lambda u: get(u, keys["agent37"]())
     a37_days = {}
     def a37_usage():
         if "days" not in a37_days: a37_days["days"] = [(d["date"], d["total_micros"] / 1e6) for d in a37_get(use)["days"]]
@@ -912,13 +946,14 @@ def read_providers(ts, out):
         b = ham("get_billing"); return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
     bal = lambda v: {"balance_usd": v}
     for name, source, read in (
-            ("opencode", go, lambda: go_rows(get(go, secrets.file_value(pathlib.Path("~/secrets/opencode_api.key").expanduser().read_text()))["usage"])),
+            ("opencode", go, lambda: go_rows(get(go, keys["opencode"]())["usage"])),
             ("agent37", a37, lambda: bal(a37_get(a37)["balance_usd"])),
             ("agent37", use, lambda: usage_rows(a37_usage(), now)),
             ("agent37_day", use, lambda: {day: round(usd, 6) for day, usd in a37_usage()}),
-            ("prime", PRIME_WALLET, lambda: bal(get(PRIME_WALLET, prime_key_path().read_text().strip())["balance_usd"])),
+            ("prime", PRIME_WALLET, lambda: bal(get(PRIME_WALLET, keys["prime"]())["balance_usd"])),
             ("hamster", hamster.ACCOUNT, ham_bill),
             ("hamster", hamster.ACCOUNT, lambda: usage_rows([(d["day"], float(d["amount"])) for d in ham("get_usage")["daily"]], now))):
+        if name.removesuffix("_day") not in keys: continue
         try: _append_costs(out, ts, name, read(), source)
         except (SystemExit, Exception) as e:
             print(f"costbench: {name} not read: {type(e).__name__}", file=sys.stderr)

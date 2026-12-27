@@ -280,6 +280,7 @@ def test_prompt_wrap_override_and_no_double_inject(swarm_stack, tmp_path, monkey
     frames = tmp_path / "frames.json"
     frames.write_text(json.dumps({
         "enabled": True,
+        "eval_gate": False,
         "frames": {
             "build": {"name": "build-v1", "head": "HEAD-B", "tail": "TAIL-B"},
             "alt": {"name": "alt-v1", "head": "HEAD-A", "tail": "TAIL-A"},
@@ -299,9 +300,9 @@ def test_prompt_wrap_override_and_no_double_inject(swarm_stack, tmp_path, monkey
 
 def test_max_brief_cap_and_lint_brief_rejections(swarm_stack, tmp_path, capsys):
     import argparse
-    import swarm_cli
+    from swarm import cli as swarm_cli
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -340,9 +341,9 @@ def test_max_brief_cap_and_lint_brief_rejections(swarm_stack, tmp_path, capsys):
 
 def test_add_rejects_unknown_lane_and_queues_valid(swarm_stack, tmp_path, capsys):
     import argparse
-    import swarm_cli
+    from swarm import cli as swarm_cli
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -362,9 +363,9 @@ def test_add_rejects_unknown_lane_and_queues_valid(swarm_stack, tmp_path, capsys
 
 def test_add_priority_flag_sets_or_replaces_the_header(swarm_stack, tmp_path, capsys):
     import argparse
-    import swarm_cli
+    from swarm import cli as swarm_cli
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -430,9 +431,9 @@ def test_brief_bounces_posts_once_per_brief(tmp_path):
 
 def test_add_warns_when_a_brief_names_no_ask(swarm_stack, tmp_path, capsys):
     import argparse
-    import swarm_cli
+    from swarm import cli as swarm_cli
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"; repo.mkdir()
     ns = lambda f, tid: argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
@@ -442,34 +443,34 @@ def test_add_warns_when_a_brief_names_no_ask(swarm_stack, tmp_path, capsys):
     sw.cmd_add(ns(plain, "noask"))
     assert "warning: brief names no ask" in capsys.readouterr().out
     named = tmp_path / "named.md"
-    named.write_text(f"cwd: {repo}\nlane: free\ncampaign: 787\nEdit b.py and run the narrow test.\n")
+    named.write_text(f"cwd: {repo}\nlane: free\ncampaign: 107\nEdit b.py and run the narrow test.\n")
     sw.cmd_add(ns(named, "named"))
     assert "names no ask" not in capsys.readouterr().out
     mention = tmp_path / "mention.md"
-    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 787: edit c.py and run the narrow test.\n")
+    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 107: edit c.py and run the narrow test.\n")
     sw.cmd_add(ns(mention, "mention"))
     assert "names no ask" not in capsys.readouterr().out
 
 
 def test_add_auto_fills_campaign_from_asks_mention_or_by(swarm_stack, tmp_path, monkeypatch):
     import argparse
-    import swarm_cli
+    from swarm import cli as swarm_cli
     st = swarm_stack({"free": lane()})
-    sw = swarm_cli.script()
+    sw = swarm_cli
     sw.ROOT = st.root
     repo = tmp_path / "repo"; repo.mkdir()
     ns = lambda f, tid, by=None: argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
                                                     run=None, model=None, by=by, replace=None)
     mention = tmp_path / "m.md"
-    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 953 item (d): edit a.py and run the narrow test.\n")
+    mention.write_text(f"cwd: {repo}\nlane: free\nASKS 103 item (d): edit a.py and run the narrow test.\n")
     sw.cmd_add(ns(mention, "camp-mention"))
-    assert B.parse_headers((st.root / "queue" / "camp-mention.md").read_text())[0]["campaign"] == "953"
+    assert B.parse_headers((st.root / "queue" / "camp-mention.md").read_text())[0]["campaign"] == "103"
     by = tmp_path / "b.md"
     by.write_text(f"cwd: {repo}\nlane: free\nEdit b.py and run the narrow test.\n")
-    sw.cmd_add(ns(by, "camp-by", by="asks-953"))
-    assert B.parse_headers((st.root / "queue" / "camp-by.md").read_text())[0]["campaign"] == "953"
+    sw.cmd_add(ns(by, "camp-by", by="asks-103"))
+    assert B.parse_headers((st.root / "queue" / "camp-by.md").read_text())[0]["campaign"] == "103"
     explicit = tmp_path / "e.md"
-    explicit.write_text(f"cwd: {repo}\nlane: free\ncampaign: 900\nASKS 953: edit c.py and run the narrow test.\n")
+    explicit.write_text(f"cwd: {repo}\nlane: free\ncampaign: 900\nASKS 103: edit c.py and run the narrow test.\n")
     sw.cmd_add(ns(explicit, "camp-explicit"))
     assert B.parse_headers((st.root / "queue" / "camp-explicit.md").read_text())[0]["campaign"] == "900"
     camp = sw._campaign; monkeypatch.setitem(camp._CAMPAIGN_HOOKS, "brief", B)
@@ -484,9 +485,9 @@ def test_add_auto_fills_campaign_from_asks_mention_or_by(swarm_stack, tmp_path, 
 def test_a_resolver_brief_joins_no_campaign_by_the_commits_it_quotes(tmp_path, monkeypatch):
     from swarm.core import campaign as camp
     monkeypatch.setitem(camp._CAMPAIGN_HOOKS, "brief", B)
-    quoted = "Resolve the conflict. Main side: 1a2b3c4 Merge fx-1 (ASKS 784)\n"
+    quoted = "Resolve the conflict. Main side: 1a2b3c4 Merge fx-1 (ASKS 104)\n"
     (tmp_path / "queue").mkdir(); (tmp_path / "out").mkdir()
-    for tid, head in (("res-x", "by: merge_train:desk\n"), ("res-y", "by: merge_train:desk\ncampaign: 784\n"), ("bf-784-a", "by: merge_train:desk\n"), ("fx-2", "by: desk\n")):
+    for tid, head in (("res-x", "by: merge_train:desk\n"), ("res-y", "by: merge_train:desk\ncampaign: 104\n"), ("bf-104-a", "by: merge_train:desk\n"), ("fx-2", "by: desk\n")):
         (tmp_path / "queue" / f"{tid}.md").write_text(f"cwd: /r\nlane: any\n{head}{quoted}")
-    assert camp.members("784", tmp_path) == ["bf-784-a", "fx-2", "res-y"]
-    assert camp.auto_campaign("res-x", {"by": "merge_train:desk"}, quoted) == "" and camp.auto_campaign("fx-2", {"by": "desk"}, quoted) == "784"
+    assert camp.members("104", tmp_path) == ["bf-104-a", "fx-2", "res-y"]
+    assert camp.auto_campaign("res-x", {"by": "merge_train:desk"}, quoted) == "" and camp.auto_campaign("fx-2", {"by": "desk"}, quoted) == "104"

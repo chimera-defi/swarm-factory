@@ -80,6 +80,8 @@ def test_oversized_review_diff_check():
     assert "41" in res["oversized_review_diff"]["finding"] and ">40" in res["oversized_review_diff"]["finding"]
     assert mod["check"](file_diff("src/x.py", 20, 20) + file_diff("reports/rv-x.md", 100, 100), "") is None
     assert "oversized_review_diff" not in hooks.run("b-x", "build", over, "", checks=[mod])
+    assert hooks.run("rv-x-retry", "review", over, "", checks=[mod])["oversized_review_diff"]["status"] == "flagged"
+    assert "oversized_review_diff" not in hooks.run("fx-915-handland2-1226", "review", over, "", checks=[mod])
 
 
 def test_swallowed_errors_check():
@@ -116,15 +118,24 @@ def test_frame_version_ab_split_and_salted_arm():
     assert P._hash_arm(on + "-cont", 0.5, P.SALT) == P._hash_arm(on, 0.5, P.SALT)
 
 
-def test_today_frames_unchanged_no_next_and_candidate_templates():
-    raw = json.loads((REPO / "frames.json").read_text())
+def test_the_shipped_frames_run_no_trial():
+    raw = json.loads((REPO / "src/swarm/core/frames.json").read_text())
     for k in ("build", "build-good", "rv", "scan", "plan"):
         assert "next" not in raw[k]
-    assert "next" not in raw["templates"]["job_tail"] and "next" not in raw["templates"]["RV_ASK"]
-    assert "next" in raw["templates"]["rebuild_move"]
+    assert not any("next" in t or t.get("lanes") for t in raw["templates"].values())
+    assert raw["ab"] is None and not raw["off_lanes"] and not raw["build_good"] and not raw["context_pack"]
     assert raw["build"]["head"].startswith("Do the work directly")
     assert raw["build"]["tail"] == "Run the named check once and state the verdict in under 20 lines."
-    with_next = json.loads(json.dumps(raw))
+
+
+def test_candidate_templates_reach_only_the_jobs_their_gates_pick():
+    slot = lambda name, kind, **kw: {"name": name, "version": 1, "kinds": [kind], "lanes": ["fireworks", "vercel"], **kw}
+    with_next = {"templates": {
+        "job_tail": slot("job_tail", "build"),
+        "RV_ASK": slot("RV_ASK", "review", requires="Read the diff and run the tests it touches. Fix real defects only"),
+        "rebuild_move": slot("rebuild_move", "build", ids=["pair-"], next={
+            "tail": "A move keeps behaviour line for line: keep docstrings, and keep one statement per line.",
+            "version": 2, "share": 0.5, "append": True})}}
     with_next["templates"]["job_tail"]["next"] = {"tail": "Keep every test the brief does not name, and keep it passing; a failing test is a finding: fix the code or report it.", "version": 2, "share": 0.5, "append": True}
     with_next["templates"]["RV_ASK"]["next"] = {"tail": "A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use.", "version": 2, "share": 0.5, "append": True}
     on, off = _hash("pair-", True), _hash("pair-", False)
@@ -410,3 +421,23 @@ def test_receipts_older_than_the_window_are_not_opened(tmp_path, monkeypatch):
     tele = types.SimpleNamespace(ROOT=tmp_path)   # no database: the receipts alone are read
     views.hooks_stats(tele, "24h"); assert seen == ["new"]
     seen.clear(); views.hooks_stats(tele, "all"); assert sorted(seen) == ["new", "old"]
+
+
+def test_merged_diff_with_non_utf8_text_keeps_stats_sections(tmp_path, monkeypatch):
+    import subprocess
+    from swarm.core import telemetry as T
+    from swarm.addons import views, scorecard
+    routing = tmp_path / "routing.json"; routing.write_text(json.dumps({"lanes": {}}))
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(T.routing, "PATH", routing)
+    repo = tmp_path / "repo"; repo.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)
+    git("init", "-q"); git("config", "user.email", "t@example.com"); git("config", "user.name", "t")
+    (repo / "f.txt").write_bytes(b"plain\n"); git("add", "f.txt"); git("commit", "-qm", "base")
+    (repo / "f.txt").write_bytes(b"caf\xe9\n"); git("add", "f.txt"); git("commit", "-qm", "c")
+    sha = git("rev-parse", "HEAD").stdout.decode().strip()
+    con = T.connect()
+    con.execute("INSERT INTO lands (brief_id, repo, merge_sha, job_row_id, basis) VALUES ('r1', ?, ?, 'r1', 'proof')", (str(repo), sha))
+    con.commit(); con.close()
+    got = views._merged_diffs(T, [{"rid": "r1"}])
+    assert "r1" in got and "caf" in got["r1"]
