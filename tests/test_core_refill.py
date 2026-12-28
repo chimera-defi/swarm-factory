@@ -73,7 +73,7 @@ def test_run_queues_only_free_rows_once(tmp_path):
     assert [i.split("-")[1] for i in ids] == ["1", "unlanded"], line   # 2 live, 3 passed, 4 operator
     assert "by: owner-a" in added[0][1] and "privacy: private" in added[0][1]
     assert all("\nwhere: host\n" in text for _, text in added)   # a box has no live ledger and keeps the report it writes
-    assert env.woke == ["owner-a"] and "lost-job-cont" in line and "asknext-3-cont" not in line
+    assert env.woke == [] and "lost-job-cont" in line and "asknext-3-cont" not in line
     added.clear()
     line = refill.run(env=env, now=NOW + 1200)
     assert added == [] and "leftovers 0" in line, line   # tried within 6 h

@@ -86,11 +86,17 @@ def private_ok(kind, cwd):
     return any(CONF["lanes"].get(l, {}).get("privacy") == "any" for l in CONF["kinds"].get("scan", []))
 
 
+def repo_path(r):
+    """A configured repo name joined to the workspace; absolute paths and ~ kept."""
+    xp = os.path.expanduser(r)
+    return xp if os.path.isabs(xp) else os.path.join(W, xp)
+
+
 def landing():
     """Repos under landing.auto in the config: their sweeps get auto-merged, so the extra kinds queue on these and nowhere else."""
     a = CONF.get("landing") or {}; raw = a.get("auto") or []
     raw = [r for r, on in raw.items() if on] if isinstance(raw, dict) else raw
-    return _norm_paths([os.path.join(W, r) for r in [*raw, *(a.get("pr_only") or [])]])   # PR-only keeps fill; only the local merge is skipped
+    return _norm_paths([repo_path(r) for r in [*raw, *(a.get("pr_only") or [])]])   # PR-only keeps fill; only the local merge is skipped
 
 
 LANDING = landing()
@@ -175,8 +181,8 @@ def main(round=None, kinds=None):
     if unknown := sorted((ONLY or set()) - set(KIND) - {""}): raise SystemExit(f"fill.py: unknown kind {', '.join(unknown)} (kinds: {', '.join(KIND)})")
     OWNED = owned()
     REFUSED.clear(); WHY.clear()
-    n = sum(add(f"{k}-{r}", os.path.join(W, r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in [*PUBLIC, *SAFE] for k in KIND if k not in skip_kinds())
-    for r, cwd in [*((r, os.path.join(W, r)) for r in PRIVATE), *((os.path.basename(p), p) for p in EXTRA)]:
+    n = sum(add(f"{k}-{os.path.basename(repo_path(r).rstrip(os.sep))}", repo_path(r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in [*PUBLIC, *SAFE] for k in KIND if k not in skip_kinds())
+    for r, cwd in [*((os.path.basename(repo_path(r).rstrip(os.sep)), repo_path(r)) for r in PRIVATE), *((os.path.basename(p), p) for p in EXTRA)]:
         n += sum(add(f"{k}-{r}", cwd, "any", KIND[k]) for k in ("hunt", "gaps", "audit", "slim", "sec", "perf", "edge"))
     if n:
         print("queued", n)

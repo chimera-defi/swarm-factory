@@ -648,6 +648,9 @@ def _line(base, info):
     if info.get("detail"): parts.append(info["detail"])
     if (rv := _rv(base)): parts.append(f"rv={rv}")
     if info.get("log"): parts.append(f"log={info['log']}")
+    if base.startswith("refill-") and info["verdict"] == "ok":   # its asker hears of the check only now
+        with contextlib.suppress(OSError):
+            if m := re.search(r"(?m)^output: *(\S+)", brief_text_of(base)): parts.append(f"report={m[1]} (act on its NEXT line)")
     for rv in (f"rv-{base}", f"rv2-{base}"):
         if (ROOT / "reports" / f"{rv}.md").exists(): parts.append(f"verdict=reports/{rv}.md")
     return " ".join(parts)

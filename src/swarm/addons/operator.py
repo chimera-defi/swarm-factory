@@ -298,10 +298,12 @@ def due(st, now=None, *, env):
     """DUE.tsv: when (ISO UTC, fires once; * = checked every run) / who / key / shell check.
     Output means act; silence with rc 0 means fine (an operator line is then removed); rc != 0 is a broken check.
     Only keys in ops.due_duties run: a drafted row stays inert until a person has read its command and added its key, so a bad draft
-    cannot run shell. A * entry is told once a day, or every hour into its session when it is in ops.due_hourly."""
+    cannot run shell. A * entry is told once a day. In ops.due_hourly it wakes its session instead, at most hourly, and while the finding
+    stands the gap doubles (1, 2, 4 ... 24 h); a clean check after the gap starts over. The bus row is only for a wake that failed: it woke the session twice."""
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     conf = _conf(env); allowed, hourly = settings.get("ops.due_duties", conf), settings.get("ops.due_hourly", conf)
     fired, asked, needs, out = st.setdefault("due", {}), st.setdefault("asked", {}), [], []
+    gaps = st.setdefault("due_gap", {})   # key -> [quiet until, hours]
     for line in env.read(env.ROOT / "DUE.tsv").splitlines():
         if not line.strip() or line.startswith("#"): continue
         when, who, key, cmd = line.split("\t", 3)
@@ -319,10 +321,15 @@ def due(st, now=None, *, env):
             needs.append(text)
             if key not in asked:   # once per episode: a ticked line is not re-added until the check has passed again
                 asked[key] = now; out.append(f"{key}: {env.todo(key, text)}: {text}")
-        elif text and fired.get(key) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
+        elif key in hourly and when == "*" and now < gaps.get(key, [""])[0]: continue   # told, and still inside its gap
+        elif not text: gaps.pop(key, None)
+        elif fired.get(key) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
             if when == "*": fired[key] = slot
-            if key in hourly: env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
-            if who != "-": env.post(st, who, f"ops-loop due {key}: {text}")
+            woke = key in hourly and env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
+            if woke and when == "*":
+                h = min(24, 2 * gaps[key][1]) if key in gaps else 1
+                gaps[key] = [(datetime.datetime.strptime(now, "%Y-%m-%dT%H:%MZ") + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%MZ"), h]
+            if who != "-" and not woke: env.post(st, who, f"ops-loop due {key}: {text}")
             out.append(f"{key}: {text[:200]}")
     st["needs"] = needs
     return "; ".join(out) or f"nothing new; {len(needs)} waiting on operator"

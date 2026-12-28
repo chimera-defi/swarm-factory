@@ -667,6 +667,7 @@ VERDICT_BRIEF_TEXT = re.compile(
 
 REPORT_OUTPUT_ASK = re.compile(r"(?i)\b(?:report|output|verdict)\b[^\n]{0,40}\b(?:at most|under|of at most|in at most)\s+\d+\s+lines\b")
 COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
+NEGATED_COMMIT = re.compile(r"(?i)(?:\b(?:could not|couldn't|cannot|can't|did not|didn't|failed to|unable to|not|never)\b[^\n]{0,25}\bcommit(?:ted)?\b|\bno commit(?:ted)?\b)")
 CRASH_ENDING = re.compile(r"(?i)(?:\bcrashed\b|^\s*(?:error|fatal|traceback|exception)\s*:|\b(?:box|agent|job)\s+error\b|\b(?:timed|time)\s*out\b)", re.M)
 
 
@@ -727,13 +728,13 @@ def allow_nochange_answered(brief, log_text=""):
 
 
 def output_answer(brief, log_text=""):
-    """True when a brief that asks for a bounded report/output/verdict answer got one: a committed report, a verdict
-    or a stated no-change ending is the answer, not a lane no-op. An empty or crashed ending is not an answer."""
+    """True when a brief that asks for a bounded report/output/verdict answer got one: a committed report or a verdict
+    is the answer, not a lane no-op. An empty, failed or crashed ending is not an answer."""
     if not REPORT_OUTPUT_ASK.search(brief or ""): return False
     if verdict_answer(brief, log_text): return True
     final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if l.strip() and not l.startswith("box-"))
-    if not final or CRASH_ENDING.search(final): return False
-    return bool(NOCHANGE_REPORTED.search(final) or COMMIT_GIVEN.search(final))
+    if not final or CRASH_ENDING.search(final) or NEGATED_COMMIT.search(final): return False
+    return bool(COMMIT_GIVEN.search(final))
 
 
 def rulings_wanted(jid, brief):

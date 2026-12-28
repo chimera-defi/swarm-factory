@@ -428,6 +428,12 @@ def test_a_job_that_ends_during_a_push_is_told_at_the_next_one(tmp_path, monkeyp
     assert len(msgs) == 2 and "a2 ok" in msgs[1], msgs
 
 
+def test_a_finished_refill_check_names_its_report(monkeypatch):
+    monkeypatch.setattr(notify, "brief_text_of", lambda tid: "cwd: /x\nlane: any\noutput: /r/7.md\nCheck it.\n")
+    assert "report=/r/7.md (act on its NEXT line)" in notify._line("refill-7-1228", {"verdict": "ok"})
+    assert "report=" not in notify._line("refill-7-1228", {"verdict": "fail"}) and "report=" not in notify._line("bf-7", {"verdict": "ok"})
+
+
 def test_a_campaign_notice_is_not_repeated_for_a_seen_member_and_a_failed_retry_is(tmp_path, monkeypatch):
     finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
     finish("a1", push=False); finish("a2", "skipped", "target already landed")

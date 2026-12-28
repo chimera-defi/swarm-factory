@@ -384,19 +384,20 @@ def outside_host_paths(text: str, cwd: str = "") -> list[str]:
     return out
 
 def host_data_warning(text: str) -> str:
-    """Warn (never refuse) when a sandbox brief names host data outside its cwd: the box sees only the cwd and files it ships."""
+    """Warn (never refuse) when a brief that will not run on this host names host data outside its cwd."""
     headers, _ = parse_headers(text)
-    if (headers.get("where") or "").strip() not in ("sandbox", "sandbox-or-local"): return ""
+    if (headers.get("where") or "").strip() == "host": return ""
     paths = outside_host_paths(text, headers.get("cwd", ""))
     if not paths: return ""
-    return f"warning: sandbox brief names host data outside its cwd: {', '.join(paths[:3])}; the box sees only cwd and the files it ships, so that data is missing and the result unknown"
+    return f"warning: brief names host data outside its cwd: {', '.join(paths[:3])}; without where: host the job runs off this host, which sees only its cwd and the files it ships, so that data is missing and the result unknown"
 
 def private_host_warning(text: str) -> str:
     """Warn (never refuse) when where: host + privacy: private runs as a jailed job user whose session records are not measured."""
     headers, _ = parse_headers(text)
     if (headers.get("where") or "").strip() != "host" or not PRIVATE_HEADER.search(text or ""): return ""
     cwd = (headers.get("cwd") or "").strip() or "cwd"
-    return f"warning: where: host with privacy: private runs as a jailed job user with no session records under {cwd} (measured n=0), so the run ends ok with nothing to prove it read the private data; use a normal private lane or expect the result to be unverifiable"
+    records = os.path.expanduser("~/.claude/projects")
+    return f"warning: where: host with privacy: private runs as a jailed job user with no session records under {records} (cwd {cwd}, measured n=0), so the run ends ok with nothing to prove it read the private data; use a normal private lane or expect the result to be unverifiable"
 
 def unreadable_host_paths(text: str) -> list[str]:
     """Host paths named outside cwd by a where: host + privacy: private brief: the jailed job user cannot read them."""

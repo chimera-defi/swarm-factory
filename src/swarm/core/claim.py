@@ -570,7 +570,10 @@ def public(cwd):
     # the repo (a worktree's own repo, not where it is checked out) or, outside git, the folder
     at = d.removesuffix("/.git") if d else os.path.realpath(cwd)
     if any(at == p or at.startswith(p + "/") for p in _run.routing.private_repo_paths(pools.R)): return False   # a repo listed private is never public
-    listed = {os.path.join(_run.W, r) for r in _run.PUBLIC + _run.SAFE}
+    listed = set()
+    for r in _run.PUBLIC + _run.SAFE:
+        xp = os.path.expanduser(r)
+        listed.add(xp if os.path.isabs(xp) else os.path.join(os.path.expanduser(_run.W), xp))
     # listed, or inside a listed folder (film crew repos)
     return any(at == r or at.startswith(r + "/") for r in listed)
 

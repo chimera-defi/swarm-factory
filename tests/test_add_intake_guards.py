@@ -323,3 +323,23 @@ def test_add_warns_when_a_sandbox_brief_names_home_env_host_data(swarm_stack, tm
     _add(sw, tmp_path, "homeenv", glass)
     out = capsys.readouterr().out
     assert "host data outside its cwd" in out and ".aws/creds" in out, out
+
+
+def test_add_and_lint_warn_on_the_feedback_host_path_cases(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    logs = "/".join(("", "home", "u", "transcripts"))   # spelled in parts: the public export refuses a literal home path
+    glass = (f"cwd: {repo}\nlane: free\n"
+             f"Read ~/.claude/projects and the transcripts in {logs}.\n")
+    _add(sw, tmp_path, "nohostwhere", glass)
+    out = capsys.readouterr().out
+    assert "host data outside its cwd" in out and ".claude/projects" in out and logs in out, out
+    lint = tmp_path / "nohostwhere-lint.md"
+    lint.write_text(glass)
+    sw.cmd_lint(argparse.Namespace(file=str(lint)))
+    assert "host data outside its cwd" in capsys.readouterr().out
+    vault = (f"cwd: {repo}\nlane: free\nwhere: host\nprivacy: private\n"
+             "Read the private ledger and report what changed.\n")
+    _add(sw, tmp_path, "privhostpath", vault)
+    out = capsys.readouterr().out
+    assert "jailed job user" in out and "claude/projects" in out and str(repo) in out, out

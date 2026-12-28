@@ -9,7 +9,7 @@ from swarm.core import config as _config, queue as _queue, settings
 
 HELD_MIN = 10   # queued briefs from which a load hold means "not empty"
 ROW_CAP, LEFT_CAP = 10, 10
-MAX_TRIES, LEFT_TRIES, RETRY_S, WAKE_S = 3, 2, 6 * 3600, 6 * 3600
+MAX_TRIES, LEFT_TRIES, RETRY_S = 3, 2, 6 * 3600
 BLOCKED_OWED = re.compile(r"\s*(operator\b|op\b)", re.I)
 PARKED = re.compile(r"BLOCKED-OP|\bPARKED\b|\bSTANDING\b|\bHOLD\b|persistent|operator-blocked|waits? (for|on) (the )?operator", re.I)
 
@@ -136,10 +136,10 @@ def probe_nochange(env, rid):
 
 
 def rows(env, st, now, busy, stamp):
-    """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> ({session: [row]}, ids, skips)."""
+    """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> (ids, skips)."""
     live, live_rids, passed, done_rids, _ = busy
     sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
-    book, woke, ids, skips = st.setdefault("rows", {}), {}, [], {}
+    book, ids, skips = st.setdefault("rows", {}), [], {}
     cap = int(_config.burn("row_cap", ROW_CAP))
     found = [r for r in env.open_rows() if not r[3].startswith("- [ ]")]
     for rid, words, check, line in sorted(found, key=lambda r: book.get(str(r[0]), {}).get("n", 0)):
@@ -159,10 +159,9 @@ def rows(env, st, now, busy, stamp):
         if not env.DRY: mark(book, rid, now, id=bid)
         if ok:
             ids.append(bid)
-            if by: woke.setdefault(by, []).append(rid)
         else:
             skips["add refused"] = skips.get("add refused", 0) + 1
-    return woke, ids, skips
+    return ids, skips
 
 
 def leftovers(env, st, now, busy):
@@ -213,15 +212,10 @@ def run(*, env, now=None):
     st = env.jload(env.ROOT / "refill.json", {})
     stamp = time.strftime("%m%d%H%M", time.gmtime(now))
     busy = jobs(env)
-    woke, ids, skips = rows(env, st, now, busy, stamp)
+    ids, skips = rows(env, st, now, busy, stamp)
     left = leftovers(env, st, now, busy)
     extra = unlanded(env, st, now, stamp)
-    sent = st.setdefault("wake", {})
-    for who, asked in woke.items():
-        if env.DRY or now - sent.get(who, 0) < WAKE_S: continue
-        if env.wake(who, f"swarm refill: queued read-only checks for asks {', '.join(asked)}. "
-                         f"Reports land in {reports()}/<row>.md; act on their NEXT lines."):
-            sent[who] = now
+    st.pop("wake", None)   # nobody is woken at queue time: the done notice names the report (core/notify._line)
     env.put("refill.json", json.dumps(st))
     return (f"{why}; rows {len(ids)}: {' '.join(ids) or '-'}; leftovers {len(left)}: {' '.join(left) or '-'}; "
             f"unlanded {' '.join(extra) or '-'}; skipped " + (", ".join(f"{n} {k}" for k, n in sorted(skips.items())) or "none"))

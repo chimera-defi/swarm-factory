@@ -163,8 +163,11 @@ def _privacy_scan(text, marks, coauthor_rule=False):
 
 
 def privacy_unsafe(text):
-    """[(line number, marker name)] the hits that are a literal key/token: reject, never auto-fix."""
-    return [(ln, n) for ln, n in privacy_scan(text) if n in PRIVACY_UNSAFE]
+    """[(line number, marker name)] the hits that are a literal key/token: reject, never auto-fix.
+    Runs only those markers: the path patterns are quadratic on one very long line (a JSON data file), and a preflight scan
+    over such a diff held the GIL for many minutes, which stopped every lane from claiming."""
+    marks = tuple(m for m in markers() if m[0] in PRIVACY_UNSAFE)
+    return list(_privacy_scan.__wrapped__(text or "", marks))
 
 
 PRIVACY_REDACT = PRIVACY_UNSAFE   # marker names whose matched value is replaced before a brief or run file is written

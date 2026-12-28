@@ -410,3 +410,10 @@ def test_probe_profiles_and_aliases_come_from_config(tmp_path):
     assert seen == [("https://acme.invalid/v1/usage", "Bearer secret-key")]
     text = (tmp_path / "METERS.md").read_text()
     assert text.startswith("mine 5h=40 ")
+
+
+def test_privacy_unsafe_skips_the_path_markers_that_stall_on_long_lines(monkeypatch):
+    class Stall:
+        def finditer(self, line): raise AssertionError("a non-key marker ran")
+    monkeypatch.setattr(P, "PRIVACY_MARKERS", (("secret-path", Stall()), *(m for m in P.PRIVACY_MARKERS if m[0] in P.PRIVACY_UNSAFE)))
+    assert P.privacy_unsafe("a" * 1000 + "\napi_key = " + "sk-" + "a1" * 10) == [(2, "key-token"), (2, "key-assign")]

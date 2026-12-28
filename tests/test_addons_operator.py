@@ -1174,17 +1174,38 @@ def test_todo_and_ask_rows_go_only_to_configured_files(tmp_path):
     assert "| 1 |" in asks.read_text() and "ops.due_duties" in asks.read_text()
 
 
-def test_an_hourly_duty_wakes_its_session_and_posts_once_per_hour():
-    row = "*\tdesk-a\tqueue-low\tcheck"
+def _hourly(says, woke=True):
+    """(env, calls) for one hourly duty; says[0] is what its check prints."""
     calls = []
-    env = SimpleNamespace(ROOT=Path("."), DRY=False, sw=SimpleNamespace(load=lambda: {"ops": {"due_duties": ["queue-low"], "due_hourly": ["queue-low"]}}),
-                          read=lambda path: row, run=lambda *a, **kw: (0, "queue low"),
-                          wake=lambda who, msg: calls.append(("wake", who)),
-                          post=lambda st, who, msg: calls.append(("post", who)))
-    st = {}
-    for minute in ("12:05", "12:35", "13:05"):
-        operator.due(st, f"2026-12-26T{minute}Z", env=env)
-    assert calls == [("wake", "desk-a"), ("post", "desk-a")] * 2
+    return SimpleNamespace(ROOT=Path("."), DRY=False, sw=SimpleNamespace(load=lambda: {"ops": {"due_duties": ["queue-low"], "due_hourly": ["queue-low"]}}),
+                           read=lambda path: "*\tdesk-a\tqueue-low\tcheck", run=lambda *a, **kw: (0, says[0]),
+                           wake=lambda who, msg: calls.append("wake") or woke, post=lambda st, who, msg: calls.append("post")), calls
+
+
+def test_a_standing_hourly_finding_wakes_once_and_backs_off():
+    says = ["queue low"]; env, calls = _hourly(says); st, at = {}, []
+    for h in range(24):
+        for m in ("05", "35"):
+            n = len(calls); operator.due(st, f"2026-12-26T{h:02}:{m}Z", env=env)
+            if len(calls) > n: at.append(f"{h}:{m}")
+    assert at == ["0:05", "1:05", "3:05", "7:05", "15:05"] and set(calls) == {"wake"}   # no bus copy beside a wake that arrived
+
+
+def test_a_clean_check_after_the_gap_starts_the_backoff_over():
+    says = ["queue low"]; env, calls = _hourly(says); st = {}
+    for t in ("00:05", "01:05"): operator.due(st, f"2026-12-26T{t}Z", env=env)
+    says[0] = ""; operator.due(st, "2026-12-26T02:05Z", env=env)   # inside the 2 h gap: a flap changes nothing
+    says[0] = "queue low"; operator.due(st, "2026-12-26T02:35Z", env=env); assert len(calls) == 2
+    says[0] = ""; operator.due(st, "2026-12-26T03:05Z", env=env)
+    says[0] = "queue low"
+    for t in ("04:05", "05:05"): operator.due(st, f"2026-12-26T{t}Z", env=env)
+    assert len(calls) == 4   # told at once, then again after 1 h, not 4 h
+
+
+def test_an_hourly_wake_that_failed_goes_to_the_bus_every_hour():
+    env, calls = _hourly(["queue low"], woke=False); st = {}
+    for t in ("12:05", "12:35", "13:05"): operator.due(st, f"2026-12-26T{t}Z", env=env)
+    assert calls == ["wake", "post"] * 2
 
 
 def test_fill_loads_structured_holds_and_holds_only_live_repo_wide_ones(tmp_path):

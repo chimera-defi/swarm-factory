@@ -114,7 +114,7 @@ SETTINGS = {
     "ops.deps_footer": ("", "Text at the end of a dependency pull request, for example a signature."),
     "ops.deps_tests": ("", "Test command for a dependency refresh. Empty: the repo's landing.tests command."),
     "ops.due_duties": ([], "Dated ledger entries the tick may act on, by key."),
-    "ops.due_hourly": ([], "Of those, the entries that repeat every hour and wake their session until they are closed."),
+    "ops.due_hourly": ([], "Of those, the entries that wake their session until they are closed: hourly at first, then at a doubling gap up to 24 h."),
     "ops.companion_repo": ("", "Repo in the workspace that the tick keeps installed from its main branch."),
     "ops.companion_install": ([], "Command that installs the companion repo, run in its checkout."),
     "ops.land_target": (0, "Merges a day you aim for; 0 shows none and raises no alarm."),
