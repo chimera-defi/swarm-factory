@@ -336,7 +336,8 @@ def held_why(tid=None):
     if not tid: return ""
     try:
         R = runner(); R.load_tried()
-        lanes = {k for k, v in load()["lanes"].items() if not _claim.wrong_type(v, tid)}
+        p = ROOT / "queue" / f"{tid}.md"; text = p.read_text(errors="replace") if p.exists() else ""; want = re.search(r"(?m)^lane:[ \t]*(\S+)", text)
+        lanes = {k for k, v in load()["lanes"].items() if not _claim.wrong_type(v, tid, text, pinned=bool(want) and want[1] == k)}
         if R.all_lanes_tried(tid, lanes): return "held: every lane already tried it"
     except Exception: pass   # a status line must print even when the runner cannot be read
     return ""

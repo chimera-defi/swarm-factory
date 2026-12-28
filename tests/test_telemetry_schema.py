@@ -20,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 29
+EXPECTED_VERSION = 30
 EXPECTED_MASTER_ROWS = 73
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "56e70d8644ac3d4847acb531844faa71a05ead601fe23f3e60564398042c242d"
+EXPECTED_MASTER_SHA256 = "21c26404e3bb92465fc37c0be83d71191c15245f50dd2207256a7fdcfb572be8"
 
 
 def master_snapshot(db):
@@ -178,7 +178,7 @@ def test_v27_upgrade_rebuilds_v_landed_cost_day_for_duplicate_lands(isolated_roo
     con.close()
     con = T.connect()
     try:
-        assert con.execute("PRAGMA user_version").fetchone() == (29,)
+        assert con.execute("PRAGMA user_version").fetchone() == (30,)
         assert con.execute("SELECT landed_jobs, cost_usd, cost_per_landed FROM v_landed_cost_day").fetchone() == (1, 2.0, 2.0)
     finally:
         con.close()

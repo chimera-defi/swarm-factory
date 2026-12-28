@@ -360,7 +360,7 @@ LANE_SETTINGS = {
     "billing": ("", "free, plan (a flat subscription), promo (credit that runs out) or payg (each job costs money)."),
     "strong": (False, "Use this lane for a second try after a job changed nothing."),
     "reserve": (False, "Takes only jobs that waited long or failed elsewhere."),
-    "only": ("", "rv: this lane takes reviews only; build: no reviews. Empty: every type."),
+    "only": ("", "rv: this lane takes reviews only; build: no reviews; a comma list of brief types (build, review, scan, plan): only those, plus jobs pinned to the lane. Empty: every type."),
     "any": (True, "false: takes only jobs that name this lane (or a lane in also_takes), never `lane: any`."),
     "also_takes": ([], "Lanes whose pinned jobs this lane may take too."),
     "keep_pins": ("", "What happens to a job pinned to this lane while it is busy. wait: no other lane takes it for the first ten minutes; always: never, except a sandbox command on a lane that can use boxes. Empty: a lane that is free may take it."),
@@ -432,6 +432,11 @@ def get(key, cfg=None):
     default = SETTINGS[key][0]
     value = _dig(_live(cfg), key)
     return default if value is None else value
+
+
+def only_types(only):
+    """The brief types a comma list in a lane's `only` names."""
+    return {x.strip() for x in str(only).split(",") if x.strip()}
 
 
 def lane(name, key, cfg=None):

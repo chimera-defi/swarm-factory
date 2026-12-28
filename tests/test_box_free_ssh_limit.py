@@ -151,3 +151,26 @@ def test_a_full_agent37_pool_does_not_hold_the_lane(swarm_stack, monkeypatch):
     monkeypatch.setattr(offload.agent37, "available", lambda: True)
     monkeypatch.setattr(offload.A37_SLOTS, "free", lambda: False)
     assert offload.box_free_limit("free", {"id": "a", "opts": {}}, None, "ssh", "Error: Free usage limit reached.")
+
+
+def test_an_agent37_limit_holds_the_lane_when_ssh_is_not_a_candidate(swarm_stack, tmp_path, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"free": lane(model="f/m", gateway="g")},
+                     agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"]})
+    run = st.load("run")
+    from swarm.boxes import agent37, offload
+    pools = st.load("swarm.core.pools")
+    repo, wt = _repo_with_worktree(tmp_path)
+    pools.limit_box("free", "agent37")
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: False)
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda tree: True)
+    monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
+    monkeypatch.setattr(agent37, "available", lambda: True)
+    monkeypatch.setattr(offload.A37_SLOTS, "free", lambda: True)
+    assert not offload.box_slot_free("free"), "a lane limited on agent37 does not see its free pool slot"
+    task = {"id": "a", "cwd": str(wt), "brief": "x\n", "opts": {}}
+    tree = (str(repo), str(wt), "lane/job-swarm", "HEAD")
+    assert not offload.box_candidate("free", task, tree), "the limited agent37 cannot make the brief a box candidate"
+    monkeypatch.setattr(offload.os, "getloadavg", lambda: (0, 0, 0))
+    assert offload.offload_why("free", task, tree) == ""
+    assert not offload.box_free_limit("free", task, tree, "ssh", "Error: Free usage limit reached."), "both kinds limited: hold the lane"

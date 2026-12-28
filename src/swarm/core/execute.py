@@ -90,12 +90,13 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
     _run.note(lane, "-", f"{key} {detail}", f"{label}: {qline}")
     if _run.pooled(lane) or lane_only or (hold and not box): pools.save_pauses()
     return lane_only
-def activity(path):
-    st = _run.git(path, "status", "--porcelain") or ""
+def activity(path, git=None):
+    git = git or _run.git   # a reader outside the runner passes its own
+    st = git(path, "status", "--porcelain") or ""
     def mt(line):
         try: return str(int(os.stat(os.path.join(path, line[3:].strip().split(" -> ")[-1])).st_mtime))
         except OSError: return None
-    return "\n".join([_run.git(path, "rev-parse", "HEAD") or "", st] + [x for l in st.splitlines() if (x := mt(l))])
+    return "\n".join([git(path, "rev-parse", "HEAD") or "", st] + [x for l in st.splitlines() if (x := mt(l))])
 def search_hint(L):
     if not L.get("search") or not tools.of(L).checkout: return ""
     return f"\nWeb search (use it when a fact is not in the repo): {_run.tool('swarm')} search QUERY. Put no code or private names in the query."
@@ -240,7 +241,16 @@ def _preflight_job(task, tree, lane, ok):
 def receipt(task, tree, lane=None, state="ok"):
     """What actually landed in git. Empty worktrees are removed; successful jobs with a substantive diff get a review."""
     tid = task["id"]; state = task.get("state", state); ok = state is True or state == "ok"; pp = OUT / f"{tid}.patch"
-    if not tree: return "no branch, applied live" + (f" patch={pp}" if pp.exists() else "")
+    if not tree:
+        if pp.exists(): return f"no branch, applied live patch={pp}"
+        brief = task.get("brief") or ""
+        if not brief:
+            try: brief = _preflight_brief(task)
+            except Exception: brief = ""
+        try: kind = _run.telemetry.brief_type(tid, brief) if brief else ""
+        except Exception: kind = ""
+        readonly = kind in ("scan", "plan", "review") or bool(brief and (_config.report_only(tid, brief) or _config.WRITES_NOTHING.search(brief)))
+        return "no branch, read-only" if readonly else "no branch, applied live"
     top, path, branch, base = tree; o = task.get("opts", {})
     raw = _run.git(path, "rev-list", "--count", f"{base}..HEAD"); ahead = int(raw) if raw and raw.isdigit() else 0; n = str(ahead) if raw and raw.isdigit() else "?"
     status = _run.git(path, "status", "--porcelain")

@@ -169,7 +169,7 @@ def box_available():
     return ("ssh" in names and ssh_open()) or ("agent37" in names and agent37_open()) or bool(_own_providers())
 def other_box_open(lane, task, tree, limited):
     """True when the other box kind can take this lane now: the job goes there instead of holding the lane."""
-    if limited == "ssh": return agent37.available() and not pools.box_limited(lane, "agent37")   # a full pool is only a wait, not a reason to hold the lane
+    if limited == "ssh": return "agent37" in provider_names() and agent37_open() and not pools.box_limited(lane, "agent37")   # a full pool is only a wait, not a reason to hold the lane
     return "ssh" in provider_names() and bool(tree) and not pools.box_limited(lane, "ssh") and ssh_may(lane, task, tree)
 def box_free_limit(lane, task, tree, box, line):
     """A free usage limit seen on a box: each box kind has its own address, so its own allowance. Limit that kind for this lane; True when the job can go to the other kind."""
@@ -179,9 +179,10 @@ def box_free_limit(lane, task, tree, box, line):
 def box_slot_free(lane=None):
     names = provider_names()
     ssh_ok = "ssh" in names and ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
+    a37_ok = "agent37" in names and agent37_open() and not (lane and pools.box_limited(lane, "agent37"))
     return ((ssh_ok and _run.sandbox_ssh.slot_free()) or
-            ("agent37" in names and agent37_open() and A37_SLOTS.free()) or
-            any(p.slot_free() for p in _own_providers()))
+            (a37_ok and A37_SLOTS.free()) or
+            any(p.slot_free() for p in _own_providers() if not (lane and pools.box_limited(lane, p.name))))
 def offload_why(lane, task=None, tree=None):
     if box_block_reason(lane) or not box_available(): return ""
     if task and task.get("cwd") and not box_candidate(lane, task, tree): return ""
@@ -198,7 +199,7 @@ def offload_why(lane, task=None, tree=None):
     if len(HOST) >= min(settings.get("tick.offload_jobs", pools.R), _run.host_jobs_max()): return "host jobs"
     if (task and pools.box_limited(lane, "ssh") and "agent37" in provider_names()
             and not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only"))
-            and agent37_open() and A37_SLOTS.free()): return "ssh box limited"
+            and not pools.box_limited(lane, "agent37") and agent37_open() and A37_SLOTS.free()): return "ssh box limited"
     if not task: return ""
     return heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "box slot free")
 class SshBusy(Exception): """A job sent to the box only for its free slot found it taken or unreachable: it stays on the host."""
@@ -236,8 +237,8 @@ def box_candidate(lane, task, tree=None):
     if "ssh" in names and ssh_first(lane, task, tree): return True
     if not tree or same or task.get("ssh_only") or opts.get("ssh_only") or tools.of(pools.R["lanes"][lane]).box_login:
         return False
-    if "agent37" in names and agent37_open() and A37_SLOTS.free(): return True
-    return any(p.slot_free() for p in _own_providers(private=a37_only(task, tree)))
+    if "agent37" in names and agent37_open() and not pools.box_limited(lane, "agent37") and A37_SLOTS.free(): return True
+    return any(p.slot_free() for p in _own_providers(private=a37_only(task, tree)) if not pools.box_limited(lane, p.name))
 
 
 def to_any(f):
@@ -400,6 +401,10 @@ def reattach_boxes():
         except Exception as e:
             _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"], rec.get("prov")); _run.restart_row(lane, task, None); continue
         opts.pop("media", None)   # made before the box run
+        try:
+            from swarm.core import queue as _queue
+            task["git_repo"] = _queue.git_repo(cwd)
+        except Exception: task["git_repo"] = ""
         if tid.startswith("rv") and rec.get("start"): opts["at"] = rec["start"]
         if rec.get("box_only"): task["box_only"] = True
         if rec.get("tier"): task["_tier"] = rec["tier"]

@@ -1,6 +1,6 @@
 """Sweep line, insights and batching for ops_loop; env is ops_loop's live view."""
 from swarm.core import config as _config, derived as _derived, settings, tools
-from swarm.core import paths as _paths
+from swarm.core import paths as _paths, telemetry as _telemetry
 import datetime, os, re, time
 SWEEP_INTERVAL_S = 15 * 60
 SWEEP_WORK_CACHE_S = 3600
@@ -69,7 +69,7 @@ def sweep_queue_briefs(*, env):
         text = "\n".join(lines)
         priv = bool(env.routing.privacy_scan(text, cfg)) or "privacy: private" in text[:400] or _derived.inherited_private(env.ROOT, p.stem, text, cfg)
         out.append({"id": p.stem, "cwd": lines[0].split(":", 1)[1].strip(), "want": lines[1].split(":", 1)[1].strip() or "any",
-                    "rv": p.name.startswith("rv"), "priv": priv})
+                    "rv": p.name.startswith("rv"), "type": _telemetry.brief_type(p.stem, text), "priv": priv})
     return out
 
 def sweep_public(cwd, cfg, cache, *, env):
@@ -86,7 +86,8 @@ def sweep_lane_match(lane, L, brief, cfg, is_public, *, env):
     want, rv = brief["want"], brief["rv"]
     lanes, tool = cfg.get("lanes", {}), tools.of(L); keeps = settings.lane(lanes.get(want) or {}, "keep_pins"); only = settings.lane(L, "only")
     if want != lane and (keeps == "wait" or L.get("pinned_only")): return False
-    if only and rv != (only == "rv"): return False
+    if only in ("rv", "build") and rv != (only == "rv"): return False
+    if only and only not in ("rv", "build") and want != lane and brief.get("type", "review" if rv else "") not in settings.only_types(only): return False
     if not tool.checkout: mine = want == lane if tool.builds else rv
     elif settings.lane(L, "reserve"): mine = want == lane
     else:

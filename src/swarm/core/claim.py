@@ -184,11 +184,15 @@ def _pin_family_may_take(model, tid, cwd, body, opts):
     return False
 
 
-def wrong_type(L, tid):
-    """The lane's `only` (rv or build) rules this brief out."""
-    return bool(only := settings.lane(L, "only")) and tid.startswith("rv") != (only == "rv")
+def wrong_type(L, tid, body="", opts=None, pinned=False):
+    """The lane's `only` rules this brief out: rv, build, or a comma list of brief types, which a job pinned to the lane passes."""
+    only = settings.lane(L, "only")
+    if not only: return False
+    if only in ("rv", "build"): return tid.startswith("rv") != (only == "rv")
+    if pinned or not body: return False
+    return _run.telemetry.brief_type(tid, "".join(f"{k}: {v}\n" for k, v in (opts or {}).items()) + body) not in settings.only_types(only)
 
-def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts=None):
+def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts=None, body=""):
     if kept_pin(want, lane): return "pinned", ""
     if want == "free" and not _run.routing.is_free_lane(pools.R["lanes"].get(lane, {}), lane): return "pinned", ""
     if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return "tried", "tried"
@@ -196,7 +200,7 @@ def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts=None):
     if (own and not mine) or (not own and (not pools.LANES[lane][0] or (pinned_only and want != lane))):
         return ("pinned" if pinned_only else "kind"), ""
     if not own and not box_may_take(want, lane, sbxbrief): return "pinned", ""
-    if wrong_type(pools.R["lanes"].get(lane, {}), f.name): return "kind", ""
+    if wrong_type(pools.R["lanes"].get(lane, {}), f.stem, body, opts, want == lane): return "kind", ""
     return "", ""
 
 def _after_skip(f, opts):
@@ -512,7 +516,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 if not tool.builds and diff is None and rvf and want == lane and (over := _run.subq_diff_over(cwd, body, diff_limit(tool))):
                     _run.note(lane, f.stem, "requeued", f"diff {over} B over the limit of {diff_limit(tool)}; {lane} -> any"); _run.to_any(f); continue
                 sbxbrief = opts.get("where") in ("sandbox", "sandbox-or-local") and bool(opts.get("run"))
-                why, sk = _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts)
+                why, sk = _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts, body)
                 if why: refused(f, why, sk); continue
                 if rvf and _run.same_model(f.stem, lane, age): refused(f, "same model"); continue
                 rv = rvf
@@ -676,7 +680,7 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if _api_review_retry(M, tid, want): return "needs a lane with a checkout"
     if want == "any" and (q := delivery_first(k, tid, want, cwd, body, opts, rv, tier, age)): return f"left to {q}"
     mine = lane_brief_mine(k, want, tid, cwd, body, opts, rv, tier, age, pinned_only, _run.stuck_s() > 30)[0]
-    if wrong_type(M, tid): return "review-only lane" if M["only"] == "rv" else "lane takes no reviews"
+    if wrong_type(M, tid, body, opts, want == k): return {"rv": "review-only lane", "build": "lane takes no reviews"}.get(M["only"], "kind")
     own_false = bool(Lk[0]) and not (settings.lane(M, "reserve") and want != k) and not (pinned_only and want != k)
     if not box_may_take(want, k, sbxbrief): own_false = False
     if not mine and not own_false: return "not pinned to lane"

@@ -38,6 +38,7 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
                "price_mult": _run.window_of(L, now)["price_mult"], "load": round(os.getloadavg()[0], 2), "where_run": where_run,
                "host_reason": (task.get("host_reason") or "other") if where_run == "local" else None,
                "group_id": (task.get("group_id") or "") if where_run != "local" else None, "setup_s": task.get("setup_s") if where_run != "local" else None,
+               "git_repo": task.get("git_repo") or "",
                "campaign": opts.get("campaign") or None}
         try:   # who bills this run and at what settings, as sent (telemetry.fill prefers these over today's routing)
             tm = _run.telemetry
@@ -574,7 +575,7 @@ def _emit_receipt(lane, task, result, detail, start, end, log, out_dir=None):
             box_id=str(task.get("box_id") or ""), queued=f["queued"], start=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
             end=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(end)), rc=0 if ok else 1, result=str(result),
             cause=cause, tokens=f["tokens"], cost_usd=f["cost_usd"], cost_source=f["cost_source"],
-            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result, preflight=dict(task.get("preflight") or {}))
+            base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), git_repo=str(task.get("git_repo") or ""), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result, preflight=dict(task.get("preflight") or {}))
         _receipt_mod.write_receipt(_receipt_mod.receipt_path(out_dir or OUT, job), rec)
     except Exception: pass
 def all_lanes_tried(tid, lanes=None):
@@ -652,6 +653,8 @@ def _claim(lane, provider):
         return task
 def _launch(lane, task):
     _run.reviews.record_reviewed(task)
+    try: from swarm.core.queue import git_repo as _git_repo; task["git_repo"] = _git_repo(task.get("cwd") or "")
+    except Exception: task["git_repo"] = ""
     start = time.time(); note(lane, task["id"], "start"); _execute.SETTLED.discard(task["id"]); task.pop("_stopped", None); _run._task_open(lane, task); task["t_start"] = start
     try: (ROOT / "live").mkdir(exist_ok=True); (ROOT / "live" / f"{task['id']}.start").write_text(f"{start}\n")
     except OSError: pass

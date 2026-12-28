@@ -115,6 +115,8 @@ def group_open(lane, tasks):
             cwd, tree = _run.worktree(task)
             if not tree: raise RuntimeError("no git worktree")
             task["cwd"], task["tree"] = cwd, tree
+            try: task["git_repo"] = _queue.git_repo(cwd)
+            except Exception: task["git_repo"] = ""
             path = tree[1]
             task["start"] = _run.git(path, "rev-parse", "HEAD")
             shared = task["shared"] = _run.main_worktree(path)

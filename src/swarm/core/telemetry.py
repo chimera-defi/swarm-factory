@@ -558,6 +558,8 @@ def brief_type(job, text):
         return brief_type(re.sub(r"(?:-cont|-retry\d*|-rq\d*)+$", "", str(job or "")), text[m.end():])
     if str(job or "").startswith(REVIEW_ID_PREFIXES): return "review"
     if str(job or "").startswith(RESOLVER_ID_PREFIXES): return "build"
+    frame = re.search(r"(?mi)^frame:[ \t]*(\w+)", headers)
+    if frame and frame[1].lower() in ("build", "review", "rv", "scan", "plan"): return "review" if frame[1].lower() == "rv" else frame[1].lower()
     if re.search(r"(?mi)^by:[ \t]*review-fix\b", headers): return "build"
     if _FIRST_REVIEW_RE.search(first): return "review"
     if _CHANGE_RE.search(first) or _paths_code(headers): return "build"

@@ -24,6 +24,7 @@ class Receipt:
     cost_source: str = ""
     base_sha: str = ""
     head_sha: str = ""
+    git_repo: str = ""
     files_changed: list = field(default_factory=list)
     verdict: str = ""
     mem_kb: int | None = None

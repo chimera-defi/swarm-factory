@@ -186,7 +186,7 @@ The standard pair is `rv-<id>` and `rv2-<id>`. It can merge when both say land. 
 
 A lane does not take a review when its model built the branch or gave the other review. If no other model is switched on, or the review has waited six hours, any lane may take it, so a review never waits for ever. The two settings work together: `"review": {"count": 2, "other_model": true}`.
 
-To reserve a lane for reviews, set `lanes.<name>.only: "rv"`.
+To reserve a lane for reviews, set `lanes.<name>.only: "rv"`. A comma list of brief types, such as `"review,plan"`, limits the lane to those types; a job pinned to the lane still runs there.
 
 ### No review
 

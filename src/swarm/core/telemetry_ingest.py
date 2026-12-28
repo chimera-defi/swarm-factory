@@ -14,13 +14,14 @@ _T = None   # telemetry.py's globals, set once when it loads
 
 BRANCHES_RE = re.compile(r"\bbranches=[1-9]")   # a box job that only moved lane branches did work
 APPLIED_RE = re.compile(r"\bapplied live\b")   # a host job with no branch landed its change in place
+READONLY_RE = re.compile(r"\bno branch, read-only\b")   # a no-worktree read-only/scan/plan/review job changed nothing
 
 def _verdict(detail, log):   # review/scan success: a written VERDICT line, in the row or the log
     return bool((detail or "").startswith("verdict=") or _T["has_verdict"](detail) or _T["has_verdict"](log))
 
 def _changed(detail):   # a build that really changed something: a commit, a moved branch or an applied-live patch
     m = _T["COMMITS_RE"].search(detail or "")
-    return bool((m and int(m.group(1)) > 0) or BRANCHES_RE.search(detail or "") or APPLIED_RE.search(detail or ""))
+    return bool((m and int(m.group(1)) > 0) or BRANCHES_RE.search(detail or "") or APPLIED_RE.search(detail or "") or READONLY_RE.search(detail or ""))
 
 def success_of(kind, btype, ok, detail="", text="", log="", report=False, expected=False):
     """Build success = a real change (commit, moved branch, applied live, report present); review/scan = written VERDICT, or a scan's named report; no-change counts only when the report is there or no change was the expected answer."""
@@ -45,7 +46,7 @@ def _noop_ok(job, text="", ltext="", expect_noop=True):
     base, R = _tp._base(job or ""), _T["routing"]
     return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
 
-_SETTINGS_COLS = ("base_sha", "head_sha", "mem_peak_kb", "cpu_s", "group_id", "setup_s")
+_SETTINGS_COLS = ("base_sha", "head_sha", "git_repo", "mem_peak_kb", "cpu_s", "group_id", "setup_s")
 _CAUSE_RULES = (
     (r"^fail.priv-report-in-diff", "priv_report_in_diff"),
     (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
@@ -728,7 +729,7 @@ def rollup_day(since_day=None, con=None, db=None):
         return n
     finally:
         if own: con.close()
-BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "session_ids", "attempt_no", "brief_id")
+BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "git_repo", "session_ids", "attempt_no", "brief_id")
 
 def _nulls(con):
     have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}

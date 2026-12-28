@@ -71,7 +71,7 @@ def brief(env, rid, words, by, stamp):
     # Intake scans even quoted text. The worker can read the full row in ASKS.
     excerpt = f" ({words[:300]})"
     if PRIV_REPORT_REL.search(excerpt): excerpt = ""
-    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
+    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nframe: scan\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
             f"Move ask {rid} forward{excerpt}. Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"

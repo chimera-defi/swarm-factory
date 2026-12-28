@@ -540,7 +540,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `lanes.NAME.billing` | `""` | free, plan (a flat subscription), promo (credit that runs out) or payg (each job costs money). |
 | `lanes.NAME.strong` | `false` | Use this lane for a second try after a job changed nothing. |
 | `lanes.NAME.reserve` | `false` | Takes only jobs that waited long or failed elsewhere. |
-| `lanes.NAME.only` | `""` | rv: this lane takes reviews only; build: no reviews. Empty: every type. |
+| `lanes.NAME.only` | `""` | rv: this lane takes reviews only; build: no reviews; a comma list of brief types (build, review, scan, plan): only those, plus jobs pinned to the lane. Empty: every type. |
 | `lanes.NAME.any` | `true` | false: takes only jobs that name this lane (or a lane in also_takes), never `lane: any`. |
 | `lanes.NAME.also_takes` | `[]` | Lanes whose pinned jobs this lane may take too. |
 | `lanes.NAME.keep_pins` | `""` | What happens to a job pinned to this lane while it is busy. wait: no other lane takes it for the first ten minutes; always: never, except a sandbox command on a lane that can use boxes. Empty: a lane that is free may take it. |

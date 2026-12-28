@@ -58,3 +58,18 @@ def test_change_verb_after_a_sentence_start_is_build():
 def test_numbered_or_polite_first_review_is_review():
     assert brief_type("t4", "1. Please review the current diff.") == "review"
     assert brief_type("t5", "Kindly re-review the current diff.") == "review"
+
+
+def test_refill_brief_is_scan_whatever_the_quoted_ask_says():
+    from types import SimpleNamespace
+    from swarm.core import refill
+    env = SimpleNamespace(LEDGER="/l")
+    words = 'Review the plan, merge the PR, and fix anything missing. Review again.'
+    text = refill.brief(env, "1079", words, "owner-a", "12280558")
+    assert text.startswith("cwd: /l\nlane: any\n")
+    assert brief_type("refill-1079-12280558", text) == "scan"
+
+
+def test_rv_and_plan_briefs_keep_codex_kinds():
+    assert brief_type("rv-abc", "Review the diff.\n") == "review"
+    assert brief_type("plan-x", "Design the schema, propose options.\n") == "plan"
