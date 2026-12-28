@@ -56,6 +56,16 @@ def test_box_and_hamster_sandbox_failures_are_not_worker_crashes():
     assert P.classify("fail rc=1", "", "sandbox agent37 box rc=1\nHTTP 403 Forbidden", "j") == ("forbidden_403", "provider")
 
 
+def test_a_zen_free_usage_limit_is_a_rate_limit_not_billing_402():
+    from swarm.core import causes
+    real = ('timestamp=2026-12-28T05:44:16.209Z level=ERROR run=e633e69b message="stream error" providerID=opencode '
+            'modelID=deepseek-v4.1-flash-free error.error="AI_APICallError: Free usage limit reached. This workspace has OpenCode Go"')
+    assert P.classify("fail rc=1", "", real, "j") == ("rate_limit_429", "provider")
+    assert P.classify("quota", "", "HTTP 402 " + real, "j") == ("rate_limit_429", "provider")
+    assert causes.classify_error(real) == "rate_limit_429"
+    assert P.classify("fail rc=1", "", "Error: HTTP 402 insufficient credit", "j") == ("billing_402", "provider")
+
+
 def test_a_box_header_with_job_output_does_not_hide_the_real_cause():
     """A box header marks a delivery failure only when the log has no job output; quota output and test results keep their own cause."""
     assert P.classify("quota", "no-change", "sandbox ssh job1 rc=1\nrunning the brief hit its quota\n", "j") == ("billing_402", "provider")

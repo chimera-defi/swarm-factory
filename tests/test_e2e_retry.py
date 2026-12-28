@@ -896,21 +896,21 @@ def test_a_balance_402_holds_the_lane_or_gateway_even_with_a_live_probe_marker(s
     assert saved["holds"].get("free", 0) > time.time() + 4 * 3600
 
 
-def test_a_zen_free_limit_stream_error_holds_the_lane_until_the_utc_reset(swarm_stack, fake_bin, monkeypatch):
-    """Real OpenCode Zen text (12-26 free-lane run): a free-tier limit is a daily allowance, not an empty balance."""
-    real = ('timestamp=2026-12-26T09:54:51.647Z level=ERROR run=b6b0f55c message="stream error" providerID=opencode '
-            'modelID=deepseek-v4.1-flash-free session.id=ses_d4e39bd77ffeMS0bNqOXVnvTIJ small=false agent=build mode=primary '
+def test_a_zen_free_limit_stream_error_holds_the_lane_until_the_utc_reset(swarm_stack, fake_bin, monkeypatch, tmp_path):
+    """Real OpenCode Zen text (12-28 free-lane run): a free-tier usage limit is a daily allowance."""
+    real = ('timestamp=2026-12-28T05:44:16.209Z level=ERROR run=e633e69b message="stream error" providerID=opencode '
+            'modelID=deepseek-v4.1-flash-free session.id=ses_d44d27c94ffeB9Erf45CunQlwJ small=false agent=build mode=primary '
             'error.error="AI_APICallError: Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model '
             'to keep going (in OpenCode, /connect → OpenCode Go, then /models). Details: https://opencode.ai/console/org_x/go"')
     stack = swarm_stack({"free": lane(tool="opencode", model="opencode/deepseek-v4.1-flash-free", gateway="zen-free", cap=1, cost="free")})
     root, run = boot(stack, fake_bin)
     healthy_host(monkeypatch, run, stack.load("swarm.boxes.offload"))
-    fake_bin.add("opencode", f"echo '{real}'; exit 1")
-    task = {"id": "t402-zen", "cwd": str(root), "brief": "x\n", "opts": {}}
-    state, _, _ = run.run("free", task)
-    assert state == "quota", state
-    run._execute.quota_hold("free", task, task["quota_line"])   # what the finisher does with a quota state
-    (root / "live" / "free").write_text("")   # a later probe marker does not lift it
+    repo = mkrepo(tmp_path / "repo")
+    fake_opencode(fake_bin, f"cat <<'EOF'\n{real}\nEOF\nexit 1\n")
+    put_brief(root / "queue", "t402-zen", repo, "Report the result.\n")
+    worker_once(run, root, "free")
+    assert "quota" in states(run, "t402-zen"), rows_for(run, "t402-zen")
+    (root / "live" / "free").write_text("")
     assert run.pools.hold_active("free", time.time()), (run.paused, run.hold_causes)
     reset = (time.time() // 86400 + 1) * 86400
     assert run.hold_causes.get("free") == "free-limit", run.hold_causes

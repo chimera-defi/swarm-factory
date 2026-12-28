@@ -683,3 +683,23 @@ def test_tidy_scratch_index_maps_declared_paths(tmp_path):
     by_path, prod = clean._tidy_scratch_index({"b1": {"decls": [("scratch", p)]}, "b2": {"decls": [("consumes", p)]}})
     assert by_path[p] == {("b1", "scratch"), ("b2", "consumes")}
     assert prod[p] == {"b1"}
+
+
+def test_tidy_landed_proof_calls_the_landed_proof_hook(tmp_path):
+    """The tidy landed proof goes through env.landed_proof, the hook rename that hid queue.proof."""
+    seen = {}
+
+    class E:
+        root = tmp_path
+
+        @staticmethod
+        def status_file(r):
+            return tmp_path / "STATUS.tsv"
+
+        def landed_proof(self, repo, branch, base, status_file=None):
+            seen["call"] = (repo, branch, base, status_file)
+            return (True, "hook")
+
+    ok, how = clean._landed_proof(tmp_path, "lane/x", base="main", env=E())
+    assert (ok, how) == (True, "hook")
+    assert seen["call"][3] == tmp_path / "STATUS.tsv"

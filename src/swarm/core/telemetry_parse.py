@@ -460,9 +460,10 @@ _HOST_RULES = (
 )
 _PROVIDER_RULES = (
     (r"\b401\b|unauthori[sz]ed|invalid api key", "auth_401", "provider"),
+    (r"free[ _-]?usage[ _-]?limit", "rate_limit_429", "provider"),
     (BILLING, "billing_402", "provider"),
     (causes.FORBIDDEN, "forbidden_403", "provider"),
-    (r"\b429\b|rate limit|freeusagelimit|too many requests|too many concurrent|model allowance|used its model allowance", "rate_limit_429", "provider"),
+    (r"\b429\b|rate limit|too many requests|too many concurrent|model allowance|used its model allowance", "rate_limit_429", "provider"),
     (causes.MODEL_UNAVAILABLE, "model_unavailable", "provider"),
     (r"at most 32,?000 bytes|message (?:is )?too (?:long|large)|payload too large|prompt too long", "brief_too_large", "brief"),
     (r"invalidresponsedata|invalid response data|stream error", "server_5xx", "provider"),

@@ -382,6 +382,24 @@ def test_an_error_quoted_from_another_model_is_not_this_lanes_quota(swarm_stack)
     assert r.provider_error_lines(mine + "\n" + foreign, "go", "opencode-go/deepseek-v4.1") == [mine]
 
 
+def test_a_zen_free_limit_holds_only_the_lane_until_reset(swarm_stack):
+    """Host and box quota handlers honor the daily allowance once the lane is exhausted."""
+    st = swarm_stack({"free": lane(tool="opencode", model="opencode/deepseek-v4.1-flash-free", gateway="zen-free", billing="free", boxes_only=True)})
+    r = st.load("run")
+    line = ('timestamp=2026-12-28T05:44:59.203Z level=ERROR run=84d55d3d message="stream error" providerID=opencode '
+            'modelID=deepseek-v4.1-flash-free error.error="AI_APICallError: Free usage limit reached. This workspace has OpenCode Go"')
+    assert not r.CREDITS.search(line) and r.QUOTA.search(line)
+    for box in (False, True):
+        for d in ("paused", "backoff", "hold_causes", "held_at"):
+            getattr(r.pools, d).clear()
+        r._execute.quota_hold("free", {"id": "z"}, line, box=box)
+        now = time.time()
+        assert r.pools.hold_causes.get("free") == "free-limit", r.pools.hold_causes
+        assert not r.pools.balance_held("free", now), r.pools.hold_causes
+        assert not r.pools.paused.get("zen-free")
+        assert r.pools.paused["free"] == r.pools.free_reset(line, now)
+
+
 def test_a_spent_devin_quota_blocks_until_the_reading_goes_stale(swarm_stack, monkeypatch):
     st = swarm_stack({"devin": lane(tool="devin", model="claude-x", gateway="devin", quota_windows=[{"kind": "daily"}])})
     r = st.load("run")

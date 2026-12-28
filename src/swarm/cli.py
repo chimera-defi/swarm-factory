@@ -580,12 +580,17 @@ def restart(a):
             print("DRAIN was lifted while this restart waited, or another restart served it; standing down"); return
         if not drained:
             left = len(restart_waits(drain_since()))
-            restart_timers_stop()
-            err = restart_later(60, restart_unit("later")) and restart_later(60, restart_unit("retry"))
-            pend.unlink(missing_ok=True)
-            print(f"{left} host job(s) still running; graceful restart deferred, DRAIN kept" + (f" (retry not scheduled: {err[:160]})" if err else ""))
-            return
-        print("drained")
+            manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"   # reread: the operator may have set it while we waited
+            if manual_drain:
+                restart_timers_stop()
+                err = restart_later(60, restart_unit("later")) and restart_later(60, restart_unit("retry"))
+                pend.unlink(missing_ok=True)
+                print(f"{left} host job(s) still running; graceful restart deferred under a manual drain, DRAIN kept" + (f" (retry not scheduled: {err[:160]})" if err else ""))
+                return   # an operator's manual drain is never lifted and never forced past it
+            print(f"{left} host job(s) still running past the drain limit; restarting with WIP saved and leftovers requeued")
+        else:
+            print("drained")
+    manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"   # reread before the restart lands
     restart_timers_stop()   # this restart serves it; a later one would kill jobs again
     subprocess.run(["systemctl", "--user", "restart", _settings.get("ops.service_unit")])
     if not manual_drain: (ROOT / "DRAIN").unlink(missing_ok=True)   # the new service takes briefs again at once; a manual `swarm drain` stays
@@ -999,6 +1004,10 @@ def cmd_status(a):
     except (OSError, StopIteration): pass
     for line in (held_why(), hold := host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT, hold)):
         if line: print(line)
+    from swarm.core import claim as _claim
+    if _claim.draining(ROOT) == "restart" and any((ROOT / "queue").glob("*.md")):
+        still = restart_waits(drain_since())
+        print(f"queue held by a restart drain: {len(still)} running job(s) a restart would cut off" + (f" ({', '.join(still[:5])})" if still else ""))
     lim = [f"{l} {q.get(l, 0)} queued, run {run.get(l, 0)}/{v.get('cap') or 0} at cap" for l, v in R.items() if q.get(l, 0) and (v.get("cap") or 0) and run.get(l, 0) >= (v.get("cap") or 0)]
     if lim: print("queue lane-limited: " + "; ".join(lim))
     if full: print(briefs_line())

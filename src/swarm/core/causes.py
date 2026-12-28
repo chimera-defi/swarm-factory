@@ -24,7 +24,7 @@ PROVIDER_ERR = re.compile(
 )
 RATE_LIMIT = re.compile(
     r"(?<![0-9a-z])429(?![0-9a-z])|too many requests|too many concurrent|"
-    r"rate[ _-]?limit(?:ed|ing|er)?|freeusagelimit|gousagelimit|"
+    r"rate[ _-]?limit(?:ed|ing|er)?|free[ _-]?usage[ _-]?limit|gousagelimit|"
     r"model allowance|used its model allowance",
     re.I,
 )

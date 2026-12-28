@@ -207,7 +207,8 @@ def test_restart_defers_within_min_gap_and_drains_on_plain_restart(tmp_path, mon
     assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
 
 
-def test_a_graceful_restart_never_kills_running_jobs_at_the_drain_limit(tmp_path, monkeypatch, capsys):
+def test_a_long_job_cannot_hold_dispatch_past_one_drain_limit(tmp_path, monkeypatch, capsys):
+    """At the drain limit with jobs still running the restart lands with WIP save; DRAIN is not kept for an hour."""
     import argparse, subprocess, time as _time
     sw = _load_swarm_cli(tmp_path, monkeypatch)
     calls = []
@@ -220,16 +221,19 @@ def test_a_graceful_restart_never_kills_running_jobs_at_the_drain_limit(tmp_path
     (tmp_path / "taken" / "still-running.md").write_text("cwd: /tmp\nlane: any\nwork\n")
     (tmp_path / "DRAIN").write_text("restart\n")
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
-    assert not any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls), calls
-    assert any(c[0] == "systemd-run" and "swarm-restart-later" in " ".join(c) for c in calls), calls
-    assert (tmp_path / "DRAIN").exists() and "deferred" in capsys.readouterr().out
+    assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls), calls
+    assert not any(c[0] == "systemd-run" for c in calls), calls
+    assert not (tmp_path / "DRAIN").exists(), "restart's own DRAIN is cleared once the restart lands, never kept past the limit"
+    out = capsys.readouterr().out
+    assert "past the drain limit" in out and "WIP saved" in out
 
-    # A retry after the jobs finish restarts and clears the restart DRAIN it set itself
+    # Jobs that finish within the limit still drain quietly first
     calls.clear()
     monkeypatch.setattr(sw, "drain_wait", lambda: True)
+    (tmp_path / "DRAIN").write_text("restart\n")
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
     assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
-    assert not (tmp_path / "DRAIN").exists(), "restart's own DRAIN is cleared once the restart lands"
+    assert not (tmp_path / "DRAIN").exists()
 
 
 def test_a_deferred_restart_retries_under_a_second_unit_name(tmp_path, monkeypatch, capsys):
@@ -249,7 +253,7 @@ def test_a_deferred_restart_retries_under_a_second_unit_name(tmp_path, monkeypat
     monkeypatch.setattr(sw.subprocess, "run", run)
     monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
     monkeypatch.setattr(sw, "drain_wait", lambda: False)
-    (tmp_path / "DRAIN").write_text("restart\n")
+    (tmp_path / "DRAIN").write_text("manual\n")   # an operator's manual drain still defers: never lifted, never forced past it
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
     assert units == ["swarm-restart-retry"] and "not scheduled" not in capsys.readouterr().out
     busy.add("swarm-restart-retry")   # neither name free: say so
@@ -660,6 +664,17 @@ def test_a_waiting_restart_is_not_called_a_manual_drain(swarm_stack, capsys):
     (st.root / "DRAIN").write_text("restart\n")
     for out in _three_views(sw, capsys):
         assert "held: a restart is waiting; only box jobs start until then" in out and "swarm resume" not in out, out
+
+
+def test_status_names_a_restart_drain_holding_the_queue(swarm_stack, capsys, monkeypatch):
+    import argparse
+    st, sw = _held_stack(swarm_stack, {"free": lane()})
+    (st.root / "DRAIN").write_text("restart\n")
+    (st.root / ".restart_pending").write_text("restart drain holding the queue\n")
+    monkeypatch.setattr(sw, "sh", lambda *a: "")
+    sw.cmd_status(argparse.Namespace(ids=[], json=False, all=False))
+    out = capsys.readouterr().out
+    assert "queue held by a restart drain" in out, out
 
 
 def test_a_job_every_lane_already_tried_says_so(swarm_stack, capsys):

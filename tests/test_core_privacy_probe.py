@@ -152,6 +152,14 @@ def test_probe_quota_readings_skips_report_when_no_providers(tmp_path):
     assert {w["kind"]: w["pct"] for w in reads["omp"]["windows"]} == {"5h": 4.0, "weekly": 90.0}
 
 
+def test_an_empty_or_impossible_quota_window_is_no_reading_not_zero_percent():
+    now = time.time()
+    vals, _resets, _extra, _stopped = PR._probe_reply("commandcode", {"windowLimits": {"fiveHour": {}, "weekly": {"used": 12, "cap": 100}}}, now)
+    assert "5h" not in vals and vals["weekly"] == 12
+    vals, _resets, _extra, _stopped = PR._probe_reply("vercel", {"token_pass": {"remaining": -5, "granted": -1}}, now)
+    assert "monthly" not in vals
+
+
 def test_probe_boost_line_and_no_api_lanes(tmp_path):
     _configure_probe({})
     assert PR.boost_line({"boost": {"model": "m", "until": time.time() + 3600}}).startswith("Ultra Fast until ")
