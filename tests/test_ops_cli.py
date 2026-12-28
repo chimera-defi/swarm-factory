@@ -634,6 +634,35 @@ def test_doctor_runs_the_lane_tool_in_the_empty_doctor_folder(tmp_path, monkeypa
     assert seen == [str(sw._config.site_path("doctor_cache"))]
 
 
+def test_doctor_unprefixed_model_lane_runs_and_bad_lane_does_not_stop_the_next(tmp_path, monkeypatch, capsys):
+    import argparse, json, types
+    from swarm.core import pools
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    monkeypatch.setattr(pools, "_run", types.SimpleNamespace(zdr_lane=lambda L: False, zdr_headers=lambda L: {}))
+    L = {"tool": "opencode", "model": "deepseek-v4.1-flash-1214", "base_url": "http://127.0.0.1:9/v1", "key": "/tmp/k", "cap": 1}
+    assert "deepseek-v4.1-flash-1214" in pools.pool_config(L)["provider"]["deepseek-v4.1-flash-1214"]["models"]
+    lanes = {"unprefixed": L,
+             "nokey": {"tool": "opencode", "model": "m/x", "cap": 1, "key": str(tmp_path / "nokey")},
+             "good": {"tool": "opencode", "model": "m/x", "cap": 1}}
+    monkeypatch.setattr(sw, "load", lambda: {"lanes": lanes})
+
+    def pool_env(v):
+        if v.get("model") == "m/x" and "key" in v: raise FileNotFoundError(str(tmp_path / "nokey"))
+        return {"OPENCODE_CONFIG_CONTENT": json.dumps(pools.pool_config(v))}
+
+    monkeypatch.setattr(sw, "runner", lambda: types.SimpleNamespace(pool_env=pool_env))
+    ran = []
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: ran.append(cmd) or types.SimpleNamespace(stdout="OK\n", stderr="", returncode=0))
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit) as e: sw.cmd_doctor(argparse.Namespace(lanes=["unprefixed", "nokey", "good"]))
+    assert e.value.code == 1
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 3 and out[0].startswith("unprefixed") and " ok" in out[0]
+    assert out[1].startswith("nokey") and "FAIL" in out[1] and "FileNotFoundError" in out[1]
+    assert out[2].startswith("good") and " ok" in out[2]
+    assert len(ran) == 2
+
+
 def _held_stack(swarm_stack, lanes):
     st = swarm_stack(lanes)
     sw = st.load("swarm.cli")

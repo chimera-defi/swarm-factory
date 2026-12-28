@@ -14,7 +14,7 @@ import sys
 import time
 
 from swarm.core import brief as _brief, history as _history, prompt as _prompt
-from swarm.core.landing import review as _review
+from swarm.core.landing import review as _review, after as _landed_after
 from swarm.core.paths import CHAIN
 from swarm.addons.stats_calc import MATURE_AFTER_S, _bootstrap_diff, _bootstrap_mean, _bootstrap_share, _share
 
@@ -176,34 +176,6 @@ def _trace_verdict(root, job, lane):
     return _review.review_outcome(_tail(paths[0]))[0] if paths and paths[0].exists() else None
 
 
-def _landed_by_git(root, brief, rows):
-    """The existing landing proof code, reused for a branch merged by hand: any attempt whose branch proof holds, or whose head_sha already sits on its repo's main, landed."""
-    try:
-        from swarm.core.landing import proof as _proof, state as _lstate
-        from swarm.core.landing.restack import _g as _gg, git as _rg, default_branch as _dbr
-        repo = None
-        for r in rows:
-            job = r.get("job") or ""
-            m = re.match(r"cwd:\s*(\S+)", _lstate.brief_text(root, job) or "")
-            cand = pathlib.Path(m.group(1)) if m else root / "work" / job
-            if cand.is_dir(): repo = cand; break
-        if repo is None: repo = root
-        main = _dbr(repo) or "main"
-        tip = _rg(repo, "rev-parse", main) or ""
-        for r in rows:
-            job, head = r.get("job") or "", r.get("head_sha") or ""
-            if r.get("review") or not head: continue
-            branch = f"lane/{job}-swarm"
-            try:
-                if _proof.landed_proof(str(repo), branch, main)[0]: return tip or head
-            except Exception: pass
-            try:
-                if _gg(repo, "merge-base", "--is-ancestor", head, main)[0] == 0: return tip or head
-            except Exception: pass
-    except Exception: pass
-    return None
-
-
 _RB_REPLAY = re.compile(r"rb-swarm-(.+)$")
 
 
@@ -326,7 +298,7 @@ def trace_data(con, ask, root=None):
             state, sha, ts, branch = "landed", task.get("landed_sha"), task.get("changed"), task.get("branch")
         elif any(r.get("landed") for r in rows):
             state = "landed (merge sha not recorded)"
-        elif land is None and task.get("state") != "landed" and (got := _landed_by_git(root, b, rows)):
+        elif land is None and task.get("state") != "landed" and (got := _landed_after.landed_by_git(root, b, rows)):
             state, sha, ts, branch = "landed", got, None, None
         elif str(state).startswith("not landed") and (rep := _replay_landed(root, b, jobs, replays_lands)):
             state, sha, ts, branch = rep

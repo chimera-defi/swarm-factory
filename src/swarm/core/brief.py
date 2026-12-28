@@ -363,7 +363,7 @@ def deliverable_warning(text: str) -> str:
     return "warning: brief does not say what to leave behind; name the commit/branch change or the report file the job must write (a run that leaves neither gives nothing usable)"
 
 HOST_PATH = re.compile(r"(?<![\w./~-])~(?:/[^\s'\"`<>|;,\[\]()]*|[A-Za-z0-9_.-]+(?:/[^\s'\"`<>|;,\[\]()]*)?)|(?:\$\{?HOME\}?|/(?:home|Users|root|srv|mnt|media)/)[^\s'\"`<>|;,\[\]()]+")
-URL_TOKEN = re.compile(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+")
+URL_TOKEN = re.compile(r"(?i)\b(?:https?|ftp)://(?:[^\s'\"`<>|;,\[\]():]|[,:()\[\]](?=[^\s/'\"`<>|;,\[\]():]))+|\bwww\.(?:[^\s'\"`<>|;,\[\]():]|[,:()\[\]](?=[^\s/'\"`<>|;,\[\]():]))+")
 PRIVATE_HEADER = re.compile(r"(?m)^privacy:[ \t]*private[ \t]*$")
 
 def outside_host_paths(text: str, cwd: str = "") -> list[str]:

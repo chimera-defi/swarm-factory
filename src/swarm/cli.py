@@ -1450,18 +1450,22 @@ def cmd_doctor(a):
     os.makedirs(d, exist_ok=True)
     for lane in lanes:
         v = L[lane]
-        if mis := needs.lane_missing(v): _fail(f"doctor: lane {lane} is missing {mis[0]}: {mis[1]}", 2)
-        kind = tools.of(v); env = dict(os.environ)
-        if "key" in v: env.update(runner().pool_env(v)); env.pop("OPENCODE_API_KEY", None)
-        try: cmd = kind.ask(tools.Job(kind, v, q, cwd=d, limit=100, env=env, swarm=str(tool("swarm", ROOT))))
-        except tools.Done as e: cmd = [sys.executable, "-c", f"raise SystemExit({e.detail!r})"]
-        t, answered = time.time(), None   # an error on stderr with exit 0 is no answer
+        t = time.time()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env, cwd=d)
-            out, rc = (r.stdout + r.stderr).strip(), r.returncode
-            answered = re.search(r"\bok\b", r.stdout.replace(q, ""), re.I)
-        except subprocess.TimeoutExpired: out, rc = "timeout 120 s", 124
-        except OSError: out, rc = f"cannot run {cmd[0]}; install it or set lanes.{lane}.bin", 127
+            if mis := needs.lane_missing(v): raise LookupError(f"missing {mis[0]}: {mis[1]}")
+            kind = tools.of(v); env = dict(os.environ)
+            if "key" in v: env.update(runner().pool_env(v)); env.pop("OPENCODE_API_KEY", None)
+            try: cmd = kind.ask(tools.Job(kind, v, q, cwd=d, limit=100, env=env, swarm=str(tool("swarm", ROOT))))
+            except tools.Done as e: cmd = [sys.executable, "-c", f"raise SystemExit({e.detail!r})"]
+            answered = None   # an error on stderr with exit 0 is no answer
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env, cwd=d)
+                out, rc = (r.stdout + r.stderr).strip(), r.returncode
+                answered = re.search(r"\bok\b", r.stdout.replace(q, ""), re.I)
+            except subprocess.TimeoutExpired: out, rc = "timeout 120 s", 124
+            except OSError: out, rc = f"cannot run {cmd[0]}; install it or set lanes.{lane}.bin", 127
+        except Exception as e:
+            out, rc, answered = str(e) if isinstance(e, LookupError) else f"{type(e).__name__}: {e}", 2, None
         ok = rc == 0 and bool(answered); bad = bad or not ok
         results.append({"lane": lane, "ok": ok, "rc": rc, "seconds": round(time.time() - t), "output": re.sub(r"\s+", " ", out[-300:]) if not ok else out})
         if not as_json: print(f"{lane:9} {'ok' if ok else 'FAIL rc=' + str(rc)} {time.time() - t:.0f}s" + ("" if ok else "  " + re.sub(r"\s+", " ", out[-300:])))

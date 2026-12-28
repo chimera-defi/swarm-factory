@@ -322,7 +322,7 @@ def pool_config(L, codemode=False):
         e = {"options": dict(mo)} if mo else {}
         if lim: e["limit"] = dict(lim)
         return e
-    models = {m.split("/", 1)[1]: entry() for m in pool_models(L)}
+    models = {(m.split("/", 1)[1] if "/" in m else m): entry() for m in pool_models(L)}
     if "base_url" not in L: cfg = {**JOB_CONFIG, "provider": {pid: {"models": models}}} if (mo or lim) else dict(JOB_CONFIG)
     else:
         base = _run.gateway_conf()[0] if L.get("via_gateway") and not L.get("native") else L["base_url"]

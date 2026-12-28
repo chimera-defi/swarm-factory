@@ -161,7 +161,7 @@ def _clause(line, pos):
 def _write_noun_or_command(line, m, raw=""):
     """A word WRITE_MENTION knows as prose or a command name, not as an edit of a file: 'swarm add ETA', 'rejected on add', 'the save path'."""
     word, before, after = m.group(0).lower(), line[:m.start()].rstrip(), line[m.end():].lstrip()
-    if word.startswith(("add", "drop")) and (re.search(r"(?i)(?:\bswarm|\bgit)\s*$", before) or re.search(r"(?i)\b(?:at|on|during|before|after)\s*$", before)): return True
+    if word.startswith(("add", "drop")) and (re.search(r"(?i)(?:\bswarm|\bgit)\s*$", before) or (not word.endswith("ing") and re.search(r"(?i)\b(?:at|on|during|before|after)\s*$", before))): return True
     if word.startswith("sav") and re.match(r"(?i)path\b", after):
         return not raw or not any(s.start() >= m.end() for s in re.finditer(re.escape(raw), line))
     return False

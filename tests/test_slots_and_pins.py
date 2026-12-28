@@ -502,7 +502,8 @@ def test_a_write_word_that_does_not_target_the_live_file_does_not_pin(repo):
                  "FEEDBACK.tsv row b64142: the review passed it. Add one short line to the review prompt: confirm it tests what is claimed.",
                  "FEEDBACK.tsv row af6fa0: it stays in the ready count. Check what swarm drop already does first."):
         assert not need(body), body
-    for body in ("Append the ids to FEEDBACK.tsv.", "Edit FEEDBACK.tsv in place.", "FEEDBACK.tsv must be updated.", "Read FEEDBACK.tsv; then write the ids to it."):
+    for body in ("Append the ids to FEEDBACK.tsv.", "Edit FEEDBACK.tsv in place.", "FEEDBACK.tsv must be updated.", "Read FEEDBACK.tsv; then write the ids to it.",
+                 "Do this after adding it to FEEDBACK.tsv.", "Keep the note on dropping it into FEEDBACK.tsv."):
         assert need(body), body
 
 
