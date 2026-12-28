@@ -572,16 +572,29 @@ def _repo_candidates(conf, cwd):
         cur = os.path.dirname(cur)
     return out
 
-def _has_branch(repo, branch):
+def _common_git_dir(repo):
+    """The git dir that holds repo's branches, read from disk; a linked worktree's .git file points at it."""
     g = os.path.join(repo, ".git")
-    if os.path.isdir(g):
-        if any(os.path.isfile(os.path.join(g, "refs", d, branch)) for d in ("heads", "archive")): return True
+    if os.path.isdir(g): return g
+    try:
+        with open(g) as f: gd = os.path.join(repo, f.read().strip().removeprefix("gitdir:").strip())
+    except OSError: return ""
+    try:
+        with open(os.path.join(gd, "commondir")) as f: gd = os.path.join(gd, f.read().strip())
+    except OSError: pass
+    return os.path.normpath(gd)
+
+def _has_branch(repo, branch, packed):
+    """No git process: claim asks this for every candidate checkout while it holds the start lock.
+    packed: {git dir: packed-refs text} shared by one search."""
+    g = _common_git_dir(repo)
+    if not g: return False
+    if any(os.path.isfile(os.path.join(g, "refs", d, branch)) for d in ("heads", "archive")): return True
+    if g not in packed:
         try:
-            packed = open(os.path.join(g, "packed-refs")).read()
-            if any(f"refs/{d}/{branch}\n" in packed for d in ("heads", "archive")): return True
-        except OSError: pass
-        return False
-    return any(_git_text(repo, "rev-parse", "--verify", "-q", f"refs/{d}/{branch}") for d in ("heads", "archive"))
+            with open(os.path.join(g, "packed-refs")) as f: packed[g] = f.read()
+        except OSError: packed[g] = ""
+    return any(f"refs/{d}/{branch}\n" in packed[g] for d in ("heads", "archive"))
 
 def worktree_repo(cwd, tid="", text="", conf=None):
     """Owning repo of a removed worktree path when git evidence (worktree admin, branch ref or Repo name) names one, else ''."""
@@ -605,11 +618,11 @@ def worktree_repo(cwd, tid="", text="", conf=None):
     names = set()
     if m := re.search(r"(?mi)^[ \t]*Repo:?[ \t]+([A-Za-z0-9._-]+)", text or ""): names.add(m[1])
     if base.startswith("train-"): names.add(base[6:])
-    by_branch, by_name = [], []
+    by_branch, by_name, packed = [], [], {}
     for repo in cands:
         rb = os.path.basename(repo)
         if rb and (rb in names or base == rb or base.endswith("-" + rb) or base.startswith(rb + "-")): by_name.append(repo)
-        if any(_has_branch(repo, br) for br in branches): by_branch.append(repo)
+        if any(_has_branch(repo, br, packed) for br in branches): by_branch.append(repo)
     if len(by_branch) == 1: return by_branch[0]
     both = [r for r in by_branch if r in by_name]
     if len(both) == 1: return both[0]
