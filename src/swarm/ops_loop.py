@@ -202,16 +202,25 @@ SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
-    wall, cpu = time.monotonic(), sum(os.times()[:4])
-    try: return _guard(st, duty, day)
+    def streaks():
+        try:
+            errs = st.get("errkeys", {}) if isinstance(st, dict) else {}
+            return sum(r.get("streak", 0) for k, r in errs.items() if isinstance(r, dict) and k.split(" ", 1)[0] == duty.__name__)
+        except Exception: return 0
+    wall, cpu, before, raised = time.monotonic(), sum(os.times()[:4]), streaks(), False
+    try:
+        return _guard(st, duty, day)
+    except BaseException:
+        raised = True; raise
     finally:
         took = time.monotonic() - wall
         cpu_s = sum(os.times()[:4]) - cpu
         if not DRY:
-            tele().log_step(duty.__name__, took, cpu_s)
-            if took > SLOW_DUTY_S or cpu_s > CPU_DUTY_S:
-                try: log_line(duty.__name__, f"took {took:.1f}s cpu {cpu_s:.1f}s")
-                except OSError: pass
+            try:
+                tele().log_step(duty.__name__, took, cpu_s)
+                telemetry.record_usage("duty", duty.__name__, took, raised or streaks() > before)   # the guard swallows the error and lengthens its streak
+                if took > SLOW_DUTY_S or cpu_s > CPU_DUTY_S: log_line(duty.__name__, f"took {took:.1f}s cpu {cpu_s:.1f}s")
+            except Exception: pass
 
 _queued = []
 OWNER = recipient.OWNER

@@ -4,7 +4,7 @@ import functools, importlib, pathlib, types
 
 from swarm.adapters import probe
 from swarm.addons import export_guard, land_share
-from swarm.boxes import agent37, ssh
+from swarm.boxes import agent37, job, ssh
 from swarm.core import config, history, notify, privacy, quota, settings, telemetry, tools
 from swarm.core.landing import archive, branch, leaks, ready, resolve, testrun, train
 from swarm.core.paths import CODE, ROOT, only_installed, tool
@@ -42,7 +42,7 @@ def wire():
     agent37._notice = notify.run_notice   # box alerts go through the guarded transport
 
     for mod in (testrun, branch, train, resolve, archive): mod._ROUTING_LOAD = lambda: config.load()
-    testrun._A37, testrun._SSH = agent37, ssh
+    testrun._A37, testrun._SSH, testrun._JOB = agent37, ssh, job
     testrun._WORKTREE, testrun._LANDED_SKIP, testrun._STALE_BASE = branch._worktree, branch._landed_skip, branch._stale_base
     testrun._SET, testrun._BASE_TID = branch._set, branch._base_tid
     branch._POST_HOOK = lambda *a, **k: notify.post_bus(*a, **k)

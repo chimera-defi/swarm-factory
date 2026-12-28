@@ -517,3 +517,60 @@ def test_owner_is_cell_3_not_owed_by(tmp_path, monkeypatch):
     monkeypatch.setenv("CRSS_SESSION", "desk-coord")
     line = "731 | 2026-12-25 | recap | desk-coord | desk-lander | OPEN | ev | next"
     assert queue.ask_step_blocked("731", line, env=env_with([], tmp_path)) == ""
+
+
+def test_shared_snapshot_names_only_untracked_files_the_job_wrote(swarm_stack, tmp_path):
+    stack = swarm_stack(LANES)
+    root, run = stack.root, stack.load("run")
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "index.html").write_text("base\n")
+    git(repo, "add", "index.html"); git(repo, "commit", "-qm", "add index")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    task = {"id": "host2", "lane": "any", "cwd": str(repo), "brief": "x\n", "opts": {},
+            "file": root / "taken" / "host2.md", "shared": str(repo), "shared_head": head,
+            "shared_state": run.shared_snapshot(str(repo)), "parked_cont": True}
+    (root / "out").mkdir(exist_ok=True)
+    log = root / "out" / "host2.any.log"
+    log.write_text(f"write {repo}/new.txt\n")
+    (repo / "new.txt").write_text("written by the job\n")
+    marker = run.stray_shared_change(task, log.name)
+    assert marker == "untracked=new.txt", "a stray new file is a warning, told apart from an edit"
+    (repo / "index.html").write_text("edited\n"); log.write_text(f"write {repo}/new.txt\nwrite {repo}/index.html\n")
+    assert run.stray_shared_change(task, log.name) == "tracked=index.html", "an edit still fails the job"
+    git(repo, "checkout", "-q", "index.html")
+    (repo / "new.txt").unlink()
+    other = root / "out" / "other.any.log"
+    other.write_text("another session was busy\n")
+    (repo / "other.txt").write_text("written by another session\n")
+    assert run.stray_shared_change(task, other.name) == "", "another session's new file is not this job's write"
+
+
+def test_shared_snapshot_does_not_read_untracked_file_contents(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack(LANES)
+    root, run = stack.root, stack.load("run")
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "index.html").write_text("base\n")
+    git(repo, "add", "index.html"); git(repo, "commit", "-qm", "add index")
+    (repo / "many.txt").write_text("x\n")
+    orig = pathlib.Path.read_bytes
+    def guarded(self):
+        if self.name == "many.txt": raise AssertionError("read an untracked file's contents")
+        return orig(self)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", guarded)
+    snap = run.shared_snapshot(str(repo))
+    assert snap["many.txt"].startswith("new:") and "many.txt" in snap
+    monkeypatch.undo()
+
+    (repo / "many.txt").write_text("before job\n")
+    head = git(repo, "rev-parse", "HEAD").strip()
+    task = {"id": "host3", "lane": "any", "cwd": str(repo), "brief": "x\n", "opts": {},
+            "file": root / "taken" / "host3.md", "shared": str(repo), "shared_head": head,
+            "shared_state": run.shared_snapshot(str(repo)), "parked_cont": True}
+    git(repo, "add", "many.txt"); git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "the job committed it")
+    log = root / "out" / "host3.any.log"; log.write_text(f"write {repo}/many.txt\ngit add {repo}/many.txt\n")
+    assert run.stray_shared_change(task, log.name) == "tracked=many.txt", "a committed untracked file is still a tracked change"
+
+    (repo / "gone.txt").write_text("deleted by the job\n")
+    task["shared_state"] = run.shared_snapshot(str(repo)); (repo / "gone.txt").unlink()
+    log.write_text(f"rm {repo}/gone.txt\n")
+    assert run.stray_shared_change(task, log.name) == "untracked=gone.txt", "deleting an untracked file stays a warning"

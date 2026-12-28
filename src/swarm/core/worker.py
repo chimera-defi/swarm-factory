@@ -709,7 +709,9 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         _run.move(file, done_dir); return
     box_job = task.get("box_only") or task.get("box_id") or task.get("ssh_only")
     shared_error = "" if box_job else _run.stray_shared_change(task, log)
-    if shared_error:
+    if shared_error.startswith("untracked="):
+        note(lane, tid, "warning shared-checkout-file", shared_error)
+    elif shared_error:
         note(lane, tid, "fail shared-checkout", shared_error)
         if state == "ok":
             state = "fail shared-checkout"; _drop_reviews(_paths.job_of(ROOT, tid))

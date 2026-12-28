@@ -379,6 +379,8 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `limits.job_mem_max` | `"4G"` | Memory cap of one job on this machine. |
 | `quota.go_stop_percent` | `{}` | Used share of a plan window, in percent, at which its lanes stop: {rolling, weekly, monthly}. |
 | `quota.go_plan_gateways` | `["go"]` | Gateways whose lanes draw on the flat Go plan quota (its meter and hold). |
+| `quota.lane_aliases` | `{"command code": "commandcode", "open design": "opendesign", "go": "go"}` | Probe label aliases for METERS.md and QUOTA_CHROME provider cells: words -> gateway. Config entries add to or replace the defaults. |
+| `quota.probes` | `{"prime": ["https://api.primeintellect.ai/api/v1/billing/wallet?limit=1&offset=0", [], "balance"], "vercel": ["https://ai-gateway.vercel.sh/v1/credits", [["5h", "token_pass.window", "used", "limit", "resets_at", 100, 0], ["monthly", "token_pass", "remaining", "granted", "resets_at", -100, 1]], "vercel"], "stencil": ["https://cloud.stencil.so/v1/usage", [["5h", "windows.rolling5h", "usedFraction", null, "resetsAt", 100, 0], ["weekly", "windows.weekly7d", "usedFraction", null, "resetsAt", 100, 0]], "plan"], "go": ["https://opencode.ai/inference/go/v1/usage", [["5h", "usage.rolling", "percent", null, "resetsAt", 1, 0], ["weekly", "usage.weekly", "percent", null, "resetsAt", 1, 0], ["monthly", "usage.monthly", "percent", null, "resetsAt", 1, 0]], "go"], "commandcode": ["https://api.commandcode.ai/alpha/billing/credits", [["5h", "windowLimits.fiveHour", "used", "cap", "resetAt", 100, 0], ["weekly", "windowLimits.weekly", "used", "cap", "resetAt", 100, 0]], "cc"]}` | Quota probe profiles: name -> (url, windows, extra), window = (kind, path, used, cap, reset, scale, need_cap); cap None = already a percent or fraction; extra is balance, vercel, plan, go or cc. Config entries add to or replace the defaults. |
 | `archive.keep` | `[]` | Jobs whose branches are never archived. |
 | `archive.ledger_files` | `[]` | Files whose edit has to land: a branch that changes one is not archived as a report. |
 | `limits.min_free_mem_kb` | `0` | Free memory needed to start a job. 0: a tenth of this machine's memory, at most 4 GB. |
@@ -565,7 +567,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `lanes.NAME.fallback` | `false` | Leave it out of its pool: it runs only when the others cannot. Without billing it also counts as payg. |
 | `lanes.NAME.models` | `[]` | More models a brief may name for it. |
 | `lanes.NAME.options` | `{}` | Request options for its model, for example {"reasoningEffort": "high"}. |
-| `lanes.NAME.effort` | `""` | Thinking effort, for a tool that takes one. Empty: medium. |
+| `lanes.NAME.effort` | `"low"` | Thinking effort, for a tool that takes one. Empty: low. |
 | `lanes.NAME.limit` | `{}` | Its model's limits, {context, output} in tokens, so that long jobs are compacted in time. |
 | `lanes.NAME.tiers` | `{}` | Model per priority: {priority: N, high: {model, body}, normal: [{model, body, fallback_on_429}]}. Jobs of priority N or more use high; an entry without model uses the lane's model. |
 | `lanes.NAME.boost` | `{}` | Another model for a while: {model, until, cap, variant}. It ends by itself, or after three provider errors in a row. |

@@ -151,6 +151,7 @@ def test_a_review_that_could_not_see_the_commit_is_no_verdict():
 
 
 @pytest.mark.parametrize("text,want", [
+    ("VERDICT: drop, reason", "drop"), ("VERDICT: land, reason", "land"),
     ("VERDICT: do not land", "drop"), ("Verdict: FIX before land.", "drop"), ("VERDICT: land only if tests pass", "drop"),
     ("VERDICT: cannot land", "drop"), ("VERDICT: land\nVERDICT: fix first", "drop"), ("VERDICT: REQUEST CHANGES before it can land", "drop"),
     ("VERDICT: LAND AFTER FIX", "drop"), ("VERDICT: **land after the fixes** below", "drop"),

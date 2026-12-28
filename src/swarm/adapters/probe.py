@@ -213,14 +213,21 @@ def _atom(value, now):
     if isinstance(value, (int, float)): return float(value)
     return _ts(str(value), now, True)
 
+def _table(key, cfg=None):
+    """A default table merged with the config's entries, so config adds or replaces rows."""
+    default = settings.SETTINGS[key][0]
+    value = settings.get(key, cfg)
+    return {**default, **value} if isinstance(value, dict) else default
+
 def _lane_aliases(cfg):
     """{token: lane} for METERS.md line heads and QUOTA_CHROME provider cells."""
     lanes = cfg.get("lanes") or {}
     pairs = [(str(x or "").strip().lower(), name) for name, L in lanes.items()
              for x in (name, L.get("gateway"), str(L.get("model") or "").split("/")[0])]
     aliases = {token: name for token, name in pairs if token}
-    for words, gateway in (("command code", "commandcode"), ("open design", "opendesign"), ("go", "go")):
-        aliases[words] = next((n for n, L in lanes.items() if str(L.get("gateway", "")).lower() == gateway), aliases.get(gateway, ""))
+    for words, gateway in _table("quota.lane_aliases", cfg).items():
+        gateway = str(gateway).lower()
+        aliases[str(words).strip().lower()] = next((n for n, L in lanes.items() if str(L.get("gateway", "")).lower() == gateway), aliases.get(gateway, ""))
     aliases.update({name.strip().lower(): name for name in lanes})  # Explicit lane names outrank shared gateways and model prefixes.
     return {k: v for k, v in aliases.items() if k and v}
 
@@ -230,7 +237,7 @@ def _quota_source_key(root, cfg):
         except OSError: return None
     reps = tuple(sorted((p.name, mt(p)) for p in (root / "reports").glob("QUOTA_CHROME_*.md")))
     return (str(root), mt(root / _db), mt(root / (_db + "-wal")), mt(root / "METERS.md"),
-            mt(root / "meters.json"), mt(root / "POOL_USAGE.tsv"), mt(root / "pauses.json"), reps, repr(cfg.get("lanes")))
+            mt(root / "meters.json"), mt(root / "POOL_USAGE.tsv"), mt(root / "pauses.json"), reps, repr(cfg.get("lanes")), repr(cfg.get("quota")))
 
 _QUOTA_CACHE = {}
 
@@ -488,29 +495,15 @@ def _dig(d, path):
     for k in path.split("."):
         d = d.get(k) if isinstance(d, dict) else None
     return d
-# probe name -> (url, windows, extra): window = (kind, path, used, cap, reset, scale, need_cap); cap None = already a percent/fraction.
-PROBES = {
-    "prime": ("https://api.primeintellect.ai/api/v1/billing/wallet?limit=1&offset=0", (), "balance"),
-    "vercel": ("https://ai-gateway.vercel.sh/v1/credits",
-        (("5h", "token_pass.window", "used", "limit", "resets_at", 100, 0),
-         ("monthly", "token_pass", "remaining", "granted", "resets_at", -100, 1)), "vercel"),
-    "stencil": ("https://cloud.stencil.so/v1/usage",
-        (("5h", "windows.rolling5h", "usedFraction", None, "resetsAt", 100, 0),
-         ("weekly", "windows.weekly7d", "usedFraction", None, "resetsAt", 100, 0)), "plan"),
-    "go": ("https://opencode.ai/inference/go/v1/usage",
-        (("5h", "usage.rolling", "percent", None, "resetsAt", 1, 0),
-         ("weekly", "usage.weekly", "percent", None, "resetsAt", 1, 0),
-         ("monthly", "usage.monthly", "percent", None, "resetsAt", 1, 0)), "go"),
-    "commandcode": ("https://api.commandcode.ai/alpha/billing/credits",
-        (("5h", "windowLimits.fiveHour", "used", "cap", "resetAt", 100, 0),
-         ("weekly", "windowLimits.weekly", "used", "cap", "resetAt", 100, 0)), "cc"),
-}
-def probe_name(L):
-    """Which entry of PROBES reads this lane's quota: its `meter`, else its gateway; empty when neither names one."""
+PROBES = settings.SETTINGS["quota.probes"][0]
+def _probes(cfg=None):
+    return _table("quota.probes", cfg)
+def probe_name(L, cfg=None):
+    """Which configured probe reads this lane's quota: its `meter`, else its gateway; empty when neither names one."""
     name = settings.lane(L, "meter") or L.get("gateway")
-    return name if name in PROBES else ""
-def _probe_reply(name, b, now):
-    _, wins, extra = PROBES[name]
+    return name if name in _probes(cfg) else ""
+def _probe_reply(name, b, now, cfg=None):
+    _, wins, extra = _probes(cfg)[name]
     vals, resets = {}, {}
     for kind, path, uk, ck, rk, scale, need_cap in wins:
         o = _dig(b, path)
@@ -528,10 +521,10 @@ def _probe_reply(name, b, now):
     if extra == "go": return vals, resets, {"plan": "go"}, False
     c = b.get("credits") or {}
     return vals, resets, {"credits": f"{sum(float(c.get(k) or 0) for k in ('monthlyCredits', 'purchasedCredits', 'freeCredits')):.2f}USD"}, any(bool(((b.get("windowLimits") or {}).get(k) or {}).get("exceeded")) for k in ("fiveHour", "weekly"))
-def _probe_lane(name, key, opener, cache, now):
-    url = PROBES[name][0]
+def _probe_lane(name, key, opener, cache, now, cfg=None):
+    url = _probes(cfg)[name][0]
     if (url, key) not in cache: cache[url, key] = _probe_get(url, key, opener)   # two accounts of one provider give two answers
-    return _probe_reply(name, cache[url, key], now)
+    return _probe_reply(name, cache[url, key], now, cfg)
 def _probe_last(root, lane, now):
     try: lines = (root / "METERS.md").read_text().splitlines()
     except OSError: return None
@@ -554,9 +547,9 @@ def write_no_api(root, cfg):
         tmp = p.with_suffix(".tmp"); tmp.write_text(text); tmp.replace(p)
 def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep):
     root = pathlib.Path(_paths.ROOT if root is None else root); cfg = cfg or _load(); lanes = cfg.get("lanes") or {}
-    now = _now(now); cache, done, stopped = {}, [], {}
+    now = _now(now); cache, done, stopped = {}, [], {}; probes = _probes(cfg)
     for lane in sorted(lanes):
-        L = lanes[lane]; name = probe_name(L)
+        L = lanes[lane]; name = probe_name(L, cfg)
         if not name and L.get("gateway") in NO_API_URLS:
             rec = quota_chrome_readings(root, cfg, now).get(lane)
             if rec and rec.get("vals") and now - rec["at"] <= 86400:
@@ -566,11 +559,11 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
                 done.append(lane)
             continue
         if not name or not probe_due(root, lane, L, now): continue
-        host = PROBES[name][0].split("/")[2]
+        host = probes[name][0].split("/")[2]
         if host in stopped: done.append(f"{lane}:stopped"); continue   # it refused this round's call: no second one, but other providers are read
         keypath = L.get("key") or (str(_config.site_path("opencode_key") or "") if L.get("gateway") == "go" else "")   # OpenCode's own provider: one key for all its gateways
         if not keypath: continue
-        try: vals, resets, extra, held = _probe_lane(name, _probe_key(keypath), opener, cache, now)
+        try: vals, resets, extra, held = _probe_lane(name, _probe_key(keypath), opener, cache, now, cfg)
         except Stopped as e: stopped[host] = str(e); done.append(f"{lane}:stopped"); continue
         except Exception as e: done.append(f"{lane}:{type(e).__name__}"); continue
         if vals or extra: _quota.write_meter_line(root, lane, vals, resets, now, extra, held); done.append(lane)

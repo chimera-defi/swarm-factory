@@ -50,7 +50,7 @@ def transcript(s, *, env):
 
 def apt_security(*, env):
     """Apply security updates, one log line per package for rollback; docker/containerd restarts wait for a person."""
-    env.run("sudo", "-n", "apt-get", "update", "-qq")
+    if not env.DRY: env.run("sudo", "-n", "apt-get", "update", "-qq")
     sec = [(l.split("/")[0], l.split()[1]) for l in env.run("apt", "list", "--upgradable")[1].splitlines() if "-security" in l]
     pkgs = [n for n, _ in sec if not re.match(r"docker|containerd", n)]
     held = [n for n, _ in sec if n not in pkgs]

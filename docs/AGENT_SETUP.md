@@ -74,6 +74,16 @@ current/swarm status
 
 Check: `status` prints an empty queue and your lanes.
 
+### Stay on a stable version
+
+`swarm sync-public` publishes a snapshot only after the export scan and the configured tests pass. From the public checkout, use `./swarm` for the commands below if `swarm` is not on your path.
+
+- To pin a version, save its commit ID with `git rev-parse HEAD`. Run `swarm deploy SHA` with that ID, then `swarm restart`. The release stays on that commit until another deploy.
+- To update from local `main`, run `git pull --ff-only`, `swarm deploy`, then `swarm restart`. Deploy defaults to `main`.
+- To return to the previous release, run `swarm deploy --back`, then `swarm restart`. Check the active release with `swarm deploy --list`.
+
+See [config keys](REFERENCE.md#config) and [brief headers](REFERENCE.md#brief-format) in the reference.
+
 ## 5. Start the runner
 
 It must keep running after your session ends, so give it to systemd:

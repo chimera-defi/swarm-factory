@@ -51,7 +51,7 @@ REVIEW_TAIL = "\n\nYou are an independent reviewer and cannot run tests."
 SUBQ_ASK = "Independent review of a swarm branch; the diff follows. \n\nDIFF:\nDIFFTEXT" + REVIEW_TAIL
 HAMSTER_ASK = ("Independent review of a swarm branch; the diff follows. You have no checkout, git or test runner: do not look for them, judge from the diff.\n\n"
                + BRIEF + "\n\nDIFF:\nDIFFTEXT" + REVIEW_TAIL)
-CODEX = [*JOB, "my-codex", "exec", "-m", "m-1", "-c", "model_reasoning_effort=medium", "-c", "service_tier=priority", "--sandbox", "danger-full-access",
+CODEX = [*JOB, "my-codex", "exec", "-m", "m-1", "-c", "model_reasoning_effort=low", "-c", "service_tier=priority", "--sandbox", "danger-full-access",
          "--skip-git-repo-check", "--", BRIEF]
 DEVIN = lambda m: [*JOB, "devin", "--model", m, "--respect-workspace-trust", "false", "--permission-mode", "dangerous", "-p", "--", BRIEF]
 OPENCODE = [*JOB, "opencode", "run", "--auto", "--title", "swarm job", "-m", "test/model"]

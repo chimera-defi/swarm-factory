@@ -60,7 +60,9 @@ def test_argv_passes_model_effort_and_tier():
     codex = tools.of("codex")
     cmd = codex.command(tools.Job(codex, {"model": "gpt-6.3-astra", "bin": "my-codex", "service_tier": "priority"}, "-do it"))
     assert cmd[:4] == ["my-codex", "exec", "-m", "gpt-6.3-astra"]
-    assert "model_reasoning_effort=medium" in cmd and "service_tier=priority" in cmd
+    assert "model_reasoning_effort=low" in cmd and "service_tier=priority" in cmd
+    high = codex.command(tools.Job(codex, {"model": "gpt-6.3-astra", "bin": "my-codex", "effort": "high"}, "-do it"))
+    assert "model_reasoning_effort=high" in high
     assert cmd[-2:] == ["--", "-do it"]
 
 

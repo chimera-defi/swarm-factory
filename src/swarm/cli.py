@@ -8,7 +8,8 @@ from swarm.addons.feedback import hamster_feed
 from swarm.app import FILL, OPS, routing, runner
 from swarm.boxes import agent37, hamster, offload, mirror
 from swarm.core import (allocator as _allocator, brief as _brief, campaign as _campaign, config as _config, derived as _derived, history as _history,
-                        mirror as _mirror, notify as recipient, privacy, queue as _queue, release as _release, reviews as _reviews, settings as _settings, state as _ops_state, telemetry as _telemetry, tools, quota as _quota)
+                        mirror as _mirror, notify as recipient, privacy, queue as _queue, release as _release, reviews as _reviews,
+                        settings as _settings, state as _ops_state, telemetry as _telemetry, tools, quota as _quota)
 from swarm.core.config import load
 from swarm.core.history import counts as status_counts, report_outcome as outcome, restart_ages, resumed_attempts, running
 from swarm.core.landing import archive as _archive, batch as _landing_batch, branch as _branch, proof as lp, ready as _ready, state as _landing_state, train as _train
@@ -134,12 +135,14 @@ def bounce(tid, errs, text="", root=None, post=None):
     summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
         # a repeat bounce of the same base id for the same reason goes to the audit mailbox, not the submitter again
-        to = _config.site("audit") if brief_reason.repeat_bounce(root, tid, reason) else submitter_for(tid, text)   # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
+        to = _config.site("audit") if brief_reason.repeat_bounce(root, tid, reason) else submitter_for(tid, text)
+        # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
         me = _history.current_session() or os.environ.get("CRSS_SESSION_NAME", "").strip()
         if not me or recipient.mailbox_of(me) != recipient.mailbox_of(to): (post or post_bus)(summary, f"brief-{tid}", to=to, sender="swarm-intake")
         brief_note("bounced", tid, summary, root=root)
         refused = "\n".join(str(e) for e in errs)
-        secret = bool(privacy.privacy_unsafe(text or "")) or bool(privacy.privacy_unsafe(refused)) or any(re.search(r"private literal (?:key|token)", e or "", re.I) for e in errs)   # a literal key/token never lands in queue-rejected/, in the brief text or in the refusal itself
+        secret = (bool(privacy.privacy_unsafe(text or "")) or bool(privacy.privacy_unsafe(refused))
+                  or any(re.search(r"private literal (?:key|token)", e or "", re.I) for e in errs))   # a literal key/token never lands in queue-rejected/, in the brief text or in the refusal itself
         if not secret:
             try:
                 d = root / "queue-rejected"; d.mkdir(exist_ok=True)
@@ -166,7 +169,8 @@ def split_brief(text, tid, limit, root=None):
     """Numbered parts that each fit the lane limit plus a final merge job; [] when it cannot split."""
     root = pathlib.Path(root or ROOT)
     h, body = header(text)
-    head = f"cwd: {h.get('cwd', '')}\nlane: {h.get('lane', 'any')}\n" + "".join(f"{k}: {h[k]}\n" for k in h if k not in ("cwd", "lane"))   # every option (where/run/collect/tier/priority) must reach each part
+    head = (f"cwd: {h.get('cwd', '')}\nlane: {h.get('lane', 'any')}\n"
+            + "".join(f"{k}: {h[k]}\n" for k in h if k not in ("cwd", "lane")))   # every option (where/run/collect/tier/priority) must reach each part
     budget = max(200, limit - len(head.encode()) - 120)
     parts, cur = [], []
     lines = []
@@ -375,7 +379,8 @@ def median_wait(kind, hours=168):
         import sqlite3
         con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
         try:
-            rows = con.execute("SELECT wait_s FROM jobs WHERE kind=? AND wait_s IS NOT NULL AND ended>=strftime('%Y-%m-%dT%H:%MZ','now','-" + str(hours) + " hours') ORDER BY wait_s", (kind,)).fetchall()
+            rows = con.execute("SELECT wait_s FROM jobs WHERE kind=? AND wait_s IS NOT NULL AND ended>=strftime('%Y-%m-%dT%H:%MZ','now','-"
+                               + str(hours) + " hours') ORDER BY wait_s", (kind,)).fetchall()
         finally:
             con.close()
     except sqlite3.Error:
@@ -395,7 +400,8 @@ def dup_head(body):
     return "\n".join(out)
 
 def dup_of(cwd, body, root=None, dirs=None):
-    """Id of a brief already queued, taken or done (done/ only when younger than 24 h) with the same cwd and the same first 3 non-header lines, else None. dirs limits the directories scanned (fill.py sweeps: a repeat its fresh() allows must not be refused by done/)."""
+    """Id of a brief already queued, taken or done (done/ only when younger than 24 h) with the same cwd and the same first 3 non-header lines, else None.
+    dirs limits the directories scanned (fill.py sweeps: a repeat its fresh() allows must not be refused by done/)."""
     root = pathlib.Path(root or ROOT)
     head = dup_head(body)
     if not head: return None
@@ -524,7 +530,8 @@ def drain_wait(limit=None):
     while time.time() - t0 < lim:
         if overtaken(): break
         if not restart_waits(since): return True
-        if subprocess.run(["systemctl", "--user", "is-active", _settings.get("ops.service_unit")], capture_output=True, text=True).stdout.strip() != "active": break   # service down: nothing will finish the jobs
+        active = subprocess.run(["systemctl", "--user", "is-active", _settings.get("ops.service_unit")], capture_output=True, text=True).stdout.strip()
+        if active != "active": break   # service down: nothing will finish the jobs
         time.sleep(10)
     return not restart_waits(since)
 
@@ -536,7 +543,8 @@ def restart_later(secs, unit):
     """Run `swarm restart` once in secs seconds as a transient timer; returns systemd's error, "" when scheduled."""
     at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + secs))   # a clock time: every daemon-reload starts an --on-active countdown again, so it kept slipping (12-22)
     keep = [f"--setenv={k}={os.environ[k]}" for k in ("SWARM_ROUTING", "CRSS_HOME") if os.environ.get(k)]
-    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--on-calendar={at}", "--timer-property=AccuracySec=1s", f"--unit={unit}", *keep, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)
+    r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--on-calendar={at}", "--timer-property=AccuracySec=1s",
+                        f"--unit={unit}", *keep, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)
     return "" if r.returncode == 0 else r.stderr.strip() or f"systemd-run exit {r.returncode}"
 
 def restart_timers_stop():
@@ -856,7 +864,8 @@ def lane_why(lane, v, now=None, bounds=None):
     return "cap 0: " + c[4][:40] if c and c[3] == "0" else "cap 0"
 
 def queue_waits_line(root=None, hold=""):
-    """One line naming what the queue waits on (lane caps, host load, repo limits) from the runner's skip-counter; '' when nothing waits. hold: host_hold_line's text, which knows whether load is the limit."""
+    """One line naming what the queue waits on (lane caps, host load, repo limits) from the runner's skip-counter; '' when nothing waits.
+    hold: host_hold_line's text, which knows whether load is the limit."""
     try: log = (pathlib.Path(root or ROOT) / "OPS_LOOP.log").read_text(errors="replace").splitlines()
     except OSError: return ""
     m = {k: int(v) for k, v in re.findall(r"([a-z_]+)=(\d+)", next((l for l in reversed(log) if "tick skip-counter" in l), ""))}
@@ -982,7 +991,8 @@ def cmd_status(a):
     if (m := _mirror.line(ROOT)): print(m)
     q = _queue_lane_counts(ROOT)
     rows = list(status_rows(2, True)); run = running_by_lane(conf)
-    print(f"queue {sum(q.values())} ({', '.join(f'{k} {v}' for k, v in q.most_common())})  load {open('/proc/loadavg').read().split()[0]}  up since {sh('systemctl', '--user', 'show', _settings.get('ops.service_unit'), '-p', 'ActiveEnterTimestamp', '--timestamp=utc').split('=', 1)[-1]}")
+    since = sh("systemctl", "--user", "show", _settings.get("ops.service_unit"), "-p", "ActiveEnterTimestamp", "--timestamp=utc").split("=", 1)[-1]
+    print(f"queue {sum(q.values())} ({", ".join(f'{k} {v}' for k, v in q.most_common())})  load {open('/proc/loadavg').read().split()[0]}  up since {since}")
     print(sr.saved_work_disk(ROOT))
     if line := _ops_state.boxload_line(_landing_state.json_read(ROOT / "ops_state.json", {})): print(line)
     try: print("\n".join(l for l in (ROOT / "PULSE.md").read_text(errors="replace").splitlines() if l.startswith(("done but not landed", "-- weekly better?"))))   # pulse lines the status read needs
@@ -1002,13 +1012,16 @@ def cmd_status(a):
         bl, why = probe.boost_line(v), lane_why(lane, v, bounds=conf.get("bounds", {}).get(lane))
         mis = needs.lane_missing(v)
         if mis: why = "  ".join(filter(None, (why, f"unusable: missing {mis[0]} (install: {mis[1]})")))
-        print(f"{lane:9} {run[lane]}/{v['cap']:<6} {c['ok']:<3} {c['stop']:<4} {c['fail']:<4} {c['requeue']:<7} {(100 * c['ok'] // done if done else 0):>3}%" + ("  RED" if bad else "") + (f"  {bl}" if bl else "") + (f"  {why}" if why else ""))
+        line = (f"{lane:9} {run[lane]}/{v['cap']:<6} {c['ok']:<3} {c['stop']:<4} {c['fail']:<4} {c['requeue']:<7} {(100 * c['ok'] // done if done else 0):>3}%"
+                + ("  RED" if bad else "") + (f"  {bl}" if bl else "") + (f"  {why}" if why else ""))
+        print(line)
     print(free_pool_line(conf, run))
     print(feed.status_line(R, ROOT)); print(_feedback.feedback_line(ROOT))
     if full:
         try:
             if _w := status_coverage_warnings():
-                print(f"telemetry coverage: {len(_w)} lanes under 90% filled for model, thinking, fast or billing in 48 h (swarm sql \"SELECT * FROM v_coverage WHERE win='48h'\"): " + ", ".join(w.split("WARNING: ")[-1].split(" ")[0] for w in _w))
+                lanes = ", ".join(w.split("WARNING: ")[-1].split(" ")[0] for w in _w)
+                print(f"telemetry coverage: {len(_w)} lanes under 90% filled for model, thinking, fast or billing in 48 h (swarm sql \"SELECT * FROM v_coverage WHERE win='48h'\"): " + lanes)
         except Exception: pass
         ops = _landing_state.json_read(ROOT / "ops_state.json", {}); ops = ops if isinstance(ops, dict) else {}
         loops, steps = ops.get("model_loops", {}), ops.get("loops", {})
@@ -1022,7 +1035,8 @@ def cmd_status(a):
     ready = [r for r in ready if len(r) > 5 and r[5] == "READY"]
     seen = _landing_state.json_read(ROOT / "nudged.json", {}); seen = seen if isinstance(seen, dict) else {}
     age = lambda b: ((seen[b].get("at", 0) if isinstance(seen[b], dict) else seen[b]))
-    print(f"READY {len(ready)}: " + ", ".join(f"{r[1].removeprefix('lane/').removesuffix('-swarm')}({'nudged ' + str(int((time.time() - age(r[1])) / 3600)) + 'h ago' if r[1] in seen else 'not nudged'})" for r in ready[:8]))
+    labels = ", ".join(f"{r[1].removeprefix('lane/').removesuffix('-swarm')}({'nudged ' + str(int((time.time() - age(r[1])) / 3600)) + 'h ago' if r[1] in seen else 'not nudged'})" for r in ready[:8])
+    print(f"READY {len(ready)}: {labels}")
     try: print(_branch.status_line(ROOT, len(ready)))
     except ImportError: print(f"train: READY {len(ready)}, resolving 0, tested 0, merged today 0")
     stuck = (ROOT / "STUCK.md").read_text().strip().splitlines() if (ROOT / "STUCK.md").exists() else []
@@ -1036,7 +1050,12 @@ def cmd_status(a):
     print("next: " + ("; ".join([f"swarm doctor {x}" for x in red] + (["read STUCK.md"] if stuck else [])) or "nothing"))
     requeue = sum(1 for r in rows if len(r) > 2 and r[2] != "-" and outcome(r) == "requeue")
     ages = restart_ages(status_rows(2))
-    if full: print(f"outage rows 2 h: {sum(1 for r in rows if r[3] == 'outage')}; rate-limit waits 2 h: {sum(1 for r in rows if r[3].startswith('rate'))}; graceful stop/requeue rows 2 h: {requeue}; resumed attempts (-cont starts) 2 h: {resumed_attempts(rows)}; restart kills 2 h: {len(ages)} ({sum(a >= 600 for a in ages)} over 10 min)")
+    if full:
+        print(f"outage rows 2 h: {sum(1 for r in rows if r[3] == 'outage')}; "
+              f"rate-limit waits 2 h: {sum(1 for r in rows if r[3].startswith('rate'))}; "
+              f"graceful stop/requeue rows 2 h: {requeue}; "
+              f"resumed attempts (-cont starts) 2 h: {resumed_attempts(rows)}; "
+              f"restart kills 2 h: {len(ages)} ({sum(a >= 600 for a in ages)} over 10 min)")
 
 ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{2,80}")
 def id_err(tid):
@@ -1139,12 +1158,16 @@ def cmd_add(a):
         if fix := brief_reason.fix(why): print(f"  fix: {fix}", file=sys.stderr)
     errs += problems(text, tid)
     errs = list(dict.fromkeys(errs))
-    if (held := _queue.id_holder(ROOT, tid))[0]: errs.append(f"duplicate: id {tid} is already held in {held[0]} (cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
+    if (held := _queue.id_holder(ROOT, tid))[0]:
+        errs.append(f"duplicate: id {tid} is already held in {held[0]} "
+                    f"(cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
     if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip()): errs.append(why)
     if tid.startswith(("rv-", "rv2-")):
-        seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else "")
+        scope = tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else ""
+        seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), scope)
         sha = _brief.review_sha(text)
-        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)): errs.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
+        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)):
+            errs.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
     cwd0 = (h.get("cwd") or "").strip()
     if cwd0 and pathlib.Path(cwd0).is_dir():
         for w in _landing_state.input_file_warnings(cwd0, text): print(w)
@@ -1399,7 +1422,10 @@ def cmd_doctor(a):
         try: cmd = kind.ask(tools.Job(kind, v, q, cwd=d, limit=100, env=env, swarm=str(tool("swarm", ROOT))))
         except tools.Done as e: cmd = [sys.executable, "-c", f"raise SystemExit({e.detail!r})"]
         t, answered = time.time(), None   # an error on stderr with exit 0 is no answer
-        try: r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env, cwd=d); out, rc = (r.stdout + r.stderr).strip(), r.returncode; answered = re.search(r"\bok\b", r.stdout.replace(q, ""), re.I)
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env, cwd=d)
+            out, rc = (r.stdout + r.stderr).strip(), r.returncode
+            answered = re.search(r"\bok\b", r.stdout.replace(q, ""), re.I)
         except subprocess.TimeoutExpired: out, rc = "timeout 120 s", 124
         except OSError: out, rc = f"cannot run {cmd[0]}; install it or set lanes.{lane}.bin", 127
         ok = rc == 0 and bool(answered); bad = bad or not ok
@@ -1412,7 +1438,10 @@ def cmd_doctor(a):
 def lane_rate(rows, lane):
     """(success, done) in the window using the shared success definition; restart kills (rc=-9/-15) and requeues are not the lane's fault."""
     status_success = _telemetry.status_success
-    rs = [r for r in _history.once_per_run(rows) if r[1] == lane and r[2] != "-" and (r[3] in ("ok", "reviewed", "noop", "no_work") or r[3].startswith("fail")) and not re.search(r"rc=-(9|15)\b", r[3])]
+    rs = [r for r in _history.once_per_run(rows)
+          if r[1] == lane and r[2] != "-"
+          and (r[3] in ("ok", "reviewed", "noop", "no_work") or r[3].startswith("fail"))
+          and not re.search(r"rc=-(9|15)\b", r[3])]
     return sum(1 for r in rs if status_success(r)), len(rs)
 
 def cmd_search(a):
@@ -1495,7 +1524,9 @@ def _cmd_tick(a):
     st, d = tick_state(), ROOT / "DRAIN"
     ours, pend = d.exists() and d.read_text().startswith("restart"), ROOT / ".restart_pending"
     waiting = ours and pend.exists() and pend_alive(pend)   # a live restart reads a missing DRAIN as "stand down"; a dead pending flag is ignored
-    if d.exists() and not waiting and time.time() - d.stat().st_mtime > (300 if ours else MANUAL_DRAIN_S) and not (restart_waits(drain_since()) if ours else any((ROOT / "taken").glob("*.md"))): d.unlink(); print("stale DRAIN cleared")
+    stale = (d.exists() and not waiting and time.time() - d.stat().st_mtime > (300 if ours else MANUAL_DRAIN_S)
+             and not (restart_waits(drain_since()) if ours else any((ROOT / "taken").glob("*.md"))))
+    if stale: d.unlink(); print("stale DRAIN cleared")
     try: lr_old = time.time() - ready_path(ROOT).stat().st_mtime > 2700
     except OSError: lr_old = True
     if lr_old: cmd_land(a)
@@ -1504,7 +1535,11 @@ def _cmd_tick(a):
     stuck = len((ROOT / "STUCK.md").read_text().strip().splitlines()) if (ROOT / "STUCK.md").exists() else 0
     if stuck > st["stuck"]:
         bus = _config.site_path("bus")
-        if bus: recipient.run_notice(["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick", "--recipient", recipient.bus_recipient(_config.site("launcher")), "--kind", "report", "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see STUCK.md"], strict=True, cwd=bus.parents[1], capture_output=True)
+        if bus:
+            args = ["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick",
+                    "--recipient", recipient.bus_recipient(_config.site("launcher")), "--kind", "report",
+                    "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see STUCK.md"]
+            recipient.run_notice(args, strict=True, cwd=bus.parents[1], capture_output=True)
         st["stuck"] = stuck
     tmp = ROOT / f".tick.json.{os.getpid()}.tmp"; tmp.write_text(json.dumps(st)); os.replace(tmp, ROOT / "tick.json")
     b = io.StringIO()
@@ -1544,7 +1579,8 @@ def cmd_digest(a):
         print(f"wrote DIGEST.md, PULSE.md and reports/DIGEST_{time.strftime('%F', time.gmtime())}.md")
 
 def cmd_sql(a):
-    """Read-only SELECT on the telemetry DB (jobs, lands, lane_hist, views v_provider, v_speed, v_cost, v_plan_use, v_failures, v_coverage, lane_day, lane_model_day, lane_hour); tab-separated with a header."""
+    """Read-only SELECT on the telemetry DB (jobs, lands, lane_hist, views v_provider, v_speed, v_cost, v_plan_use, v_failures,
+    v_coverage, lane_day, lane_model_day, lane_hour); tab-separated with a header."""
     views.sql_view(_telemetry, "sql", a.query, as_json=getattr(a, "json", False))
 
 def cmd_study(a):
@@ -1567,8 +1603,25 @@ def cmd_ab(a):
     if a.lane not in ("any", "all", "*", *load()["lanes"]): _fail(f"ab: unknown lane {a.lane!r} (lanes: any, {', '.join(sorted(load()['lanes']))})")
     views.ab_view(_telemetry, a.lane, a.lever, as_json=getattr(a, "json", False))
 
+def _usage_report():
+    """Command and duty step usage from the telemetry store: most used, slowest in total and commands never used in 30 days."""
+    rows = _telemetry.usage_rows()
+    commands = [r for r in rows if r[0] == "command"]
+    print("most used commands, 30 days")
+    for _kind, verb, runs, seconds, failures in commands[:10]:
+        print(f"{verb}\t{runs}\t{seconds}s\t{failures} failed")
+    print("\nslowest in total, 30 days")
+    for kind, verb, runs, seconds, _failures in sorted(rows, key=lambda r: r[3], reverse=True)[:10]:
+        print(f"{kind} {verb}\t{seconds}s\t{runs} runs")
+    never = sorted(_command_names() - {"help"} - {r[1] for r in commands})
+    print("\nnever used in 30 days")
+    print(" ".join(never) if never else "-")
+
 def cmd_stats(a):
-    """The article numbers as one JSON object, read-only, for the MCP server: settings_summary rows (provider/lane, model and each lever) plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--lane L] [--lever X]."""
+    """The article numbers as one JSON object, read-only, for the MCP server: settings_summary rows (provider/lane, model and each lever)
+    plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--lane L] [--lever X].
+    --usage prints command and duty step counts from the telemetry store instead."""
+    if getattr(a, "usage", False): return _usage_report()
     print(scorecard.merged_rate()) if a.merged else views.stats_view(_telemetry, scorecard.SUMCOLS, a.window, a.lane, a.lever)
 
 def cmd_fails(a):
@@ -1808,7 +1861,9 @@ def cmd_ask(a):
         if not lane:
             tid = ask_queue_fallback(prompt)
             wakes = _settings.get("site.bus") or _settings.get("site.session_cli")
-            print(f"queued {tid} (lane any, {len(prompt)} bytes); " + ("do not poll, its completion wakes you (site.bus or site.session_cli)" if wakes else f"follow it with: swarm wait {tid}")); return
+            wake_text = "do not poll, its completion wakes you (site.bus or site.session_cli)" if wakes else f"follow it with: swarm wait {tid}"
+            print(f"queued {tid} (lane any, {len(prompt)} bytes); {wake_text}")
+            return
         out, errout, rc, errmsg = ask_run_lane(lane, prompt, scratch)
         if errmsg: sys.exit(errmsg)
         answer = out.strip()
@@ -1838,6 +1893,9 @@ def _unmet(cmd):
         return "" if value in ([have] if isinstance(have, str) else have) else f'"{value}" in sandbox.provider'
     return "" if any(v.get(key) == value for v in (conf.get("lanes") or {}).values()) else f'a lane with "{key}": "{value}"'
 
+def _command_names():
+    return {n for row in COMMANDS for n in row[0].split()} | {"hamster", "help"}
+
 def _own_command(word, args):
     """Run a command of site.passthrough in place of this process; a word nobody knows ends in one line."""
     if cmd := _settings.get("site.passthrough").get(word):
@@ -1847,25 +1905,35 @@ def _own_command(word, args):
     if need := _unmet(word):
         only_installed(f"swarm {word}")
         sys.exit(f"swarm {word}: needs {need} in {_config.active_path()}")
-    names = {n for row in COMMANDS for n in row[0].split()} | {"hamster", "help"}
+    names = _command_names()
     if word and not word.startswith("-") and word not in names:
         matches = difflib.get_close_matches(word, names, n=1)
         hint = f" did you mean 'swarm {matches[0]}'?" if matches else ""
         sys.exit(f"swarm: no command {word!r};{hint} swarm --help lists them, site.passthrough in {_config.active_path()} adds your own")
 
 def main():
-    _own_command(*(sys.argv[1:2] or [""]), sys.argv[2:])
-    if sys.argv[1:2] == ["hamster"]:   # its own flags come before the brief, which argparse cannot pass through
-        sys.exit(hamster.main(sys.argv[2:]))
+    started, failed = time.monotonic(), False
     try:
         try:
-            _main()
-        finally:
-            sys.stdout.flush()
-    except BrokenPipeError:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, sys.stdout.fileno())
-        raise SystemExit(0)
+            _own_command(*(sys.argv[1:2] or [""]), sys.argv[2:])
+            if sys.argv[1:2] == ["hamster"]:   # its own flags come before the brief, which argparse cannot pass through
+                sys.exit(hamster.main(sys.argv[2:]))
+            try:
+                try:
+                    _main()
+                finally:
+                    sys.stdout.flush()
+            except BrokenPipeError:
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(devnull, sys.stdout.fileno())
+                raise SystemExit(0)
+        except SystemExit as e:
+            failed = e.code not in (0, None); raise
+        except BaseException:
+            failed = True; raise
+    finally:
+        verb = (sys.argv[1:2] or [""])[0]   # a mistyped word may be a path or a name: keep known commands only
+        _telemetry.record_usage("command", verb if verb in _command_names() else "other", time.monotonic() - started, failed)
 
 def cmd_run(_=None):
     """The queue runner, what the service unit starts."""

@@ -82,7 +82,8 @@ positional arguments:
     stats               settings and their results as JSON (read-only): swarm
                         stats [--window 7d] [--lane L] [--lever boost];
                         --merged: share of finished builds merged within 6 h,
-                        per day
+                        per day; --usage: command and duty step counts,
+                        slowest totals and commands never used in 30 days
     fails               recent failures with cause, blame, detail and
                         brief_head
     bench               daily per-lane bench and charts from the telemetry

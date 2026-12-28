@@ -252,6 +252,33 @@ def db_path(root=None):
     """The unified telemetry db path: root (or this module's ROOT) / telemetry.db."""
     return pathlib.Path(root or ROOT) / "telemetry.db"
 
+def record_usage(kind, verb, seconds=0.0, failed=False):
+    """Add one run to command_usage as a daily total; never raises and never waits: a missing, busy or old db is skipped at once."""
+    try:
+        p = db_path()
+        if not p.exists(): return
+        con = sqlite3.connect(f"file:{p}?mode=rw", uri=True, timeout=0)
+        try:
+            if con.execute("PRAGMA user_version").fetchone()[0] < len(_tschema.MIGRATIONS): return
+            day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+            con.execute("INSERT INTO command_usage (day, kind, verb, runs, seconds, failures) VALUES (?,?,?,?,?,?) "
+                        "ON CONFLICT(day, kind, verb) DO UPDATE SET runs=runs+1, seconds=seconds+excluded.seconds, failures=failures+excluded.failures",
+                        (day, kind, str(verb)[:64], 1, float(seconds or 0), int(bool(failed))))
+            con.commit()
+        finally: con.close()
+    except Exception: pass
+
+def usage_rows(days=30):
+    """Daily command and duty totals over the last days, most used first; empty when the db has no usage table yet."""
+    try:
+        con = open_ro()
+        try:
+            since = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            return con.execute("SELECT kind, verb, sum(runs) runs, round(sum(seconds), 1) seconds, sum(failures) failures "
+                               "FROM command_usage WHERE day>=? GROUP BY kind, verb ORDER BY runs DESC, seconds DESC", (since,)).fetchall()
+        finally: con.close()
+    except sqlite3.Error: return []
+
 def open_ro(root=None, path=None):
     """Read-only connection to the unified telemetry db: never migrates, never writes (the reports' one opener)."""
     return connect(ro=True, path=path or db_path(root))

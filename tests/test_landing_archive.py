@@ -5,7 +5,7 @@ import json
 import time
 
 from conftest import git, lane, mkrepo
-from swarm.core import task as task_store
+from swarm.core import settings, task as task_store
 from swarm.core.landing import archive as A, proof
 
 
@@ -62,6 +62,12 @@ def test_sweep_retires_an_empty_finished_branch(swarm_stack):
 
     assert [i["name"] for i in items] == ["lane/empty-swarm"], skips
     assert items[0]["how"] == "empty, no code" and not items[0]["landing"]
+
+
+def test_a_ledger_edit_is_not_report_only(tmp_path, monkeypatch):
+    monkeypatch.setitem(settings.SETTINGS, "archive.ledger_files", (["LEDGER.md"], ""))
+    assert A._report_only(tmp_path, "example", ["reports/x.md", "NOTES.md"])
+    assert not A._report_only(tmp_path, "example", ["LEDGER.md"])
 
 
 def test_a_selfcheck_due_row_is_not_archived_as_report_only(swarm_stack):

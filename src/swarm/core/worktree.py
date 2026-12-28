@@ -73,14 +73,26 @@ def rewrite_brief_paths(brief, shared, wt):
         done = re.sub(re.escape(v) + r"(?![A-Za-z0-9_.-])", lambda _m, w=wt: w, done)
     return done
 def shared_snapshot(shared):
-    """{path: content hash} of the main checkout's dirty tracked files (None when unreadable), to find edits made during a job."""
+    """{path: content hash} of the main checkout's dirty tracked and untracked non-ignored files (None when unreadable), to find edits made during a job.
+    An untracked file's value starts with "new:" and holds size and mtime, never its contents."""
     if not shared: return None
-    raw = _git(shared, "diff", "HEAD", "--name-only", "-z")
-    if raw is None: return None
-    def digest(p):
-        try: return hashlib.sha1((pathlib.Path(shared) / p).read_bytes()).hexdigest()
-        except OSError: return ""
-    return {p: digest(p) for p in raw.split("\0") if p}
+    tracked = _git(shared, "diff", "HEAD", "--name-only", "-z")
+    untracked = _git(shared, "ls-files", "--others", "--exclude-standard", "-z")
+    if tracked is None or untracked is None: return None
+    def digest(p, untracked_file=False):
+        path = pathlib.Path(shared) / p
+        try:
+            if untracked_file:
+                st = path.stat()
+                return f"new:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+            return hashlib.sha1(path.read_bytes()).hexdigest()
+        except OSError: return "new:" if untracked_file else ""
+    out = {}
+    for p in tracked.split("\0"):
+        if p: out[p] = digest(p)
+    for p in untracked.split("\0"):
+        if p and p not in out: out[p] = digest(p, True)
+    return out
 WROTE = re.compile(r"(?i)\b(?:edit(?:ed)?|writ(?:e|ing|ten)|wrote|updated?|(?:add|delete) file|patched|sed\s+-\w*i|perl\s+-\w*i|tee|mv|rm|truncate|git\b[^\n]*?\b(?:add|apply|checkout|restore|reset|stash))\b|>\s*[\"']?$")
 def wrote_shared(said, shared, path, cwd=None):
     """True when the job's log shows a write to this file of the shared checkout: a write word before the file's shared path on one line.
@@ -98,7 +110,7 @@ def wrote_shared(said, shared, path, cwd=None):
         if re.search(r"\bcp\b[^\n;&|]*$", line) and re.match(r"[\"']?\s*(?:$|[\n;&|])", after): return True   # only the last name is written
     return False
 def stray_shared_change(task, log):
-    """Detail of main-checkout tracked changes this job made during its run ("" when none): commits or dirty tracked files."""
+    """Detail of main-checkout changes this job made during its run ("" when none): commits, else dirty tracked files, else new untracked ones."""
     try: said = _run.CHECK_ANSI.sub("", (_run.OUT / log).read_text(errors="replace"))
     except (OSError, TypeError): return ""
     shared = task.get("shared")
@@ -111,7 +123,12 @@ def stray_shared_change(task, log):
     if after is None or after == before: return ""
     changed = sorted(p for p in {*before, *after} if before.get(p) != after.get(p))
     hit = [p for p in changed if wrote_shared(said, shared, p, (task.get("tree") or (None, None))[1])]
-    return ("tracked=" + ",".join(hit[:8])) if hit else ""
+    def committed_new(p):
+        return (not after.get(p) and str(before.get(p) or "").startswith("new:")
+                and bool((_git(shared, "ls-files", "-z", "--", p) or "").strip("\0")))
+    new = {p for p in hit if all(v is None or v.startswith("new:") for v in (before.get(p), after.get(p))) and not committed_new(p)}
+    if tracked := [p for p in hit if p not in new]: return "tracked=" + ",".join(tracked[:8])
+    return ("untracked=" + ",".join(hit[:8])) if hit else ""   # the caller warns: a stray new file harms nobody's edits
 def pr_only_repo(top):
     """True when this repo is in the routing config landing.pr_only: a new lane branch is cut from fetched origin's default, never local main."""
     try: repos = (pools.R.get("landing") or {}).get("pr_only") or []

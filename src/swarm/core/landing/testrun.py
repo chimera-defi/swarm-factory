@@ -1,7 +1,6 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
 import os, pathlib, re, shutil, subprocess, threading, time
 
-from swarm.boxes import agent37, job
 from swarm.core import history
 from swarm.core import pools, settings
 from swarm.core.landing import proof, ready, restack, state as landing_state
@@ -11,7 +10,8 @@ from swarm.core.paths import ROOT
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
-_A37 = agent37                                                        # the flat sandbox_a37 module (a box job's backend)
+_A37 = None                                                           # the flat sandbox_a37 module (a box job's backend)
+_JOB = None                                                           # boxes.job, which prepares and runs a box job
 _SSH = None                                                           # boxes.ssh, the flat-cost ssh box backend
 _WORKTREE = lambda *a, **k: None                                      # branch._worktree
 _LANDED_SKIP = lambda *a, **k: False                                  # branch._landed_skip
@@ -62,7 +62,7 @@ def _ssh_test_enabled(wt):
 
 def _box_setup(cmd, wt, backend):
     branches = () if not re.search(r"\bgit\b", cmd) else tuple(dict.fromkeys([b for b in ("main", "master") if subprocess.run(["git", "-C", str(wt), "show-ref", "--verify", "--quiet", f"refs/heads/{b}"], capture_output=True).returncode == 0] + [b for b in [subprocess.run(["git", "-C", str(wt), "symbolic-ref", "-q", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()] if b]))
-    _stop = _ROUTING_LOAD()["schedule"].get("load_stop", os.cpu_count()); prepared = job.prepare(str(wt), backend, branches=branches, history=bool(branches), load_stop=_stop, other_running=lambda: any((ROOT / "live").glob("*.start")))
+    _stop = _ROUTING_LOAD()["schedule"].get("load_stop", os.cpu_count()); prepared = _JOB.prepare(str(wt), backend, branches=branches, history=bool(branches), load_stop=_stop, other_running=lambda: any((ROOT / "live").glob("*.start")))
     return branches, prepared
 
 def _box_cmd(cmd, wt):
@@ -91,7 +91,7 @@ def _run_tests_ssh(cmd, wt):
     did = prepared = None
     try:
         branches, prepared = _box_setup(cmd, wt, _SSH); did = _SSH.create("merge-train")   # no repo mirror grant for test runs
-        rc, text, _, _ = job.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", _limit(), backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+        rc, text, _, _ = _JOB.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", _limit(), backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
         return _box_verdict(rc, text)
     finally:
         for clean in (lambda: did and _SSH.cleanup(did), lambda: prepared and prepared["snap"].cleanup()):   # a lease is not recorded in the train process, so always clean it up; one failed cleanup does not skip the other
@@ -126,7 +126,7 @@ def _run_tests_sandbox(cmd, wt):
         branches, prepared = _box_setup(cmd, wt, _A37); did = _A37.create("merge-train"); box_cmd = _box_cmd(cmd, wt)
         orig_direct, res = _A37.DIRECT, {}
         def _job():
-            try: res["ok"] = job.run_job(did, "train", str(wt), box_cmd, "", _limit(), backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+            try: res["ok"] = _JOB.run_job(did, "train", str(wt), box_cmd, "", _limit(), backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
             except BaseException as e: res["err"] = e
         try:
             _A37.DIRECT = min(orig_direct, 200_000)

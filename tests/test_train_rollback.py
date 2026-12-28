@@ -322,10 +322,12 @@ def test_ssh_cleanup_failure_does_not_skip_snapshot_cleanup(tmp_path, repo, monk
         def cleanup(self): self.cleaned = True
 
     ssh, snap = Ssh(), Snap()
+    from swarm.boxes import job
+    monkeypatch.setattr(testrun, "_JOB", job)
     monkeypatch.setattr(testrun, "_SSH", ssh)
     monkeypatch.setattr(testrun, "_ROUTING_LOAD", lambda: {"schedule": {}})
-    monkeypatch.setattr(testrun.job, "prepare", lambda *a, **k: {"snap": snap})
-    monkeypatch.setattr(testrun.job, "run_job", lambda *a, **k: (0, "1 passed\n", b"", b""))
+    monkeypatch.setattr(testrun._JOB, "prepare", lambda *a, **k: {"snap": snap})
+    monkeypatch.setattr(testrun._JOB, "run_job", lambda *a, **k: (0, "1 passed\n", b"", b""))
     assert testrun._run_tests_ssh("true", repo) == (True, "1 passed")
     assert snap.cleaned and ssh.released
 
@@ -343,12 +345,14 @@ def test_ssh_test_box_used_only_for_allowed_repo(tmp_path, repo, monkeypatch):
         def cleanup(self, did): self.calls.append(("cleanup", did))
 
     ssh, runs = Ssh(True), []
+    from swarm.boxes import job
+    monkeypatch.setattr(testrun, "_JOB", job)
     monkeypatch.setattr(testrun, "_SSH", ssh)
     monkeypatch.setattr(testrun, "_ROUTING_LOAD", lambda: {"schedule": {}, "sandbox": {"provider": ["agent37"]}})
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
     monkeypatch.setattr(testrun, "ROOT", tmp_path / "root")
-    monkeypatch.setattr(testrun.job, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
-    monkeypatch.setattr(testrun.job, "run_job", lambda did, tid, wt, cmd, collect, timeout, **kw: (runs.append((kw["backend"] is ssh, kw)), (0, "1 passed in 0.1s\n", b"", b""))[1])
+    monkeypatch.setattr(testrun._JOB, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
+    monkeypatch.setattr(testrun._JOB, "run_job", lambda did, tid, wt, cmd, collect, timeout, **kw: (runs.append((kw["backend"] is ssh, kw)), (0, "1 passed in 0.1s\n", b"", b""))[1])
     monkeypatch.setattr(testrun, "_run_tests_host", lambda *a: pytest.fail("the host was used instead"))
     assert testrun._run_tests("pytest -q", repo) == (True, "1 passed in 0.1s")
     assert runs and runs[0][0] and "release" in ssh.calls and ("cleanup", "job1.tok.merge-train") in ssh.calls

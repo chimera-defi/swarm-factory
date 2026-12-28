@@ -112,6 +112,12 @@ def test_only_generated_ids_and_configured_prefixes_may_end_without_a_change(tmp
     assert config.noop_expected("probe-login") and config.report_only("land-page")
 
 
+def test_report_only_distinguishes_instructions_from_an_output_path():
+    assert config.report_only("example", "Read only: commit nothing.")
+    assert not config.report_only("example", "Fix the parser and add a test.")
+    assert not config.report_only("example", "output: result.md\nFix the parser and add a test.")
+
+
 def test_retry_takes_a_lane_marked_strong_first():
     conf = {"lanes": {"a": {}, "b": {}, "c": {"strong": True}}, "kinds": {"build": ["a", "b", "c"]}}
     assert config.retry_lane(conf, "a") == "c" and config.retry_lane(conf, "a", {"c"}) == "b"

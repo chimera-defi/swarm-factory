@@ -1220,3 +1220,11 @@ def test_auto_brief_off_via_env_and_config(monkeypatch):
     monkeypatch.setenv("SWARM_AUTO_BRIEFS_OFF", "selfcheck")
     assert ops_loop._auto_brief_off("selfcheck")
     assert ops_loop._self_improve({}) == "selfcheck auto-briefs off"
+
+
+def test_apt_security_dry_run_runs_no_sudo_and_reports_the_list():
+    calls = []
+    listing = "libfoo/stable 1.0 amd64 [upgradable from: 0.9]\nlibbar-security/stable 2.0 amd64 [upgradable from: 1.0]\ndocker-ce/stable 3.0 amd64 [upgradable from: 2.0]\n"
+    env = SimpleNamespace(DRY=True, run=lambda *a, **k: calls.append(a) or (0, listing))
+    assert op.apt_security(env=env) == "apt security 1 to apply"
+    assert calls == [("apt", "list", "--upgradable")]

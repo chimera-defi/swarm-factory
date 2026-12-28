@@ -68,6 +68,19 @@ def test_tiny_code_keeps_one_fast_review_and_never_a_second(swarm_stack, tmp_pat
     assert "speed: fast\n" not in (root / "queue" / f"rv-{NON_HOLDOUT}.md").read_text()
 
 
+@pytest.mark.parametrize("salts", [{}, {"review": ":alternate"}])
+def test_shrink_uses_the_complement_of_the_review_holdout(monkeypatch, salts):
+    from swarm.core import config, prompt, reviews, settings
+
+    monkeypatch.setattr(config, "review_shrink", lambda: True)
+    monkeypatch.setattr(prompt, "conf", lambda: {"salts": salts})
+    share = settings.get("review.holdout")
+    jobs = [f"example-{i}" for i in range(40)]
+    held = {job for job in jobs if prompt.trial_arm(job, "review", share)}
+    assert 0 < len(held) < len(jobs)
+    assert {job for job in jobs if reviews._shrink_arm(job)} == set(jobs) - held
+
+
 def test_holdout_and_config_switch_keep_todays_review(swarm_stack, tmp_path):
     run, root, repo = _runner(swarm_stack, tmp_path)
     _case(run, root, repo, HOLDOUT, [("docs/guide.md", "prose\n")])

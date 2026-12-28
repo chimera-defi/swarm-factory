@@ -381,3 +381,24 @@ def test_vercel_probe_skips_a_null_window_and_carries_granted_remaining():
                           "remaining": "2", "granted": "4", "resets_at": "2026-12-01T00:00:00.000Z"}}
     vals2, _, _, _ = PR._probe_reply("vercel", old, now)
     assert vals2.get("5h") == 25.0
+
+
+def test_probe_profiles_and_aliases_come_from_config(tmp_path):
+    now = time.time()
+    key = tmp_path / "key"; key.write_text("secret-key\n")
+    cfg = {"quota": {
+        "probes": {"acme": ("https://acme.invalid/v1/usage", (("5h", "usage.rolling", "percent", None, "resetsAt", 1, 0),), "plan")},
+        "lane_aliases": {"acme cloud": "acme"},
+    }, "lanes": {"mine": {"model": "acme/m", "gateway": "acme", "key": str(key), "reset": "daily", "budget_jobs": 100}}}
+    _configure_probe(cfg)
+    assert PR._lane_aliases(cfg)["acme cloud"] == "mine"
+    assert PR.probe_name({"gateway": "acme"}, cfg) == "acme" and PR.probe_name({"gateway": "acme"}, {}) == ""
+    assert PR.probe_name({"gateway": "vercel"}, {}) == "vercel"
+    seen = []
+    def opener(req, timeout=0):
+        seen.append((req.full_url, req.headers.get("Authorization")))
+        return {"usage": {"rolling": {"percent": 40, "resetsAt": now + 3600}}, "plan": {"name": "pro"}}
+    assert PR.probe_all(root=tmp_path, cfg=cfg, now=now, opener=opener, sleep=lambda s: None) == "mine"
+    assert seen == [("https://acme.invalid/v1/usage", "Bearer secret-key")]
+    text = (tmp_path / "METERS.md").read_text()
+    assert text.startswith("mine 5h=40 ")
