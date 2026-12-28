@@ -450,3 +450,25 @@ def test_one_pass_reads_status_and_live_state_once(swarm_stack, monkeypatch):
         A._live(root); A._live(root)
 
     assert calls == {"rows": 1, "gather": 1}
+
+
+def test_fresh_status_checks_reuse_one_scan_while_STATUS_is_unchanged(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _status(root, "done")
+    calls = {"rows": 0}
+    real_rows = A.history.rows
+    def rows(*a, **k):
+        calls["rows"] += 1
+        return real_rows(*a, **k)
+    monkeypatch.setattr(A.history, "rows", rows)
+
+    A._status_maps(root)
+    with A._fresh():
+        assert A._status_maps(root)[0].get("done") == "ok"
+        assert A._status_maps(root)[0].get("done") == "ok"
+    assert calls["rows"] == 1
+
+    _status(root, "late")
+    with A._fresh():
+        assert A._status_maps(root)[0].get("late") == "ok"
+    assert calls["rows"] == 2

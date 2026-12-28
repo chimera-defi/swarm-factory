@@ -38,12 +38,16 @@ def swarm_authors(conf):
     return re.compile(r"(?i)Co-Authored-By: (" + "|".join(map(re.escape, sorted(names))) + r")\s*(<|$)" if names else r"(?!)", re.M)
 SWARM = swarm_authors(CONF)
 def fresh(stem, cwd):
-    """A sweep repeats at once after a commit from outside the swarm, and after fill.swarm_repeat_h hours when only the swarm committed. No new commit: no repeat."""
+    """A sweep repeats at once after a commit from outside the swarm, and after fill.swarm_repeat_h hours when only the swarm committed. No new commit: no repeat, except below the queue floor (SWARM_SWEEP_FLOOR) where an untouched repo repeats once its repeat window passed."""
     ran = [f.stat().st_mtime for f in (ROOT / "done").glob(f"{stem}*.md") if re.fullmatch(re.escape(stem) + r"(-\d{8}|-[rt]\d+)?(-cont)*", f.stem)]
     if not ran: return True
     log = subprocess.run(["git", "-C", cwd, "log", "--no-merges", f"--since=@{int(max(ran))}", "--format=%x01%B"], capture_output=True, text=True).stdout
     bodies = log.split("\x01")[1:]
-    return any(not SWARM.search(body) for body in bodies) or (bool(bodies) and time.time() - max(ran) >= float(settings.get("fill.swarm_repeat_h", CONF)) * 3600)
+    repeat = float(settings.get("fill.swarm_repeat_h", CONF)) * 3600
+    if any(not SWARM.search(body) for body in bodies): return True
+    aged = time.time() - max(ran) >= repeat
+    if aged and (bool(bodies) or FLOOR): return True   # only the swarm changed it (or nothing did, below the floor): repeat once the window passed
+    return False
 SWEEP_WINDOW = {"hunt": "1.day", "gaps": "3.days", "audit": "7.days"}   # the change window each brief names itself
 def work_exists(kind, cwd):
     """False when the brief says "none changed: stop" for its window and the window is empty; an unreadable repo is not refused."""
@@ -56,6 +60,7 @@ TAIL = ("\nRead the repo's AGENTS.md and CLAUDE.md first. Keep the branch local.
 if _more := settings.get("fill.tail", CONF): TAIL += _more.rstrip("\n") + "\n"
 ONLY = ROUND = None   # set by main()
 DUE = os.environ.get("SWARM_SWEEP_DUE")   # kind:repo keys due on their converging loop; absent = all
+FLOOR = os.environ.get("SWARM_SWEEP_FLOOR") == "1"   # below the queue floor a stale sweep repeats once its repeat window passed
 GEN = re.compile(r"(hunt|gaps|audit|slim|sec|perf|edge|docs2?|lint|cover|supply)-.+-(?:[rt]\d+|\d{8})(-cont)*$|rv\d*-")
 def owned():
     """Repos with a running or queued owner (non-sweep) brief; no generic sweep is queued for them."""

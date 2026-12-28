@@ -64,3 +64,13 @@ def test_help_verb_matches_its_own_help(monkeypatch, capsys):
         cli.main()
     assert e.value.code == 0
     assert capsys.readouterr().out == want
+
+
+def test_drop_help_says_plain_words_are_recorded_as_operator_reason(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr("sys.argv", ["swarm", "drop", "--help"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "plain words are recorded as 'operator: <reason>'" in out

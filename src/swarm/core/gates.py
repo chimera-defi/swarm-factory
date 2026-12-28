@@ -258,16 +258,26 @@ def check_failures(text, where):
 
 
 def link_check_deps(src, dst):
-    """Link the job worktree's ignored and untracked dependency directories into the base worktree for its check."""
+    """Link the job worktree's ignored and untracked dependency directories into the base worktree for its check; how many links were made."""
     src, dst = pathlib.Path(src), pathlib.Path(dst)
     names = {l.rstrip("/").split("/", 1)[0] for extra in (("--ignored",), ())
              for l in (_run.git(src, "ls-files", "--others", *extra, "--exclude-standard", "--directory") or "").splitlines()}
+    made = 0
     for name in sorted(names):
         s, d = src / name, dst / name
         if name and s.is_dir() and not d.exists():
-            try: d.symlink_to(s, target_is_directory=True)
+            try: d.symlink_to(s, target_is_directory=True); made += 1
             except OSError: pass
+    return made
 
+
+def _base_check_on_box(cmd, wt, env):
+    """The base check on a box through boxrun when it is installed; (None, None) when the box cannot run it, so the host re-runs it."""
+    if not shutil.which("boxrun"): return None, None
+    try: r = subprocess.run(["boxrun", str(wt), cmd], capture_output=True, text=True, timeout=900, env=env)
+    except (OSError, subprocess.TimeoutExpired): return None, None
+    if r.returncode in (2, 3, 75, 124, 126, 127) or r.returncode >= 128: return None, None   # no box slot, transport or box timeout: the host re-runs it, never a block
+    return r.returncode, r.stdout + r.stderr
 
 def check_fails_on_base(tree, cmd, env, rc, text):
     """True when the base commit fails the check the same way, run in a throwaway worktree: the base must not excuse a job that broke more."""
@@ -276,8 +286,9 @@ def check_fails_on_base(tree, cmd, env, rc, text):
     tmp = tempfile.mkdtemp(prefix="sw-check-base-"); wt = pathlib.Path(tmp) / "tree"
     try:
         if _run.git(top, "worktree", "add", "--detach", str(wt), base) is None: return False
-        link_check_deps(tree[1], wt)
-        brc, btext = run_check(cmd, str(wt), env)
+        deps = link_check_deps(tree[1], wt)
+        brc, btext = _base_check_on_box(cmd, str(wt), env) if not deps else (None, None)   # linked host deps do not reach a box: the host re-runs it
+        if brc is None: brc, btext = run_check(cmd, str(wt), env)
         return brc is not None and brc == rc and check_failures(text, tree[1]) <= check_failures(btext, str(wt))
     finally:
         _run.git(top, "worktree", "remove", "--force", str(wt)); shutil.rmtree(tmp, ignore_errors=True); _run.git(top, "worktree", "prune")

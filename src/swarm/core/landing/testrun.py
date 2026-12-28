@@ -101,9 +101,16 @@ def _run_tests_ssh(cmd, wt):
             except Exception: pass
         _SSH.release_slot()
 
+def _remote_cmd(wt):
+    """The remote test command: the configured landing.remote_tests_cmd, else boxrun for the swarm's own repo when it is installed."""
+    conf = settings.get("landing.remote_tests_cmd")
+    if conf: return list(conf)
+    root_repo = proof.repo_key(wt) == proof.repo_key(ROOT)
+    return ["boxrun", "{dir}", "{cmd}"] if root_repo and shutil.which("boxrun") else []
+
 def _run_tests_remote(cmd, wt):
     """landing.remote_tests_cmd: it exits as the test did, 124 on a timeout; 2, 3, 75, 126, 127 and signals mean it could not run the test."""
-    argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in settings.get("landing.remote_tests_cmd")], _limit()
+    argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in _remote_cmd(wt)], _limit()
     try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S)   # a full machine falls back to the host
     except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
@@ -185,7 +192,7 @@ def _run_tests(cmd, wt):
 
 def _run_tests_where(cmd, wt):
     box = ""   # a real box failure is kept beside the host's verdict
-    root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), settings.get("landing.remote_tests_cmd")
+    root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), _remote_cmd(wt)
     for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box
         if not enabled: continue
         try:

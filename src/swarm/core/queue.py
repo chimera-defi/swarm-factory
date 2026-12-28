@@ -630,7 +630,8 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
         return f"queue {q} below floor {floor}; sweeps all pending; gates refused: due={cand}" if floor else line
     before = _stems(env.ROOT, ("queue",))
     rc, out = env.run(str(env.tool("swarm", env.ROOT)), "fill", env.sw.fill_bucket(now),
-                      env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due)))
+                      env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due),
+                               **({"SWARM_SWEEP_FLOOR": "1"} if floor else {})))
     added = sorted(_stems(env.ROOT, ("queue",)) - before)
     if rc == 0:
         for tid in added:

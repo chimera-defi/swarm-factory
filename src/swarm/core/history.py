@@ -247,7 +247,7 @@ HOOKS: dict = {}
 
 VERDICT_LINE = "End with a final line: VERDICT: land | fix | drop, one reason, and the commands you ran.\n"
 RV_ASK = ("First answer: was the asked thing done? "
-          "Read the diff and run the tests it touches. Run the changed behaviour on the broken case and name the command and its result; if nothing could be run, write \"untested\". If you commit code, run the whole suite before land. Fix real defects only (wrong logic, data loss, leaks); skip style and extra tests. "
+           "Read the diff and run the tests it touches. Run the changed behaviour on the broken case and name the command and its result; if nothing could be run, write \"untested\". If you commit code, run the whole suite via boxrun before land (targeted files local, never on this host). Fix real defects only (wrong logic, data loss, leaks); skip style and extra tests. "
           "If it claims to fix a bug, also run its new tests on the base code: when they pass there, show the bug on the base another way, or say drop: no bug shown. "
           "If the diff changes a check, limit or validator, run the old and the new version on the same generated grid of cases and explain every case whose answer changed. "
           "A missing report file is a note, not a reason to drop: the verdict is land (also when you fixed the defect here), fix (a defect you leave) or drop on the logic the diff shows, under 20 lines, naming branch and sha. "

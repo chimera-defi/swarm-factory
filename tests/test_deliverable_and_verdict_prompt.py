@@ -50,7 +50,7 @@ def test_a_review_brief_says_to_run_the_behaviour_or_write_untested(swarm_stack,
 
 
 def test_a_reviewer_that_commits_code_runs_the_whole_suite_before_land():
-    line = "If you commit code, run the whole suite before land."
+    line = "If you commit code, run the whole suite via boxrun before land (targeted files local, never on this host)."
     assert line in H.RV_ASK and "cannot run tests" in claim.REVIEW   # subq and hamster only see the diff
 
 

@@ -697,13 +697,59 @@ def small_edit_brief(tool, cwd, body, opts):
 
 _RV_RANGE = re.compile(r"commits (\w+\.\.(?:HEAD|[0-9a-f]{7,40})\b)")   # a review whose worktree is gone names the commit itself
 
+def _rv_commit(repo, commit):
+    """The commit's full sha when repo has it, else ""."""
+    if not repo or not commit or not os.path.isdir(os.path.expanduser(str(repo))): return ""
+    p = os.path.expanduser(str(repo)).strip()
+    return _git(p, "rev-parse", "-q", "--verify", str(commit).strip() + "^{commit}") or ""
+
+def _rv_candidates(cwd, repo):
+    """Repos a review's named commit may live in, canonical repo first: the header repo and cwd, the repo behind each worktree, its main checkout."""
+    out = []
+    def add(p):
+        if not p: return
+        p = os.path.expanduser(str(p).strip())
+        if not p: return
+        canon = ""
+        if os.path.isdir(p):
+            common = _git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if common:
+                common = common.rstrip("/")
+                canon = os.path.realpath(os.path.dirname(common) if os.path.basename(common) == ".git" else common)
+            top = _git(p, "rev-parse", "--show-toplevel")
+            if top: canon = canon or os.path.realpath(top)
+            try: main = _run.main_worktree(p)
+            except Exception: main = None
+            if main: add_raw(os.path.realpath(main))
+        else:
+            for anc in list(pathlib.Path(p).parents)[:5]:
+                if os.path.isdir(str(anc)) and _git(str(anc), "cat-file", "-t", "HEAD"):
+                    c = _git(str(anc), "rev-parse", "--path-format=absolute", "--git-common-dir")
+                    if c:
+                        c = c.rstrip("/")
+                        add_raw(os.path.realpath(os.path.dirname(c) if os.path.basename(c) == ".git" else c))
+                    break
+        if canon: add_raw(canon)
+        add_raw(os.path.realpath(p) if os.path.isdir(p) else p)
+    def add_raw(x):
+        if x and x not in out: out.append(x)
+    add(repo); add(cwd)
+    return out
+
 def rv_retarget(stem, cwd, body, opts):
-    """(cwd, body) of a review: when its worktree is gone it reads the named commit from the repo (sets opts['at'])."""
-    if stem.startswith("rv") and opts.get("repo") and opts.get("commit") and (not os.path.isdir(cwd) or os.path.realpath(cwd) == os.path.realpath(opts["repo"])):
-        opts["at"] = _git(opts["repo"], "rev-parse", "-q", "--verify", opts["commit"] + "^{commit}")
-        assert opts["at"], f"review commit {opts['commit']} is not in {opts['repo']}"
-        return opts["repo"], re.sub(r"(commits \w+\.\.)HEAD", rf"\g<1>{opts['at']}", body)
-    return cwd, body
+    """(cwd, body) of a review: read the named commit from the repo (or worktree's parent repo) that has it when the worktree is gone or elsewhere."""
+    if not stem.startswith("rv") or not opts.get("repo") or not opts.get("commit"): return cwd, body
+    repo_raw, commit = str(opts["repo"]).strip(), str(opts["commit"]).strip()
+    here = os.path.isdir(cwd)
+    at_here = _rv_commit(cwd, commit) if here else ""
+    head = _git(cwd, "rev-parse", "-q", "--verify", "HEAD") if at_here else ""
+    same_repo = here and os.path.realpath(cwd) == os.path.realpath(os.path.expanduser(repo_raw))
+    if here and at_here and at_here == head and not same_repo:
+        return cwd, body   # its live worktree is on the reviewed commit: keep it (review_rebase still runs)
+    target = next((r for r in _rv_candidates(cwd, repo_raw) if _rv_commit(r, commit)), "")
+    assert target, f"review commit {opts['commit']} is not in {opts['repo']}"
+    opts["at"] = _rv_commit(target, commit)
+    return target, re.sub(r"(commits \w+\.\.)HEAD", rf"\g<1>{opts['at']}", body)
 
 def subq_diff(cwd, body, most=None):
     ms = _RV_RANGE.findall(body)
@@ -721,6 +767,7 @@ def box_branches(text, repo=None, extra=(), strict=True):
     if repo and revs:
         for r in list(revs):
             if _run.git(repo, "cat-file", "-t", r): continue
+            if any(_rv_commit(c, r) for c in _rv_candidates("", repo)): continue   # it lives in the repo behind this worktree
             revs.remove(r)   # a word of prose or a placeholder ('commits BASE..TIP') is no endpoint
             if strict and re.fullmatch(r"[0-9a-f]{7,40}", r):   # strict: a review; a build brief that cites an old range still runs
                 raise RuntimeError(f"review endpoint {r} is not in {repo}")   # fail before the model starts: a box without it could only say the endpoint does not exist

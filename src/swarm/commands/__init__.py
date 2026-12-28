@@ -50,7 +50,7 @@ _SPECS = [
     ("lint-brief", "check a brief file before dropping it (exit 1 + reason)", "cmd_lint", ("file",)),
     ("cancel", "stop a job in any state (queued, running, on a box) and finish it without a requeue", "cmd_cancel", ("id", ("--why", {"required": True}))),
     ("drop", "move a queued brief to done/ and write a dropped STATUS row", "cmd_drop",
-     ("id", ("--why", {"required": True, "help": "dup-of:<id|branch>, landed:<sha>, superseded-by:<id|branch> (or moved-to:<id>), carried-by:<id|branch> (or 'carried by <id>'), 'operator: <reason>', 'void: <reason>' or rejected:<reason>"}),
+     ("id", ("--why", {"required": True, "help": "dup-of:<id|branch>, landed:<sha>, superseded-by:<id|branch> (or moved-to:<id>), carried-by:<id|branch> (or 'carried by <id>'), 'operator: <reason>', 'void: <reason>' or rejected:<reason>; plain words are recorded as 'operator: <reason>'"}),
      ("--branch", {"action": "append", "default": [], "metavar": "NAME", "help": "also record this branch name (any form, repeatable) in dropped.tsv"}))),
     ("reap", "drop a queued brief NAME-first, same as drop: reap NAME --why TEXT [--json]", "cmd_reap", ("name", ("--why", {"required": True}), "--json!")),
     ("land", "refresh the land-ready list; `swarm land ID --dry` shows the diff stat that would merge", "cmd_land", ("id?", "--dry!", "--json!")),

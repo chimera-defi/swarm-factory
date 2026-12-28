@@ -121,18 +121,28 @@ def named(root):
     return _memo(("named", str(root)), read)
 
 
+@functools.lru_cache(maxsize=64)
+def _status_scan(path, mtime_ns, size):
+    """({job: "ok" or "end" when its status ends finished}, {job: last status word}) for one immutable STATUS file version."""
+    finals, last = {}, {}
+    for r in history.rows(path):
+        if r.job_id == "-": continue
+        word = last[r.job_id] = r.status.split(" ")[0]
+        kind = history.report_outcome(r.cells)
+        if kind == "ok": finals[r.job_id] = "ok"
+        elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
+        elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
+    return finals, last
+
+
 def _status_maps(root):
     """({job: "ok" or "end" when its status ends finished}, {job: last status word})."""
     def read():
-        finals, last = {}, {}
-        for r in history.rows(history.status_file(root)):
-            if r.job_id == "-": continue
-            word = last[r.job_id] = r.status.split(" ")[0]
-            kind = history.report_outcome(r.cells)
-            if kind == "ok": finals[r.job_id] = "ok"
-            elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
-            elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
-        return finals, last
+        p = history.status_file(root)
+        try: st = pathlib.Path(p).stat()
+        except OSError: return {}, {}
+        finals, last = _status_scan(str(p), st.st_mtime_ns, st.st_size)
+        return dict(finals), dict(last)
     return _memo(("status", str(root)), read)
 
 

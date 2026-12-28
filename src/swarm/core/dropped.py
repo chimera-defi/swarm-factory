@@ -413,7 +413,9 @@ def _rejected_by_asker(dr, src, reason, raw, drop_ev):
 
 def _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev):
     br, reason, raw = rec["branch"], rec["reason"], rec["brief"]
-    if cls == "outside" or cls == "LOST" and _GENERATED.match(reason):
+    if cls == "outside":
+        cls, rec["report"] = "closed", True
+    elif cls == "LOST" and _GENERATED.match(reason):
         cls, rec["report"] = "LOST", True
     if cls == "LOST" and _REVIEW.match(raw):
         cls, detail = "closed", "review job: its product is a verdict"

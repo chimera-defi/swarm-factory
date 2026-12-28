@@ -1,5 +1,5 @@
 """Standing landing pass: landed share, waiting branches, owner briefs and lagging lanes from STATUS, git and telemetry."""
-import collections, contextlib, datetime as dt, functools, os, pathlib, re
+import collections, contextlib, datetime as dt, functools, os, pathlib, re, shutil
 from swarm.core import telemetry as T
 from swarm.core.landing import archive, branch as land_branch, proof as lp, ready
 from swarm.core.paths import ROOT
@@ -259,7 +259,7 @@ def brief_prep(r, main):
             f"Land prep: rebase each branch below onto {main} and test it in this checkout, so a later job can land it. The rebase of the named branches is the whole job: nothing is pushed, nothing is merged into {main}, no PR is opened and no branch is dropped or deleted.\n"
             f"Branches, oldest first:\n{listing}\n"
             f"For each branch: `git checkout -q BRANCH`, then `git rebase {main}`. If a conflict stops it, resolve it keeping both sides' intent, `git add` the files and `git rebase --continue`; a conflict you cannot resolve means `git rebase --abort` and listing the branch as conflicted. Do not rewrite commit messages or trailers.\n"
-            "After each rebase run the tests for what changed (the repo's test command from AGENTS.md or CLAUDE.md, else the touched test files). A branch whose tests fail stays rebased and is listed as failed.\n"
+            "After each rebase run the tests for what changed (the repo's test command from AGENTS.md or CLAUDE.md, else the touched test files), on a box via `boxrun . 'CMD'` from this host, directly when this job is already on a box. A branch whose tests fail stays rebased and is listed as failed.\n"
             "Final message, one line per branch: branch, rebased or conflicted, full tested HEAD SHA, tests pass or fail with the command. Nothing else.\n")
 def brief(r, main, prep=None):
     swarm = config.role("swarm")
@@ -270,6 +270,7 @@ def brief(r, main, prep=None):
     pr_rule = "This repo is pr_only: every branch lands through one other-model review and a visible PR merge; never commit it directly to local main.\n" if r.get("rule") == "pr_only" else ""
     leak_rule = "This repo is public: before any push or PR inspect every file added anywhere in the branch's commits, commit by commit and including files later deleted, not only the final diff (walk `git rev-list --reverse MAIN..BRANCH`; for each commit inspect every `git diff-tree --no-commit-id --name-only -r --diff-filter=A COMMIT` path as `git show COMMIT:PATH`); a key, token, secret, private-memory path or personal data means stop and report it, never publish it.\n" if r.get("public") else ""
     remote, barred = settings.get("landing.remote_tests_cmd"), settings.get("landing.no_merge")
+    if not remote and shutil.which("boxrun"): remote = ["boxrun", "{dir}", "{cmd}"]   # the swarm's own suites and the lander's tests run on a box by default
     box = " ".join(map(str, remote)).replace("{dir}", "DIR").replace("{cmd}", "'CMD'") + ", ssh box first; " if remote else ""
     hands_off = f"Do not push or open PRs on a repo whose remote URL holds {' or '.join(map(str, barred))}. " if barred else ""
     trigger = "; the merge train has tested owner-PR work ready now" if any(u.get("tested") for u in r["wait"]) else f" and nothing has landed for {STALL_H}h or more"

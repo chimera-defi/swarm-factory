@@ -729,7 +729,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
                                else "box fallback" if BOX_FAILS.get(task["id"]) or task.get("host_reason") == "box fallback" else reason)
     keyed = "key" in L; att = task.pop("_attach", None); why = "reattached after a restart"
     scan_tree = False
-    if att and tree is None and att.get("scratch"):
+    if att and tree is None:
+        if not att.get("scratch"): return host("other: no git tree")
         tree = _scratch_tree(task); scan_tree = True
     if not att:
         if blocked := box_block_reason(lane): return host(blocked)

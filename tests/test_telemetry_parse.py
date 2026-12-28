@@ -93,6 +93,19 @@ def test_a_zen_free_usage_limit_is_a_rate_limit_not_billing_402():
     assert P.classify("fail rc=1", "", "Error: HTTP 402 insufficient credit", "j") == ("billing_402", "provider")
 
 
+def test_report_prose_is_not_a_tool_error():
+    """A failed run whose report mentions config/snapshot words is not a tool error; real tool failures still are."""
+    for text in (
+        "Full suite run uv run python -m pytest tests -q: 2059 passed; only config and snapshot fixtures changed\n",
+        "No temporary files, network calls, orders; config notes left as found\n",
+    ):
+        assert P.classify("fail rc=1", "", text, "j") != ("tool_error", "swarm"), text
+    assert P.classify("fail rc=2", "", "", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "Error: no such file or directory\n", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "Error: invalid config\n", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "TypeError: Object is not JSON serializable\n", "j") == ("tool_error", "swarm")
+
+
 def test_a_box_header_with_job_output_does_not_hide_the_real_cause():
     """A box header marks a delivery failure only when the log has no job output; quota output and test results keep their own cause."""
     assert P.classify("quota", "no-change", "sandbox ssh job1 rc=1\nrunning the brief hit its quota\n", "j") == ("billing_402", "provider")

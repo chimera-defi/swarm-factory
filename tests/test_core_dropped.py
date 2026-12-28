@@ -38,7 +38,7 @@ def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
         "lane/op-swarm\toperator: obsolete\t\n"
         f"lane/notyet-swarm\trejected: not yet merged at {sha}\t\n"
         "lane/rvb-b-swarm\trejected: tests failed\t\n")   # a review is never bought again
-    (root / "STATUS.tsv").write_text("2026-01-01T00:00Z\tplain\tfail2\tfail rc=1\tboom\n")
+    (root / "STATUS.tsv").write_text(time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()) + "\tplain\tfail2\tfail rc=1\tboom\n")
     from swarm import ops_loop  # noqa: F401 (wires the drop audit)
     from swarm.core.dropped import classify_dropped
     got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
@@ -363,3 +363,23 @@ def test_swarm_drop_accepts_plain_words_as_operator_reason(swarm_stack, tmp_path
         assert r.returncode == 0, r.stderr
         assert (root / "done" / f"{tid}.md").exists()
         assert f"lane/{tid}-swarm\t{want}" in (root / "dropped.tsv").read_text()
+
+
+def test_a_drop_superseded_by_work_outside_the_queue_is_closed_not_lost(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "old", repo)
+    _brief(root, "done", "chain", repo)
+    (root / "dropped.tsv").write_text(
+        "lane/old-swarm\tsuperseded-by:outside-work\toutside-work\n"
+        "lane/chain-swarm\tsuperseded-by:mid\tmid\n"
+        "lane/mid-swarm\tsuperseded-by:outside-two\toutside-two\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped, dropped_counts
+    rows = classify_dropped(root, cache={})
+    got = {r["brief"]: (r["class"], r["detail"]) for r in rows}
+    assert got == {
+        "old": ("closed", "successor outside-work is not a queue job"),
+        "chain": ("closed", "successor outside-two is not a queue job"),
+        "mid": ("closed", "successor outside-two is not a queue job"),
+    }
+    assert dropped_counts(rows)["LOST"] == 0
