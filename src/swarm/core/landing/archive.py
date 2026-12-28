@@ -1,7 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
-import argparse, collections, functools, logging, os, pathlib, re, sqlite3, time
+import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, sqlite3, time
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
@@ -22,6 +22,34 @@ _TIDY_BUSY = lambda *a, **k: False                                    # ops_loop
 CAP = 40
 _UNFINISHED = ("start", "starting", "claimed", "offload", "offloaded", "relaned", "requeued")
 _FINISHED = ("dropped", "no-change", "noop", "no_work", "stuck", "landed", "split-done", "skipped", "bad")
+
+_PASS = contextvars.ContextVar("swarm_archive_pass", default=None)   # per-sweep memo: STATUS, live state and verdicts read once
+
+
+@contextlib.contextmanager
+def _pass():
+    """One archive pass reads STATUS, the live snapshot and saved verdicts once per root, not once per repo or worktree."""
+    if _PASS.get() is not None:
+        yield _PASS.get(); return
+    token = _PASS.set({})
+    try: yield _PASS.get()
+    finally: _PASS.reset(token)
+
+
+def _memo(key, make):
+    cache = _PASS.get()
+    if cache is not None and key in cache: return cache[key]
+    got = make()
+    if cache is not None: cache[key] = got
+    return got
+
+
+@contextlib.contextmanager
+def _fresh():
+    """Move-time checks read live state, not the pass memo: a new job can claim a branch at any time."""
+    tok = _PASS.set(None)
+    try: yield
+    finally: _PASS.reset(tok)
 
 
 def _git(repo, *a):
@@ -78,42 +106,62 @@ def _brief_names(path, mtime_ns, size):
 
 def named(root):
     """Every job or branch a waiting brief names: an rv, rb or cont brief may need its parent's ref."""
-    root, out = pathlib.Path(root), set()
-    queued = [d for d in root.glob("queue*") if d.name not in ("queue-merged", "queue-rejected")]
-    queued += [*root.glob("parked*")]
-    for d in [*queued, root / "taken", root / "held", *queued]:   # a brief is claimed or requeued while we read
-        for f in d.glob("*.md") if d.is_dir() else []:
-            try:
-                st = f.stat()
-                out |= _brief_names(str(f), st.st_mtime_ns, st.st_size)
-            except OSError: continue
-    return out
+    root = pathlib.Path(root)
+    def read():
+        out = set()
+        queued = [d for d in root.glob("queue*") if d.name not in ("queue-merged", "queue-rejected")]
+        queued += [*root.glob("parked*")]
+        for d in [*queued, root / "taken", root / "held", *queued]:   # a brief is claimed or requeued while we read
+            for f in d.glob("*.md") if d.is_dir() else []:
+                try:
+                    st = f.stat()
+                    out |= _brief_names(str(f), st.st_mtime_ns, st.st_size)
+                except OSError: continue
+        return out
+    return _memo(("named", str(root)), read)
 
 
 def _status_maps(root):
     """({job: "ok" or "end" when its status ends finished}, {job: last status word})."""
-    finals, last = {}, {}
-    for r in history.rows(history.status_file(root)):
-        if r.job_id == "-": continue
-        word = last[r.job_id] = r.status.split(" ")[0]
-        kind = history.report_outcome(r.cells)
-        if kind == "ok": finals[r.job_id] = "ok"
-        elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
-        elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
-    return finals, last
+    def read():
+        finals, last = {}, {}
+        for r in history.rows(history.status_file(root)):
+            if r.job_id == "-": continue
+            word = last[r.job_id] = r.status.split(" ")[0]
+            kind = history.report_outcome(r.cells)
+            if kind == "ok": finals[r.job_id] = "ok"
+            elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
+            elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
+        return finals, last
+    return _memo(("status", str(root)), read)
 
 
 def train_open(root):
     """Branches an unfinished train row still needs: its own, its candidate and its resolver's output."""
-    out = set()
-    for br, v in landing_state.train_rows(root).items():
-        if v.get("state") in ("merged", "empty", "dropped", "gone", "", None): continue
-        out.update(x for x in (br, v.get("candidate"), v.get("parent")) if x)
-        if v.get("res_id"): out.update((f"lane/{v['res_id']}-swarm", f"lane/{rebase.tid(br)}-rs"))
-    return out
+    def read():
+        out = set()
+        for br, v in landing_state.train_rows(root).items():
+            if v.get("state") in ("merged", "empty", "dropped", "gone", "", None): continue
+            out.update(x for x in (br, v.get("candidate"), v.get("parent")) if x)
+            if v.get("res_id"): out.update((f"lane/{v['res_id']}-swarm", f"lane/{rebase.tid(br)}-rs"))
+        return out
+    return _memo(("train-open", str(root)), read)
 
 
 checked_out = landing_state.checked_out
+
+
+def _live(root):
+    """gather_live plus taken briefs, read once per pass: each checked-out tree asked for the same snapshot."""
+    def read():
+        taken = [p for p in (pathlib.Path(root) / "taken").glob("*.md")]
+        return {**_TIDY_GATHER(root), "stems": [p.stem for p in taken], "texts": [_TIDY_READ(p) for p in taken]}
+    return _memo(("live", str(root)), read)
+
+
+def _busy(path, is_main, root):
+    """The busy check reads live state: a brief taken while we plan must still stop the archive."""
+    with _fresh(): return _worktree_skip(path, is_main, root)
 
 
 def _worktree_skip(path, is_main, root):
@@ -122,8 +170,7 @@ def _worktree_skip(path, is_main, root):
     if any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")): return "busy"
     bad, ignored, _ = _TIDY_CHANGES(path)
     if bad: return "dirty"
-    taken = [p for p in (pathlib.Path(root) / "taken").glob("*.md")]
-    c = {**_TIDY_GATHER(root), "stems": [p.stem for p in taken], "texts": [_TIDY_READ(p) for p in taken]}
+    c = _live(root)
     if os.path.realpath(path) in {os.path.realpath(x) for x in c["cwds"]} or _TIDY_BUSY(pathlib.Path(path), c): return "busy"
     return "ignored-files" if ignored else ""   # the tidy sweep archives those before it removes the tree
 
@@ -145,15 +192,17 @@ _REVIEW_JOB = re.compile(r"^(?:rv\d*|rvb(?!-land-)|hamster-rv|ulrv)-")
 def _verdict_saved(root, job):
     """True when a finished review job's land/drop verdict is in out/ logs or reports/."""
     root = pathlib.Path(root)
-    if any(job.startswith(pref + "-") and ready.verdict(pref, job[len(pref) + 1:], root) != "none" for pref in ("rv", "rv2")):
-        return True
-    if (root / "reports" / f"{job}.md").exists(): return True
-    for p in (root / "out").glob(f"{job}*.log"):
-        if p.name.endswith(".box.log"): continue
-        try: text = p.read_text(errors="replace")
-        except OSError: continue
-        if ready.RX.search(text) and ready.parse_verdict(text): return True
-    return False
+    def read():
+        if any(job.startswith(pref + "-") and ready.verdict(pref, job[len(pref) + 1:], root) != "none" for pref in ("rv", "rv2")):
+            return True
+        if (root / "reports" / f"{job}.md").exists(): return True
+        for p in (root / "out").glob(f"{job}*.log"):
+            if p.name.endswith(".box.log"): continue
+            try: text = p.read_text(errors="replace")
+            except OSError: continue
+            if ready.RX.search(text) and ready.parse_verdict(text): return True
+        return False
+    return _memo(("verdict", str(root), job), read)
 
 
 def _report_only(root, job, files):
@@ -200,6 +249,11 @@ def _source_state(root, repo, main, src, dropped, last, key):
 
 
 def plan(root, repo, trains=True, keep=(), only=None, lists=None):
+    """Plan one repo as a cached pass when called on its own; a sweep keeps one pass across all repos."""
+    with _pass(): return _plan(root, repo, trains, keep, only, lists)
+
+
+def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
     """(items, skip counts). Reads only. only: look at these branch names and no others. An item: repo, name, sha, how, landing ('' = finished, nothing landed), job.
     Also retires, with reason and no landing claimed, a finished dropped branch, a finished review/report-only branch with no code once its verdict is saved,
     and a -train/-rs/rb-/res- copy whose source landed or dropped. Finished review branches carrying code go to lists['review_code'] instead."""
@@ -259,7 +313,7 @@ def plan(root, repo, trains=True, keep=(), only=None, lists=None):
                 ok0, how0 = lp.landed_proof(repo, name, main, status_file=history.status_file(root))
                 if not ok0 and how0 != "empty": skips["no-job"] += 1; continue
             elif not done.get(job): skips["not-final"] += 1; continue
-        if name in out and (why := _worktree_skip(*out[name], root)): skips[why] += 1; continue
+        if name in out and (why := _busy(*out[name], root)): skips[why] += 1; continue
         if landed:
             ok, how = lp.landed_proof(repo, name, main, status_file=history.status_file(root))
             land = (trained or sha) if ok else ""
@@ -318,6 +372,11 @@ def mark_siblings(root, item):
     """The rest of a landed or dropped job's family is recorded superseded and archived in the same step: build, rv/rvb, rb/res,
     -cont/-again and -train copies. Each one is proved (its landing, a recorded train state, or the supersede written here),
     never taken by name; a waiting brief, a checkout, dirty work or archive.keep leaves it alone. Returns the names archived."""
+    with _fresh():
+        return _mark_siblings(root, item)
+
+
+def _mark_siblings(root, item):
     root, repo, job, src = pathlib.Path(root), item["repo"], item["job"], item["sha"]
     if not job: return []
     landed = bool(item.get("landing"))
@@ -364,12 +423,13 @@ def mark_siblings(root, item):
 
 def _stale(root, repo, item):
     """Why a planned item may no longer move, read fresh ('' when it may): a new job can claim a branch at any time."""
-    name = item["name"]
-    if lp._rev(repo, "refs/heads/" + name) != item["sha"]: return "ref-moved"
-    full, short, fam = _branch_keys(name)
-    if {full, short, fam} & named(root): return "named-by-brief"
-    if name in train_open(root) and not item.get("copy"): return "train-open"
-    if not item.get("copy") and not item["trained"] and not name.endswith("-train") and item["job"] and not _status_maps(root)[0].get(item["job"]): return "not-final"
+    with _fresh():
+        name = item["name"]
+        if lp._rev(repo, "refs/heads/" + name) != item["sha"]: return "ref-moved"
+        full, short, fam = _branch_keys(name)
+        if {full, short, fam} & named(root): return "named-by-brief"
+        if name in train_open(root) and not item.get("copy"): return "train-open"
+        if not item.get("copy") and not item["trained"] and not name.endswith("-train") and item["job"] and not _status_maps(root)[0].get(item["job"]): return "not-final"
     return ""
 
 
@@ -522,6 +582,11 @@ def _linked(repo):
 
 
 def sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
+    """One archive pass: STATUS, live state and saved verdicts are read once for every repo it plans."""
+    with _pass(): return _sweep(root, dry, trains, R, only)
+
+
+def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
     """{"items": planned within the cap, "moved", "deferred", "skips"}. dry writes nothing."""
     root = pathlib.Path(root)
     repos, cap, keep = conf(root, R)

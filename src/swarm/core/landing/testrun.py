@@ -19,6 +19,7 @@ _STALE_BASE = lambda *a, **k: None                                    # branch._
 _SET = lambda st, branch, **kw: st.setdefault("branches", {}).setdefault(branch, {}).update(kw)   # branch._set
 _BASE_TID = lambda tid: tid or ""                                     # branch._base_tid
 
+_HOST_LOCK = threading.Lock()   # parallel passes still run one test at a time on this host
 GRACE_S = 300   # seconds beyond landing.test_timeout_s that a box may go without progress (a slow upload/boot/test keeps beating): then free the box, not tested
 
 def _limit():
@@ -159,7 +160,8 @@ def _run_tests_sandbox(cmd, wt):
 
 def _run_tests_host(cmd, wt):
     limit = _limit()
-    try: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit)
+    try:
+        with _HOST_LOCK: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit)
     except subprocess.TimeoutExpired: return False, f"timeout {limit} s"
     lines = (r.stdout + r.stderr).strip().splitlines()
     tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
@@ -175,6 +177,12 @@ def _box_gap(note):
     return bool(re.search(r"No module named|No such file or directory|command not found|git <command>|unknown revision|bad revision|Unable to find lockfile", note)) and "(host)" not in note
 
 def _run_tests(cmd, wt):
+    start = time.monotonic()
+    ok, tail = _run_tests_where(cmd, wt)
+    print(f"testrun: {pathlib.Path(wt).name} {time.monotonic() - start:.0f}s {'pass' if ok else 'no answer' if ok is None else 'fail'}", flush=True)   # where a pass's time goes
+    return ok, tail
+
+def _run_tests_where(cmd, wt):
     box = ""   # a real box failure is kept beside the host's verdict
     root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), settings.get("landing.remote_tests_cmd")
     for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box

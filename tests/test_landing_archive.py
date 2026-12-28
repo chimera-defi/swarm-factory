@@ -430,3 +430,23 @@ def test_package_reads_saved_verdict_without_archive_land(tmp_path):
     for job in ("rv-example", "review-example"):
         (tmp_path / "out" / f"{job}.plain.log").write_text("VERDICT: land\n")
         assert A._verdict_saved(tmp_path, job)
+
+
+def test_one_pass_reads_status_and_live_state_once(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    calls = {"rows": 0, "gather": 0}
+    real_rows = A.history.rows
+    def rows(*a, **k):
+        calls["rows"] += 1
+        return real_rows(*a, **k)
+    def gather(root):
+        calls["gather"] += 1
+        return {"cwds": []}
+    monkeypatch.setattr(A.history, "rows", rows)
+    monkeypatch.setattr(A, "_TIDY_GATHER", gather)
+
+    with A._pass():
+        A._status_maps(root); A._status_maps(root)
+        A._live(root); A._live(root)
+
+    assert calls == {"rows": 1, "gather": 1}

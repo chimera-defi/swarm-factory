@@ -146,15 +146,21 @@ def _read_main_numstats(repo, main_sha):
 
 
 @functools.lru_cache(maxsize=1024)
-def copied(repo, tip, main_sha):
-    """Main's newest commit that copies one of tip's when it has a copy of every one (rebased, landed by hand), else ''. Later edits on main do not undo it."""
-    if tip in _commits_on(repo, main_sha): return ""   # main holds the tip itself: nothing was copied
+def _copied_result(repo, tip, main_sha):
+    """(copied commit, proof complete): complete is False when git could not answer, so the empty answer is no proof."""
+    if tip in _commits_on(repo, main_sha): return "", True   # main holds the tip itself: nothing was copied
     # A copy touches the same files by the same line counts, so one tip commit without such a twin settles it; cherry-mark took seconds per lane.
     mine, theirs = _numstats(repo, f"{main_sha}..{tip}"), _main_numstats(repo, main_sha)
-    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)): return ""
+    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)): return "", True
     rc, out = _run(repo, "rev-list", "--cherry-mark", "--left-right", "--no-merges", f"{main_sha}...{tip}")
-    if rc or not out or any(l.startswith(">") for l in out.splitlines()): return ""
-    return next((l[1:] for l in out.splitlines() if l.startswith("=") and _on(repo, l[1:], main_sha)), "")
+    if rc: return "", False
+    if not out or any(l.startswith(">") for l in out.splitlines()): return "", True
+    return next((l[1:] for l in out.splitlines() if l.startswith("=") and _on(repo, l[1:], main_sha)), ""), True
+
+
+def copied(repo, tip, main_sha):
+    """Main's newest commit that copies one of tip's when it has a copy of every one (rebased, landed by hand), else ''. Later edits on main do not undo it."""
+    return _copied_result(repo, tip, main_sha)[0]
 
 
 def cherry_lines(repo, upstream, head, limit=None):
@@ -447,25 +453,60 @@ def _on(repo, sha, main):
     return bool(sha) and _run(repo, "merge-base", "--is-ancestor", sha, main)[0] == 0
 
 
+_NEG_FILE = "not_landed_proofs.json"
+
+
+def _neg_key(repo, branch, tip, main_sha):
+    return "\t".join((repo_key(repo), str(branch), str(tip), str(main_sha)))
+
+
+def _neg_read(root):
+    got = landing_state.json_read(pathlib.Path(root) / _NEG_FILE, {})
+    return got if isinstance(got, dict) else {}
+
+
+def _neg_add(root, key):
+    path = pathlib.Path(root) / _NEG_FILE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        got = _neg_read(root)
+        if key in got: return
+        got[key] = True
+        if len(got) > 4096:
+            for old in list(got)[:len(got) - 4096]: got.pop(old, None)
+        landing_state.json_write(path, got)
+    except OSError: pass
+
+
 def landed_trio(root, repo, branch, tip, main):
     """(source branch, source commit, commit on main, evidence) for one proof landing: the ledger or train record first,
     then git proof alone (a merge commit whose second parent is tip, tip itself on main, or main's copy of tip's commits).
-    All three come from one call, so a proof landing records them in the same step."""
+    All three come from one call, so a proof landing records them in the same step. A complete not-landed result is
+    persisted under (repo, branch, tip, main sha) so later passes with the same tip and main run no git proof; a positive
+    or an incomplete git answer is never stored."""
     branch, tip = str(branch or ""), str(tip or "")
+    msha = _rev(repo, main) if tip else ""
+    key = _neg_key(repo, branch, tip, msha) if msha and tip else ""
     got, how = landing(root, repo, branch, tip, main)
-    if not got and tip:
-        msha = _rev(repo, main)
-        if msha:
-            rc, out = _run(repo, "rev-list", "--merges", "--parents", msha)
+    if key and not got and key in _neg_read(root): return branch, tip, "", ""
+    complete = True
+    if not got and tip and msha:
+        rc, out = _run(repo, "rev-list", "--merges", "--parents", msha)
+        if rc != 0: complete = False
+        else:
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) >= 3 and tip in parts[2:]:
                     got, how = parts[0], "merge-parent"; break
-            if not got and _on(repo, tip, msha):
-                got, how = tip, "on-main"
-            if not got:
-                c = copied(str(repo), tip, msha)
-                if c: got, how = c, "copied"
+        if complete and not got:
+            rc, _ = _run(repo, "merge-base", "--is-ancestor", tip, msha)
+            if rc == 0: got, how = tip, "on-main"
+            elif rc != 1: complete = False
+        if complete and not got:
+            c, ok = _copied_result(str(repo), tip, msha)
+            if not ok: complete = False
+            elif c: got, how = c, "copied"
+    if key and complete and not got: _neg_add(root, key)
     return branch, tip, got or "", how
 
 

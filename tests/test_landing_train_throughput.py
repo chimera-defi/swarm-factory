@@ -32,6 +32,26 @@ def test_ready_branches_with_reviews_stack_into_one_test(swarm_stack, tmp_path):
     assert len(runs.read_text().splitlines()) == 1, "both READY branches share one stack test"
 
 
+def test_past_the_budget_one_untested_branch_is_tested_and_the_other_repo_waits(swarm_stack, tmp_path):
+    """Past the pass budget only one repo's untested branch is tested: the next repo waits with the budget reason, it does not run a test."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    runs = tmp_path / "runs"
+    repos = [mkrepo(tmp_path / n) for n in ("aa-one", "bb-two")]
+    cfg = land_cfg(repos[0], tests=f"echo run >> {runs}")
+    cfg["auto"].append(str(repos[1]))
+    cfg["tests"][repos[1].name] = f"echo run >> {runs}"
+    for repo in repos:
+        tid = f"untested-{repo.name}"
+        make_branch(repo, tid, [("u.txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
+    out = str(merge_train.run_tick(root=root, cfg={**cfg, "pass_budget_s": 0}, now=time.time()))
+    assert len(runs.read_text().splitlines()) == 1, out
+    assert out.count("waiting (pass budget reached") == 1, out
+
+
 @pytest.mark.parametrize("clean_first", [False, True])
 def test_conflicting_branches_at_the_front_do_not_block_the_stack(swarm_stack, tmp_path, clean_first):
     """A stack keeps scanning past branches that conflict with main so clean READY branches still share one test."""
