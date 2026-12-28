@@ -7,9 +7,9 @@ from swarm.core import config as _config
 
 ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fill", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
 
-READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench"}
+READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top"}
 
-READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "sql", "stats", "study", "tokens"}   # unlanded asks for it only without fresh cached rows
+READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "sql", "stats", "study", "tokens", "top"}   # unlanded asks for it only without fresh cached rows
 
 # Commands that work one provider's account: not listed, and one line instead of a run, until that provider is configured.
 NEEDS = {"hamster-feed": ("tool", "hamster"), "fw-meter": ("gateway", "fireworks"), "flyrouter-guard": ("gateway", "flyrouter"), "a37-watch": ("sandbox", "agent37")}
@@ -27,6 +27,8 @@ _SPECS = [
     ("costbench", "read provider usage and balances into provider_costs.tsv and SPEED.tsv (hourly)", "cmd_costbench", ()),
     ("pulse now", "one-screen swarm picture (alias: now); --json | --lane X | --hours N", "cmd_pulse",
      ("--json!", "--lane", ("--hours", INT(24)))),
+    ("top", "the whole swarm on one screen, stops first: the read a managing agent starts from; --json | --watch [SECONDS]", "cmd_top",
+     ("--json!", ("--watch", {"nargs": "?", "type": int, "const": 60, "default": None}))),
     ("quota-pulse", "quota pulse: each lane's windows, used %%, target, next reset and meter age", "cmd_quota_pulse", ()),
     ("digest", "write DIGEST.md and PULSE.md (zero model tokens); --print outputs the digest", "cmd_digest",
      (("--print", {"dest": "print_out", "action": "store_true"}),)),

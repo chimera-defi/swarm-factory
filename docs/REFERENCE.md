@@ -61,6 +61,7 @@ Things people used to do by hand. Each row names a command that already exists.
 
 | You want to ... | Run |
 |---|---|
+| see the whole swarm on one screen, what is stopped first | `swarm top` (`--json`, `--watch [SECONDS]`) |
 | see the job server's disk, load and how old its last reading is | `swarm status` (the `job server:` line; no ssh call). Its alarms also reach `site.coordinator`. |
 | land one finished branch through the merge train | `scripts/swarm-land REPO BRANCH --test CMD` (`--dry` retests and merges nothing) |
 | see what a ready branch would merge | `swarm land ID --dry` |

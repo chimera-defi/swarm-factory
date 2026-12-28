@@ -111,6 +111,7 @@ A lane is one tool plus one model plus one plan.
 |---|---|---|---|
 | Job ledger | Records job status in a file and imports job history into the database. | automatic | on |
 | Overview | Speed, cost, load and trouble at a glance. | `swarm pulse`, `now`, `digest` | optional |
+| Manager's screen | Stops first, then lanes, quota, servers, landing, backfill and evals on one screen; where a managing agent starts. | `swarm top`, `--json`, `--watch` | optional |
 | Failures | Why jobs failed, by submitter or cause. | `swarm fails` | optional |
 | Statistics | Success by lane and time window. | `swarm stats`, `sql`, `study` | optional |
 | Compare settings | Compares lanes with and without a lever such as frames. | `swarm ab LANE LEVER` | optional |

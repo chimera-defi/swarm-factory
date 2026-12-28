@@ -171,8 +171,11 @@ systemctl --user stop swarm-public-sync.timer swarm-public-sync.service
 
 Run these commands from the checkout after the first tick collects telemetry.
 
+A managing agent is a standard part of running a swarm: give one agent this job. It starts each wake from `./swarm top` and works down the screen, stops first.
+
 | Command | What to check |
 |---|---|
+| `./swarm top` | What is stopped, then slots, lanes and quota, servers, landing, backfill and evals on one screen. |
 | `./swarm status` | Look for a growing queue, idle lanes and recurring faults. |
 | `./swarm stats` | Compare completed and waiting jobs over the last 24 hours. |
 | `./swarm feedback` | Review open and dropped reports. |

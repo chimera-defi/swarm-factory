@@ -92,6 +92,7 @@ Your agent, or you, then runs:
 
 ```sh
 current/swarm add slugify.md       # queue it
+current/swarm top                  # everything on one screen, stops first
 current/swarm status slugify       # the result and the review verdict
 current/swarm train                # test and merge what was approved
 ```

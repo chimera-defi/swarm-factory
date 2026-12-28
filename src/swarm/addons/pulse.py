@@ -95,10 +95,10 @@ def repeat_reviews(root, now):
     return 100 * (n - len(seen)) / n if n else None
 
 
-def landing_times(con, now, since, name="swarm"):
+def landing_times(con, now, since, name="swarm", until=None):
     """(landings merged within 6 h of the job's end %, median hours from queued to merged, median hours from finished to merged, Claude cents of the swarm's own sessions per landed job yesterday); None for what cannot be read.
     The swarm's own sessions are the Claude projects whose folder name holds the data folder's name, without the jobs in its work folder."""
-    got = rows(con, "SELECT (julianday(l.ts)-julianday(j.ended))*24, (julianday(l.ts)-julianday(j.queued))*24 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.ts>=? AND j.ended IS NOT NULL", (since,), default=[])
+    got = rows(con, "SELECT (julianday(l.ts)-julianday(j.ended))*24, (julianday(l.ts)-julianday(j.queued))*24 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.ts>=? AND l.ts<? AND j.ended IS NOT NULL", (since, until or "9999"), default=[])
     day = (now - dt.timedelta(days=1)).strftime("%Y-%m-%d")
     cost, landed = row(con, f"SELECT (SELECT sum(cost_usd) FROM claude_usage_proj WHERE day=? AND project LIKE ? AND project NOT LIKE ?), (SELECT count(*) FROM jobs WHERE landed=1 AND substr(ended,1,10)=?)", (day, f"%{name}%", f"%{name}-work-%", day), default=None) or (None, None)
     return (100 * sum(e <= 6 for e, _ in got) / len(got) if got else None, median(q for _, q in got), median(e for e, _ in got), 100 * cost / landed if cost and landed else None)
@@ -356,6 +356,41 @@ def landing_holds(root, cfg, now):
     return sorted(out, key=lambda x: (x["repo"], x["branch"]))
 
 
+def routed_less(con, cfg, items, meters, lasts, tunes, pauses, tick, ostate, now):
+    """Each lane that runs under its base cap, with the one reason that holds it there."""
+    routing, T = PULSE["routing"], PULSE["telemetry"]
+    def base_cap(lane, v):
+        lo, hi = cfg.get("bounds", {}).get(lane, [0, v.get("cap", 0)]); cands = [v.get("base"), ostate.get("pool_base", {}).get(lane), v.get("cap") or None]
+        cands += [t["old"] for t in reversed([t for t in tunes if t["lane"] == lane]) if (t["new"] == 0 and t["old"] > 0) or (t["old"] > t["new"] == v.get("cap"))]
+        return max(lo, next((int(c) for c in cands if c), hi))
+    routed = []
+    for lane, v in items:
+        cap, base = v.get("cap", 0), base_cap(lane, v); hv = routing.hold_until(pauses.get("holds", {}), lane, v); held = hv > now.timestamp(); mu = (meters.get(lane) or {}).get("used_pct"); last = lasts[lane]
+        if not (held or cap < base or (mu is not None and mu >= 90)): continue
+        if held: why = f"quota window hold until {dt.datetime.fromtimestamp(hv, UTC).strftime('%m-%d %H:%MZ')}"
+        elif lane in tick.get("parked", {}): why = f"parked (tick.json cap {tick['parked'][lane]})"
+        elif lane in ostate.get("provider_park", {}): why = "parked (provider park 30m)"
+        elif v.get("fallback") and cap == 0: why = "fallback-zero" + (f": {last['reason']}" if last and "fallback" in last["reason"].lower() else "")
+        elif (dwhy := T.degraded(con, lane, now)): why = "degraded: " + dwhy
+        elif last and last["new"] == cap: why = f"tuner {last['old']}->{last['new']} ({last['reason']})"
+        elif mu is not None and mu >= 90: why = f"quota window: meter {mu:.0f}% used"
+        else: why = "cap below base (no tuner row)"
+        routed.append(dict(lane=lane, cap=cap, base=base, reason=why))
+    return routed
+
+
+def landing_counts(root, cfg, now):
+    """The train's own counts: ready, merged today, resolving, needing an owner, and the active holds."""
+    try: train = json.loads((root / PULSE["train_json"]).read_text(errors="replace"))
+    except (OSError, ValueError): train = {}
+    train = train if isinstance(train, dict) else {}; mt, brs = train.get("merged_today", {}) or {}, train.get("branches", {}) or {}
+    landing = dict(ready=ready_count(root), merged_today=len(mt.get("branches", []) or []) if mt.get("date") == now.strftime("%Y-%m-%d") else 0,
+                   resolving=sum(1 for x in brs.values() if isinstance(x, dict) and x.get("state") == "resolving"),
+                   needs_owner=sum(1 for x in brs.values() if isinstance(x, dict) and str(x.get("state", "")).upper() == "NEEDS-OWNER"),
+                   holds=landing_holds(root, cfg, now))
+    return landing
+
+
 def _target(x): return f", target {x['target']:g}%" if x["target"] else ""
 def slot_line(s, now):
     def cell(a, of):
@@ -415,30 +450,8 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
                 print(f"{name} corrupt ({e}); using {{}}", file=sys.stderr); d = {}
             return d if isinstance(d, dict) else {}
         pauses, tick, ostate = jget("pauses.json"), jget("tick.json"), {**jget("ops_state.json"), **jget("tune_state.json")}
-        def base_cap(lane, v):
-            lo, hi = cfg.get("bounds", {}).get(lane, [0, v.get("cap", 0)]); cands = [v.get("base"), ostate.get("pool_base", {}).get(lane), v.get("cap") or None]
-            cands += [t["old"] for t in reversed([t for t in tunes if t["lane"] == lane]) if (t["new"] == 0 and t["old"] > 0) or (t["old"] > t["new"] == v.get("cap"))]
-            return max(lo, next((int(c) for c in cands if c), hi))
-        routed = []
-        for lane, v in items:
-            cap, base = v.get("cap", 0), base_cap(lane, v); hv = routing.hold_until(pauses.get("holds", {}), lane, v); held = hv > now.timestamp(); mu = (meters.get(lane) or {}).get("used_pct"); last = lasts[lane]
-            if not (held or cap < base or (mu is not None and mu >= 90)): continue
-            if held: why = f"quota window hold until {dt.datetime.fromtimestamp(hv, UTC).strftime('%m-%d %H:%MZ')}"
-            elif lane in tick.get("parked", {}): why = f"parked (tick.json cap {tick['parked'][lane]})"
-            elif lane in ostate.get("provider_park", {}): why = "parked (provider park 30m)"
-            elif v.get("fallback") and cap == 0: why = "fallback-zero" + (f": {last['reason']}" if last and "fallback" in last["reason"].lower() else "")
-            elif (dwhy := T.degraded(con, lane, now)): why = "degraded: " + dwhy
-            elif last and last["new"] == cap: why = f"tuner {last['old']}->{last['new']} ({last['reason']})"
-            elif mu is not None and mu >= 90: why = f"quota window: meter {mu:.0f}% used"
-            else: why = "cap below base (no tuner row)"
-            routed.append(dict(lane=lane, cap=cap, base=base, reason=why))
-        try: train = json.loads((root / PULSE["train_json"]).read_text(errors="replace"))
-        except (OSError, ValueError): train = {}
-        train = train if isinstance(train, dict) else {}; mt, brs = train.get("merged_today", {}) or {}, train.get("branches", {}) or {}
-        landing = dict(ready=ready_count(root), merged_today=len(mt.get("branches", []) or []) if mt.get("date") == now.strftime("%Y-%m-%d") else 0,
-                       resolving=sum(1 for x in brs.values() if isinstance(x, dict) and x.get("state") == "resolving"),
-                       needs_owner=sum(1 for x in brs.values() if isinstance(x, dict) and str(x.get("state", "")).upper() == "NEEDS-OWNER"),
-                       holds=landing_holds(root, cfg, now))
+        routed = routed_less(con, cfg, items, meters, lasts, tunes, pauses, tick, ostate, now)
+        landing = landing_counts(root, cfg, now)
         tidy = str(ostate.get("tidy", "")); gm = re.search(r"(\d+(?:\.\d+)?)\s*GB freed", tidy); failures = {}; noop_sub = collections.Counter()
         for cause, blame, sub, n in con.execute("SELECT cause, blame, sub_cause, count(*) FROM failures WHERE ts>=? AND (? IS NULL OR lane=?) GROUP BY cause, blame, sub_cause ORDER BY count(*) DESC, cause", (iso(now - dt.timedelta(hours=24)), only, only)):
             failures.setdefault(cause, {})[blame] = failures.setdefault(cause, {}).get(blame, 0) + n

@@ -5,9 +5,13 @@ description: Use when handing work to the swarm queue (builds, reviews, scans, b
 # Swarm: run work without burning quota
 The swarm runs briefs on the model plans in its config, on this machine or in boxes. Use it for bulk or parallel work. If writing the brief and checking the result cost more than the work, do the work yourself.
 
-## Five commands
+## Managing the swarm
+Part of running a swarm is managing it, and that is an agent's job: keep one managing agent on it as a standard part of the setup. It starts every wake from `swarm top`, which shows the whole swarm on one screen with what is stopped first (`--json` for code, `--watch` to keep it on screen). It clears the stops it can, asks its user about the ones only they can, and then looks at quota, servers, landing and backfill.
+
+## Commands
 | To | Run |
 |---|---|
+| see the whole swarm, stops first | `swarm top` |
 | queue a brief | `swarm add FILE --id NAME` |
 | see queue, running jobs, landing | `swarm status`, one job: `swarm status ID` |
 | see what is slow or costly | `swarm pulse` |

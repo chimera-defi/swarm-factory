@@ -58,6 +58,7 @@ cmd	telemetry	cmd_telemetry
 cmd	tick	cmd_tick
 cmd	tidy	cmd_tidy
 cmd	tokens	cmd_tokens
+cmd	top	cmd_top
 cmd	train	cmd_train
 cmd	tune	cmd_tune
 cmd	ui	cmd_ui

@@ -1,12 +1,12 @@
 usage: swarm [-h]
-             {run,status,costbench,pulse,now,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+             {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
              ...
 
 The swarm command: `swarm status` is the hourly read; `swarm add` validates
 and queues a brief. Settings live in the routing config.
 
 positional arguments:
-  {run,status,costbench,pulse,now,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+  {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
     run                 the queue runner in the foreground (what the service
                         unit starts)
     status              the hourly read: queue, lanes vs caps, ok/fail 2 h,
@@ -21,6 +21,8 @@ positional arguments:
                         X | --hours N
     now                 one-screen swarm picture (alias: now); --json | --lane
                         X | --hours N
+    top                 the whole swarm on one screen, stops first: the read a
+                        managing agent starts from; --json | --watch [SECONDS]
     quota-pulse         quota pulse: each lane's windows, used %, target, next
                         reset and meter age
     digest              write DIGEST.md and PULSE.md (zero model tokens);

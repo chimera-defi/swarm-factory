@@ -3,7 +3,7 @@ import argparse, collections, contextlib, difflib, importlib, io, json, os, path
 
 from swarm.adapters import probe
 from swarm.adapters.probe import offpeak_backlog, quota_pulse_lines  # noqa: F401  (queue.py reads offpeak_backlog through env.sw)
-from swarm.addons import bench as _bench, feed, feedback as _feedback, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, ui as _ui, unlanded, views
+from swarm.addons import bench as _bench, feed, feedback as _feedback, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, top as _top, ui as _ui, unlanded, views
 from swarm.addons.feedback import hamster_feed
 from swarm.app import FILL, OPS, routing, runner
 from swarm.boxes import agent37, hamster, offload, mirror
@@ -1560,6 +1560,23 @@ def cmd_pulse(a):
     if getattr(a, "hours", None): args += ["--hours", str(a.hours)]
     pulse.main(args)
 
+def top_stops():
+    """The holds only the runner can name, in the words swarm status uses."""
+    conf = load(); run = running_by_lane(conf)
+    pins, parked = pinned_stalls(conf, run), parked_pins(conf)
+    out = [held_why(), host_hold_line(conf, ROOT, _queue_lane_counts(ROOT), run)]
+    closed = [l for l, v in conf["lanes"].items() if v.get("cap") and quota_closed(l, v)]
+    if closed: out.append(f"lanes closed by their quota gate: {', '.join(closed)}")
+    if pins: out.append(f"{len(pins)} pinned briefs wait on a lane with room")
+    if parked: out.append(f"{len(parked)} pinned briefs wait on a lane that is off")
+    return out
+
+def cmd_top(a):
+    """The whole swarm on one screen, stops first."""
+    args = ["--json"] if a.json else []
+    if a.watch is not None: args += ["--watch", str(a.watch)]
+    _top.main(args, extra_stops=top_stops)
+
 def cmd_ui(a):
     return _ui.main([x for k in ("root", "host", "port") if getattr(a, k) is not None for x in (f"--{k}", str(getattr(a, k)))])
 
@@ -1693,7 +1710,7 @@ def cmd_unlanded_rv(_):
     from swarm.core import config as _cfg
     from swarm.core.landing import ready as _ready
     cfg = (_cfg.load() or {}).get("landing") or {}
-    repos = _ready.restack.landing_repos(cfg, ROOT)
+    repos = _ready.listed_repos(cfg, ROOT)
     rows = _ready.rv_land_candidates(ROOT, repos, None)
     print("\t".join(("branch", "repo", "ahead", "rv", "rv2")))
     for r in rows: print("\t".join(str(x) for x in (r[1], r[0], r[2], r[3], r[4])))
