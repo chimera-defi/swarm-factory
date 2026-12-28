@@ -178,6 +178,16 @@ def test_over_budget_alert_and_top_line_say_over_budget_not_baseline_none(tmp_pa
     assert any(metric in l and "over budget 4400 s (value 5000, budget 600)" in l for l in lines), lines
 
 
+def test_flagged_line_stays_on_the_status_view_when_the_hourly_pass_is_late(tmp_path, monkeypatch):
+    """The ops pass can run over an hour behind; a flagged regression must not vanish meanwhile."""
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(reg, "pass_budget", lambda r, conf=None: 600.0)
+    metric = "train_pass_s"
+    reg.write_rows(root, [(ts(3), metric, 5000.0)])
+    lines = reg.flagged_lines(str(root), dt.datetime.now(UTC).timestamp(), only_flagged=True)
+    assert any(metric in l and "over budget" in l for l in lines), lines
+
+
 def test_regress_reads_telemetry_ready_so_a_missing_db_exits_usual_way(tmp_path, monkeypatch):
     from swarm import cli
     from swarm.core import telemetry

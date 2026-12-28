@@ -726,17 +726,18 @@ def _completion_push(ids=None, now=None):
         log = cells[6] if len(cells) > 6 and cells[6] not in ("", "-") else ""
         info = {**info, "branch": "" if nobr else f"lane/{tid}-swarm", "log": info.get("log") or log}
         if cid:
-            ck = f"campaign:{cid}"
-            if cid in campaign_posted:
-                if cid in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True
+            nk = re.sub(r'(?i)^asks?[-_ #]*', '', (cid or '').strip()).lower() or cid
+            ck = f"campaign:{nk}"
+            if nk in campaign_posted:
+                if nk in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True
                 continue   # not delivered: left unmarked, so the retry still names it
-            prev = seen_all.get(ck) if isinstance(seen_all.get(ck), dict) else {}
-            since = prev["at"] - 60 if prev.get("verdict") == "campaign-done" else None   # rows are stamped to the minute
+            prev = seen_all.get(ck) if isinstance(seen_all.get(ck), dict) else next((v for k, v in seen_all.items() if isinstance(k, str) and k.startswith("campaign:") and re.sub(r"(?i)^asks?[-_ #]*", "", k[9:].strip()).lower() == nk and isinstance(v, dict)), {})
+            since = (prev.get("at") or 0) - 60 if prev.get("verdict") == "campaign-done" else None   # rows are stamped to the minute
             if since and ep < since: continue   # the campaign was announced after this job ended
-            if cid not in waiting:
-                try: scan = scan or campaign.scan(ROOT); waiting[cid] = campaign.pending(cid, ROOT, *scan)   # read once per push: it took 113 s with a read per campaign
+            if nk not in waiting:
+                try: scan = scan or campaign.scan(ROOT); waiting[nk] = campaign.pending(cid, ROOT, *scan)   # read once per push: it took 113 s with a read per campaign
                 except FileNotFoundError: skipped.append(tid); continue
-            if waiting[cid]: continue   # wait for the last job of the campaign
+            if waiting[nk]: continue   # wait for the last job of the campaign
             if len(posted) >= MAX_POSTS: deferred += 1; continue
             try: mem = campaign.members(cid, ROOT, *scan)
             except FileNotFoundError: skipped.append(tid); continue
@@ -748,7 +749,12 @@ def _completion_push(ids=None, now=None):
             infos = {m: landed_info(t, rows[t]) for m, t in runs.items() if t in rows}
             prev_mem = set(prev.get("members") or ())
             prev_jobs = set(prev.get("jobs") or ())
-            if not prev_mem and prev_jobs: prev_mem = {getattr(campaign, "owner", lambda j, _m: _base(j))(j, set(mem)) for j in prev_jobs}
+            if not prev_mem and prev_jobs:
+                def _member_of(j):
+                    o = getattr(campaign, "owner", lambda jj, _m: _base(jj))(j, set(mem))
+                    if o in mem: return o
+                    return next((m for m in mem if j == m or j.startswith(m + "-") or j.startswith("split-" + m) or j.startswith(m + "-s")), o)
+                prev_mem = {_member_of(j) for j in prev_jobs}
             prev_fin = set(prev.get("finals", prev_mem))
             new = mem if not since else [m for m, t in runs.items()
                 if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
@@ -774,15 +780,16 @@ def _completion_push(ids=None, now=None):
             todo = [t for t in targets if not sent(t, done.get(t["who"], {}))]
             if not todo: continue
             stamp = max((HOOKS["history"].row_stamp(rows[t])[0] or 0 for t in jobs if t in rows), default=0)
-            key = batch.safe_key("campaign", cid + "-" + hashlib.sha1((cid + "|" + ",".join(jobs)).encode()).hexdigest()[:16], stamp)
+            key = batch.safe_key("campaign", nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16], stamp)
             if not _deliver("\n".join(lines_out[:20]), key, todo, done, now):
                 if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in done.values()):
-                    seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": done}; save_seen()
-                campaign_posted.add(cid); failed.append(tid); continue
+                    seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": done,
+                                    "members": mem, "finals": sorted(m for m in mem if infos.get(m))}; save_seen()
+                campaign_posted.add(nk); failed.append(tid); continue
             seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done,
                             "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
             for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked
-            save_seen(); campaign_posted.add(cid); posted.append(cid); continue
+            save_seen(); campaign_posted.add(nk); posted.append(nk); continue
         if len(posted) >= MAX_POSTS: deferred += 1; continue
         who = asker_of(tid, base, failed=info["verdict"] not in GOOD, automated=automated, text=text)
         if info["verdict"] == "dropped":

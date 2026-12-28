@@ -5,6 +5,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -112,6 +113,22 @@ def test_a_fresh_clone_installs_and_runs_one_job(tmp_path):
     assert "add" in sh(swarm, "--help", cwd=clone)
     sh(swarm, "status", cwd=clone)
 
+    def ledger():
+        """STATUS.tsv and the telemetry failures and jobs rows, for a failing assertion."""
+        status = clone / "STATUS.tsv"
+        out = ["STATUS.tsv:\n" + (status.read_text() if status.exists() else "(absent)")]
+        db = clone / "telemetry.db"
+        if not db.exists(): return "\n".join(out + ["telemetry.db: (absent)"])
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            for label, sql in (("failures", "SELECT job, lane, cause, blame, ts FROM failures ORDER BY ts"),
+                               ("jobs", "SELECT job, lane, ok, fail_cause, ended FROM jobs ORDER BY ended")):
+                try: rows = con.execute(sql).fetchall()
+                except sqlite3.Error as e: rows = [("error", str(e))]
+                out.append(f"{label} rows: {rows}")
+        finally: con.close()
+        return "\n".join(out)
+
     def reports(when):
         """Each public command works or says in a line what to configure: never a traceback."""
         out = {}
@@ -149,10 +166,12 @@ def test_a_fresh_clone_installs_and_runs_one_job(tmp_path):
         finally:
             runner.terminate()
             runner.wait(timeout=30)
+    rows = [r.split("\t") for r in status.read_text().splitlines()] if status.exists() else []
+    assert {r[2] for r in rows if r[3].startswith(("ok", "fail"))} >= {"hello", "broken"}, (runner.returncode, ledger())
     assert "proof" in sh("git", "log", "--format=%s", "lane/hello-swarm", cwd=target), (clone / "STATUS.tsv").read_text()
     config["site"]["passthrough"] = {"tickets": ["echo", "my tracker"]}
     (home / ".config/crss/routing.json").write_text(json.dumps(config))
     assert sh(swarm, "tickets", "open", cwd=clone).strip() == "my tracker open"
     out = reports("two jobs done")
-    assert "broken" in out["fails"][1] and "hello" not in out["fails"][1], out["fails"]
-    assert "hello" in out["sql SELECT+*+FROM+jobs"][1]
+    assert "broken" in out["fails"][1] and "hello" not in out["fails"][1], (out["fails"], ledger())
+    assert "hello" in out["sql SELECT+*+FROM+jobs"][1], ledger()

@@ -701,6 +701,8 @@ def ingest(now=None, lanes=None, db=None, hours=72):
     """Idempotent: finished jobs (ok, fail*, quota rows) from STATUS joined to opencode sessions by work/<job> directory and time."""
     db = _T["OCDB"] if db is None else db; root = _T["ROOT"]; began = _time.time()
     now = now or dt.datetime.now(dt.timezone.utc); lanes = lanes if lanes is not None else _T["_cfg_lanes"]()
+    try: status_at = _history.status_file(root).stat().st_mtime
+    except OSError: status_at = began   # no ledger yet: any row written during this pass must still be newer
     ev, con, n = list(status_events(now, hours)), _T["connect"](), 0
     _repair_undated(con, now); con.commit()
     sess, tps, since = {}, {}, int((now.timestamp() - hours * 3600) * 1000)
@@ -848,7 +850,10 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
         con.commit()
     finally: con.close()
-    try: (pathlib.Path(root) / STAMP).write_text(f"{_time.time() - began:.1f}")
+    try:
+        stamp_path = pathlib.Path(root) / STAMP
+        stamp_path.write_text(f"{_time.time() - began:.1f}")
+        os.utime(stamp_path, (status_at, status_at))   # mark the ledger this pass read: a row appended during it stays newer than the stamp
     except OSError: pass
     return n
 TOKEN_USAGE = os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage")   # the study's scripts; unset: no study

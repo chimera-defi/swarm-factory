@@ -459,6 +459,9 @@ def flagged_lines(root=None, now=None, only_flagged=False):
     root = root or _DEFROOT
     now = now or dt.datetime.now(UTC).timestamp()
     rows = read_rows(root)
+    last = max((b for b, _, _ in rows), default=None)
+    if last is not None and bucket(now) - 6 * HOUR <= last < bucket(now) - HOUR:
+        now = last + HOUR   # the ops pass is late: show the newest stored hour, not a blank view
     comp = compare(root, now, rows=rows, values=stored_values(rows, now))
     out = []
     for m in METRICS:

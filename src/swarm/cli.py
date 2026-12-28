@@ -109,6 +109,8 @@ def bounce_reason(errs):
     for e in errs:
         if (c := brief_reason.cause(e)): return c
     t = " ".join(errs).lower()
+    collision = any("collides with" in str(e) for e in errs)
+    if collision: return "review_id_collision"
     if "duplicate" in t or "already exists" in t: return "duplicate"
     for e in errs:
         if (c := brief_reason.cause(e)): return c
@@ -120,6 +122,15 @@ def bounce_reason(errs):
     if "check" in t or "test" in t: return "no_check"
     if "task" in t: return "empty_task"
     return "bad_format"
+
+_AUTO_BY = frozenset(("groom", "groom-unreviewed", "merge_train", "merge-train", "swarm", "swarm-intake", "swarm-ops", "systemd"))
+
+def _automatic_sender(tid, text=""):
+    """True when a brief was queued by a generator rather than a session (by: tool:owner, or a generated id with no by)."""
+    by = _history.by_value(text or "")
+    if by:
+        return by.split(":", 1)[0].strip().lower() in _AUTO_BY
+    return recipient.is_automated(tid)
 
 def bounce(tid, errs, text="", root=None, post=None):
     """Never silently drop a rejected brief: one bus line to its submitter (key = brief id) and a copy in queue-rejected/.
@@ -134,8 +145,9 @@ def bounce(tid, errs, text="", root=None, post=None):
         return summary
     summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
-        # a repeat bounce of the same base id for the same reason goes to the audit mailbox, not the submitter again
-        to = _config.site("audit") if brief_reason.repeat_bounce(root, tid, reason) else submitter_for(tid, text)
+        # a repeat bounce of the same base id for the same reason, or an automatic sender's review-id collision, goes to the audit mailbox
+        auto_collision = reason == "review_id_collision" and _automatic_sender(tid, text)
+        to = _config.site("audit") if (brief_reason.repeat_bounce(root, tid, reason) or auto_collision) else submitter_for(tid, text)
         # the session running `swarm add` reads the refusal on stderr, so no bus echo to it; BUS_SENDER is no session (systemd sets it)
         me = _history.current_session() or os.environ.get("CRSS_SESSION_NAME", "").strip()
         if not me or recipient.mailbox_of(me) != recipient.mailbox_of(to): (post or post_bus)(summary, f"brief-{tid}", to=to, sender="swarm-intake")
@@ -1180,7 +1192,7 @@ def cmd_add(a):
     if (held := _queue.id_holder(ROOT, tid))[0]:
         errs.append(f"duplicate: id {tid} is already held in {held[0]} "
                     f"(cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
-    if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip()): errs.append(why)
+    if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip(), (h.get("repo") or "").strip()): errs.append(why)
     if tid.startswith(("rv-", "rv2-")):
         scope = tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else ""
         seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), scope)

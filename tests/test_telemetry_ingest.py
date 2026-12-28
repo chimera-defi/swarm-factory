@@ -11,6 +11,7 @@ import pathlib
 import sqlite3
 import sys
 import threading
+import time
 
 import pytest
 
@@ -130,6 +131,18 @@ def test_ingest_tables_match_main_golden(tmp_path, monkeypatch):
     assert T.ingest_failures(NOW, LANES) == 2
     T.backfill(root=root, db=root / "telemetry.db", ocdb=root / "oc.db", lanes=LANES, now=NOW)
     assert dump(root / "telemetry.db") == EXPECTED
+
+
+def test_stamp_names_the_ledger_ingest_read_not_its_end(tmp_path, monkeypatch):
+    """A STATUS row appended during ingest must stay newer than the stamp, or ready() never reads it."""
+    root = build(tmp_path)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    status, old = root / "STATUS.tsv", time.time() - 10
+    os.utime(status, (old, old))
+    T.ingest(NOW, LANES, db=root / "oc.db")
+    os.utime(status, (old + 5, old + 5))   # a row lands after ingest read the ledger, before it wrote the stamp
+    assert status.stat().st_mtime > (root / telemetry_ingest.STAMP).stat().st_mtime
 
 
 def test_job_run_in_its_own_folder_gets_its_tokens(tmp_path, monkeypatch):

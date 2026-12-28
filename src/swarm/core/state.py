@@ -12,7 +12,7 @@ LANDING_INTERVAL_S = 30 * 60
 RESTART_DEFERRALS = 3   # after this many passes in a row the drain runs anyway: on a busy queue some job is always young
 ARCHIVE_MAX = 50 * 1024 * 1024
 NOTIFY_GAP_S = 12 * 3600
-BRIEF_FIX = {"cwd_missing": "point cwd: at an absolute directory that exists", "brief_too_large": "shorten it or pin a lane with a bigger brief_max (repeated context goes to a file)", "empty_task": "write the task: what to change and the check to run", "vague_pin": "use lane: any, or a lane that exists", "no_check": "name the one narrow check to run and the file it must produce", "missing_output": "name the output with paths: or collect:", "bad_format": "line 1 cwd: /absolute/dir, line 2 lane: any|NAME, then the task; close any --- frontmatter", "bad_id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'", "duplicate": "use a new id; queue, taken or done already holds this id"}
+BRIEF_FIX = {"review_id_collision": "rename the review id or review that job in its repo", "cwd_missing": "point cwd: at an absolute directory that exists", "brief_too_large": "shorten it or pin a lane with a bigger brief_max (repeated context goes to a file)", "empty_task": "write the task: what to change and the check to run", "vague_pin": "use lane: any, or a lane that exists", "no_check": "name the one narrow check to run and the file it must produce", "missing_output": "name the output with paths: or collect:", "bad_format": "line 1 cwd: /absolute/dir, line 2 lane: any|NAME, then the task; close any --- frontmatter", "bad_id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'", "duplicate": "use a new id; queue, taken or done already holds this id"}
 
 def health(st, *, env):
     """Keep services and timers up and LAND_READY fresh; report STUCK, red lanes and meters."""
@@ -370,8 +370,8 @@ def groom_unreviewed(st, now=None, *, env):
             if any(s.startswith("rv2-") for s in same) or any(current(f) for f in briefs): rec("review already queued or run", name, br); continue
             todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
             continue
-        ran = lambda r: (env.ROOT / "done" / f"{r}.md").exists() or ((env.ROOT / "queue-merged" / f"{r}.md").exists() and r not in env.swarm_run.batched_reviews())   # alone, or in a bundle that has ended
-        again = next(r for n in itertools.count(1) if not ran(r := f"rv-{fam}" + "-rq" * n)) if br in changed else ""
+        taken = lambda r: any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged"))   # a free id: not queued, running or finished anywhere
+        again = next((r for n in itertools.count(1) if not taken(r := f"rv-{fam}" + "-rq" * n)), "") if br in changed else ""
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
         if again and any(re.fullmatch(rf"rv-{re.escape(fam)}-rq(-rq|-retry|-cont)*", f.stem) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob(f"rv-{fam}-rq*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue

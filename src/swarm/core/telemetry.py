@@ -244,7 +244,7 @@ def ready():
         except (OSError, ValueError): return 0
     written, stamp = lambda p: p.stat().st_mtime, ROOT / _ingest.STAMP
     last = read(stamp, written)
-    if db_path().exists() and read(sr.status_file(ROOT), written) < last: return
+    if db_path().exists() and read(sr.status_file(ROOT), written) <= last: return
     try: _ingest.ingest(); _ingest.ingest_failures()
     except sqlite3.OperationalError as e: print(f"telemetry is busy ({e}): showing what is already recorded", file=sys.stderr)
 

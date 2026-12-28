@@ -218,7 +218,16 @@ def id_holder(root, tid):
     return "", {}, ""
 
 
-def review_id_collision(root, tid, cwd):
+def _explicit_repo(path, tid="", text="", declared=""):
+    """A usable repo path for an id whose brief cwd is gone: the repo: header or the removed worktree's owning repo."""
+    p = os.path.expanduser(str(path or "").strip())
+    if p and os.path.isdir(p): return p
+    d = os.path.expanduser(str(declared or "").strip())
+    if d and os.path.isdir(d): return d
+    return (_brief.worktree_repo(p, tid, text) if p else "") or p
+
+
+def review_id_collision(root, tid, cwd, repo=""):
     """Why rv-<id> in cwd collides with the automatic review namespace of <id> held in another repo, else ''."""
     m = re.match(r"rv\d*-(.+)$", tid or "")
     target = re.sub(r"(-cont|-retry|-rq)+$", "", m[1].removesuffix("-nodiff")) if m else ""
@@ -226,8 +235,14 @@ def review_id_collision(root, tid, cwd):
     place, hh, _text = id_holder(root, target)
     other = (hh.get("cwd") or "").strip()
     if not other: return ""
-    if _proof.repo_key(other) == _proof.repo_key(cwd):
-        br = _landing_state.git_text(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+    here = os.path.expanduser(str(cwd or "").strip())
+    declared = os.path.expanduser(str(repo or "").strip())
+    if declared and os.path.isdir(declared) and not (here and os.path.isdir(here) and _proof.repo_key(here) == _proof.repo_key(declared)):
+        here = declared
+    here = _explicit_repo(here, target)
+    other = _explicit_repo(other, target, _text, hh.get("repo") or "")
+    if here and other and _proof.repo_key(other) == _proof.repo_key(here):
+        br = _landing_state.git_text(here, "rev-parse", "--abbrev-ref", "HEAD")
         own = br == f"lane/{target}-swarm" or not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/rv2-", "lane/train-", "lane/land-"))
         if own: return ""
     return (f"review id {tid} collides with {target} held in {place} (cwd {other}, by {hh.get('by') or 'unknown'}); "

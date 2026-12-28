@@ -64,6 +64,7 @@ FIXES = {
     "no check": "name the one narrow check to run and the file it must produce",
     "bad id": "use an id matching [A-Za-z0-9][A-Za-z0-9._-]* with no '--'",
     "duplicate": "use a new id; the queue, taken and done folders already hold this id",
+    "review id ": "rename the review id or review that job in its repo",
 }
 # Cause classes for telemetry.classify, matched by the start of the named reason.
 CAUSES = (
@@ -72,7 +73,7 @@ CAUSES = (
     (FEWER_LINES, "bad_format"), (BAD_SESSION, "bad_format"), (EMPTY_TASK, "empty_task"),
     ("brief too large", "brief_too_large"), ("unknown lane", "vague_pin"), ("lane ", "vague_pin"),
     ("missing output", "missing_output"), ("no check", "no_check"),
-    ("bad id", "bad_id"), ("duplicate", "duplicate"),
+    ("bad id", "bad_id"), ("duplicate", "duplicate"), ("review id ", "review_id_collision"),
 )
 _LEGACY = (("not enough values to unpack", FEWER_LINES),
            ("frontmatter has no closing", FRONTMATTER_NOT_CLOSED),

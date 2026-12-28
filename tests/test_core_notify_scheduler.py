@@ -436,6 +436,25 @@ def test_a_campaign_notice_is_not_repeated_for_a_seen_member_and_a_failed_retry_
     assert len(msgs) == 2 and "a1 fail rc=1" in msgs[1], msgs
 
 
+def test_a_repeat_campaign_notice_lists_only_new_jobs_and_failures(tmp_path, monkeypatch):
+    import re
+    briefs = {"a1": "c", "a2": "ASKS c", "a3": "ASKS c"}
+    finish, msgs = _camp_push(tmp_path, monkeypatch, briefs)
+    camp = notify.HOOKS["campaign"]
+
+    def norm(s): return re.sub(r"(?i)^asks?[-_ #]*", "", (s or "").strip()).lower()
+    monkeypatch.setattr(camp, "members", lambda cid, *a, **k: sorted({notify._base(p.stem) for p in (tmp_path / "done").glob("*.md") if norm(briefs.get(notify._base(p.stem))) == norm(cid)}))
+    finish("a1", push=False); finish("a1")
+    first = msgs[-1]
+    assert "a1 ok" in first
+    finish("a2", push=False); finish("a2")
+    repeat = msgs[-1]
+    assert "a2 ok" in repeat and "a1 ok" not in repeat and ", 1 new" in repeat, repeat   # only the job added after the campaign was announced
+    finish("a3", "fail rc=1", "-")
+    repeat2 = msgs[-1]
+    assert "a3 fail rc=1" in repeat2 and "a1 ok" not in repeat2 and "a2 ok" not in repeat2, repeat2   # plus failures, never the full job list again
+
+
 def test_a_landed_campaign_member_outside_the_status_tail_still_reads_ok(tmp_path, monkeypatch):
     import time
     finish, msgs = _camp_push(tmp_path, monkeypatch, {"old": "c", "a1": "c"})

@@ -762,7 +762,7 @@ def coverage_warnings(root, telemetry, max_age_s=3600):
 
 
 # what the submitter is told to change, per reason a brief bounces (`swarm lint-brief`, `swarm add`)
-BRIEF_FIX = {"cwd_missing": "line 1 must be cwd: /an/absolute/dir that exists (create it or fix the path)", "brief_too_large": "shorten it: repeated context goes to a file referenced by path, or pin a lane with a bigger brief_max",
+BRIEF_FIX = {"review_id_collision": "rename the review id or review that job in its repo", "cwd_missing": "line 1 must be cwd: /an/absolute/dir that exists (create it or fix the path)", "brief_too_large": "shorten it: repeated context goes to a file referenced by path, or pin a lane with a bigger brief_max",
              "no_check": "name the one narrow check to run and the file it must produce", "missing_output": "name the output with paths: or collect:, or make the change commit a diff",
              "bad_id": "use an id matching ^[a-z0-9][a-z0-9._-]{2,80}$ with no '--'", "duplicate": "use a new id; queue, taken or done already holds this id",
              "empty_task": "write the task: what to change and the check to run", "bad_format": "first two lines: cwd: /absolute/dir then lane: any|NAME", "vague_pin": "use lane: any, or a lane that exists"}
