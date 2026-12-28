@@ -144,7 +144,7 @@ def test_a_fresh_clone_installs_and_runs_one_job(tmp_path):
             deadline = time.time() + 120
             while time.time() < deadline and runner.poll() is None:
                 rows = [r.split("\t") for r in status.read_text().splitlines()] if status.exists() else []
-                if {r[2] for r in rows if r[3].startswith(("ok", "fail"))} >= {"hello", "broken"}: break
+                if {r[2] for r in rows if r[3].startswith(("ok", "fail"))} >= {"hello", "broken"} and not list((clone / "taken").rglob("*.md")): break   # the row lands before the job closes: stopping here files it as a restart
                 time.sleep(1)
         finally:
             runner.terminate()

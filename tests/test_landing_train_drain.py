@@ -13,7 +13,7 @@ def _finished(root, repo, tid, path, text):
     with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
 
 
-def test_past_the_budget_a_conflict_is_still_handled_and_a_clean_branch_keeps_its_place(swarm_stack, tmp_path):
+def test_past_the_budget_a_conflict_is_still_handled_and_clean_branches_share_a_stack(swarm_stack, tmp_path):
     root = swarm_stack({}).root
     from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
@@ -26,9 +26,9 @@ def test_past_the_budget_a_conflict_is_still_handled_and_a_clean_branch_keeps_it
     out = str(merge_train.run_tick(root=root, cfg={**land_cfg(repo, tests=f"echo run >> {runs}"), "pass_budget_s": 0}, now=time.time()))
     assert len(runs.read_text().splitlines()) == 1, out
     assert "lane/cc-swarm: conflict -> resolving res-cc" in out, out
-    assert out.count("waiting (pass budget reached; needs a test)") == 1, out
+    assert "lane/aa-swarm: tested (stack)" in out and "lane/bb-swarm: tested (stack)" in out, out
     rows = json.loads((root / "train.json").read_text())["branches"]
-    assert sum("tried" in rows[f"lane/{t}-swarm"] for t in ("aa", "bb")) == 1, "a branch that only waited was not tried"
+    assert all(rows[f"lane/{t}-swarm"]["state"] == "tested" for t in ("aa", "bb")), "the clean branches share the one stack test"
 
 
 def test_the_drain_leaves_a_repo_its_turn_and_its_waiting_rows_unchanged(swarm_stack, tmp_path):

@@ -1015,3 +1015,15 @@ def test_train_refreshes_land_ready_after_a_merge(swarm_stack, tmp_path):
     out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert ": merged " in out, out
     assert "lane/aa-swarm" not in (root / "LAND_READY.tsv").read_text()
+
+
+def test_union_merges_keep_one_requirements_row_from_the_incoming_branch(swarm_stack, tmp_path):
+    """merge=union leaves the old and new row; the train lands one row per first cell, the incoming branch's version."""
+    M, root, repo = _train(swarm_stack, tmp_path, [(".gitattributes", "REQUIREMENTS.md merge=union\n"),
+                                                   ("REQUIREMENTS.md", "| requirement / feature | state |\n|---|---|\n| keep | old |\n")])
+    _branch(root, repo, "aa", [("REQUIREMENTS.md", "| requirement / feature | state |\n|---|---|\n| keep | aa |\n")])
+    _branch(root, repo, "bb", [("REQUIREMENTS.md", "| requirement / feature | state |\n|---|---|\n| keep | bb |\n")])
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert "lane/aa-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
+    rows = [l for l in (repo / "REQUIREMENTS.md").read_text().splitlines() if l.startswith("| keep")]
+    assert rows == ["| keep | bb |"], out

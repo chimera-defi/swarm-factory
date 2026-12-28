@@ -1035,6 +1035,10 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
     branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")),
                        *(f"lane/{p}{x}-swarm" for x in (tid, stem) for p in ("rv-", "rv2-")),
                        *([header["branch"]] if header.get("branch") else []), *extra})
+    if kind in ("dup-of", "superseded-by", "carried-by", "landed") and os.path.isdir(repo := header.get("repo") or cwd):   # the work moved or landed; a reviewer's own fix did not move with it
+        for b in [b for b in branches if b.startswith(("lane/rv-", "lane/rv2-")) and b not in (f"lane/{tid}-swarm", *extra) and _proof.unlanded_review_fix(repo, b, _history.default_branch(repo))]:
+            branches.remove(b)
+            print(f"warning: {b} kept open: it holds review fix commits that are not on the default branch")
     if not src.exists():
         place = place_of(tid)
         if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued")

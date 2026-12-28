@@ -254,6 +254,13 @@ def groom(st, dry=None, conf=None, now=None, *, env):
     if not dry: st["groomed"] = now
     return line
 
+def groom_file(st, *, env):
+    """Cheap queue-only file/rv batching every tick before dispatch duties queue more work."""
+    conf = env.groom_conf()
+    dry = env.DRY or (env.ROOT / "NO_GROOM").exists() or (env.ROOT / "DRAIN").exists()
+    return env.queue_groom.file_only(env.ROOT, dry, conf, now=time.time()) or ""
+
+
 def _groom_repos(root, cfg, *, env):
     """{repo basename: {absolute repo dirs}} from the work worktrees plus every landing repo."""
     repos = {}

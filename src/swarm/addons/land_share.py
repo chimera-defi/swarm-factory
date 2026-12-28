@@ -277,7 +277,7 @@ def brief(r, main, prep=None):
     return (f"cwd: {r['repo']}\n"
             f"lane: {settings.get('landing.lane')}\npri: {land_priority(len(r['wait']))}\nwhere: host\nhost_why: merging into this repo's local main, gh push/PR host tools, branch archive refs and the worktree/checkout cleanup all live on this host\nreview: none\nby: {swarm}\n"
             f"You own landing for this repo now; follow its AGENTS.md / CLAUDE.md. {len(r['wait'])} finished branches wait{trigger}. Oldest first:\n{listing}\n{pr_rule}{leak_rule}\n"
-            "Before combining or merging, check ~/.claude/settings.json hook commands (resolve ~ and symlinks). Leave changes to safety guard hook files unmerged and report ‘live hook file: owner lands’.\n"
+            "Branches that change a live hook file are already held off this list for their owner: do not add one back by combining.\n"
             f"For each branch: check it is still wanted and not already on {main}. Already there: `swarm drop <job> --why landed:<sha>`. Replaced by\nanother branch: `swarm drop <job> --why superseded-by:<job>`. Branches that touch the same files: combine them on one branch first.\n"
             f"Review: a branch needs a review by a model other than the one in its\n"
             f"commit trailer (`swarm status rv-<job>` shows one already done). Without one, queue an rv brief with `swarm add` and leave that branch;\nif you are a Claude model, never review it yourself. {hands_off}Do not merge a branch under held/,\n"

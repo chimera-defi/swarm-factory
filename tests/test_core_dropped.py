@@ -92,6 +92,66 @@ def test_a_job_its_own_asker_rejects_is_not_redone(swarm_stack, tmp_path):
     assert got == {"mine": "closed", "theirs": "LOST", "nobody": "LOST", "tool": "closed", "later": "LOST"}   # later: the status row is about another drop
 
 
+def test_dropping_superseded_work_keeps_a_review_branch_with_unlanded_fix_commits(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    for branch, start, name in (("lane/s1-swarm", "main", "build.py"), ("lane/rv-s1-swarm", "lane/s1-swarm", "fix.py"), ("lane/rv2-s1-swarm", "lane/s1-swarm", "REPORT.md")):
+        git(repo, "checkout", "-qb", branch, start)
+        (repo / name).write_text(branch + "\n")
+        git(repo, "add", name)
+        git(repo, "commit", "-qm", branch)
+        git(repo, "checkout", "-q", "main")
+    for tid in ("s1", "s2"):
+        _brief(root, "queue", tid, repo)
+    r = subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "s1", "--why", "superseded-by:s2"], capture_output=True, text=True, env=dict(os.environ))
+    assert r.returncode == 0 and "lane/rv-s1-swarm kept open" in r.stdout, r.stdout + r.stderr
+    closed = (root / "dropped.tsv").read_text()
+    assert "lane/s1-swarm\t" in closed and "lane/rv2-s1-swarm\t" in closed and "lane/rv-s1-swarm\t" not in closed
+
+    from swarm.core.landing import ready
+    monkeypatch.setattr(ready, "ROOT", root)
+    rows = ready.rows([str(repo)])
+    assert [(r[1], r[5]) for r in rows] == [("lane/rv-s1-swarm", "")]
+    assert "dropped build" in rows[0][6]
+    (root / "out" / "rv-s1.plain.log").write_text("VERDICT: land\n")
+    assert ready.rv_land_candidates(root, [repo], None) == []
+    git(repo, "merge", "--ff-only", "lane/s1-swarm")
+    assert [(r[1], r[5]) for r in ready.rows([str(repo)])] == [("lane/rv-s1-swarm", "READY")]
+
+
+@pytest.mark.parametrize("port", ["adapted", "squashed", "cherry"])
+def test_review_fix_already_on_main_is_closed(swarm_stack, tmp_path, port):
+    root, repo = _root(swarm_stack, tmp_path)
+    branch = "lane/rv2-s1-swarm"
+    git(repo, "checkout", "-qb", "lane/s1-swarm")
+    (repo / "build.py").write_text("build")
+    git(repo, "add", "build.py")
+    git(repo, "commit", "-qm", "build")
+    git(repo, "checkout", "-qb", branch)
+    for value in ("one", "two"):
+        (repo / "fix.py").write_text(value)
+        git(repo, "add", "fix.py")
+        git(repo, "commit", "-qm", value)
+    git(repo, "checkout", "-q", "main")
+    if port == "cherry":
+        git(repo, "cherry-pick", branch + "~1", branch)
+    elif port == "adapted":
+        for rev in (branch + "~1", branch):
+            (repo / "fix.py").write_text("adapted " + rev)
+            git(repo, "add", "fix.py")
+            git(repo, "commit", "-qC", rev)
+    else:
+        (repo / "fix.py").write_text("two")
+        git(repo, "add", "fix.py")
+        git(repo, "commit", "-qm", "squashed")
+    if port == "cherry":
+        (repo / "fix.py").write_text("later edit")
+        git(repo, "commit", "-qam", "later")
+    for tid in ("s1", "s2"):
+        _brief(root, "queue", tid, repo)
+    subprocess.run([sys.executable, str(REPO / "swarm"), "drop", "s1", "--why", "dup-of:s2"], check=True)
+    assert branch + "\t" in (root / "dropped.tsv").read_text()
+
+
 def test_swarm_drop_needs_a_structured_reason(swarm_stack, tmp_path):
     root, repo = _root(swarm_stack, tmp_path)
     _brief(root, "queue", "b1", repo)

@@ -10,7 +10,7 @@ from swarm.core.landing import restack
 from swarm.core.landing import state as lstate
 from swarm.core.landing.batch import (  # noqa: F401 (tests reach the bundling helpers through this module)
     CARRY, FILL_KINDS, _add, _dup_add, _fold, _group_key, _is_owner, _merged_text, _mtime, _owner_full, _owner_value, _prio,
-    _publish, _restore, _rewrite, _small_chunks, chunks, ready_names, rbb_text, record_dropped_rb, rv_chunks, unmerge)
+    _publish, _restore, _rewrite, _small_chunks, chunks, overlap_parts, ready_names, rbb_text, record_dropped_rb, rv_chunks, unmerge)
 
 _HOOKS = {}   # {swarm, run, fill, telemetry, reap}: the old modules this package may not import, wired by ops_loop
 
@@ -59,7 +59,7 @@ def _reap(root, cwd, branches, dry=False):
         pass
 
 
-def _skip(p, now, sw, rm, touched=None):
+def _skip(p, now, sw, rm, touched=None, rv=False):
     try:
         if touched is not None and p.name in touched:
             return False
@@ -69,7 +69,8 @@ def _skip(p, now, sw, rm, touched=None):
     except OSError:
         return True
     if p.stem.startswith(("rv-", "rv2-", "res-", "resb-", "hamster-rv")):
-        return True
+        if not rv or p.stem.startswith(("rv2-", "rv-land-", "rvb-", "res-", "resb-", "hamster-rv")):
+            return True
     h, _ = _cbrief.parse_headers(text)
     if h.get("lane", "any") != "any" or h.get("after"):
         return True
@@ -138,6 +139,25 @@ def _text(p):
         return p.read_text(errors="replace")
     except OSError:
         return None
+
+
+def _rv_files(repo_dir, commit, stem):
+    """(changed files, merge-base, tip) of the branch/commit a queued rv- review covers, or (set(), '', '')."""
+    if not repo_dir or not os.path.isdir(repo_dir): return set(), "", ""
+    try: main = restack.default_branch(repo_dir) or "main"
+    except Exception: main = "main"
+    raw = (commit or "").strip()
+    if not raw and (m := re.match(r"rv-(.+)$", stem or "")):
+        tid = re.sub(r"(?:-cont|-retry|-rq|-nodiff)+$", "", m[1])
+        for cand in (f"lane/{tid}-swarm", tid, f"lane/{tid}"):
+            raw = lp.lane_ref(repo_dir, cand) or ""
+            if raw:
+                break
+    tip = lstate.git_text(repo_dir, "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}") if raw else ""
+    if not tip: return set(), "", ""
+    base = lstate.git_text(repo_dir, "merge-base", main, tip) or lstate.git_text(repo_dir, "rev-parse", "--verify", "--quiet", f"{main}^{{commit}}") or tip
+    rc, out = lstate.git_output(repo_dir, "diff", "--no-renames", "--name-only", f"{base}...{tip}")
+    return ({f for f in out.splitlines() if f} if rc == 0 else set()), base, tip
 
 
 def _rbb_replaced(text, items):
@@ -592,7 +612,7 @@ class _Groom:
 
     def small(self):
         small, allowed = {}, {"cwd", "lane", "by", "pri", "priority", "tier", "paths", "review", "model"}
-        operational = ("rb-", "rbb-", "res-", "resb-", "rv", "merged-sw-", "split-", "probe-", "prep-land", "bundle-")
+        operational = ("rb-", "rbb-", "res-", "resb-", "rv", "merged-sw-", "merged-file-", "rvb-", "split-", "probe-", "prep-land", "bundle-")
         for p in sorted(self.q.glob("*.md")):
             if p.name in self.touched or self.now - _mtime(p) < 5 or p.stem.startswith(operational):
                 continue
@@ -659,16 +679,134 @@ class _Groom:
                 continue
             _rbb_process(s, cwd, pri, items, s.dry, limit_s, min_bm)
 
-    def merge_batch(self, tag, bid, paths, cap=12000):
+    def merge_batch(self, tag, bid, paths, cap=12000, body=None):
         if self.has(bid):
             return
-        ids = _fold(self.root, self.merged, bid, paths, self.sw, self.rm, self.dry, cap)
+        if body is None:
+            ids = _fold(self.root, self.merged, bid, paths, self.sw, self.rm, self.dry, cap)
+        elif cap and len(body.encode()) > cap:
+            ids = []
+        elif self.dry:
+            ids = [p.stem for p in paths]
+        else:
+            moved = []
+            for p in paths:
+                try:
+                    p.rename(self.merged / p.name)
+                    moved.append(p)
+                except OSError:
+                    pass
+            ids = [p.stem for p in moved]
+            if len(ids) != len(paths) or len(ids) < 2 or not _publish(self.root, self.merged, bid, body, ids, self.sw):
+                _restore(self.root, ids, self.merged)
+                ids = []
         members = ", ".join(ids) if ids else ", ".join(p.stem for p in paths)
         self.row(tag, bid, f"{'dry: would merge' if self.dry else 'merged' if ids else 'fold refused'} {members} superseded-by:{bid}")
         if ids:
             self.touched.add(bid + ".md")
             self.made += 1
             self.removed += len(ids)
+
+    def _private(self, p, text, h, body):
+        if h.get("privacy", "").strip().lower() == "private": return True
+        try:
+            if self.rm.routing.privacy_scan(text): return True
+        except Exception:
+            return True
+        try: return bool(self.rm.brief_private(body, h, p.stem))
+        except Exception: return False
+
+    def file_merge(self):
+        by_key = {}
+        for p in sorted(self.q.glob("*.md")):
+            if p.stem.partition("-")[0] not in FILL_KINDS or _skip(p, self.now, self.sw, self.rm, self.touched):
+                continue
+            text = _text(p)
+            if text is None:
+                continue
+            h, body = _cbrief.parse_headers(text)
+            if not h.get("cwd") or self._private(p, text, h, body):
+                continue
+            try:
+                files = self.rm.write_files(h, body)
+            except Exception:
+                files = set()
+            if not files:
+                continue
+            try:
+                repo = lp.repo_key(h.get("cwd", ""))
+            except Exception:
+                repo = h.get("cwd", "")
+            key = (repo, _group_key(h, body, p.stem, _prio(p, self.rm)))
+            by_key.setdefault(key, []).append((p, h, files))
+        n = max(2, int(self.conf.get("batch_n", 6) or 6))
+        auto = _auto(self.conf, "file", ("file-merge", "file-batch"))
+        for (repo, _key), items in sorted(by_key.items()):
+            if len(items) < 2:
+                continue
+            for group in overlap_parts(items, lambda it: it[2]):
+                if len(group) < 2:
+                    continue
+                group.sort(key=lambda x: (-_prio(x[0], self.rm), _mtime(x[0]), x[0].name))
+                for c in chunks(group, n):
+                    if len(c) < 2:
+                        continue
+                    ps = [x[0] for x in c]
+                    bid = self.new_id("merged-file", c[0][1].get("cwd", ""), ps)
+                    if self.dry or auto:
+                        self.merge_batch("file-batch", bid, ps)
+                    else:
+                        self.row("file-batch", bid, f"pending auto: would merge {', '.join(p.stem for p in ps)} superseded-by:{bid}")
+
+    def _rv_text(self, cwd, items):
+        repo = next((h.get("repo") for _p, _t, h, _b, _f, _base, _tip in items if h.get("repo")), cwd)
+        by = _owner_value([_owner_full(p.stem, text, body) for p, text, _h, body, *_ in items])
+        pri = max(_prio(p, self.rm) for p, *_ in items)
+        lane = items[0][2].get("lane", "any") if all(x[2].get("lane", "any") == items[0][2].get("lane", "any") for x in items) else "any"
+        head = f"cwd: {cwd}\nlane: {lane}\npri: {pri}\nby: groom:{by}\nrepo: {repo}\n"
+        intro = (f"Review {len(items)} branches in {repo}, one section each. Each section is an independent review; "
+                 "end it with exactly: VERDICT <member-id>: land | fix | drop, one reason, and the commands you ran.\n")
+        secs = []
+        for i, (p, _text_, h, body, _files, base, tip) in enumerate(items, 1):
+            b = re.sub(r"\.\.HEAD\b", f"..{tip}" if tip else "..HEAD", body)
+            b = re.sub(r"(?i)VERDICT\s*:", f"VERDICT {p.stem}:", b)
+            rng = f"{base[:7]}..{tip[:7]}" if base and tip else "HEAD"
+            secs.append(f"\n## {i}. {p.stem} ({rng})\n" + (f"commit: {tip}\n" if tip else "") + b.strip() + "\n")
+        return head + intro + "".join(secs)
+
+    def rv_reviews(self):
+        items = []
+        for p in sorted(self.q.glob("rv-*.md")):
+            if _skip(p, self.now, self.sw, self.rm, self.touched, rv=True):
+                continue
+            text = _text(p)
+            if text is None:
+                continue
+            h, body = _cbrief.parse_headers(text)
+            if not h.get("cwd") or self._private(p, text, h, body):
+                continue
+            repo_dir = h.get("repo") or h.get("cwd") or ""
+            files, base, tip = _rv_files(repo_dir, h.get("commit", ""), p.stem)
+            if not files:
+                continue
+            try: repo = lp.repo_key(repo_dir)
+            except Exception: repo = repo_dir
+            items.append((repo, (p, text, h, body, files, base, tip)))
+        by_repo = {}
+        for repo, it in items: by_repo.setdefault(repo, []).append(it)
+        auto = _auto(self.conf, "file", ("rv", "rv-batch", "file-batch"))
+        for repo, its in sorted(by_repo.items()):
+            for group in overlap_parts(its, lambda x: x[4]) if len(its) >= 2 else ():
+                if len(group) < 2: continue
+                group.sort(key=lambda x: (-_prio(x[0], self.rm), _mtime(x[0]), x[0].name))
+                for c in rv_chunks(group):
+                    if len(c) < 2: continue
+                    cwd = c[0][2].get("repo") or c[0][2].get("cwd") or ""
+                    bid = self.new_id("rvb", cwd, [x[0] for x in c]); body = self._rv_text(cwd, c)
+                    if self.dry or auto:
+                        self.merge_batch("rvb-batch", bid, [x[0] for x in c], body=body)
+                    else:
+                        self.row("rvb-batch", bid, f"pending auto: would merge {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
 
     def new_id(self, prefix, cwd, paths):
         return f"{prefix}-{pathlib.Path(cwd).name}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}"
@@ -715,6 +853,11 @@ class _Groom:
                     k += 1
                 self.merge_batch("rvb-batch", f"rvb-land-{lane}-{k}-{mmdd}b", c, self.sw.brief_limit(lane))
                 k += 1
+
+    def run_files(self):
+        self.file_merge()
+        self.rv_reviews()
+        return f"file-groomed made={self.made} merged={self.removed}" if self.made else ""
 
     def park(self, status):
         for tid in _stuck_cleanup(self.root, self.dry, status):
@@ -776,10 +919,12 @@ class _Groom:
         self.dead()
         self.dedupe()
         self.small()
+        self.file_merge()
         status = [r.cells for r in history.rows(history.status_file(self.root))]
         self.rbb()
         self.fill()
         self.rvland()
+        self.rv_reviews()
         self.park(status)
         self.pri()
         if self.missing and self.flag:
@@ -801,8 +946,22 @@ class _Groom:
         return line
 
 
+def file_only(root, dry=False, conf=None, now=None):
+    """Cheap queue-only file and rv-review batching, safe to run every ops_loop tick before dispatch."""
+    root = pathlib.Path(root)
+    now = time.time() if now is None else now
+    conf = groom_conf(conf)
+    if (root / "NO_GROOM").exists() or (root / "DRAIN").exists():
+        dry = True
+    try:
+        sw, rm = _swarm(root), _run(root)
+    except (Exception, SystemExit):
+        return ""
+    return _Groom(root, dry, conf, now, None, sw, rm).run_files()
+
+
 def groom(root, dry=False, conf=None, now=None, flag=None):
-    """Groom the queue: dead drops, dedupe, rb batch, fill-kind merge, park, rbb pri. Returns the receipt line."""
+    """Groom the queue: dead drops, dedupe, file/rv batch, rb batch, fill-kind merge, park, rbb pri. Returns the receipt line."""
     root = pathlib.Path(root)
     now = time.time() if now is None else now
     conf = groom_conf(conf)

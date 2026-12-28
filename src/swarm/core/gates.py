@@ -153,21 +153,60 @@ def _host_data_missing(lines, tree):
 READ_ONLY_REVIEW = re.compile(r"""(?is)\b(?:nothing was executed|commands? run:\s*none\b|no checkout\b|\b(?:has|have|with)\s+no (?:git|python3?|checkout)\b|\b(?:ran|run|runs) no tests?\b|\bno tests? (?:were |was )?(?:run|executed)\b|\bnothing (?:was )?(?:run|executed)\b)""")
 
 
-def _note_only(task, log):
+def _note_only(task, log, section=None):
     """A land on code from a lane with no checkout is kept as a note: mark its log so landing skips it, and ask once for a lane that can run the tests."""
     tid, _, lane = log.removesuffix(".log").partition(".")
-    if _run.land_ready.config.has_checkout(_run.pools.R["lanes"].get(lane, {})) or _reviews.lands_only_prose(task["cwd"], tid, task.get("brief", "")): return False
+    if _run.land_ready.config.has_checkout(_run.pools.R["lanes"].get(lane, {})) or _reviews.lands_only_prose(task["cwd"], tid, section if section is not None else task.get("brief", "")): return False
     (_run.OUT / (log.removesuffix(".log") + _run.land_ready.NOTE_ONLY)).write_text("")
-    if not tid.endswith("-retry"):
+    if not task["id"].endswith("-retry"):
         requeue_once(task, f"The land from {lane} is a note only: it has no checkout and this diff changes code. It needs a lane with a checkout that runs the tests.")
     return True
 
 
+BATCH_VERDICT = re.compile(r"(?im)^[ \t>*_`#-]*VERDICT[ \t]+[*_`]*(rv-[A-Za-z0-9_.-]+?)[*_\x60 \t]*:[*_\x60 \t]*(.+?)$")
+
+
+def _batch_verdicts(task, log, text):
+    """Only publish decisions for the reviews actually assigned to this batch."""
+    parts = re.split(r"(?m)^## \d+\. (rv-\S+) \(", task.get("brief", ""))
+    sections = dict(zip(parts[1::2], parts[2::2]))
+    found = {}
+    for m in BATCH_VERDICT.finditer(_tp.ANSI_RE.sub("", text or "")):
+        value = m[2].strip().rstrip("*_`~").strip()
+        if m[1] in sections and not re.match(r"(?i)land\s*\|\s*fix\s*\|\s*drop", value) and _run.land_ready.review_outcome(f"VERDICT: {value}")[0]:
+            found[m[1]] = value
+    if not found:
+        return None
+    lane = log.removeprefix(task["id"] + ".").removesuffix(".log") or "any"
+    try:
+        _run.OUT.mkdir(exist_ok=True)
+        for member, value in found.items():
+            name = f"{member}.{lane}.log"
+            land = _run.land_ready.review_outcome(f"VERDICT: {value}")[0] == "land"
+            note = land and _note_only(task, name, sections[member])
+            (_run.OUT / name).write_text(f"VERDICT: {value}\n")
+            if not note:
+                (_run.OUT / (name[:-4] + _run.land_ready.NOTE_ONLY)).unlink(missing_ok=True)
+    except OSError:
+        pass
+    try:
+        (_run.ROOT / "reports").mkdir(exist_ok=True)
+        lines = [f"VERDICT {m}: {v}" for m, v in found.items()]
+        (_run.ROOT / "reports" / f"{task['id']}.md").write_text("\n".join(lines) + "\n\n" + "\n".join(text.splitlines()[-20:]) + "\n")
+    except OSError:
+        pass
+    return "; ".join(f"{m} {v}" for m, v in found.items())[:200]
+
+
 def report_review(task, log):
     """Write reports/<id>.md (last VERDICT: line + log tail) for a finished rv job and return the verdict, else None.
-    A review that could not read its diff has no verdict, never a 'fix first' against the branch; one that ran nothing is marked read only."""
+    A review that could not read its diff has no verdict, never a 'fix first' against the branch; one that ran nothing is marked read only.
+    A batched rvb review also writes one log per member verdict so ready.verdict sticks per member."""
     try: text = _tp.oc2_plain((_run.OUT / log).read_text(errors="replace"))
     except OSError: return None
+    if task["id"].startswith("rvb-") and not task["id"].startswith("rvb-land-"):
+        if review_unreadable(text, True): return None
+        return _batch_verdicts(task, log, text)
     line = _run.land_ready.review_outcome(text)[1]   # the parser the train uses: a bare "fix first" counts, code output does not
     vs = [line] if line else []
     if vs and review_unreadable(text, task["id"].startswith(("rvb-", "rbb-"))): return None

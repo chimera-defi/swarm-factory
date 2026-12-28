@@ -14,7 +14,7 @@ from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_coun
                                         _review_refs, _rv_conflict_needs_resolve, _take_review_commits, _task_text)
 from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
-from swarm.core.landing.testrun import (_batch_green, _box_gap, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
+from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
                                         _train_has_lane_commits)
 from swarm.core.paths import ROOT
 
@@ -286,7 +286,7 @@ class Pass:
             if not run or not run.approved: return
             conflicts = run.conflicts
             if self.is_auto(repo):
-                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts, self._unlocked)
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts, self._unlocked, self.opt("landing.requirements_file"))
             # Stack probing skips known conflicts. Keep them ahead of newly discovered ones.
             conflicts.update(x[0] for x in run.approved if self.st["branches"].get(x[0], {}).get("state") == "waiting-resolver")
             # stack order, so each merge gives a tree already tested; the stack's conflicts next: they need no test slot, so a full stack cannot starve a resolver
@@ -315,6 +315,22 @@ class Pass:
             run = self._repo(repo) if any(not x[3] for x in self.by_repo[repo]) else None
             if not run: return
             limit = max(self.per_tick, run.count + 1)
+            if self.is_auto(repo) and len(run.untested) >= 2:   # the unreviewed of one repo share one stack test; each green member is recorded tested
+                sources = {}
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.untested, self.per_tick - run.count,
+                                                     self.tests, run.name, deadline, run.conflicts, self._unlocked, self.opt("landing.requirements_file"), sources)
+                if run.passed: self.tested_any = True
+                tested = next((t for t, ok in run.green.items() if ok), "")
+                run.count += len(run.passed)   # one slot per served branch, as when a stack is merged
+                for item in [x for x in run.untested if x[0] in run.passed]:
+                    branch, job_tid = item[0], item[1]
+                    ref, src, base = sources[branch]
+                    self.st["tries"] = self.st.get("tries", 0) + 1
+                    _set(self.st, branch, state="tested", tested=src, repo=str(repo), tid=_base_tid(job_tid, self.root), candidate=ref,
+                         train=run.base_ref, sha="", src=src, main=base, base=base, rv="", job_tid=job_tid, tried=self.st["tries"],
+                         note="test pass (stack" + (f" tree {tested[:12]}" if tested else "") + ")")
+                    run.untested.remove(item)
+                    self.say(run.name, branch, f"tested (stack), awaiting review ({run.base_ref})")
             while run.untested and run.count < limit:
                 if self.tested_any and time.monotonic() >= deadline: break
                 self.branch(run, run.untested.pop(0))
@@ -645,6 +661,12 @@ class Pass:
             b.run.count -= 1   # nothing was tested: the slot goes to the next branch
             return True
         req_file = self.opt("landing.requirements_file")
+        if req_file and _dedupe_requirements(wt, repo, req_file, b.src):
+            rc, o = _g(wt, "commit", "-qam", f"Keep one row per requirement in {req_file}")
+            if rc:
+                self.say(b.name, branch, f"refused {req_file} dedupe: {o[-80:]}", state="", note=f"requirements dedupe failed: {o[-120:]}")
+                b.run.count -= 1
+                return True
         if req_file and history.requirements_stale(repo, b.sha_main, train, name=req_file):
             b.req_note = f"{req_file} row is missing: the lander can add it for this change"
             self.say(b.name, branch, "note: " + b.req_note)

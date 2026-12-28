@@ -224,7 +224,7 @@ SETTINGS = {
     "refill.full": (60, "Queued briefs up to which it drafts."),
     "refill.lane": ("any", "Lane that drafts them."),
     "feedback.lane": ("any", "Lane that drafts briefs from feedback."),
-    "groom.auto": ([], "Upkeep of the queue that changes it: fill merges automatic scans of one repo, park sets old briefs aside. Without them it only says what it would do."),
+    "groom.auto": (["file"], "Upkeep of the queue that changes it: file batches overlapping briefs and rv reviews, fill merges automatic scans of one repo, park sets old briefs aside. Without them it only says what it would do."),
     "groom.batch_n": (6, "Most jobs merged into one."),
     "groom.park_hours": (72, "Age at which a waiting brief may be parked."),
     "groom.park_pri": (8, "A brief of this priority or more urgent is never parked."),

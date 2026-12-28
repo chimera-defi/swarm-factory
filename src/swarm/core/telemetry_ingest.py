@@ -478,6 +478,7 @@ def _fill_trace(con, now=None, days=7):
     rows = con.execute("SELECT id, job, lane, brief_id, caller, repo, ask_id FROM jobs WHERE ended>=? AND (caller IS NULL OR caller='' OR repo IS NULL OR repo='' OR brief_id IS NULL OR brief_id='' OR ask_id IS NULL)", (cut,)).fetchall()
     n = 0
     camp_cache = {}
+    ups = []
     for rid, job, lane, brief, caller, repo, ask in rows:
         text = btext_at(root, job) or (btext_at(root, _tp._base(job)) if _tp._base(job) != job else "")
         base = _tp._base(job)
@@ -498,9 +499,11 @@ def _fill_trace(con, now=None, days=7):
         if ask is None and not _review_job(job):
             aid = _replay_ask(con, root, job) or ask_id_of(job, text) or (ask_id_of(base, text) if base != job else "")
             if aid: sets.append("ask_id=?"); vals.append(aid)
-        if sets:
-            cur = con.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", (*vals, rid))
-            n += cur.rowcount
+        if sets: ups.append((rid, sets, vals))
+    for rid, sets, vals in ups:
+        n += con.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", (*vals, rid)).rowcount
+    con.commit()
+    prov_ups = []
     for rid, job in con.execute("SELECT id, job FROM jobs WHERE ended>=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (cut,)).fetchall():
         base = _tp._base(job)
         c = camp_cache.get(job, camp_cache.get(base, None) if base in camp_cache else None)
@@ -511,9 +514,10 @@ def _fill_trace(con, now=None, days=7):
                 auto = _ask_id_of(job, text) or (_ask_id_of(base, text) if base != job else "")
                 if auto and not re.match(r"^rv\d?-|^rvb-", job or ""): c = auto
             camp_cache[job] = camp_cache[base] = c or ""
-        if c:
-            cur = con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.campaign',?) WHERE id=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (c, rid))
-            n += cur.rowcount
+        if c: prov_ups.append((rid, c))
+    for rid, c in prov_ups:
+        n += con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.campaign',?) WHERE id=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (c, rid)).rowcount
+    con.commit()
     # reviews carry no campaign header of their own: inherit the reviewed job's ask (rvb-* batches can span asks and stay null)
     ask_idx = {}
     for job, brief, ask, ended, rid in con.execute("SELECT job, brief_id, ask_id, ended, rowid FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>''"):
@@ -521,32 +525,33 @@ def _fill_trace(con, now=None, days=7):
         for k in dict.fromkeys((job, brief) if brief else (job,)):
             slot = ask_idx.setdefault(k, rec)
             ask_idx[k] = rec if rec[:3] > slot[:3] else slot   # ORDER BY ended DESC, rowid DESC LIMIT 1, one scan
+    ask_ups = []
     for rid, job in con.execute("SELECT id, job FROM jobs WHERE ended>=? AND ask_id IS NULL AND job LIKE 'rv%'", (cut,)).fetchall():
         target = _rv_base(job)
         if not target: continue
         target_base = CHAIN.sub("", target)
         cands = [ask_idx[k] for k in (target, target_base) if k in ask_idx]
         row = max(cands)[3] if cands else None
-        if row:
-            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row, rid))
-            n += cur.rowcount
-        elif (aid := _replay_ask(con, root, job)):
-            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (aid, rid))
-            n += cur.rowcount
+        if row: ask_ups.append((rid, row))
+        elif (aid := _replay_ask(con, root, job)): ask_ups.append((rid, aid))
+    for rid, aid in ask_ups:
+        n += con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (aid, rid)).rowcount
+    con.commit()
     n += fill_review_links(con, cut) + backfill_stamps(con, cut)
     # outcome from landing records: landed tasks keep their merge sha
-    cur = con.execute("""UPDATE task SET landed_sha=coalesce(landed_sha,
+    n += con.execute("""UPDATE task SET landed_sha=coalesce(landed_sha,
         (SELECT merge_sha FROM lands WHERE lands.branch=task.branch AND merge_sha IS NOT NULL ORDER BY ts DESC LIMIT 1),
         (SELECT j.head_sha FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.branch=task.branch AND j.head_sha IS NOT NULL AND j.head_sha<>'' ORDER BY l.ts DESC LIMIT 1))
         WHERE state='landed' AND landed_sha IS NULL
           AND ((SELECT merge_sha FROM lands WHERE lands.branch=task.branch AND merge_sha IS NOT NULL ORDER BY ts DESC LIMIT 1) IS NOT NULL
-            OR (SELECT j.head_sha FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.branch=task.branch AND j.head_sha IS NOT NULL AND j.head_sha<>'' LIMIT 1) IS NOT NULL)""")
-    n += cur.rowcount
+            OR (SELECT j.head_sha FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE l.branch=task.branch AND j.head_sha IS NOT NULL AND j.head_sha<>'' LIMIT 1) IS NOT NULL)""").rowcount
+    con.commit()
     # unclassified ok rows: an ok row that was not a success carries its cause (ASKS 916 leftovers outside the tick's 72 h window)
     smap = {}
     for line in _read_status().splitlines():
         parts = line.split("\t")
         if len(parts) > 4 and parts[2] != "-": smap[(parts[2], parts[1])] = parts
+    fc_ups = []
     for rid, job, lane, btype, kind in con.execute("SELECT id, job, lane, brief_type, kind FROM jobs WHERE ended>=? AND ok=1 AND coalesce(success,0)=0 AND fail_cause IS NULL", (cut,)).fetchall():
         row = smap.get((job, lane)) or smap.get((_tp._base(job), lane))
         det = row[4] if row and len(row) > 4 else ""
@@ -554,9 +559,10 @@ def _fill_trace(con, now=None, days=7):
         text = btext_at(root, job) or ""
         if _noop_ok(_tp._base(job), text, lg, expect_noop=False): continue   # the brief's own no-change answer is not a failure
         fc = miss_cause(kind, btype or "", det, lg)
-        if fc:
-            cur = con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NULL", (fc, rid))
-            n += cur.rowcount
+        if fc: fc_ups.append((fc, rid))
+    for fc, rid in fc_ups:
+        n += con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NULL", (fc, rid)).rowcount
+    con.commit()
     n += fill_drop_reasons(con, root)
     con.commit()
     return n
@@ -611,14 +617,16 @@ def fill_review_links(con, cut=None):
 
 def backfill_stamps(con, cut):
     """NULL-only fill of the stage stamps from the job's own settings record when ingest missed it."""
-    root = _T["ROOT"]; n = 0
+    root = _T["ROOT"]; n = 0; reads = []
     for rid, job, lane in con.execute("SELECT id, job, lane FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
         try:
             rec = json.loads((pathlib.Path(root) / "out" / f"{job}.{lane}.json").read_text())
         except (OSError, ValueError):
             continue
         vals = {k: rec.get(k) for k in ("first_edit_ts", "tests_started", "tests_ended") if rec.get(k) is not None}
-        if vals: n += enrich(con, rid, vals, "settings file")
+        if vals: reads.append((rid, vals))
+    for rid, vals in reads:
+        n += enrich(con, rid, vals, "settings file")
     con.commit()
     return n
 
@@ -778,6 +786,8 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
             try: record(own, st, t, lane, job, e, det, dur, sn, nxt)
             except Exception as ex:   # one bad job row is reported and skipped, never stops the pass
+                try: con.rollback()
+                except Exception: pass
                 _tlog(dt.datetime.now(dt.timezone.utc), lane, job, f"bad row skipped: {type(ex).__name__}: {_tp.scrub(str(ex))[:200]}")
         _fill_trace(con, now)
         _finalize_jobs(con, lanes, now); con.commit()
@@ -835,6 +845,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
     return n
 TOKEN_USAGE = os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage")   # the study's scripts; unset: no study
 STAMP = ".telemetry_ingested"   # its time is the last ingest, its text the seconds that took
+LOCK = ".telemetry_ingest.lock"   # ready() holds an exclusive flock while ingesting
 LATE_INGEST_H = 6   # late figure fills retry only while the job ended this recently; older rows keep their insert-time fill
 
 def _study():

@@ -5,7 +5,7 @@ import os, pathlib, re, shutil, subprocess, threading, time
 from swarm.core import history
 from swarm.core import pools, settings
 from swarm.core.landing import proof, ready, restack, state as landing_state
-from swarm.core.landing.resolve import _git, _review_refs, _run   # the train's git helpers, one copy in the package
+from swarm.core.landing.resolve import _git, _review_branches, _review_refs, _run, _take_review_commits   # the train's git helpers, one copy in the package
 from swarm.core.boxcmd import _uv_pytest, box_cmd
 from swarm.core.landing.testcmd import _tests_for
 from swarm.core.paths import ROOT
@@ -213,26 +213,71 @@ def _review_changes_code(repo, ref, tip):
     rc, paths = _run(repo, "diff", "--no-renames", "--name-only", ref, tip)
     return rc or any(not landing_state.REPORT_FILE.search(f) for f in paths.splitlines())
 
-def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext):
+def _row_cell(line):
+    """First cell of a markdown table row, or None for a header, separator or prose line."""
+    s = line.strip()
+    if not (s.startswith("|") and s.count("|") >= 2): return None
+    cell = s.split("|")[1].strip()
+    if not cell or set(cell) <= {"-", ":"} or cell.lower() in ("requirement / feature", "requirement"): return None
+    return cell
+
+def _dedupe_requirements(wt, repo, current, incoming):
+    """One row per first cell in the requirements file: the incoming branch's row wins (union merges append it last)."""
+    p = pathlib.Path(wt) / current
+    if p.is_symlink() or not p.resolve().is_relative_to(pathlib.Path(wt).resolve()): return False
+    try: lines = p.read_text().splitlines(keepends=True)
+    except OSError: return False
+    cells = [c for l in lines if (c := _row_cell(l))]
+    dup = {c for c in cells if cells.count(c) > 1}
+    if not dup: return False
+    inc = {}
+    for l in _git(repo, "show", f"{incoming}:{current}").splitlines():
+        if (c := _row_cell(l)): inc[c] = l
+    # A review may have replaced the builder's row. Never restore text absent from the train.
+    present = {l.rstrip("\n") for l in lines}
+    kept, out = set(), []
+    for l in reversed(lines):   # last occurrence first: the incoming side of a union merge is appended last
+        c = _row_cell(l)
+        if c and c in dup:
+            if c in kept: continue
+            kept.add(c)
+            if inc.get(c) in present: l = inc[c] + ("\n" if l.endswith("\n") else "")
+        out.append(l)
+    out.reverse()
+    if out == lines: return False
+    p.write_text("".join(out)); return True
+
+def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext, req_file="", untested_sources=None):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
-    Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test."""
+    Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test.
+    Review fix commits are applied before the test, so a branch whose tree a review changed stacks instead of waiting for its own run."""
     stack, ran, base = [], set(), _git(repo, "rev-parse", main)
-    if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, main): return [], {}
+    if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, base): return [], {}
     size = st.setdefault("stack_max", {})   # repo -> stack size: halved when a stack's test gave no answer (timeout), doubled when it passed whole
     limit = min(limit, size.get(name, limit))
+    def fixes(branch, job_tid, ref):
+        """Apply the review's code commits and keep one requirements row: False when a fix does not apply here."""
+        reviews = _review_branches(repo, root, job_tid)
+        if reviews and _take_review_commits(repo, wt, reviews, ref, main, branch, _review_refs(repo, root, job_tid)): return False
+        return not req_file or not _dedupe_requirements(wt, repo, req_file, ref) or _run(wt, "commit", "-qam", f"Keep one row per requirement in {req_file}")[0] == 0
     for branch, job_tid, _, _ in ready:
         if len(stack) >= limit: break   # skip branches that conflict with main or the stack; later clean ones still fill it
         v = st["branches"].get(branch, {})
         ref = _candidate(repo, v, branch)
+        if untested_sources is not None:
+            candidate = ref
+            ref = _git(repo, "rev-parse", "--verify", candidate)
+            if not ref or (v.get("state") == "tested" and v.get("src") == ref and v.get("base") == base and not v.get("rv")):
+                continue
+            untested_sources[branch] = candidate, ref, base
         if v.get("state") not in (None, "", "tested", "main-moved") or _run(repo, "merge-base", "--is-ancestor", ref, main)[0] == 0 \
                 or _LANDED_SKIP(root, repo, main, branch, job_tid) or _STALE_BASE(repo, main, ref): continue
-        # A builder tree superseded by review fixes can mask a failing earlier branch.
-        if any(_review_changes_code(repo, ref, tip) for _, tip, *_ in _review_refs(repo, root, job_tid)):
-            continue
         prev = _git(wt, "rev-parse", "HEAD")
         if _run(wt, "merge", "--no-ff", "-q", "-m", f"stack {branch}", ref)[0]:
             if conflicts is not None: conflicts.add(branch)
             _run(wt, "merge", "--abort"); continue
+        if not fixes(branch, job_tid, ref):   # a fix that does not apply in this stack: this branch gets its own run
+            _run(wt, "reset", "-q", "--hard", prev); continue
         head = _git(wt, "rev-parse", "HEAD")
         stack.append((branch, head, _tests_for(repo, wt, prev, head, tests, name)))   # each step's own command: one without tests keeps its syntax check
     def test(n):

@@ -655,7 +655,7 @@ def _skip_reason(tid, cwd, body, commit=""):
         target, branch = rv_target(tid), reviewed_branch(tid, cwd)
         if _config.tuning(_run.pools.R, "skip_superseded_reviews") and _superseded_review(tid, target, branch):
             return "review target superseded"
-        repo = _run.git(cwd, "rev-parse", "--show-toplevel") or cwd
+        repo = repo_root(cwd)
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"
         own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's

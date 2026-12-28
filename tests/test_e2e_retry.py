@@ -631,6 +631,24 @@ def test_no_review_is_queued_for_a_failed_or_whitespace_only_build(swarm_stack, 
     assert reviewed("good", "ok", "substantive\n")
 
 
+def test_a_landhost_job_that_commits_real_code_gets_a_review(swarm_stack, tmp_path, fake_bin):
+    root, run = boot(swarm_stack(LANES), fake_bin)
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "HEAD").strip()
+
+    def reviewed(tid, review="none"):
+        wt = root / "work" / tid
+        git(repo, "worktree", "add", "-q", "-b", f"lane/{tid}-swarm", str(wt))
+        (wt / "a.txt").write_text(f"work {tid}\n")
+        git(wt, "commit", "-qam", tid)
+        run.receipt({"id": tid, "opts": {"review": review}}, (str(repo), str(wt), f"lane/{tid}-swarm", base), "laneA", "ok")
+        return (root / "queue" / f"rv-{tid}.md").exists()
+
+    assert reviewed("landhost-repo-12312300"), "a landhost job that changed real code is reviewed despite review: none"
+    assert not reviewed("plain-job"), "another review: none build is still not reviewed"
+    assert not reviewed("owner-job", "owner"), "a review: owner build is still left to its owner"
+
+
 def test_a_review_with_an_empty_range_is_skipped_not_run(swarm_stack, tmp_path, fake_bin):
     root, run = boot(swarm_stack(LANES), fake_bin)
     repo = mkrepo(tmp_path / "repo")

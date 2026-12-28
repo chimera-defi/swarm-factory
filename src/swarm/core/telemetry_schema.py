@@ -247,22 +247,25 @@ def _views():
     yield WASTE_VIEW
 
 # WASTE_VIEW: one row per UTC day x cause = jobs that did not land, with the tokens and hours they burned. A job that
-# landed is never waste; the causes are checked in order so each job lands in exactly one bucket, unknown last.
+# landed is never waste; the causes are checked in order so each job lands in exactly one bucket, unknown last. An ok
+# review, scan or plan delivered its result without landing, so it is left out unless it is duplicate/dropped/person/failed.
 WASTE_VIEW = """CREATE VIEW IF NOT EXISTS v_waste_day AS
 WITH j AS (
-  SELECT substr(j.ended,1,10) day, j.id, coalesce(j.landed,0) landed,
+  SELECT substr(j.ended,1,10) day, j.id, coalesce(j.landed,0) landed, coalesce(j.brief_type,'') bt,
     coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0) tokens, coalesce(j.dur_s,0)/3600.0 hours,
     CASE WHEN coalesce(j.success,j.ok)=1 THEN 1 ELSE 0 END sx, coalesce(j.fail_cause,'') fc, coalesce(j.drop_reason,'') dr,
     (SELECT l.outcome FROM lands l WHERE l.brief_id=coalesce(j.brief_id,j.job) OR l.job_row_id=j.id ORDER BY l.ts DESC LIMIT 1) outcome
   FROM jobs j WHERE coalesce(j.ended,'')<>'')
-SELECT day, CASE
+SELECT day, cause, count(*) jobs, sum(tokens) tokens, round(sum(hours),2) hours FROM (
+  SELECT day, CASE
     WHEN outcome='duplicate' OR dr LIKE 'dup-of%' OR dr LIKE 'superseded-by%' OR dr LIKE 'carried-by%' THEN 'duplicate'
     WHEN dr='operator' OR dr LIKE 'operator:%' OR fc IN ('input_required','needs_person','awaiting_person') THEN 'person'
     WHEN dr<>'' OR fc='dropped' THEN 'dropped'
     WHEN sx=0 OR (fc<>'' AND fc<>'noop') THEN 'failed'
+    WHEN bt IN ('review','scan','plan') AND sx=1 THEN NULL
     ELSE 'unknown' END cause,
-  count(*) jobs, sum(tokens) tokens, round(sum(hours),2) hours
-FROM j WHERE landed=0 GROUP BY day, cause;"""
+    tokens, hours
+  FROM j WHERE landed=0) WHERE cause IS NOT NULL GROUP BY day, cause;"""
 
 # ---- migration: PRAGMA user_version; every later schema or view change appends an entry here
 NEW_JOB_COLS = dict(brief_id="TEXT", attempt_no="INTEGER", provider_key="TEXT", route="TEXT", billing="TEXT", plan_name="TEXT", plan_usd="REAL",
@@ -535,7 +538,12 @@ def _m36(con, T=None):
     _add_cols(con, "jobs", dict(drop_reason="TEXT"))
     con.execute(WASTE_VIEW)
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36]
+def _m37(con, T=None):
+    """Waste fix (ASKS 1085 item 5): a succeeded review/scan/plan that was not dropped or duplicate delivered its result without landing, so v_waste_day no longer counts it as unknown."""
+    con.execute("DROP VIEW IF EXISTS v_waste_day")
+    con.execute(WASTE_VIEW)
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37]
 
 
 def _init_task_schema(con):

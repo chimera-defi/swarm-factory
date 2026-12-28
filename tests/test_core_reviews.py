@@ -267,6 +267,19 @@ def test_skip_reason_skips_a_review_of_a_branch_with_no_commits_ahead(swarm_stac
     assert run.skip_reason("rv-quiet", str(repo), "Review lane/quiet-swarm.\n") != "reviewed branch has no commits ahead"
 
 
+def test_skip_reason_uses_the_owning_repo_base_when_the_default_branch_is_not_main(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    git(repo, "branch", "-m", "main", "astra62-build")
+    git(repo, "checkout", "-q", "-b", "lane/custom-swarm")
+    (repo / "custom.txt").write_text("work\n")
+    git(repo, "add", "custom.txt")
+    git(repo, "commit", "-qm", "custom")
+    git(repo, "checkout", "-q", "astra62-build")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", str(wt), "lane/custom-swarm")
+    assert run.skip_reason("rv-custom", str(wt), "Review lane/custom-swarm.\n") is None, "the owning repo's default branch is the base"
+
+
 def test_the_review_only_lane_does_not_ask_git_about_builds_and_worked_bases_follow_the_ledger(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"plain": lane(), "subq": lane(tool="subq")})
     from swarm.app import runner

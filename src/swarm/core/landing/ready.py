@@ -468,7 +468,8 @@ def _rows(repos=(), skip_no_code=True):
             elif rc:
                 ready, warn = "", f"merge-tree failed ({rc})"
         out.append((pathlib.Path(repo).name, br, ahead, v1, v2, ready, warn, repo, tid))
-    out.extend(rv_land_candidates(ROOT, repos, out_names) if not skip_no_code else ())
+    if not skip_no_code or dropped:
+        out.extend(rv_land_candidates(ROOT, repos, out_names, kept_only=skip_no_code))
     return out
 
 
@@ -499,7 +500,7 @@ def _rv_job(br):
     return target, vtid, cands
 
 
-def rv_land_candidates(root, repos, out_names):
+def rv_land_candidates(root, repos, out_names, *, kept_only=False):
     """Reviewer branches whose own code commits beyond the branch they reviewed must land.
 
     A reviewer job that ended land with fix commits on its lane/rv* branch leaves them orphaned when the branch it
@@ -510,7 +511,6 @@ def rv_land_candidates(root, repos, out_names):
     rows, dropped = [], dropped_branches(root)
     tstates = train_states(root)
     skip = config.unowned()
-    from swarm.core import state as core_state
     for repo in repos:
         rp = str(repo)
         if os.path.basename(os.path.realpath(rp)) in skip: continue
@@ -520,28 +520,22 @@ def rv_land_candidates(root, repos, out_names):
                  if n.startswith(("lane/rv-", "lane/rv2-"))]
         for br in names:
             if br in dropped or tstates.get(br) in ("merged", "empty") or br in lp.landed_set(root): continue
-            if landing_state.git_output(rp, "merge-base", "--is-ancestor", br, base)[0] == 0: continue
             got = _rv_job(br)
             if not got: continue
             target, vtid, cands = got
+            if kept_only and not dropped.intersection(cands): continue
+            if landing_state.git_output(rp, "merge-base", "--is-ancestor", br, base)[0] == 0: continue
             parent = next((c for c in cands if landing_state.git_output(rp, "rev-parse", "--verify", "-q", c + "^{commit}")[0] == 0), cands[0])
             gone = landing_state.git_output(rp, "rev-parse", "--verify", "-q", parent + "^{commit}")[0] != 0
             merged_parent = gone or landing_state.git_output(rp, "merge-base", "--is-ancestor", parent, base)[0] == 0
-            if not merged_parent: continue   # the branch it reviewed still lands, fixes ride onto it
-            if newest_verdict(vtid, root, out_names) != "land": continue   # fix and drop never land
-            excl = ["^" + base]
-            if not gone:
-                ptip = landing_state.git_output(rp, "rev-parse", parent)[1]
-                if ptip: excl.append("^" + ptip)
-            if landing_state.report_only_branch(rp, br, base): continue
-            rc, out = landing_state.git_output(rp, "log", "--no-merges", "--cherry-pick", "--right-only", "--format=%H%x09%at %s", br, *excl, errors="replace")
-            if rc: continue
-            ids = landing_state.main_identities(rp, landing_state.git_output(rp, "rev-parse", base)[1]) or ()
-            own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
-            code = [c for c in own if any(not core_state.NOT_CODE.search(p) for p in
-                     landing_state.git_output(rp, "diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
-            if not code: continue
+            warning = ""
+            if not merged_parent or (gone and dropped.intersection(cands)):
+                warning = "review fix needs separating from dropped build"
+            elif newest_verdict(vtid, root, out_names) != "land":
+                warning = "review fix lacks a land verdict"
+            if warning and not kept_only: continue
+            if not lp.unlanded_review_fix(rp, br, base): continue
             ahead = landing_state.git_output(rp, "rev-list", "--count", f"{base}..{br}")[1] or "?"
             rows.append((pathlib.Path(rp).name, br, ahead, verdict("rv", vtid, root, out_names), verdict("rv2", vtid, root, out_names),
-                         "READY", "", rp, target))
+                         "" if warning else "READY", warning, rp, target))
     return rows

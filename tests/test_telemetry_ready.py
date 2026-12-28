@@ -43,3 +43,24 @@ def test_no_new_status_since_last_ingest_is_not_reread(tmp_path, monkeypatch):
     os.utime(stamp, (now, now))
     T.ready()
     assert calls == []
+
+
+def test_a_second_reader_does_not_ingest_while_the_lock_is_held(tmp_path, monkeypatch):
+    import fcntl
+    calls = []
+    stamp = _setup(monkeypatch, tmp_path, calls)
+    now = time.time()
+    os.utime(stamp, (now - 1, now - 1))
+    sr.status_file(tmp_path).write_text("broken\n")
+    os.utime(sr.status_file(tmp_path), (now, now))
+    lock = open(tmp_path / T._ingest.LOCK, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        began = time.monotonic()
+        T.ready()
+        assert calls == [] and time.monotonic() - began < 0.5, "a reader skips ingest while another holds the lock"
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+    T.ready()
+    assert calls == ["ingest", "failures"], "once the lock is free the reader ingests as before"

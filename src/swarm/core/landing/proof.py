@@ -192,6 +192,34 @@ def copied(repo, tip, main_sha):
     return _copied_result(repo, tip, main_sha)[0]
 
 
+def unlanded_review_fix(repo, branch, main):
+    """Check the reviewer's net changes, excluding the build, reports and ports already on main."""
+    ref = lane_ref(repo, branch)
+    if not ref or not main: return False
+    target = re.sub(r"^lane/rv2?-", "", branch).removesuffix("-swarm").removesuffix("-nodiff")
+    stem = re.sub(r"(-(?:cont|retry\d*|r\d+|rq))+$", "", target)
+    parent = lane_ref(repo, f"lane/{target}-swarm") or (stem != target and lane_ref(repo, f"lane/{stem}-swarm"))
+    tip, base = _rev(repo, ref), _rev(repo, main)
+    if not tip or not base: return False
+    fork = _run(repo, "merge-base", parent or base, tip)[1]
+    if not fork or fork == tip: return False
+    paths = {f for f in _run(repo, "diff", "--no-renames", "--name-only", "-z", fork, tip)[1].split("\0")
+             if f and not landing_state.REPORT_FILE.search(f) and not _state.NOT_CODE.search(f)}
+    if not paths or same_tree(repo, base, tip): return False
+    ids = landing_state.main_identities(repo, base) or ()
+    rc, log = _run(repo, "log", "--no-merges", "--cherry-pick", "--right-only", "--format=%H%x09%at %s",
+                   f"{base}...{tip}", "^" + fork)
+    if rc: return False
+    for line in log.splitlines():
+        sha, _, identity = line.partition("\t")
+        if tuple(identity.split(" ", 1)) in ids: continue
+        changed = _run(repo, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z", sha)[1]
+        files = paths.intersection(changed.split("\0"))
+        if files and _run(repo, "--literal-pathspecs", "diff", "--quiet", base, tip, "--", *files)[0] == 1:
+            return True
+    return False
+
+
 def cherry_lines(repo, upstream, head, limit=None):
     """git cherry -v lines comparing head's commits with upstream; [] when git cannot answer."""
     rc, out = _run(repo, "cherry", upstream, head, *([limit] if limit else []))

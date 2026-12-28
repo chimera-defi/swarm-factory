@@ -274,7 +274,7 @@ def receipt(task, tree, lane=None, state="ok"):
     if ok and moved and (src := resolver_src(task)):
         try: point_resolver_src(top, src, path)
         except Exception: pass
-    if ok and moved and not task.get("_preflight_gate") and not tid.startswith("rv") and o.get("review") not in ("none", "owner") and _run.reviewable_diff(path, base, tid=tid):
+    if ok and moved and not task.get("_preflight_gate") and not tid.startswith("rv") and (tid.startswith("landhost-") or o.get("review") not in ("none", "owner")) and _run.reviewable_diff(path, base, tid=tid):
         _run.queue_branch_review(_paths.job_of(ROOT, tid), path, branch, top, spawn_by_line(task))
     return f"commits={n} sha={_run.git(path, 'rev-parse', '--short', 'HEAD')} dirty={dirty}" + (f" model={model}" if model else "") + (f" patch={pp}" if pp.exists() else "") + (f" {brought}" if brought else "")
 def status_rows():

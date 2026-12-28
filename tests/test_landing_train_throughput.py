@@ -4,7 +4,7 @@ import time
 import pytest
 
 from conftest import git, mkrepo, point_root
-from fixtures_land import add_worktree, land_cfg, make_branch, ready
+from fixtures_land import add_worktree, land_cfg, make_branch, ready, train_state
 
 
 def _reviewed_branch(root, repo, tid, path):
@@ -160,3 +160,62 @@ def test_never_tried_readiest_work_is_fewest_behind_main_first(swarm_stack, tmp_
     out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
     assert "lane/near-swarm: merged" in out, out
     assert "lane/far-swarm: merged" not in out, out
+
+
+def _reviewed_code_branch(root, repo, tid, path):
+    """A READY branch whose review changed code, not just a report."""
+    make_branch(repo, tid, [(path, path + "\n")])
+    add_worktree(root, repo, tid)
+    git(repo, "checkout", "-q", "-b", f"lane/rv-{tid}-swarm", f"lane/{tid}-swarm")
+    (repo / path).write_text(path + " fixed by review\n")
+    git(repo, "add", path)
+    git(repo, "commit", "-qm", f"review fix {tid}")
+    git(repo, "checkout", "-q", "main")
+    ready(root, tid)
+
+
+def test_untested_branches_of_one_repo_share_one_stack_test(swarm_stack, tmp_path):
+    """The unreviewed branches of one repo run the suite once, not once each, and each green member is recorded tested."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    for tid in ("ua", "ub"):
+        make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests=f"echo run >> {runs}"), now=time.time())
+    assert len(runs.read_text().splitlines()) == 1, out
+    for tid in ("ua", "ub"):
+        assert train_state(root, f"lane/{tid}-swarm")["state"] == "tested", out
+
+
+def test_review_code_fixes_stack_into_one_test_instead_of_a_solo_run(swarm_stack, tmp_path):
+    """A branch whose review changed code is merged with its fix commits into the stack, not skipped to its own run."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    runs = tmp_path / "runs"
+    _reviewed_code_branch(root, repo, "aa", "a.txt")
+    _reviewed_code_branch(root, repo, "bb", "b.txt")
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests=f"echo run >> {runs}"), now=time.time())
+    assert "lane/aa-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
+    assert len(runs.read_text().splitlines()) == 1, out
+    assert (repo / "a.txt").read_text() == "a.txt fixed by review\n"
+
+
+def test_a_red_untested_member_does_not_starve_the_green_one(swarm_stack, tmp_path):
+    """Halving the untested stack finds the green member; the red one is still tested on its own and fails."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    for tid in ("ua", "ub"):
+        make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        with open(root / "STATUS.tsv", "a") as fh: fh.write(f"t\tlane\t{tid}\tok\n")
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests="test ! -e ub.txt"), now=time.time())
+    assert train_state(root, "lane/ua-swarm")["state"] == "tested", out
+    assert train_state(root, "lane/ub-swarm")["state"] == "test-failed", out

@@ -1,6 +1,7 @@
 """ASKS 1228 trace count: merge-train replays inherit the ask they replay, and a landed replay credits the briefs whose work it contains."""
 import datetime as dt
 import json
+import sqlite3
 
 import pytest
 
@@ -77,3 +78,26 @@ def test_a_landed_replay_whose_brief_names_the_brief_credits_it(trace_db, tmp_pa
     for b in ("bf-slice-a-1228", "bf-slice-b-1228"):
         row = next(r for r in data["landing"] if r["brief_id"] == b)
         assert row["state"] == "landed", b
+
+
+def test_ingest_fill_trace_does_not_hold_the_write_lock_while_reading_briefs(trace_db, monkeypatch):
+    con, root = trace_db
+    _job(con, "o1", "bf-hold-1228", brief_id="bf-hold-1228", ended="2026-12-27T10:00Z")
+    con.commit()
+    (root / "done").mkdir()
+    (root / "done" / "bf-hold-1228.md").write_text("cwd: /w/foo\nlane: any\nby: swarm\nASKS 1228 Do it.\n")
+    reads = []
+    original = T.brief_text_at
+    def read_while_writing(path, job):
+        other = sqlite3.connect(path / "telemetry.db", timeout=0.05)
+        try:
+            other.execute("INSERT INTO tune (ts, lane, old, new, reason) VALUES ('t',?,'a','b','r')", (f"l{len(reads)}",))
+            other.commit()
+        finally:
+            other.close()
+        reads.append(job)
+        return original(path, job)
+    monkeypatch.setattr(T, "brief_text_at", read_while_writing)
+    ingest._fill_trace(con, now=dt.datetime(2026, 12, 28, 12, tzinfo=dt.timezone.utc), days=7)
+    assert reads and len(con.execute("SELECT * FROM tune").fetchall()) == len(reads)
+    assert con.execute("SELECT repo FROM jobs WHERE job='bf-hold-1228'").fetchone()[0] == "foo"

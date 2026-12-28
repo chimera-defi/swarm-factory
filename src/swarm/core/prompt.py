@@ -8,6 +8,7 @@ other prompt text: `job_tail` for the closing rules, any other name for the brie
 at prompt-build time only; the queued brief file is never rewritten."""
 import ast, hashlib, json, os, pathlib, re, subprocess
 
+from swarm.core import brief as _brief
 from swarm.core import config as _config
 from swarm.core import settings
 from swarm.core.paths import CHAIN, CODE, ROOT  # noqa: F401
@@ -511,6 +512,56 @@ def _with_requirements(out, brief, kind, cwd=None):
     return out if not note or note in out else out.rstrip("\n") + "\n" + note + "\n"
 
 
+def _git_out(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _brief_paths(brief):
+    headers, body = _brief.parse_headers(brief or "")
+    raw = headers.get("paths", "")
+    return ({x for x in re.split(r"[,\s]+", raw.strip()) if x} if raw else _brief.body_write_files(body))
+
+
+def branch_notes(brief, cwd=None):
+    """Tell a build job which unmerged lane/ branches already change files its brief names."""
+    if cwd is None:
+        m = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t]*$", brief or ""); cwd = os.path.expanduser(m[1].strip()) if m else ""
+    top = _git_out(cwd, "rev-parse", "--show-toplevel").strip() if cwd and os.path.isdir(cwd) else ""
+    base = next((b for b in ("main", "master", "origin/main", "origin/master")
+                 if cwd and _git_out(cwd, "rev-parse", "--verify", "--quiet", f"{b}^{{commit}}").strip()), "")
+    named = {x.removeprefix("./") for x in _brief_paths(brief)} if base and top else set()
+    root, rels = os.path.realpath(top) if top else "", set()
+    for x in named:
+        p = os.path.realpath(x if os.path.isabs(x) else os.path.join(root, x))
+        if p == root or p.startswith(root + os.sep): rels.add(os.path.relpath(p, root))
+    if not rels:
+        return ""
+    refs = _git_out(cwd, "for-each-ref", f"--no-merged={base}", "--format=%(refname:short)", "refs/heads/lane/").splitlines()
+    skip = re.compile(r"^lane/(?:rv\d*-|rvb-|hamster-rv|resb?-|rbb?-|train-|land-|split-|probe-)")
+    hits = []
+    for br in map(str.strip, refs):
+        if not br or skip.match(br): continue
+        files = set(_git_out(cwd, "diff", "--no-renames", "--name-only", f"{base}...{br}").splitlines())
+        ov = sorted(f for f in files if f in rels or any(f.startswith(n.rstrip("/") + "/") for n in rels))
+        if ov: hits.append((br, ov))
+        if len(hits) >= 8: break
+    if not hits: return ""
+    lines = [f"- {br}: {', '.join(fs[:8])}" for br, fs in hits]
+    return ("\nUnmerged lane/ branches already change files this brief names:\n" + "\n".join(lines)
+            + "\nCheck them before editing: if the work is already done there, report no-change and name the branch; "
+              "if the branch changes the same lines, build on that branch instead of duplicating it.\n")
+
+
+def _with_notes(out, brief, kind, cwd=None):
+    out = _with_requirements(out, brief, kind, cwd=cwd)
+    note = branch_notes(brief, cwd) if kind == "build" else ""
+    return out if not note or note in out else out.rstrip("\n") + "\n" + note
+
+
 def frame_version(name, entry):
     """Provenance version of a frame text: its arm name plus the sha256 of its effective head/tail."""
     return f"{name}:{text_sha(entry)}" if name and isinstance(entry, dict) else None
@@ -521,7 +572,7 @@ def wrap_version(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     c = conf()
     over = (opts or {}).get("frame")
     if not c.get("enabled", True) or over == "none":
-        return _with_requirements(brief, brief, kind, cwd), None, None
+        return _with_notes(brief, brief, kind, cwd), None, None
     out, name, used = brief, None, None
     fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
     if fr:
@@ -536,7 +587,7 @@ def wrap_version(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
             fname = _versioned(frame.get("name") or fname, frame.get("version"))
             if not already(brief, frame) and ab_on(task_id, c.get("ab")):
                 out, name, used = apply(brief, frame), fname, frame
-    out = _with_requirements(out, brief, kind, cwd)
+    out = _with_notes(out, brief, kind, cwd)
     if deepseek(L):
         out = _deepseek_line(c, out)
     if kind == "build" and c.get("context_pack") and deepseek(L) and trial_arm(task_id, "context-pack"):

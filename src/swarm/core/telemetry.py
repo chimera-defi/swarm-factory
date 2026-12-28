@@ -3,7 +3,7 @@ Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day/lane_m
 Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v<N>.bak); `swarm telemetry backfill` fills old rows NULL-only.
 ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and the runner's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
-import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
+import collections, datetime as dt, fcntl, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
 
 from swarm.core import brief as _brief
 from swarm.core import config as routing
@@ -245,8 +245,18 @@ def ready():
     written, stamp = lambda p: p.stat().st_mtime, ROOT / _ingest.STAMP
     last = read(stamp, written)
     if db_path().exists() and read(sr.status_file(ROOT), written) <= last: return
-    try: _ingest.ingest(); _ingest.ingest_failures()
-    except sqlite3.OperationalError as e: print(f"telemetry is busy ({e}): showing what is already recorded", file=sys.stderr)
+    try: lock = open(ROOT / _ingest.LOCK, "a")
+    except OSError: lock = None
+    if lock is not None:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: lock.close(); return   # another reader is already ingesting: show what is recorded now
+    try:
+        try: _ingest.ingest(); _ingest.ingest_failures()
+        except sqlite3.OperationalError as e: print(f"telemetry is busy ({e}): showing what is already recorded", file=sys.stderr)
+    finally:
+        if lock is not None:
+            try: fcntl.flock(lock, fcntl.LOCK_UN)
+            finally: lock.close()
 
 def db_path(root=None):
     """The unified telemetry db path: root (or this module's ROOT) / telemetry.db."""
