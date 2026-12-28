@@ -105,7 +105,7 @@ def test_a_random_key_with_a_known_substring_is_still_flagged():
     sk_key = "sk-" + rand(4) + "1234" + rand(12)
     assert privacy.privacy_unsafe("key = " + sk_key)
     assert leaks._look("key = " + sk_key) == "api key / token"
-    api_key = rand(4) + "abcd" + rand(20)
+    api_key = rand(4) + "abcd7" + rand(19)   # the assignment rule needs a digit; 1.6% of all-random keys had none
     assert len(api_key) == 28
     assigned = "api_key = " + api_key
     assert privacy.privacy_unsafe(assigned)
