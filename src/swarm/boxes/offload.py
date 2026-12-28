@@ -164,9 +164,18 @@ def ssh_open():
 def box_available():
     """Some box provider can take a job now."""
     return ssh_open() or agent37_open() or bool(_own_providers())
+def other_box_open(lane, task, tree, limited):
+    """True when the other box kind can take this lane now: the job goes there instead of holding the lane."""
+    if limited == "ssh": return agent37.available() and not pools.box_limited(lane, "agent37")   # a full pool is only a wait, not a reason to hold the lane
+    return "ssh" in provider_names() and bool(tree) and not pools.box_limited(lane, "ssh") and ssh_may(lane, task, tree)
+def box_free_limit(lane, task, tree, box, line):
+    """A free usage limit seen on a box: each box kind has its own address, so its own allowance. Limit that kind for this lane; True when the job can go to the other kind."""
+    if not line or box not in ("ssh", "agent37"): return False
+    pools.limit_box(lane, box, pools.free_reset(line) - time.time())
+    return not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only")) and other_box_open(lane, task, tree, box)
 def box_slot_free(lane=None):
     ssh_ok = ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
-    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37_open() and A37_SLOTS.free()) or any(p.slot_free() for p in _own_providers())
+    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37_open() and not (lane and pools.box_limited(lane, "agent37")) and A37_SLOTS.free()) or any(p.slot_free() for p in _own_providers())
 def offload_why(lane, task=None, tree=None):
     if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
     if task and a37_only(task, tree) and not (agent37_open() or _own_providers(private=True) or ssh_first(lane, task, tree)): return ""   # no private-capable box: run on host, never starve waiting for one
@@ -431,6 +440,7 @@ def _provider_order(job, only, restart):
     for n in dict.fromkeys(provider_names(only)):
         p = found.get(n)
         if p is None: why.append(f"{n}: " + broken.get(n, "no such provider file"))
+        elif pools.box_limited(getattr(job, "lane", ""), n): why.append(f"{n}: free limit used up")
         elif restart and not p.SURVIVES_RESTART: why.append(f"{n}: restart drain")   # the next runner could not adopt the job
         elif not p.PRIVATE and a37_only(job.task, job.tree): why.append(f"{n}: may not hold private code")
         elif not p.ready(job): why.append(f"{n}: not ready" + (f" ({agent37.HALT[0] or 'no key or low balance'})" if n == "agent37" else f" ({down})" if n == "ssh" and (down := ssh_down()) else ""))
@@ -568,10 +578,9 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
         if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
         model = task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")
-        free_ssh = p == "ssh" and rc != 0 and any("free usage limit reached" in ln.lower() for ln in _run.provider_error_lines(text or "", lane, model))   # a provider error line, not prose quoting it
-        if free_ssh: pools.limit_box(lane, "ssh")
+        free_elsewhere = rc != 0 and box_free_limit(lane, task, tree, p, _run.free_limit_line(text or "", lane, model))
         if rc != 0 and _run.model_tool_run(task, lane):
-            if free_ssh and not (task.get("ssh_only") or o.get("ssh_only")) and agent37.available() and time.time() >= pools.paused.get("agent37", 0) and A37_SLOTS.free():
+            if free_elsewhere:
                 state = "requeued"; task.pop("quota_line", None)
             elif _run.quota_check(task, lane, text, rc, model): state = "quota"
         if task.get("keep") and (state != "ok" or (_run.git(tree[1], "rev-parse", "HEAD") == task.get("start") and not _run.git(tree[1], "status", "--porcelain"))):
@@ -720,8 +729,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
     log = _run.OUT / f"{task['id']}.{lane}.log"; box_text = ""
     def box_quota_line():
         lines = [ln for ln in _run.provider_error_lines(box_text, lane, model) if _run.QUOTA.search(ln) or _run.CONCURRENCY.search(ln)]
-        if not lines and "Free usage limit reached" in (fin := _run.final_process_error(box_text)): lines = [ln for ln in fin.splitlines() if "Free usage limit reached" in ln] or ["Free usage limit reached"]
-        return lines[0] if lines else ""
+        return lines[0] if lines else _run.free_limit_line(box_text, lane, model)
     def hold_lane_for_quota(qline):
         task["quota_line"] = qline; _run.quota_hold(lane, task, qline, "box quota", box=True)
     no_fb = object(); no_fresh = object()

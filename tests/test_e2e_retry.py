@@ -896,8 +896,8 @@ def test_a_balance_402_holds_the_lane_or_gateway_even_with_a_live_probe_marker(s
     assert saved["holds"].get("free", 0) > time.time() + 4 * 3600
 
 
-def test_a_zen_free_limit_stream_error_holds_the_free_gateway_for_the_balance_hold(swarm_stack, fake_bin, monkeypatch):
-    """Real OpenCode Zen text (12-26 free-lane 402 run): a free-tier limit is a balance-class 402, not a 15-min backoff."""
+def test_a_zen_free_limit_stream_error_holds_the_lane_until_the_utc_reset(swarm_stack, fake_bin, monkeypatch):
+    """Real OpenCode Zen text (12-26 free-lane run): a free-tier limit is a daily allowance, not an empty balance."""
     real = ('timestamp=2026-12-26T09:54:51.647Z level=ERROR run=b6b0f55c message="stream error" providerID=opencode '
             'modelID=deepseek-v4.1-flash-free session.id=ses_d4e39bd77ffeMS0bNqOXVnvTIJ small=false agent=build mode=primary '
             'error.error="AI_APICallError: Free usage limit reached. This workspace has OpenCode Go: switch to an OpenCode Go model '
@@ -906,12 +906,17 @@ def test_a_zen_free_limit_stream_error_holds_the_free_gateway_for_the_balance_ho
     root, run = boot(stack, fake_bin)
     healthy_host(monkeypatch, run, stack.load("swarm.boxes.offload"))
     fake_bin.add("opencode", f"echo '{real}'; exit 1")
-    state, _, _ = run.run("free", {"id": "t402-zen", "cwd": str(root), "brief": "x\n", "opts": {}})
+    task = {"id": "t402-zen", "cwd": str(root), "brief": "x\n", "opts": {}}
+    state, _, _ = run.run("free", task)
     assert state == "quota", state
+    run._execute.quota_hold("free", task, task["quota_line"])   # what the finisher does with a quota state
+    (root / "live" / "free").write_text("")   # a later probe marker does not lift it
     assert run.pools.hold_active("free", time.time()), (run.paused, run.hold_causes)
-    assert run.hold_causes.get("zen-free") == "credit", run.hold_causes
-    assert run.paused["zen-free"] > time.time() + 4 * 3600, run.paused
-    assert run.pools.hold_active("free", time.time() + 3600), "one 402 stops the next takes for the hold, not 15 min"
+    reset = (time.time() // 86400 + 1) * 86400
+    assert run.hold_causes.get("free") == "free-limit", run.hold_causes
+    assert reset <= run.paused["free"] <= reset + 120, run.paused
+    assert not run.paused.get("zen-free"), "the gateway other lanes share is not held"
+    assert not run.pools.balance_held("free"), "not labelled credit"
 
 
 def test_stale_retry_skips_failures_but_allows_restart_kills(swarm_stack, monkeypatch):

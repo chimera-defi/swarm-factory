@@ -57,7 +57,8 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
     """Pause or back off the lane or its gateway for a quota line; the box path files its own hold fields first."""
     provider = pools.LANES[lane][1]; L = pools.R["lanes"].get(lane, {})
     raw = qline or ""; conc = bool(_run.CONCURRENCY.search(raw)) or bool(task.get("conc")); qline = " ".join(raw.split())[:160]
-    lane_only = _run.quota_lane_only(task, L, lane)
+    free = bool(pools.FREE_LIMIT.search(raw))   # a free tier's daily allowance: this lane only, until it resets, never a credit hold
+    lane_only = free or _run.quota_lane_only(task, L, lane)
     if box and lane_only: task["lane_hold"] = True
     key = lane if lane_only else (provider or lane); pools.held_at[key] = time.time()
     if conc:
@@ -68,9 +69,10 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
             pools.conc_backoff[gk] = min(300, b * 2); hold = time.time() + b
     else:
         hold = (pools.pool_hold(L, qline) if "pool" in L else None) if box else task.get("hold")
-    if hold and not pools.long_hold_backed(lane, hold):
+    if free: hold = pools.free_reset(raw)
+    elif hold and not pools.long_hold_backed(lane, hold):
         _run.note(lane, "-", f"{provider} quota line not backed by the Go meter: no long hold", qline); hold = None
-    cause = "balance-lane" if lane_only else ("concurrency" if conc else "quota")
+    cause = "free-limit" if free else "balance-lane" if lane_only else ("concurrency" if conc else "quota")
     if pools.hold_causes.get(key) in pools.BALANCE_CAUSES and time.time() < pools.paused.get(key, 0): cause = pools.hold_causes[key]
     live = ROOT / "live" / lane
     if not hold and time.time() < pools.paused.get(key, 0):

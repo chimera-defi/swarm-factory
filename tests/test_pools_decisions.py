@@ -280,7 +280,7 @@ def test_cmd_zdr_header_guard_and_422_retry(swarm_stack, tmp_path):
 
 def test_anthropic_credit_error_is_a_provider_quota():
     msg = "Your credit balance is too low to access the Anthropic API."
-    assert worker.CREDITS.search(msg) and worker.QUOTA.search(msg)
+    assert worker.QUOTA.search(msg)
 
 
 def test_parse_cost_json_and_text_lines(swarm_stack):

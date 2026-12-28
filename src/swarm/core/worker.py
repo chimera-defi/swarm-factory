@@ -848,7 +848,7 @@ def worker(lane):
         _run.BOXED.pop(task["id"], None); _finish(lane, task, state, got, log, start)
 RATE = re.compile(r"rate.?limit|too many requests", re.I)
 OUTAGE = re.compile(r"model_unavailable|model not found|(?:http|status(?:[ _]?code)?|error)\W{0,8}5\d\d\b|(?<![\w=])5\d\d\b|overloaded|Service Unavailable", re.I)
-CREDITS = re.compile(r"CREDIT_DEPLETED|(?:HTTP|status(?:[ _]?code)?|error)\W{0,8}402\b|payment required|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance (is )?(empty|exhausted)|credit balance is too low|out of credits|quota exceeded|Free usage limit reached", re.I)
+CREDITS = re.compile(r"CREDIT_DEPLETED|(?:HTTP|status(?:[ _]?code)?|error)\W{0,8}402\b|payment required|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance (is )?(empty|exhausted)|credit balance is too low|out of credits|quota exceeded", re.I)
 PROVIDER_ERR = re.compile(r"(?:http|status(?:[ _]?code)?|error)\W{0,8}(429|5\d\d)\b|(?<![\w=])(429|5\d\d)\b|overloaded|timeout|connection reset|Endpoint is unavailable|model_call_unavailable|model_reply_empty|Unexpected server error|Upstream request failed|Internal Server Error|\bunavailable\b", re.I)
 RESET = re.compile(r"\b(?:reset )?in (?=\d)(?:(\d+) hours?)?\s*(?:(\d+) min(?:ute)?s?)?\s*(?:(\d+) sec(?:ond)?s?)?", re.I)
 RESET_AT = re.compile(r"resets?(?: at)?\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)", re.I)
@@ -935,6 +935,12 @@ def _retry_error(text, lane, model):
         return lines[-1]
     return ""
 
+def free_limit_line(text, lane, model):
+    """The provider or CLI error line saying a free usage limit is used up, also the plain last error that names no model; "" otherwise."""
+    fin = final_process_error(text)
+    for block in provider_error_lines(text, lane, model) + ([fin] if not OC_MODEL.search(fin) else []):
+        if pools.FREE_LIMIT.search(block): return " ".join(block.split())   # one line, keeping a reset named on the next one
+    return ""
 def tool_errors(text, lane, model):
     text = _tp.oc2_plain(text)
     if not tools.of(_lane_conf(lane)).any_model: return text[-2000:]
@@ -949,9 +955,10 @@ def quota_lane_only(task, L, lane):
     return bool(task.get("lane_hold")) or _run.routing.lane_is_paid(L, lane)
 def quota_check(task, lane, text, rc, model):
     L = _lane_conf(lane); lines = provider_error_lines(text, lane, model)
-    qline = next((ln for ln in lines if QUOTA.search(ln)), "")
+    qline = next((ln for ln in lines if QUOTA.search(ln)), "") or (free_limit_line(text, lane, model) if rc else "")
     conline = next((ln for ln in lines if CONCURRENCY.search(ln)), "")
     cline = next((ln for ln in tool_errors(text, lane, model).splitlines() if CREDITS.search(ln)), "") if rc else ""
+    if pools.FREE_LIMIT.search(cline): qline, cline = qline or cline, ""   # a used-up free allowance is not an empty balance, whatever status it carries
     credit = bool(cline); quota = credit or (rc != 0 and (bool(qline) or bool(conline)))
     lane_only = quota and quota_lane_only(task, L, lane)
     if quota: task["quota_line"] = qline or cline or conline

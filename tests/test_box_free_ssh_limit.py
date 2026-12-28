@@ -86,3 +86,68 @@ def test_prose_quoting_the_free_limit_does_not_limit_ssh(swarm_stack, tmp_path, 
     assert state == "requeued"
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (0, 0, 0))
     assert offload.offload_why("free", task, tree) == "ssh box limited"
+
+
+def test_free_reset_is_the_named_wait_or_the_next_utc_midnight(swarm_stack):
+    from conftest import lane
+    st = swarm_stack({"free": lane(model="f/m", gateway="g")})
+    st.load("run"); pools = st.load("swarm.core.pools")
+    assert pools.free_reset("Free usage limit reached", now=86400 * 10 + 5) == 86400 * 11 + 60
+    assert pools.free_reset("Free usage limit reached. Resets in 2 hours", now=1000) == 1000 + 7200 + 10
+
+
+def test_an_agent37_free_limit_leaves_the_lane_on_ssh(swarm_stack):
+    from conftest import lane
+    st = swarm_stack({"free": lane(model="f/m", gateway="g")}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"]})
+    run = st.load("run")
+    from swarm.boxes import offload
+    pools = st.load("swarm.core.pools")
+    pools.limit_box("free", "agent37")
+    pools.save_pauses(); pools.paused.clear(); pools.load_pauses()
+    assert pools.box_limited("free", "agent37"), "the box hold outlives a restart"
+    assert not offload.other_box_open("free", {"id": "x", "opts": {}}, None, "ssh"), "both kinds used up: hold the lane"
+
+
+def test_a_plain_final_free_limit_error_is_a_quota_on_the_host(swarm_stack):
+    from conftest import lane
+    st = swarm_stack({"free": lane(tool="opencode", model="opencode/x-free", gateway="g", cost="free")})
+    run = st.load("run")
+    task = {"id": "plain", "opts": {}}
+    assert run.quota_check(task, "free", "Error: Free usage limit reached.", 1, "opencode/x-free")
+    run._execute.quota_hold("free", task, task["quota_line"])
+    assert run.hold_causes.get("free") == "free-limit" and not run.paused.get("g"), "a lane hold, not a credit hold on the gateway"
+
+
+def test_a_free_limit_on_one_box_kind_sends_the_job_to_the_other(swarm_stack, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"free": lane(model="f/m", gateway="g")}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"]})
+    st.load("run")
+    from swarm.boxes import offload
+    pools = st.load("swarm.core.pools")
+    monkeypatch.setattr(offload, "ssh_may", lambda *a: True)
+    line = "Error: Free usage limit reached."
+    assert offload.box_free_limit("free", {"id": "a", "opts": {}}, ("r", "t"), "agent37", line)
+    assert pools.box_limited("free", "agent37")
+    assert not offload.box_free_limit("free", {"id": "a", "opts": {}}, ("r", "t"), "ssh", line), "both used up"
+    assert not offload.box_free_limit("free", {"id": "a", "opts": {"ssh_only": True}}, ("r", "t"), "ssh", line)
+
+
+def test_a_free_limit_with_a_402_status_is_not_credit_and_keeps_its_named_reset(swarm_stack):
+    from conftest import lane
+    st = swarm_stack({"free": lane(tool="opencode", model="opencode/x-free", gateway="g", cost="free")})
+    run = st.load("run")
+    task = {"id": "p", "opts": {}}
+    assert run.quota_check(task, "free", "Error: HTTP 402 Free usage limit reached.", 1, "opencode/x-free")
+    assert not run.paused.get("g") and not run.paused.get("free"), "no credit hold"
+    assert "2 hours" in run.free_limit_line("Error: Free usage limit reached.\n  Resets in 2 hours", "free", "opencode/x-free")
+    assert not run.free_limit_line("Error: providerID=opencode modelID=other Free usage limit reached.", "free", "opencode/x-free")
+
+
+def test_a_full_agent37_pool_does_not_hold_the_lane(swarm_stack, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"free": lane(model="f/m", gateway="g")}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"]})
+    st.load("run")
+    from swarm.boxes import offload
+    monkeypatch.setattr(offload.agent37, "available", lambda: True)
+    monkeypatch.setattr(offload.A37_SLOTS, "free", lambda: False)
+    assert offload.box_free_limit("free", {"id": "a", "opts": {}}, None, "ssh", "Error: Free usage limit reached.")

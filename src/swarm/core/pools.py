@@ -22,6 +22,7 @@ lock = threading.RLock()
 _used = {}   # lane -> (read at, answer): used_up() caches for _run.USED_TTL s
 _PAUSES = "pauses.json"
 BOX_LIMIT_S = 3600
+FREE_LIMIT = re.compile(r"free usage limit reached|FreeUsageLimit", re.I)
 _GO_WINS = _quota.GO_WINS
 _RATE_429 = re.compile(r"\b429\b|too many requests", re.I)
 _NUM = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
@@ -367,6 +368,12 @@ def pool_hold(L, text):
     if rs is not None: return time.time() + rs + 10
     return _run.routing.reset_window(L["reset"], time.time())[1] if L.get("reset") else None
 
+def free_reset(text, now=None):
+    """When a free usage limit lifts: the reset the error names, else the next 00:00 UTC (the provider counts free calls per UTC day)."""
+    now = time.time() if now is None else now
+    rs = _run.reset_s(text or "")
+    return now + rs + 10 if rs is not None else (now // 86400 + 1) * 86400 + 60
+
 def box_key(lane, box="ssh"):
     return f"{lane}:{box}"
 
@@ -384,7 +391,7 @@ def limit_box(lane, box="ssh", cooldown=None):
 def save_pauses():
     """Pool gateways' and lanes' holds and window counts to pauses.json: a restart does not unpause a held gateway or lane."""
     gws = {l["gateway"] for l in R["lanes"].values() if l.get("gateway")}
-    keys_ok = gws | set(R["lanes"]) | {box_key(n) for n in R["lanes"]}
+    keys_ok = gws | set(R["lanes"]) | {box_key(n, b) for n in R["lanes"] for b in ("ssh", "agent37")}
     with lock:
         now = time.time()
         held = {g: t for g, t in paused.items() if g in keys_ok and t > now}
@@ -405,9 +412,9 @@ def balance_held(lane, now=None):
     return any(k and hold_causes.get(k) in BALANCE_CAUSES and paused.get(k, 0) > now for k in (lane, gw))
 
 def hold_active(lane, now=None):
-    """True when a hold blocks this lane now: a balance/credit hold always holds until it expires, other holds yield to a live answer."""
+    """True when a hold blocks this lane now: a balance/credit or free-limit hold always holds until it expires, other holds yield to a live answer."""
     now = time.time() if now is None else now
-    return balance_held(lane, now) or (lane_hold_until(lane) > now and not _run.live_ok(lane))
+    return balance_held(lane, now) or (lane_hold_until(lane) > now and (hold_causes.get(lane) == "free-limit" or not _run.live_ok(lane)))
 
 def load_pauses():
     try: d = json.loads((_run.ROOT / _PAUSES).read_text())
