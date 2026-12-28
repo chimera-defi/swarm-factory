@@ -225,7 +225,8 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
     f = f"{TMP}/{tid}.bundle"
     extra = (["HEAD"] if at == "-" else [at]) if own_head else []
     refs = list(dict.fromkeys([*moved, *([mine] if own else []), *extra]))
-    size = devin.size_reply(b.drs, did, f"cd {w} && git bundle create -q {f} {shlex.join([*refs, *('^' + s for s in got['excl'])])} >/dev/null 2>&1; echo '<<<'$(cat {f} 2>/dev/null | wc -c)'>>>'", 300, f"bundle creation {f}")
+    excludes = shlex.join(got["excl"])
+    size = devin.size_reply(b.drs, did, f"cd {w} && rm -f {f}; E=; for s in {excludes}; do git cat-file -e \"$s^{{commit}}\" 2>/dev/null && E=\"$E ^$s\"; done; git bundle create -q {f} {shlex.join(refs)} $E >/dev/null 2>&1 || git bundle create -q {f} {shlex.join(refs)} >/dev/null 2>&1; echo '<<<'$(cat {f} 2>/dev/null | wc -c)'>>>'", 300, f"bundle creation {f}")
     cap = getattr(b, "MAX_IN", devin.MAX_IN)
     if cap is not None and size > cap:
         if moved: got["error"] = f"bundle {size} bytes over {cap}"
@@ -506,7 +507,8 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     if lane_refs is not None and history:
         own_cmd = (f"cur=$(git symbolic-ref -q --short HEAD || true); if [ \"$cur\" = {shlex.quote(branch)} ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; base=$(cat {TMP}/{tid}.base); "
                    f"if [ \"$(git rev-parse HEAD)\" != {shlex.quote(head)} ] && [ \"$base\" != {shlex.quote(head)} ]; then git branch -f swarm-own-tmp HEAD >/dev/null 2>&1 && git rebase --rebase-merges --onto {shlex.quote(head)} \"$base\" swarm-own-tmp >/dev/null 2>&1 && git diff --name-only {shlex.quote(head)} \"$base\" > {TMP}/{tid}.setup && ! git diff --name-only {shlex.quote(branch)} HEAD | grep -qvxFf {TMP}/{tid}.setup && "
-                   f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > {TMP}/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; fi; ")
+                   f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > {TMP}/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; "
+                   f"elif [ -n \"$cur\" ] && [ \"${{cur#lane/}}\" != \"$cur\" ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; fi; ")
     sampler = base64.b64encode(BOX_SAMPLER.encode()).decode()
     run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > {TMP}/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > {TMP}/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
     if attach: out = b.bg_wait(did, attach["bg"], attach["end"])

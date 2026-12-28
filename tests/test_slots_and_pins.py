@@ -354,6 +354,15 @@ def test_negated_or_read_only_mentions_and_plain_origin_do_not_pin(repo):
         assert need(body), body
 
 
+def test_a_negated_host_mention_does_not_pin_the_brief_to_the_host(repo):
+    repo_dir, run = repo
+    need = lambda body: run.host_need("fix-b", str(repo_dir), body, {"where": "host"})
+    assert need("Do not run swarm status; fix a.txt and commit.") == "", "a forbidden host tool asks for nothing here"
+    assert need("Never use this machine; fix a.txt and commit.") == "", "a negated host word is not a host need"
+    assert need("Run swarm status and report.") == "uses swarm status"
+    assert need("Fix f on this host.") == "says this host"
+
+
 def test_add_and_show_print_the_same_host_only_reason(swarm_stack, tmp_path, monkeypatch, capsys):
     import argparse, types
     st = swarm_stack({"free": lane()})

@@ -31,7 +31,7 @@ def _env_path():
 PATH = _INIT_PATH = _env_path()
 LANE_KEYS = {"tool", "model", "gateway", "privacy", "cap", "time_limit_s", "cost"}
 # Brief header keys: one list. The swarm CLI (KEYS/OPTIONAL), the runner (OPT_LINE/HEADER_KEYS) and core.history (OPTION_RE) build theirs from it.
-HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier priority pri session keep variant speed parallel frame consumes scratch check output review worktree branch campaign campaign_from timeout after repo commit privacy media preflight".split())
+HEADER_KEYS = frozenset("cwd lane where host_why by run collect paths model tier priority pri session keep variant speed parallel frame consumes scratch check output review worktree branch campaign campaign_from timeout after repo commit privacy media cache preflight".split())
 OPTIONAL_KEYS = HEADER_KEYS - {"cwd", "lane"}   # header lines that may follow the cwd:/lane: pair
 # Scheduler/tool tuning knobs live in routing.json "tuning" (or the matching schedule/limits/tick key); these are only fallbacks for older configs.
 TUNING_DEFAULTS = {
@@ -382,12 +382,60 @@ def validate(cfg):
     return _validate_routing(cfg)
 
 
-def _read(path):
+_REQUIRED_SECTIONS = frozenset(("lanes", "kinds", "repos", "schedule"))
+
+
+def _optional_error_path(msg, cfg):
+    """The (path, list key) an error names when it belongs to an optional top-level section, else None."""
+    m = re.match(r"([A-Za-z_][\w.-]*)(?:\[([^\]]*)\])?", msg)
+    if not m:
+        return None
+    parts = m.group(1).split(".")
+    if parts[0] in _REQUIRED_SECTIONS or parts[0] not in cfg:
+        return None
+    return parts, m.group(2)
+
+
+def _drop_key(cfg, parts, key):
+    node = cfg
+    for p in parts[:-1]:
+        if not isinstance(node, dict) or p not in node:
+            return False
+        node = node[p]
+    if not isinstance(node, dict) or parts[-1] not in node:
+        return False
+    if key is None:
+        node.pop(parts[-1]); return True
+    holder = node[parts[-1]]
+    if isinstance(holder, list) and key.isdigit() and int(key) < len(holder):
+        holder.pop(int(key)); return True
+    if isinstance(holder, dict) and key in holder:
+        holder.pop(key); return True
+    return False
+
+
+def _warn_optional(cfg, errors):
+    """Drop bad optional keys with a warning (defaults apply); return the errors that still stop the load."""
+    remaining, dropped = [], set()
+    for msg in errors:
+        path = _optional_error_path(msg, cfg)
+        ident = (tuple(path[0]), path[1]) if path else None
+        if ident and (ident in dropped or _drop_key(cfg, *path)):
+            dropped.add(ident)
+            print(f"routing file warning: ignoring bad optional key: {msg}", file=sys.stderr)
+        else:
+            remaining.append(msg)
+    return remaining
+
+
+def _read(path, lenient=False):
     try:
         r = json.loads(pathlib.Path(path).read_text())
     except Exception as e:
         raise SystemExit(f"routing file {path} is bad: {type(e).__name__}: {e}")
     errors = validate(r)
+    if errors and lenient and isinstance(r, dict):
+        errors = _warn_optional(r, errors)
     if errors:
         raise SystemExit(f"routing file {path} is bad: " + "; ".join(errors))
     r["repos"]["workspace"] = os.path.expanduser(r["repos"].get("workspace") or "~")
@@ -410,7 +458,7 @@ def load(path=None, strict=None):
     base_path = active_path()
     target = base_path if path is None else path
     try:
-        return _read(target)
+        return _read(target, lenient=not strict and path is None)
     except (SystemExit, ValueError) as bad:
         if strict or pathlib.Path(target) != base_path:
             raise
@@ -614,19 +662,23 @@ ALREADY_DONE_TEXT = re.compile(
     r"|\balready (?:integrated|merged|carry|carries)\b)")
 VERDICT_BRIEF_TEXT = re.compile(
     r"(?i)(read-only outside this worktree|change nothing and end with a verdict"
-    r"|verdict (?:at most|of at most) \d+ lines: holds|receipts that hold or fail"
+    r"|verdict (?:under|at most|of at most|in at most) \d+ lines|receipts that hold or fail"
     r"|verify the receipt is still on main)")
 
+REPORT_OUTPUT_ASK = re.compile(r"(?i)\b(?:report|output|verdict)\b[^\n]{0,40}\b(?:at most|under|of at most|in at most)\s+\d+\s+lines\b")
+COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
+CRASH_ENDING = re.compile(r"(?i)(?:\bcrashed\b|^\s*(?:error|fatal|traceback|exception)\s*:|\b(?:box|agent|job)\s+error\b|\b(?:timed|time)\s*out\b)", re.M)
 
-VERDICT_GIVEN = re.compile(r"(?i)\b(?:verdict|holds?|regressed)\b")
+
+VERDICT_GIVEN = re.compile(r"(?im)(?:\bverdict\b|^[^\w\n]*(?:holds?|regressed)\b)")
 
 
 def verdict_answer(brief, log_text):
     """True when the brief's own contract ends in a verdict with nothing changed (receipt audit, regression check) and the
     job's last message gives one: that is the answer, not a lane no-op. An empty or crashed ending is not an answer."""
     if not VERDICT_BRIEF_TEXT.search(brief or "") or re.search(r"(?m)^Do these \d+ briefs in order", brief): return False   # a merged brief holds other jobs too
-    final = (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:]
-    return bool(VERDICT_GIVEN.search("\n".join(l for l in final.splitlines() if not l.startswith("box-"))))
+    final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if not l.startswith("box-"))
+    return bool(final) and not CRASH_ENDING.search(final) and bool(VERDICT_GIVEN.search(final))
 
 
 NOT_FOUND_TEXT = re.compile(r"(?i)\b(?:could\s*not find|couldn't find|cannot find|can't find|unable to find|blocked|no host data)\b")
@@ -672,6 +724,16 @@ def nochange_reported(log_text):
 def allow_nochange_answered(brief, log_text=""):
     """True when the brief allows no change and the job reports exactly that: the report is the valid result."""
     return brief_allows_nochange(brief) and nochange_reported(log_text)
+
+
+def output_answer(brief, log_text=""):
+    """True when a brief that asks for a bounded report/output/verdict answer got one: a committed report, a verdict
+    or a stated no-change ending is the answer, not a lane no-op. An empty or crashed ending is not an answer."""
+    if not REPORT_OUTPUT_ASK.search(brief or ""): return False
+    if verdict_answer(brief, log_text): return True
+    final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if l.strip() and not l.startswith("box-"))
+    if not final or CRASH_ENDING.search(final): return False
+    return bool(NOCHANGE_REPORTED.search(final) or COMMIT_GIVEN.search(final))
 
 
 def rulings_wanted(jid, brief):

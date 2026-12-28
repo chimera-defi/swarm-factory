@@ -6,7 +6,8 @@ from swarm.core import history
 from swarm.core import pools, settings
 from swarm.core.landing import proof, ready, restack, state as landing_state
 from swarm.core.landing.resolve import _git, _review_refs, _run   # the train's git helpers, one copy in the package
-from swarm.core.landing.testcmd import _tests_for, _uv_pytest
+from swarm.core.boxcmd import _uv_pytest, box_cmd
+from swarm.core.landing.testcmd import _tests_for
 from swarm.core.paths import ROOT
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
@@ -67,9 +68,7 @@ def _box_setup(cmd, wt, backend):
     _stop = _ROUTING_LOAD()["schedule"].get("load_stop", os.cpu_count()); prepared = _JOB.prepare(str(wt), backend, branches=branches, history=bool(branches), load_stop=_stop, other_running=lambda: any((ROOT / "live").glob("*.start")))
     return branches, prepared
 
-def _box_cmd(cmd, wt):
-    """The command as a box runs it: its system python3 has no pytest and does not see the synced .venv, uv sees both. The config stays here."""
-    return re.sub(r"^python3 -m pytest\b", _uv_pytest(wt), cmd)
+_box_cmd = box_cmd
 
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
 

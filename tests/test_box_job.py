@@ -801,6 +801,23 @@ def test_a_box_brief_names_the_job_worktree_as_the_current_folder(tmp_path):
     assert "job is ./reports/X.tsv" in shown and f"{tree[1]}-retry/a.txt" in shown and pins.box_brief(line, []) == line
 
 
+def test_a_box_brief_names_host_home_paths_under_the_job_home_not_the_host_home(tmp_path):
+    from swarm.boxes import pins
+    home = tmp_path / "root"
+    body = f"Read {home}/sib/notes.md and {home}/.config/crss/x.json, then fix it.\nTree {tmp_path}/other/a.txt stays."
+    shown = pins.box_brief(body, [], str(tmp_path / "repo"), home=home)
+    assert "~/sib/notes.md" in shown and "~/.config/crss/x.json" in shown and str(home) not in shown
+    assert f"{tmp_path}/other/a.txt" in shown
+
+
+def test_a_box_brief_names_root_paths_under_the_job_home(tmp_path):
+    from swarm.boxes import pins
+    body = "Read /root/sib/notes.md and /root/.config/crss/x.json, then fix it.\nTree %s/other/a.txt stays." % tmp_path
+    shown = pins.box_brief(body, [], str(tmp_path / "repo"))
+    assert "~/sib/notes.md" in shown and "~/.config/crss/x.json" in shown and "/root/" not in shown
+    assert str(tmp_path / "other/a.txt") in shown
+
+
 def test_env_only_secret_is_scrubbed_from_box_failure_notes(swarm_stack, tmp_path, monkeypatch):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})

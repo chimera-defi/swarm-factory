@@ -1,4 +1,6 @@
 """ops_loop.py runs a pass only for arguments it knows (12-23: --help ran a full real pass)."""
+import os
+
 import pytest
 
 from conftest import lane
@@ -936,3 +938,17 @@ def test_add_and_status_name_a_disk_hold(swarm_stack, tmp_path, monkeypatch, cap
     sw.cmd_status(argparse.Namespace(ids=["held"], json=False, all=False))
     out = capsys.readouterr().out
     assert "held: " in out and "tidy.min_free_pct 15%" in out
+
+
+def test_add_eta_gives_a_range_allowing_jobs_placed_ahead(tmp_path, monkeypatch):
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    for i in range(3):
+        (tmp_path / "queue" / f"j-{i}.md").write_text(f"cwd: /tmp\nlane: any\nWait {i}.\n")
+        os.utime(tmp_path / "queue" / f"j-{i}.md", (1000 + i, 1000 + i))   # queue order is by age: two files written in one clock tick tie
+    monkeypatch.setattr(sw, "drain_rate", lambda: 6.0)
+    eta = sw.queue_eta("j-2")
+    assert "ETA ~30 min to ~60 min (allowing jobs placed ahead" in eta, eta
+    monkeypatch.setattr(sw, "drain_rate", lambda: 1.0)
+    monkeypatch.setattr(sw, "median_wait", lambda kind: 300)
+    eta = sw.queue_eta("j-2")
+    assert "ETA ~15 min to ~30 min (allowing jobs placed ahead" in eta, eta

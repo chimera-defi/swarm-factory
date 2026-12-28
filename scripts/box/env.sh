@@ -14,7 +14,7 @@ def line(name, *values, array=False): print(f"{name}=({shlex.join(values)})" if 
 line("BOX", ssh.host().split("@")[-1]); line("ADMIN", str(ssh.cfg("admin")))
 line("SSH", *ssh._ssh_base()[:-1], array=True)
 line("POOLS", *settings.get("sandbox.ssh.pools"), array=True)
-line("MANIFEST", str(settings.path("sandbox.ssh.tools") or ""))
+line("MANIFEST", str(settings.path("sandbox.ssh.tools") or "")); line("LEASE_S", str(int(ssh.cfg("lease_s") or 10800)))
 PY
     ) || { echo "cannot read the swarm config" >&2; exit 2; }
     eval "$out"
@@ -22,15 +22,17 @@ PY
   [[ -n ${BOX:-} ]] || { echo "no box: set sandbox.ssh.host in the swarm config, or copy box.env.example to box.env" >&2; exit 2; }
   [[ -n ${POOLS[*]:-} ]] || POOLS=(swarm)
   MANIFEST=${set_manifest:-${MANIFEST:-$here/tools.manifest}}
+  LEASE_S=${LEASE_S:-10800}
 }
 
 need_manifest() { [[ -r $MANIFEST ]] || { echo "no tool list at $MANIFEST: copy $here/tools.manifest.example and name it in sandbox.ssh.tools" >&2; exit 2; }; }
 
 lease() {   # lease a free job user of any configured pool: sets user and tok
   local pool
+  [[ $LEASE_S =~ ^[1-9][0-9]*$ ]] || { echo "invalid lease seconds: $LEASE_S" >&2; exit 2; }
   tok=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
   for pool in "${POOLS[@]}"; do
-    user=$("${SSH[@]}" "$ADMIN@$BOX" "sudo -n jobctl acquire $pool 900 $tok" </dev/null 2>/dev/null) && return || user=
+    user=$("${SSH[@]}" "$ADMIN@$BOX" "sudo -n jobctl acquire $pool $LEASE_S $tok" </dev/null 2>/dev/null) && return || user=
   done
   echo "no free job user on the box" >&2; exit 3
 }

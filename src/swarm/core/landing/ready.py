@@ -271,7 +271,7 @@ def base_of(repo, cache=None):
 def _job_states(root):
     out = {}
     for r in history.rows(history.status_file(root)):
-        if r.job_id != "-": out.pop(r.job_id, None); out[r.job_id] = r.status   # ordered by latest row
+        if r.job_id != "-" and not history._is_note(r): out.pop(r.job_id, None); out[r.job_id] = r.status   # ordered by latest row; a note row is not the job's outcome
     return out
 def _reap(root, repo, branch):
     """Merged/dropped branch detected: remove its clean idle worktree right away (reuse ops_loop tidy helper)."""
@@ -387,8 +387,7 @@ def _rows(repos=(), skip_no_code=True):
     dropped, unowned, two = dropped_branches(), config.unowned(), config.review_rule()[0]
     tstates = train_states(ROOT)
     cache, trees, vcache, attempts = {}, {}, {}, {}
-    try: out_names = sorted(p.name for p in (ROOT / "out").iterdir())
-    except OSError: out_names = []
+    out_names = listing(ROOT / "out")   # one frozenset: starting() hashes it once, not per verdict
     def verdict_cached(prefix, tid):
         if (prefix, tid) not in vcache: vcache[prefix, tid] = verdict(prefix, tid, names=out_names)
         return vcache[prefix, tid]

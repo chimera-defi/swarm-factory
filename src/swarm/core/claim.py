@@ -393,6 +393,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
     if yielding is True: return None
     yield_targets = pools.pool_yield_targets(lane, time.time()) if yielding == "share" else set()
     L = pools.R["lanes"].get(lane, {})
+    if pools.used_up(L, lane): return None
     payg_overflow = yielding == "share" and str(L.get("billing", "")).lower() == "payg"
     over_target = yielding == "share" and pools.over_quota_target(lane)
     pinned_only, pooled_lane = bool(L.get("pinned_only")), _run.pooled(lane)

@@ -143,6 +143,20 @@ def test_add_checks_a_named_file_in_the_commit_the_brief_names(swarm_stack, tmp_
     assert (st.root / "queue" / "rv-removed.md").exists()
 
 
+def test_missing_test_on_a_named_local_branch_does_not_warn(tmp_path):
+    from swarm.core.landing import state
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "sm-mycelium-branch-1226")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_mycelium.py").write_text("def test_x():\n    assert True\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "hold the test")
+    git(repo, "checkout", "-q", "main")
+    path = "tests/test_mycelium.py"
+    assert state.input_file_warnings(str(repo), f"Merge sm-mycelium-branch-1226 and run {path}.") == []
+    assert any(path in w for w in state.input_file_warnings(str(repo), f"Run {path}."))
+
+
 def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys):
     st, sw = _cli(swarm_stack)
     repo = mkrepo(tmp_path / "repo")

@@ -66,3 +66,54 @@ def test_rv_branches_main_holds_are_not_unlanded(swarm_stack, tmp_path, monkeypa
     finally:
         con.close()
     assert _rows(root, repo, now) == []
+
+
+def test_rv_commit_cherry_picked_to_main_with_a_different_patch_is_not_unlanded(swarm_stack, tmp_path):
+    repo = mkrepo(tmp_path / "repos" / "picked")
+    swarm_stack({"a": lane()}, repos={"work": str(repo)})
+    root = tmp_path / "swarm"
+    root.mkdir(exist_ok=True)
+    (root / "STATUS.tsv").write_text("")
+    from swarm.core.landing import proof
+    from swarm.addons import unlanded
+    old = dt.datetime.now(dt.timezone.utc).timestamp() - 2 * 3600
+
+    git(repo, "checkout", "-q", "-b", "lane/rv-picked-swarm")
+    (pathlib.Path(repo) / "code.py").write_text("one\n# review tweak")
+    git(repo, "add", "code.py")
+    git(repo, "commit", "-qm", "reviewer fix", env={"GIT_AUTHOR_DATE": f"@{old} +0000", "GIT_COMMITTER_DATE": f"@{old} +0000"})
+    r = git(repo, "rev-parse", "HEAD").strip()
+
+    git(repo, "checkout", "-q", "main")
+    (pathlib.Path(repo) / "code.py").write_text("one\n# landed differently")
+    git(repo, "add", "code.py")
+    git(repo, "commit", "-qm", f"land the reviewer fix\n\n(cherry picked from commit {r})",
+        env={"GIT_AUTHOR_DATE": f"@{old + 60} +0000", "GIT_COMMITTER_DATE": f"@{old + 60} +0000"})
+
+    f = proof.done_facts(repo, "main", root)
+    assert unlanded._rv_commits(repo, f, "lane/rv-picked-swarm", "") == []
+
+
+def test_rv_commit_ported_onto_the_build_lane_is_not_unlanded(swarm_stack, tmp_path):
+    repo = mkrepo(tmp_path / "repos" / "ported")
+    swarm_stack({"a": lane()}, repos={"work": str(repo)})
+    root = tmp_path / "swarm"
+    root.mkdir(exist_ok=True)
+    (root / "STATUS.tsv").write_text("")
+    from swarm.core.landing import proof
+    from swarm.addons import unlanded
+    old = dt.datetime.now(dt.timezone.utc).timestamp() - 2 * 3600
+    when = f"@{old} +0000"
+
+    git(repo, "checkout", "-q", "-b", "lane/hold-swarm")
+    (pathlib.Path(repo) / "code.py").write_text("one")
+    git(repo, "add", "code.py")
+    git(repo, "commit", "-qm", "fix the gate", env={"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
+
+    git(repo, "checkout", "-q", "-b", "lane/rv-hold-swarm", "main")
+    (pathlib.Path(repo) / "code.py").write_text("one\n# reviewer's own wording")
+    git(repo, "add", "code.py")
+    git(repo, "commit", "-qm", "fix the gate", env={"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
+
+    f = proof.done_facts(repo, "main", root)
+    assert unlanded._rv_commits(repo, f, "lane/rv-hold-swarm", "lane/hold-swarm") == []

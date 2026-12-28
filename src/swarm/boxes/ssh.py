@@ -157,6 +157,16 @@ def available():
     return bool(row and row["load"] + row["inflight"] + 1 <= row["cores"])
 
 
+SSH_FULL_LOAD = 1.0   # load per core at or over which the free server counts as full for ordering
+
+
+def takes_new_job():
+    """A reachable server with a free slot is tried before a billed box even at load/core >= SSH_FULL_LOAD; the load ceiling still refuses the reservation itself. Placement never probes inline: a cold or changed host answers through the load poller or stays closed, as admission already does."""
+    if not host() or not slot_free(): return False
+    if _probe.get("host") == host() and time.time() - _probe.get("at", 0) < PROBE_S and _probe.get("ok"): return True
+    return cached_down() == ""
+
+
 def cached_probe(key, read, ttl):
     """Start one background read on a miss. Never serve a stale permission."""
     def refresh():

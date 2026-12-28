@@ -1,11 +1,8 @@
 """Pick the test command for a branch: the configured one, else the changed tests, else syntax checks."""
 import os, pathlib, re, shlex, shutil
 
+from swarm.core.boxcmd import _uv_pytest
 from swarm.core.landing.resolve import _git
-
-def _uv_pytest(wt):   # pytest under uv, the cwd on sys.path; --frozen needs a lockfile, --isolated resolves without writing one
-    unlocked = (pathlib.Path(wt) / "pyproject.toml").is_file() and not (pathlib.Path(wt) / "uv.lock").is_file()
-    return f"uv run {'--isolated' if unlocked else '--frozen'} --with pytest python -m pytest"
 
 def _bare_path(v, wt=None):
     """A string holding a path separator or file name with no command words is a path, not a test command (an executable script in the worktree still is one)."""

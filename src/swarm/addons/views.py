@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -203,6 +204,76 @@ def _landed_by_git(root, brief, rows):
     return None
 
 
+_RB_REPLAY = re.compile(r"rb-swarm-(.+)$")
+
+
+def _replay_brief_of(tid):
+    """The replayed brief inside a replay id (rb-swarm-<brief>, rv-rb-swarm-<brief>), else None."""
+    m = re.match(r"rv\d*-(.+)$", tid or "")
+    j = m[1] if m else tid
+    m2 = _RB_REPLAY.match(j or "")
+    return m2.group(1) if m2 else None
+
+
+def _merge_message(repo, sha, cache):
+    """One merge commit's message, read once per sha; a missing repo or sha reads empty."""
+    if not sha: return ""
+    if (repo, sha) not in cache:
+        try:
+            p = subprocess.run(["git", "-C", str(repo or "."), "log", "-1", "--format=%B", sha], capture_output=True, text=True, errors="replace", timeout=60)
+            cache[repo, sha] = p.stdout if p.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError): cache[repo, sha] = ""
+    return cache[repo, sha]
+
+
+def _replay_contains(root, brief, replay_land, jobs, cache):
+    """True when a landed replay contains this brief's work: the replay brief is named after it, its brief text names it, its merge commit names it, or the brief's own head commit is part of the replay merge."""
+    if _replay_brief_of(replay_land.get("brief_id")) == brief: return True
+    br = str(replay_land.get("branch") or "").split("/")[-1].removesuffix("-swarm")
+    if _replay_brief_of(br) == brief: return True
+    from swarm.core import notify as _notify
+    texts = [_notify.brief_text(root, replay_land.get("brief_id")) or ""]
+    for r in jobs:
+        if r.get("brief_id") != replay_land.get("brief_id"): continue
+        texts.append(_notify.brief_text(root, r.get("job")) or "")
+    for t in texts:
+        if re.search(r"(?<![A-Za-z0-9])" + re.escape(brief) + r"(?![A-Za-z0-9])", t or ""): return True
+    msg = _merge_message(replay_land.get("repo"), replay_land.get("merge_sha"), cache)
+    if re.search(r"(?<![A-Za-z0-9])" + re.escape(brief) + r"(?![A-Za-z0-9])", msg): return True
+    head = next((r.get("head_sha") for r in jobs if r.get("brief_id") == brief and r.get("head_sha")), None)
+    merge = replay_land.get("merge_sha")
+    if head and merge:
+        key = ("anc", head, merge)
+        if key not in cache:
+            try:
+                p = subprocess.run(["git", "-C", str(replay_land.get("repo") or "."), "merge-base", "--is-ancestor", head, merge], capture_output=True, timeout=60)
+                cache[key] = p.returncode == 0
+            except (OSError, subprocess.SubprocessError): cache[key] = False
+        if cache[key]: return True
+    return False
+
+
+def _replay_lands_rows(con):
+    """Landed replay rows of the lands table itself: replays of other asks still credit the briefs they replay."""
+    cols = ("brief_id", "repo", "branch", "merge_sha", "job_row_id", "basis", "ts", "proof_ts", "outcome")
+    try:
+        return [dict(zip(cols, r)) for r in con.execute(
+            "SELECT brief_id,repo,branch,merge_sha,job_row_id,basis,ts,proof_ts,outcome FROM lands WHERE outcome IS NULL AND merge_sha IS NOT NULL AND (brief_id LIKE 'rb-swarm-%' OR branch LIKE '%rb-swarm-%')")]
+    except sqlite3.Error:
+        return []
+
+
+def _replay_landed(root, brief, jobs, lands):
+    """(state, merge sha, ts, branch) crediting a brief whose work landed inside a landed replay, else None."""
+    cache = {}
+    for l in lands:
+        if l.get("outcome") or not l.get("merge_sha"): continue
+        if not (_replay_brief_of(l.get("brief_id")) or str(l.get("brief_id") or "").startswith("rb-swarm-")): continue
+        if not _replay_contains(root, brief, l, jobs, cache): continue
+        return ("landed", l.get("merge_sha"), l.get("ts"), l.get("branch"))
+    return None
+
+
 def trace_data(con, ask, root=None):
     """One ask's telemetry rows, commit tips and landing rows. The join surface for bus work is explicit: jobs.ask_id plus jobs.job."""
     aid = _brief.ask_id(ask)
@@ -240,6 +311,7 @@ def trace_data(con, ask, root=None):
         task_cols = ("id", "state", "step", "branch", "source_sha", "landed_sha", "created", "changed")
         tasks = {r["id"]: r for r in _rows_existing(con, "task", task_cols, f"id IN ({qs})", briefs, key=("id",))}
     by_brief = {b: [] for b in briefs}
+    replays_lands = lands + _replay_lands_rows(con)
     for r in jobs:
         if not r["review"]: by_brief.setdefault(r.get("brief_id") or r["task"], []).append(r)
     land_rows = []
@@ -256,6 +328,8 @@ def trace_data(con, ask, root=None):
             state = "landed (merge sha not recorded)"
         elif land is None and task.get("state") != "landed" and (got := _landed_by_git(root, b, rows)):
             state, sha, ts, branch = "landed", got, None, None
+        elif str(state).startswith("not landed") and (rep := _replay_landed(root, b, jobs, replays_lands)):
+            state, sha, ts, branch = rep
         repo_name = next((r["repo_name"] for r in rows if r.get("repo_name")), "")
         live = next((l.get("live_ts") for l in reversed(lands) if l.get("brief_id") == b and l.get("live_ts")), None)
         row = {"brief_id": b, "state": state, "merge_sha": sha, "ts": ts, "branch": branch, "repo": repo_name}

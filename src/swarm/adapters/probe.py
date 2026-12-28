@@ -141,7 +141,8 @@ def no_api_lanes(root, cfg=None):
 
 def _report_rows(root, lanes, now):
     """Newest QUOTA_CHROME report mapped to configured lanes: (file, [(lane, row)])."""
-    f, rows = _providers().quota_report_rows(root, now) if _providers else (None, [])
+    has = any(pathlib.Path(root).glob("reports/QUOTA_CHROME_*.md"))   # no report, no add-on code: core picks read quota too
+    f, rows = _providers().quota_report_rows(root, now) if _providers and has else (None, [])
     provider = {}
     if rows:
         for ln, L in lanes.items(): provider.setdefault(_providers().provider_name(L), ln)

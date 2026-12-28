@@ -158,7 +158,7 @@ def session_receipt(task, tree, start):
     """None when the session job's receipt exists, else which receipt is missing: check: passes, or output: exists and is newer than start, or (neither header) the job branch has a new commit."""
     o = task.get("opts") or {}; where = tree[1] if tree else task.get("cwd", ""); check, output = o.get("check"), o.get("output"); missing = []
     if check:
-        env = _run.check_env(); rc2, text = _run.run_check(check, where, env)
+        env = _run.check_env(); rc2, text = _run.run_check_box(check, where, env)
         if rc2 != 0:
             task["check_tail"] = (text or "").strip()[-160:]
             if rc2 is not None and tree and _run.check_fails_on_base(tree, check, env, rc2, text):

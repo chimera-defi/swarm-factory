@@ -19,9 +19,12 @@ def _host_tools():
 BRANCH_MERGE = re.compile(r"(?i)\bgit\s+merge\s+(?:(?:--no-edit|--ff-only)\s+)?(?:lane|held|wt)/[A-Za-z0-9._/-]+")
 HOST_WORDS = re.compile(r"(?i)\b(?:on this host|on this server|this machine)\b")
 PRIVACY_HEADER = re.compile(r"(?im)^privacy:\s*private\b")
+def _unnegated(rx, text):
+    """First match the brief does not forbid ('do not run swarm status' asks for no host tool)."""
+    return next((m for m in rx.finditer(text or "") if not _negated(text, m.start())), None)
 def host_tool_hit(body):
-    """First host-only tool in the brief: a branch merge a box can do itself is not one."""
-    return _host_tools().search(BRANCH_MERGE.sub(lambda m: "\n" * m.group(0).count("\n"), body or ""))
+    """First host-only tool the brief asks for: a branch merge a box can do itself is not one, and a negated mention asks for none."""
+    return _unnegated(_host_tools(), BRANCH_MERGE.sub(lambda m: "\n" * m.group(0).count("\n"), body or ""))
 SCAN_ID = re.compile(r"(?:hunt|sec)-.+-(?:[rt]\d+|\d{8})(?:-|$)")   # the scans the swarm queues itself
 def kind_prefix(tid, kind):
     """The id starts with a prefix the config gives this kind of work (brief.kind_prefixes)."""
@@ -90,7 +93,7 @@ def host_need(tid, cwd, body, opts, lane=None):
     if not why:
         if opts.get("session"): why = "crss session"
         elif _run.base(str(tid or "")).startswith("landhost-"): why = "land job"
-        elif HOST_WORDS.search(body or ""): why = "says this host"
+        elif _unnegated(HOST_WORDS, body): why = "says this host"
         elif m := host_tool_hit(body): why = f"uses {m[1] or m[2]}"
         else:
             r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts})
@@ -137,7 +140,7 @@ def box_ships_report(p, orig=None):
         top = _run.git(p.parent, "rev-parse", "--show-toplevel")
         return bool(top) and pathlib.Path(top).resolve() / "done" == p.parent
     except OSError: return False
-_NEGATED = re.compile(r"(?i)(?:\b(?:never|not|no|without|avoid|skip|instead of|rather than)\b|\b(?:don'?t|do not)\s+(?:run|execute|use|need|bother)\b)(?:(?!\b(?:skip|forget|neglect|omit|fail|stop|only)\b)[^,.;\n]){0,32}$")
+_NEGATED = re.compile(r"(?i)(?:\b(?:never|not|no|without|avoid|skip|instead of|rather than)\b|\b(?:don'?t|do not)\s+(?:run|execute|use|need|bother)\b)(?:(?!\b(?:skip|forget|neglect|omit|fail|stop|only|avoid|skipping|forgetting|neglecting|omitting|failing|stopping|avoiding|just|doubt|question|fear|worry|mind|certainly)\b)[^,.;\n]){0,32}$")
 _NOT_NEEDED = re.compile(r"(?i)^[^.;\n]{0,24}\b(?:is|are|should)\s+(?:not|never)\b|^\s*(?:is|are)?\s*(?:not|never)\s+(?:needed|required|necessary)\b")
 _DOUBLE_NEG = re.compile(r"(?i)\b(?:not|never|no|don'?t|do not)\s+(?:just\s+)?$")
 def _negated(text, pos):
@@ -274,10 +277,24 @@ def write_targets(task, tree=None, home=None):
         if p and p not in out and (not root or not p.is_relative_to(root)) and write_ok(p, home, root, ro_write):
             out[p] = str(p.relative_to(home))
     return {str(p): rel for p, rel in out.items()}
-def box_brief(text, files, tree="", writes=None, cwd=""):
-    """The brief as a box job sees it: its own host worktree path becomes `.` (the box checkout), since that path can point into a nested folder there; shipped files get their box path; a new output file is named under ~."""
+def box_brief(text, files, tree="", writes=None, cwd="", home=None):
+    """The brief as a box job sees it: its own host worktree path becomes `.` (the box checkout), since that path can point into a nested folder there; shipped files get their box path; a new output file is named under ~; any other path under a host home (this account's, or root's, which root-side steps name) is named under ~ too, since no box job user can read it."""
     writes = writes or {}; files = list(files or []); fileset = set(files)
     t = str(tree).rstrip("/") if tree else ""
+    homes = []
+    def _add(hh):
+        if hh and hh != "/" and hh not in homes: homes.append(hh)
+    if home:
+        try: _add(str(pathlib.Path(home).expanduser().resolve()).rstrip("/"))
+        except (OSError, RuntimeError): pass
+    try: _add(str(pathlib.Path.home().expanduser().resolve()).rstrip("/"))
+    except (OSError, RuntimeError): pass
+    for rh in ("/root",):
+        try:
+            import pwd as _pwd
+            rh = _pwd.getpwuid(0).pw_dir or rh
+        except Exception: pass
+        _add(os.path.abspath(rh).rstrip("/"))
     def sub(m):
         raw = m.group(0).rstrip(PATH_END); suffix = m.group(0)[len(raw):]
         try: p = str(pathlib.Path(os.path.expanduser(raw)).resolve())
@@ -285,8 +302,11 @@ def box_brief(text, files, tree="", writes=None, cwd=""):
         if p in writes: return "~/" + writes[p] + suffix
         if p in fileset: return box_report(p) + suffix
         if t and (p == t or p.startswith(t + "/")): return "." + p[len(t):] + suffix
+        for hh in homes:
+            if p == hh: return "~" + suffix
+            if p.startswith(hh + "/"): return "~" + p[len(hh):] + suffix
         return m.group(0)
-    out = HOME_PATH.sub(sub, text or "") if files or writes or tree else text or ""
+    out = HOME_PATH.sub(sub, text or "")
     base = cwd or tree
     if base and (files or writes):
         for hp in [*files, *writes]:
@@ -380,7 +400,7 @@ def _folder_pin(task, cwd, body, home, opts):
     if cwd and box_denied(pathlib.Path(cwd)): return _why("repo denied on box", body, cwd)
     # a folder scan has only the files copied to it: one that asks for this host or its tools stays here
     if str(task.get("id") or "").startswith("landhost-"): return _why("land job", body, "landhost")
-    if m := HOST_WORDS.search(body): return _why("says this host", body, "", m)
+    if m := _unnegated(HOST_WORDS, body): return _why("says this host", body, "", m)
     if m := host_tool_hit(body): return _why(f"uses {m[1] or m[2]}", m.string, "", m)   # offsets are in the text with branch merges cut; its line breaks are kept
     def read_file(p, orig, raw, kind):
         nonlocal count

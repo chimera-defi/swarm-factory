@@ -10,6 +10,7 @@ from swarm.core import config as _config, history as _history, settings
 from swarm.core.brief import without_retry_note
 from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
+from swarm.core.boxcmd import box_cmd
 
 _run = None   # the runner module, set by configure: this module may not import it
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
@@ -271,13 +272,18 @@ def link_check_deps(src, dst):
     return made
 
 
-def _base_check_on_box(cmd, wt, env):
-    """The base check on a box through boxrun when it is installed; (None, None) when the box cannot run it, so the host re-runs it."""
+def check_on_box(cmd, wt, env):
+    """The check on a box through boxrun when it is installed; (None, None) when the box cannot run it, so the host runs it."""
     if not shutil.which("boxrun"): return None, None
-    try: r = subprocess.run(["boxrun", str(wt), cmd], capture_output=True, text=True, timeout=900, env=env)
+    try: r = subprocess.run(["boxrun", str(wt), box_cmd(cmd, wt)], capture_output=True, text=True, timeout=900, env=env)
     except (OSError, subprocess.TimeoutExpired): return None, None
     if r.returncode in (2, 3, 75, 124, 126, 127) or r.returncode >= 128: return None, None   # no box slot, transport or box timeout: the host re-runs it, never a block
     return r.returncode, r.stdout + r.stderr
+
+def run_check_box(cmd, where, env):
+    """(exit code, output) for one check: on a box when boxrun can run it, else on the host."""
+    rc, text = check_on_box(cmd, where, env)
+    return (rc, text) if rc is not None else run_check(cmd, where, env)
 
 def check_fails_on_base(tree, cmd, env, rc, text):
     """True when the base commit fails the check the same way, run in a throwaway worktree: the base must not excuse a job that broke more."""
@@ -287,8 +293,7 @@ def check_fails_on_base(tree, cmd, env, rc, text):
     try:
         if _run.git(top, "worktree", "add", "--detach", str(wt), base) is None: return False
         deps = link_check_deps(tree[1], wt)
-        brc, btext = _base_check_on_box(cmd, str(wt), env) if not deps else (None, None)   # linked host deps do not reach a box: the host re-runs it
-        if brc is None: brc, btext = run_check(cmd, str(wt), env)
+        brc, btext = run_check_box(cmd, str(wt), env) if not deps else run_check(cmd, str(wt), env)   # linked host deps do not reach a box: the host re-runs it
         return brc is not None and brc == rc and check_failures(text, tree[1]) <= check_failures(btext, str(wt))
     finally:
         _run.git(top, "worktree", "remove", "--force", str(wt)); shutil.rmtree(tmp, ignore_errors=True); _run.git(top, "worktree", "prune")
@@ -339,7 +344,7 @@ def output_gate(task, state):
     elif named_report_file(task):
         if not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where): return "fail missing_output"
     if (cmd := o.get("check")):
-        env = check_env(); t0 = time.time(); rc, text = run_check(cmd, where, env)
+        env = check_env(); t0 = time.time(); rc, text = run_check_box(cmd, where, env)
         task["tests_started"] = _stamp_iso(t0); task["tests_ended"] = _stamp_iso(time.time())
         if rc != 0:
             task["check_tail"] = text.strip()[-160:]
@@ -410,7 +415,7 @@ def requeue_once(task, why, lane_hint="any", root=None, on_stuck=None):
         _run.note("-", task["id"], "requeue skipped", done); return True
     idle = "made no changes"
     twice_idle = idle in why and idle in text   # second no-change ending: park it, never a third try (12-22)
-    if twice_idle or sum(_run.round_of(c.job_id) == b and (c.status.startswith("fail") or c.status in ("noop", "no_work", "stopped", "timeout")) for c in _history.rows(_history.status_file(root))) >= 3:
+    if twice_idle or sum(_run.round_of(c.job_id) == b and (c.status == "fail" or c.status.startswith("fail ") or c.status in ("noop", "no_work", "stopped", "timeout")) for c in _history.rows(_history.status_file(root))) >= 3:
         if not (root / "STUCK.md").exists() or f"`{task['id']}`" not in (root / "STUCK.md").read_text():
             (on_stuck or (lambda t, l, w: _run.stuck(t, l, w, t.get("log") or "-")))(task, lane_hint, why)
         return False
@@ -499,10 +504,11 @@ def build_noop(task, got, log):
     except (OSError, TypeError): log_text = ""
     if _run.routing.no_change_answer(log_text, _run.base_all(task["id"]), task.get("brief", "")): return False   # work already present (main/existing PR/worktree) is the answer, not a lane no-op
     if _run.routing.verdict_answer(task.get("brief", ""), log_text) and not named_report_file(task): return False   # the verdict a receipt audit asked for
+    if _run.routing.output_answer(task.get("brief", ""), log_text): return False   # the bounded report/output/verdict answer the brief asked for
     if _run.routing.allow_nochange_answered(task.get("brief", ""), log_text): return False   # the brief allows no change and the job reports it: the report is the answer
     if re.search(r"\bcommits=[1-9]\d*", got or ""):
         brief = f"{task.get('brief') or ''}\n{(task.get('opts') or {}).get('paths') or ''}"
-        return bool(CODE_FILE.search(brief)) and not REPORT_DOC_ASK.search(brief) and not named_report_file(task) and committed_only_md(task)
+        return bool(CODE_FILE.search(brief)) and not REPORT_DOC_ASK.search(brief) and not _config.REPORT_OUTPUT_ASK.search(brief) and not named_report_file(task) and committed_only_md(task)
     return (got or "").startswith(("no-change", "commits=0")) or report_noop(log)
 
 

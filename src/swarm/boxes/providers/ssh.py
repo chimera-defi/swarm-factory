@@ -15,7 +15,9 @@ def give(): backend.release_slot()
 
 
 def ready(job):
-    return job.host.ssh_may(job.lane, job.task, job.tree)
+    may = job.host.ssh_may(job.lane, job.task, job.tree)
+    if may: return True
+    return bool(backend.takes_new_job() and job.host.ssh_may(job.lane, job.task, job.tree, open_ok=True))
 def delete(did): return backend.delete(did)
 
 

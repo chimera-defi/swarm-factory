@@ -381,15 +381,16 @@ def queue_eta(tid):
     if tid not in ids: return ""
     pos = ids.index(tid) + 1
     if why := held_why(tid): return f"queue position {pos} of {len(ids)}, {why}"
+    ahead = pos + len(ids)   # allow as many more jobs placed ahead as are queued now
     rate = drain_rate()
     if rate and rate * 2 >= ETA_MIN_JOBS:   # drain_rate counts over 2 h
-        eta = pos / rate * 60
-        return f"queue position {pos} of {len(ids)}, ETA ~{eta:.0f} min ({rate:.1f} jobs/h recent drain)"
+        lo, hi = pos / rate * 60, ahead / rate * 60
+        return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; {rate:.1f} jobs/h recent drain)"
     kind = "rv" if tid.startswith("rv") else "work"
     med = median_wait(kind)
     if med is None: return f"queue position {pos} of {len(ids)}, ETA unknown (too few finished jobs)"
-    eta = pos * med / 60
-    return f"queue position {pos} of {len(ids)}, ETA ~{eta:.0f} min (median wait {kind} {med / 60:.0f} min)"
+    lo, hi = pos * med / 60, ahead * med / 60
+    return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; median wait {kind} {med / 60:.0f} min)"
 
 def median_wait(kind, hours=168):
     """Median wait_s of finished jobs of this kind in the window, from telemetry."""

@@ -1,0 +1,66 @@
+"""A brief that asks for a bounded report/output/verdict answer is answered by that output, not a lane no-op:
+a markdown report commit on a brief naming code paths, and a verdict-only answer to a "Verdict under N lines"
+brief, count as work on both the runner and telemetry. A plain build brief that changed nothing stays a no-op."""
+import pytest
+from conftest import git, lane, mkrepo, point_root
+
+REPORT = ("Cut tidy CPU when main has moved.\nsrc/swarm/ops_loop.py is slow; profile and fix that one only.\n"
+          "Commit; report under 15 lines.\n")
+OUTPUT = ("Find why the free lane fails; read src/swarm/core/worker.py.\nFix what is in this repo, with a test.\n"
+          "Output: at most 20 lines: cause with evidence, what changed.\n")
+VERDICT = ("Add diagnostics for tests/test_install.py flake; reproduce and fix the real cause.\nVerdict under 8 lines.\n")
+PLAIN = "Fix the off-by-one bug in parser.py and commit the fix.\n"
+
+
+def test_report_output_and_verdict_brief_answers_are_not_lane_noops(swarm_stack, tmp_path):
+    stack = swarm_stack({"free": lane(cap=3)})
+    root = stack.root
+    run = stack.load("run")
+    from swarm.core import telemetry as T
+    point_root(root, run); point_root(root, T)
+
+    repo = mkrepo(tmp_path / "repo")
+    start = git(repo, "rev-parse", "HEAD").strip()
+    (repo / "REPORT.md").write_text("profile report\n")
+    git(repo, "add", "REPORT.md"); git(repo, "commit", "-q", "-m", "report")
+    got = "commits=1 sha=abc dirty=0"
+
+    accepted = {
+        "fx-tidy-cpu2-1228": (REPORT, got, "I made no code change; committed a report instead.\n"),
+        "bf-free-402-1228": (OUTPUT, got, "Report commit: abc1234. Cause confirmed.\n"),
+        "bf-916-installflake2-1228": (VERDICT, "no-change", "**Verdict: does not reproduce on HEAD.**\n"),
+    }
+    for jid, (brief, detail, log) in accepted.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": str(repo), "start": start, "opts": {}}
+        assert run.build_noop(task, detail, f"{jid}.free.log") is False, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is False, jid
+
+    jid = "sw-plain-1"
+    (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{PLAIN}")
+    (root / "out" / f"{jid}.free.log").write_text("REPORT: nothing changed\n")
+    assert run.build_noop({"id": jid, "brief": PLAIN, "cwd": str(repo), "start": start, "opts": {}}, got, f"{jid}.free.log") is True
+    assert T.ok_noop_row(jid, PLAIN, log_text="REPORT: nothing changed\n") is True
+
+    jid = "fx-tidy-empty-1228"
+    (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{REPORT}")
+    (root / "out" / f"{jid}.free.log").write_text("")
+    assert run.build_noop({"id": jid, "brief": REPORT, "cwd": "/w/repo", "opts": {}}, "no-change", f"{jid}.free.log") is True
+    assert T.ok_noop_row(jid, REPORT, log_text="") is True
+
+    for jid, (brief, log) in {
+        "fx-tidy-crash-1228": (REPORT, "Error: box crashed before commit\n"),
+        "bf-free-crash-1228": (OUTPUT, "Error: box crashed before commit\n"),
+        "bf-916-crash-1228": (VERDICT, "Error: box crashed before commit\n"),
+    }.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        assert run.build_noop({"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}, "no-change", f"{jid}.free.log") is True, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is True, jid
+
+    jid = "bf-916-prose-1228"
+    (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{VERDICT}")
+    (root / "out" / f"{jid}.free.log").write_text("The old parser holds the same output.\n")
+    assert run.build_noop({"id": jid, "brief": VERDICT, "cwd": "/w/repo", "opts": {}}, "no-change", f"{jid}.free.log") is True
+    assert T.ok_noop_row(jid, VERDICT, log_text="The old parser holds the same output.\n") is True

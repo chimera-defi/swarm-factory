@@ -1,5 +1,5 @@
 """Git worktree preparation and branch helpers for the runner; git calls go through the runner hook."""
-import hashlib, os, pathlib, re
+import hashlib, os, pathlib, re, shutil
 from swarm.core import pools
 from swarm.core.landing import state as landing_state
 _run = None   # the runner module, set by the runner: this module may not import it
@@ -134,6 +134,21 @@ def pr_only_repo(top):
     try: repos = (pools.R.get("landing") or {}).get("pr_only") or []
     except AttributeError: repos = []
     return any(_run.repo_root(top) == os.path.realpath(os.path.expanduser(str(x))) for x in repos)
+def seed_cache(top, path, rel):
+    """Link (or copy) a brief's `cache:` folder from the repo into a fresh worktree; refused when it escapes the repo."""
+    rel = (rel or "").strip().replace("\\", "/")
+    if not rel: return
+    top, src = pathlib.Path(top).resolve(), (pathlib.Path(top) / rel).resolve()
+    if pathlib.Path(rel).is_absolute() or ".." in rel.split("/") or not src.is_relative_to(top):
+        raise RuntimeError(f"cache {rel!r} is outside the repo {top}")
+    rel = rel.strip("/")
+    dest = pathlib.Path(path) / rel
+    if dest.exists() or dest.is_symlink() or not src.is_dir(): return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try: os.symlink(src, dest, target_is_directory=True)
+    except OSError: shutil.copytree(src, dest, symlinks=True)
+
+
 def worktree(task):
     """Give a task in a git repo its own worktree and branch (left alone checkout), branching off default for parallel briefs."""
     top = _git(task["cwd"], "rev-parse", "--show-toplevel")
@@ -171,5 +186,6 @@ def worktree(task):
                 if here != branch: raise RuntimeError(f"worktree {path.name} is still on {here or 'no branch'}, not {branch}")
         elif _git(top, "worktree", "add", str(path), "-b", branch, *([start] if start else [])) is None and _git(top, "worktree", "add", str(path), branch) is None: raise RuntimeError("git worktree add failed")
         base = _git(path, "merge-base", base, "HEAD") or base
+    seed_cache(top, path, o.get("cache"))
     cwd = path / os.path.relpath(task["cwd"], top)
     return str(cwd if cwd.is_dir() else path), (top, path, branch, base)

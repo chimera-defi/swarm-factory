@@ -76,6 +76,23 @@ def test_bad_file_skips_bad_backup_for_next_good_one(tmp_path, cfg_module):
     assert m.load()["lanes"].keys() == {"local"}
 
 
+def test_bad_optional_key_is_warned_and_ignored_on_load(tmp_path, cfg_module, capsys):
+    def edit(r):
+        r.setdefault("tuning", {})["token_cap_arm"] = "yes"
+        r["frames"] = {"enabled": True, "salts": {"trial": ":x"}}
+    live = _example(tmp_path, edit=edit)
+    m = cfg_module(SWARM_ROUTING=live)
+    cfg = m.load()
+    assert "token_cap_arm" not in (cfg.get("tuning") or {})
+    assert cfg["frames"] == {"enabled": True, "salts": {"trial": ":x"}}
+    err = capsys.readouterr().err
+    assert "ignoring bad optional key" in err and "tuning.token_cap_arm" in err
+    from swarm.core.landing import restack
+    assert restack._landing_cfg() == (cfg.get("landing") or {})
+    with pytest.raises(SystemExit, match="token_cap_arm"):
+        m.load(strict=True)
+
+
 def test_bad_file_with_no_good_backup_raises(tmp_path, cfg_module):
     live = tmp_path / "routing.json"
     live.write_text("{ not json")

@@ -27,6 +27,7 @@ def test_add_lint_warns_when_brief_names_no_deliverable():
 def test_review_prompts_require_final_land_fix_drop_line():
     assert "End with a final line: VERDICT: land | fix | drop" in H.RV_ASK
     assert "run its new tests on the base code" in H.RV_ASK
+    assert "Open any check a report cites and confirm it tests what is claimed." in H.RV_ASK
     assert "Name any address, host, user or key file name" in H.RV_ASK
     assert "End with exactly: VERDICT: land | fix | drop" in claim.REVIEW
 

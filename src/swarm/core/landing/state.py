@@ -89,7 +89,10 @@ def input_file_warnings(cwd, text):
     tracked = set(git_text(top, "ls-files").splitlines())
     requested = {pair[0] for x in requested_files(text, include_paths=False) if (pair := _rel_in(cwd, top, x))}
     shas = [x for x in dict.fromkeys(re.findall(r"(?<![\w/])[0-9a-f]{7,40}(?!\w)", text or "")) if git_text(top, "cat-file", "-t", x) == "commit"]
-    shas.extend(tip for branch in _brief.named_branches(text)
+    local = _brief.named_branches(text)
+    local += [b for b in git_text(top, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
+              if b and re.search(rf"(?<![\w/.-]){re.escape(b)}(?![\w/.-])", text or "")]
+    shas.extend(tip for branch in dict.fromkeys(local)
                 if (tip := git_text(top, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")))
     out = []
     for tok in sorted(_brief._file_tokens(text)):

@@ -141,6 +141,34 @@ def test_report_only_branches_are_not_counted_as_unlanded(swarm_stack, tmp_path,
     assert (got["n"], got["unread"], got["landed"]) == (0, 0, []), got
 
 
+def test_report_only_brief_committing_a_root_report_is_not_counted_but_a_docs_build_is(swarm_stack, tmp_path, monkeypatch):
+    swarm_stack({"a": lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setitem(rep.PULSE, "ROOT", root)
+    monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
+    repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
+    when = now.timestamp() - 8 * 3600
+    shas = {}
+    for job, rel in (("chk", "ASKS_731_WRAPPED_LABEL.md"), ("doc", "docs/guide.md")):
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        shas[job] = _commit_files(repo, {rel: "text\n"}, job, when)
+        git(repo, "checkout", "-q", "main")
+    (root / "done").mkdir()
+    (root / "done" / "chk.md").write_text(f"cwd: {repo}\nWrite nothing into the repo; a check only.\n")
+    (root / "done" / "doc.md").write_text(f"cwd: {repo}\nDocument the flag, no code change.\n")
+    con = T.connect()
+    ended = pulse.iso_minute(now - dt.timedelta(hours=8))
+    for job, sha in shas.items():
+        con.execute("INSERT INTO jobs (job, lane, brief_type, ok, head_sha, base_sha, ended) VALUES (?, 'a', 'build', 1, ?, '', ?)", (job, sha, ended))
+    con.commit(); con.close()
+    got = pulse.done_unlanded(root, now)
+    assert (got["n"], got["unread"]) == (1, 0), got
+
+
 def test_work_already_on_main_under_another_sha_is_not_counted(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
     from swarm import ops_loop  # noqa: F401

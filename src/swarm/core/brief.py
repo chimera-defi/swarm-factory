@@ -362,7 +362,8 @@ def deliverable_warning(text: str) -> str:
     if DELIVERABLE_RE.search(text or ""): return ""
     return "warning: brief does not say what to leave behind; name the commit/branch change or the report file the job must write (a run that leaves neither gives nothing usable)"
 
-HOST_PATH = re.compile(r"(?:~|\$\{?HOME\}?|/(?:home|Users|root|srv|mnt|media)/)[^\s'\"`<>|;,\[\]()]+")
+HOST_PATH = re.compile(r"(?<![\w./~-])~(?:/[^\s'\"`<>|;,\[\]()]*|[A-Za-z0-9_.-]+(?:/[^\s'\"`<>|;,\[\]()]*)?)|(?:\$\{?HOME\}?|/(?:home|Users|root|srv|mnt|media)/)[^\s'\"`<>|;,\[\]()]+")
+URL_TOKEN = re.compile(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+")
 PRIVATE_HEADER = re.compile(r"(?m)^privacy:[ \t]*private[ \t]*$")
 
 def outside_host_paths(text: str, cwd: str = "") -> list[str]:
@@ -370,10 +371,13 @@ def outside_host_paths(text: str, cwd: str = "") -> list[str]:
     try: here = pathlib.Path(cwd).expanduser().resolve() if cwd else None
     except (OSError, RuntimeError): here = None
     out: list[str] = []
-    for raw in HOST_PATH.findall(allowed_text(text or "")):
+    for raw in HOST_PATH.findall(allowed_text(URL_TOKEN.sub(" ", text or ""))):
         raw = raw.rstrip(".,:;?!'\"`)]}>")
         if not raw or any(c in raw for c in "*?[]"): continue
-        try: p = pathlib.Path(os.path.expanduser(os.path.expandvars(raw))).resolve()
+        try:
+            expanded = os.path.expanduser(os.path.expandvars(raw))
+            if raw.startswith("~") and expanded.startswith("~"): continue
+            p = pathlib.Path(expanded).resolve()
         except (OSError, RuntimeError): continue
         if here and (p == here or here in p.parents): continue
         if str(p) not in out: out.append(str(p))
@@ -443,6 +447,11 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append("preflight must be off, shadow or enforce")
     if (w := headers.get("worktree")) and (w in (".", "..") or not re.fullmatch(r"[\w.-]+", w)):
         err.append(f"worktree {w!r} must be a simple name")
+    if "cache" in headers:
+        c = headers["cache"].strip()
+        parts = c.replace("\\", "/").split("/")
+        if not c or os.path.isabs(c) or ".." in parts:
+            err.append(f"cache {c!r} must be a folder path inside the repo (no absolute path or ..)")
     if (br := headers.get("branch")) and _bad_branch(br):
         err.append(f"branch {br!r} is not a git branch name")
     if headers.get("check") is not None and not headers["check"].strip():

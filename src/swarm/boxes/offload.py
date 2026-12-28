@@ -206,7 +206,7 @@ class SshBusy(Exception): """A job sent to the box only for its free slot found 
 def ssh_first(lane, task, tree):
     """The flat-cost SSH box has a free slot and this lane may run there."""
     ssh = _run.sandbox_ssh
-    if "ssh" not in provider_names() or lane not in pools.LANES or box_block_reason(lane) or pools.box_limited(lane, "ssh") or not (ssh.available() and ssh.slot_free()): return False
+    if "ssh" not in provider_names() or lane not in pools.LANES or box_block_reason(lane) or pools.box_limited(lane, "ssh") or not ((ssh.available() or ssh.takes_new_job()) and ssh.slot_free()): return False
     path = (tree[1] if tree and len(tree) > 1 else "") or (task or {}).get("cwd") or ""
     if not path: return False
     ok = bool(ssh.allowed(path))
@@ -452,10 +452,11 @@ def _job_keys(lane, opts):
     keys = _secrets.env_secret_values((opts or {}).get("env"))
     try: return keys + _run.key_forms([lane])
     except Exception: return keys
-def ssh_may(lane, task, tree):
+def ssh_may(lane, task, tree, open_ok=None):
     """Your server may take this job: reachable, the repo not denied, the lane not limited there, and private work only from a lane that may read it."""
     opts = task.get("opts") or {}
-    return bool(ssh_open() and _run.sandbox_ssh.allowed(tree[1]) and not pools.box_limited(lane, "ssh") and box_private_ok(lane, task))
+    open_ = _run.sandbox_ssh.available() if open_ok is None else open_ok
+    return bool(open_ and _run.sandbox_ssh.allowed(tree[1]) and not pools.box_limited(lane, "ssh") and box_private_ok(lane, task))
 def provider_names(names=None):
     """The box providers to try, in order. Your own server costs nothing per job, so it goes before agent37 also when only that is named."""
     names = list(names or settings.get("sandbox.provider", pools.R))
@@ -910,7 +911,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         changed = _run.git(tree[1], "rev-parse", "HEAD") != head or bool(t2.get("box_refs"))
         final = _run.land_ready.final_message(box_text) if not changed else ""
         verdict = _run.land_ready.review_outcome(final)[0] if re.match(r"(?i)^\W*VERDICT\b", final) else None
-        answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text, _run.base_all(task["id"]), task.get("brief", "")) or _run.routing.verdict_answer(task.get("brief", ""), final) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
+        answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text, _run.base_all(task["id"]), task.get("brief", "")) or _run.routing.verdict_answer(task.get("brief", ""), final) or _run.routing.output_answer(task.get("brief", ""), final) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
         if answered: task["reported_nochange"] = True; task.update({"review_verdict": verdict} if verdict else {})
         if not changed and _run.noop_task(task) and not _run.base(task["id"]).startswith(tuple(settings.get("site.noop_ok_prefixes"))) and not answered:
             return failed("offload gave no work, fresh box retry", "offload gave no work, needs host", r[0], n=2)

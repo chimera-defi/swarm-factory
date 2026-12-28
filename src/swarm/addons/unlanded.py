@@ -18,6 +18,7 @@ from .reports import iso_minute, parse_ts
 HEADER = ("id", "repo", "branch", "age", "verdict", "reason")
 ROWS_FILE = "unlanded_rows.json"
 ROWS_TTL = 600
+CHERRY_PICKED = re.compile(r"(?m)^[ \t]*\((?:cherry[- ]picked from commit )([0-9a-f]{7,40})\)[ \t]*$")
 
 
 def _review_dropped(root, job, sha):
@@ -147,7 +148,7 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
         facts = [f for _, f in pairs]
         name = f"lane/{job}-swarm"
         if all(name in f["archived"] and "refs/heads/" + name not in f["heads"] for f in facts): continue
-        if any(landing_state.report_only_branch(r, name, f["main"]) for r, f in pairs): continue
+        if any(_train_report_only(root, r, name, f["main"], job) for r, f in pairs): continue
         counted = True
         for r, f in pairs:
             if "merge" not in proof.done_gaps(f, [job], sha): counted = False; break
@@ -175,15 +176,38 @@ def _report_path(p):
                 or re.search(r"(?:^|/)(?:REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT[-_][^/]*|review\.notes)\.(?:md|txt|json|log|csv|tsv|html|pdf)$", p, re.I))
 
 
+def _train_report_only(root, repo, branch, main, job):
+    """Report-only by the train's own rule, brief included: what the train skips as report-only is not unlanded work."""
+    from swarm.core.landing import branch as land_branch
+    tid = land_branch._base_tid(job, root)
+    brief = landing_state.brief_text(root, tid)
+    return land_branch._report_only_branch(repo, branch, main, (), brief)
+
+
+def _report_only_path(repo, branch, main):
+    files = landing_state._changed_files(repo, branch, main)
+    return bool(files) and all(_report_path(p) for p in files)
+
+
+def _ported_to_main(f):
+    """The commits a main message records as cherry-picked from (git cherry-pick -x), reverted ones included: a land by hand settles the branch."""
+    if "_ported" not in f:
+        f["_ported"] = {sha for msg in f.get("message", {}).values() for sha in CHERRY_PICKED.findall(msg or "")}
+    return f["_ported"]
+
+
 def _rv_commits(repo, f, br, build):
-    """br's own code commits (not the build's) that main holds neither as they are nor as a copy, by patch or by author time and subject."""
+    """br's own code commits (not the build's) that main holds neither as they are nor as a copy, by patch, by author time
+    and subject on main or on the build lane, or by a main cherry-pick trailer naming them."""
     built = f"refs/heads/{build}" if f"refs/heads/{build}" in f["heads"] else (f["archived"].get(build) or ("",))[0]
     def git(*a): return landing_state.git_output(repo, *a)[:2]
     rc, out = git("log", "--cherry-pick", "--right-only", "--no-merges", "--format=%H%x09%at %s", f"{f['main']}...{br}", *(["^" + built] if built else []))
     if rc: return []
     ids = landing_state.main_identities(repo, f["main"]) or ()
+    if built: ids = set(ids) | set(landing_state.main_identities(repo, built) or ())   # a port onto the build lane (same author time and subject)
+    ported = _ported_to_main(f)
     own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
-    own = [c for c in own if any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+    own = [c for c in own if c not in ported and any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
     rc, ch = git("cherry", f["main"], br)
     proven = {l.split()[1] for l in (ch or "").splitlines() if l.startswith("- ")} if rc == 0 else set()
     return [c for c in own if c not in proven]
@@ -220,7 +244,7 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
         f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
         if f is None: continue
         for ts, br, tid, job in cand:
-            if f.get("main") and landing_state.report_only_branch(repo, br, f["main"]): continue
+            if f.get("main") and _report_only_path(repo, br, f["main"]): continue
             if tid in landed:
                 heads = landed[tid] - {""}
                 if not heads or landing_state.git_output(repo, "rev-parse", br)[1] in heads: continue

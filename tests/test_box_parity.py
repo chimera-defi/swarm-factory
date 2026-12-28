@@ -3,8 +3,11 @@
 import hashlib
 import json
 import pathlib
+import shutil
 import subprocess
 import tempfile
+
+import pytest
 
 BOX = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "box"
 
@@ -47,7 +50,30 @@ def test_the_scripts_take_the_box_from_the_swarm_config(tmp_path):
     sent = (tmp_path / "sent" / "tools.manifest").read_text().split("|")
     assert sent[1] == "1.2.3" and len(sent[3]) == 64, "version and sha256 come from this host"
     log = (tmp_path / "log").read_text()
-    assert "boss@192.0.2.10" in log and "acquire first" in log and "jobctl release job1" in log
+    assert "boss@192.0.2.10" in log and "acquire first 10800 " in log and "jobctl release job1" in log
+
+
+def test_lease_uses_the_configured_window_not_a_hardcoded_900(tmp_path):
+    env = _fake_box(tmp_path, "mytool|-|copy|-|mytool --version\n")
+    cfg = json.loads((tmp_path / "routing.json").read_text())
+    cfg["sandbox"]["ssh"]["lease_s"] = 7500
+    (tmp_path / "routing.json").write_text(json.dumps(cfg))
+    r = subprocess.run([str(BOX / "push.sh")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "acquire first 7500 " in (tmp_path / "log").read_text()
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "bad", "7500 extra", "7500;id"])
+def test_lease_rejects_a_value_the_remote_shell_could_reparse(tmp_path, bad):
+    env = _fake_box(tmp_path, "")
+    env["LEASE_S"] = bad
+    box = tmp_path / "box"
+    shutil.copytree(BOX, box)
+    (box / "box.env").write_text("BOX=fake; ADMIN=boss; SSH=(ssh); POOLS=(second)\n")
+    r = subprocess.run(["bash", "-ec", 'here=$1; . "$here/env.sh"; box_env; lease', "_", str(box)],
+                       env=env, capture_output=True, text=True)
+    assert r.returncode == 2 and "invalid lease seconds" in r.stderr, r.stdout + r.stderr
+    assert not (tmp_path / "log").exists()
 
 
 def test_copy_url(tmp_path):

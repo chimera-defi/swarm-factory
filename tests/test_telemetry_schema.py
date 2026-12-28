@@ -194,6 +194,8 @@ def test_m32_rewrites_malformed_meter_stamps_merging_collisions(isolated_root):
         ("2026-12-18T06:00Z", "godeepseek", "weekly", 1.0, 0.0, None),
         ("2026-12-19T07:30:00.999999+00:00Z", "hamster", "balance_usd", None, None, 12.5),
         ("2026-12-19T07:30Z", "hamster", "balance_usd", None, None, None),
+        ("2026-12-20T08:00Z", "vercel", "monthly", 0.3, 0.7, None),
+        ("2026-12-20T08:00:30.123456+00:00Z", "vercel", "monthly", 0.5, None, 3.0),
     ])
     con.commit(); con.close()
     with T.connect() as con:
@@ -202,8 +204,9 @@ def test_m32_rewrites_malformed_meter_stamps_merging_collisions(isolated_root):
             ("2026-12-18T05:57Z", "godeepseek", "rolling", 0.25, 0.75, None),
             ("2026-12-18T06:00Z", "godeepseek", "weekly", 1.0, 0.0, None),
             ("2026-12-19T07:30Z", "hamster", "balance_usd", None, None, 12.5),
+            ("2026-12-20T08:00Z", "vercel", "monthly", 0.5, 0.7, 3.0),
         ]
         assert con.execute("SELECT count(*) FROM meter WHERE ts NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]Z'").fetchone() == (0,)
     with T.connect() as con:
-        assert con.execute("SELECT count(*) FROM meter").fetchone() == (3,)
+        assert con.execute("SELECT count(*) FROM meter").fetchone() == (4,)
     assert_golden(db)

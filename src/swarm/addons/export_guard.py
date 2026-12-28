@@ -18,7 +18,7 @@ import tempfile
 from swarm.core import config, paths, privacy, settings
 
 PUBLIC_PATHS = ("docs/*", "examples/*", "skills/*", "src/*", "tests/*", ".github/*", "scripts/*.sh", "scripts/swarm-land", "scripts/box/*.sh", "scripts/box/jobtypes.list",
-                "scripts/box/mirror_sync.py", "scripts/box/*.example", "LICENSE", "README.md", "SECURITY.md", "CONTRIBUTING.md", ".gitignore", ".python-version",
+                "scripts/box/mirror_sync.py", "scripts/box/*.example", "LICENSE", "README.md", "SECURITY.md", "CONTRIBUTING.md", ".gitignore", ".gitattributes", ".python-version",
                 "pyproject.toml", "uv.lock", "swarm")
 PRIVATE_LIST = "scripts/export.private"   # path patterns this repository tracks and never publishes; not published itself
 BAD_FILES = re.compile(r"(?i)(?:^|/)(?:[^/]*\.(?:env|key|pem|p12|pfx|kdbx)|\.env[^/]*|known_hosts|authorized_keys|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]*(?:todo|ledger)[^/]*\.(?:md|tsv|csv|txt))$")

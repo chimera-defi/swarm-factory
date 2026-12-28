@@ -46,7 +46,7 @@ def miss_cause(kind, btype, detail="", log=""):
 def _noop_ok(job, text="", ltext="", expect_noop=True):
     """True when a no-change/noop outcome is expected for this job (maintenance kind, report-only brief, completed rulings, or work already present)."""
     base, R = _tp._base(job or ""), _T["routing"]
-    return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
+    return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or R.output_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
 
 _SETTINGS_COLS = ("base_sha", "head_sha", "git_repo", "mem_peak_kb", "cpu_s", "group_id", "setup_s", "routing_version", "prompt_version", "first_edit_ts", "tests_started", "tests_ended")
 _CAUSE_RULES = (
@@ -435,6 +435,28 @@ def _ask_id_of(tid, text):
     return m.group(1).lower() if m else ""
 
 
+_RB_REPLAY = re.compile(r"rb-swarm-(.+)$")
+
+
+def _replay_brief(job):
+    """The replayed brief inside a merge-train replay job id (rb-swarm-<brief>, rv-rb-swarm-<brief>), else None."""
+    j = _rv_base(job) or job   # rv-rb-swarm-<brief> reviews name their replay
+    m = _RB_REPLAY.match(j or "")
+    return m.group(1) if m else None
+
+
+def _replay_ask(con, root, job):
+    """The ask a merge-train replay inherits from the brief it replays, else None."""
+    brief = _replay_brief(job)
+    if not brief: return None
+    base = _tp._base(brief)
+    row = con.execute("""SELECT ask_id FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>'' AND (job IN (?,?) OR brief_id IN (?,?))
+        ORDER BY ended DESC, rowid DESC LIMIT 1""", (brief, base, brief, base)).fetchone()
+    if row: return row[0]
+    text = _T["brief_text_at"](root, brief) or ""
+    return ask_id_of(brief, text) or None
+
+
 def ask_id_of(tid, text):
     """Canonical numeric ASKS id of a brief: its campaign header first (when that header is an ask), then a bf-<row> job id or an ASKS mention."""
     headers, _body = _brief.parse_headers(text or "")
@@ -474,7 +496,7 @@ def _fill_trace(con, now=None, days=7):
         if not brief:
             sets.append("brief_id=?"); vals.append(base or job)
         if ask is None and not _review_job(job):
-            aid = ask_id_of(job, text) or (ask_id_of(base, text) if base != job else "")
+            aid = _replay_ask(con, root, job) or ask_id_of(job, text) or (ask_id_of(base, text) if base != job else "")
             if aid: sets.append("ask_id=?"); vals.append(aid)
         if sets:
             cur = con.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", (*vals, rid))
@@ -507,6 +529,9 @@ def _fill_trace(con, now=None, days=7):
         row = max(cands)[3] if cands else None
         if row:
             cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row, rid))
+            n += cur.rowcount
+        elif (aid := _replay_ask(con, root, job)):
+            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (aid, rid))
             n += cur.rowcount
     n += fill_review_links(con, cut) + backfill_stamps(con, cut)
     # outcome from landing records: landed tasks keep their merge sha
@@ -783,6 +808,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                 con.commit(); return
             sid = f"{job}|{lane}|{ts}"; used.add(sid)
             o = outcome(job, lane, e, det, t, st, sn)
+            if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
             L = L0 or {}; model = _model_of(det, L)
             text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
             if cwd: job_cwd.setdefault(job, cwd)
@@ -1037,6 +1063,7 @@ def _backfill(con, lanes, now, ocdb):
             elif not rows or t.timestamp() < newest:
                 # restore every missing attempt, including a whole lineage with no rows and undated STATUS rows dated by their out log
                 L = lanes.get(lane) or {}; ts = _tp.iso(t); sid = f"{job}|{lane}|{ts}"; o = outcome(job, lane, e, det, t, st, sn)
+                if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
                 counts["attempts_inserted"] += insert_job(con, sid, job, lane, L, _model_of(det, L), o, st, t, dur,
                                                           prov=json.dumps({"provider_key": "inferred", "row": "status backfill"}))
                 have.append(((sid, ts, o["success"]), t.timestamp()))

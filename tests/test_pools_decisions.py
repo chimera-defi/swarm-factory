@@ -336,6 +336,20 @@ def test_over_target_yield_at_take_time(swarm_stack, monkeypatch, tmp_path):
     t = take("commandcode"); assert t and t["id"] == "over-target", t
 
 
+def test_take_never_starts_a_lane_whose_meter_says_it_is_out_of_quota(swarm_stack, monkeypatch, tmp_path):
+    st = swarm_stack({"fw": lane(model="fw/m", gateway="fw", cap=2, quota_windows=[{"kind": "5h"}])})
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    repo = mkrepo(tmp_path / "repo")
+    stamp = lambda t: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
+    (st.root / "METERS.md").write_text(f"fw 5h=100% at={stamp(time.time())}\n")
+    f = st.root / "queue" / "q.md"
+    f.write_text(f"cwd: {repo}\nlane: fw\nDo the thing and test it.\n")
+    os.utime(f, (time.time() - 300, time.time() - 300))
+    assert r.pools.used_up(r.R["lanes"]["fw"], "fw") is True
+    assert r.take("fw") is None and f.exists()
+
+
 def test_an_empty_balance_stop_survives_midnight_a_day_limit_does_not(swarm_stack):
     st = swarm_stack({"primepaid": lane(billing="payg", floor_usd=1), "deepseek": lane(billing="payg")})
     r = st.load("run")
