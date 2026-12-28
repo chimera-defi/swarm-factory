@@ -27,6 +27,8 @@ The swarm needs git, [uv](https://docs.astral.sh/uv/), Python 3.12 or newer, and
 
 ## 2. Install
 
+Fixes land on `main` and reach the public repo through `swarm sync-public`. Install from the latest public snapshot (`HEAD` after cloning).
+
 ```sh
 git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm
 mkdir -p ~/.config/swarm
@@ -154,6 +156,21 @@ systemctl --user stop swarm-tick.timer swarm-tick.service
 systemctl --user stop swarm-tune.timer swarm-tune.service
 systemctl --user stop swarm-public-sync.timer swarm-public-sync.service
 ```
+
+## Daily checks for the owner agent
+
+Run these commands from the checkout after the first tick collects telemetry.
+
+| Command | What to check |
+|---|---|
+| `./swarm status` | Look for a growing queue, idle lanes and recurring faults. |
+| `./swarm stats` | Compare completed and waiting jobs over the last 24 hours. |
+| `./swarm feedback` | Review open and dropped reports. |
+| `./swarm fails` | Group recent failures by cause and blame. Keep example job IDs. |
+
+With the timers in step 5, tick updates `STATUS_NOW.md` and runs housekeeping. Tune checks spending and proposes lane cap changes. Set `rebalance.live` to apply those changes. Train tests branches, checks reviews and merges eligible work.
+
+When a fault repeats, check for an open fix first. With `feedback` in `ops.addons`, tick can queue a `fixf-` brief for three or more `fix-swarm` failures of one cause in 24 hours. If no brief exists, submit one with the job IDs, a reproduction and a regression test. After landing, check the next day's failures. The feedback loop marks the fix effective when the count falls by at least half.
 
 ## Run the tests
 

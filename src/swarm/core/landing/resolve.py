@@ -324,7 +324,7 @@ def _take_review_commits(repo, wt, reviews, candidate, main, branch, all_reviews
             if subprocess.run(["git", "-C", str(wt), "apply", "--index", "--3way"], input=patch, capture_output=True).returncode:
                 _run(wt, "reset", "-q", "--hard", "HEAD"); return f"review fix {c} from {br} does not apply"
             if _run(wt, "diff", "--cached", "--quiet")[0]:
-                rc, o = _run(wt, "commit", "-q", "-C", c)
-                if rc:
-                    _run(wt, "reset", "-q", "--hard", "HEAD"); return f"review fix {c} from {br} could not commit: {o[-60:]}"
+                r = subprocess.run(["git", "-C", str(wt), "commit", "-q", "--reset-author", "-C", c], capture_output=True, text=True, env=_settings.commit_env(_settings.get("git.commit_name"), _settings.get("git.commit_email")))
+                if r.returncode:
+                    _run(wt, "reset", "-q", "--hard", "HEAD"); return f"review fix {c} from {br} could not commit: {(r.stderr or r.stdout).strip()[-60:]}"
     return ""

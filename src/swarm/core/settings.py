@@ -139,6 +139,7 @@ SETTINGS = {
     "schedule.load_stop": (-1, "Load that stops new starts here. Negative: the number of cores."),
     "schedule.load_resume": (-1, "Load below which starts resume. Negative: three quarters of the cores."),
     "brief.kind_prefixes": ({}, "Job id prefixes you use for a kind of work, besides the ids the swarm writes itself: read_only (looks, changes nothing), scan and docs (light box), land (ends in a merge), solo (shares no box) -> list."),
+    "brief.where_without_run_lanes": (["devin"], "Lanes whose briefs may set where: without also setting run (for a lane that always runs in a sandbox)."),
     "tick.meter_lanes": ([], "Lanes that need a working quota reading before they get more slots."),
     "tick.never_park": ([], "Lanes whose slots are never set to zero for a used-up quota."),
     "quota.target_pct": (25, "Share of a plan's window its lane aims to use, in percent."),
@@ -178,6 +179,7 @@ SETTINGS = {
     "schedule.subq_max_bytes": (200000, "Longest diff sent to a review tool that has no checkout."),
     "limits.job_mem_max": ("4G", "Memory cap of one job on this machine."),
     "quota.go_stop_percent": ({}, "Used share of a plan window, in percent, at which its lanes stop: {rolling, weekly, monthly}."),
+    "quota.go_plan_gateways": (["go"], "Gateways whose lanes draw on the flat Go plan quota (its meter and hold)."),
     "archive.keep": ([], "Jobs whose branches are never archived."),
     "archive.ledger_files": ([], "Files whose edit has to land: a branch that changes one is not archived as a report."),
     # limits
@@ -218,6 +220,7 @@ SETTINGS = {
     "frames.context_pack": (False, "Trial: add a short pack of the files a build will need."),
     "frames.eval_gate": (False, "Use a prompt text only when `frame_evals.json` has a result for exactly that text."),
     "frames.salts": ({}, "Trial name -> word that splits its jobs in two groups; a new word makes a new split."),
+    "frames.deepseek_line_models": (["deepseek"], "Model name parts that get frames.deepseek_line and the context-pack trial."),
     # clean-up, privacy, review
     "tidy.out_days": (14, "Days to keep job logs."),
     "tidy.archive_days": (190, "Days to keep archived logs."),
@@ -242,6 +245,9 @@ SETTINGS = {
     # a proxy of yours that holds the provider keys
     "gateway.url": ("", "Its local address, for lanes with via_gateway. Empty: off."),
     "gateway.key_file": ("", "File with its key."),
+    # provider spend and balances read by `swarm costbench`
+    "spend.readers": ({"opencode": {"reader": "go", "gateway": "go", "url": "https://opencode.ai/inference/go/v1/usage", "key": "opencode_key"}, "agent37": {"reader": "agent37", "box_provider": "agent37", "billing_url": "https://api.agent37.com/v1/billing", "usage_url": "https://api.agent37.com/v1/usage", "key": "agent37_key"}, "prime": {"reader": "prime", "gateway": "prime", "url": "https://api.primeintellect.ai/api/v1/billing/wallet?limit=1"}, "hamster": {"reader": "hamster", "gateway": "hamster"}, "zen": {"reader": "zen", "provider": "opencode zen"}}, "Provider spend readers for `swarm costbench`: name -> {reader, gateway or box_provider or provider, url, key}. Reader names are go, agent37, prime, hamster and zen."),
+    "spend.no_balance_provider": ("opencode zen", "Provider key in telemetry rows whose pay-as-you-go spend is taken from served jobs because it has no balance API. Empty: none."),
     # the plan meter that exists only as a web page
     "meter.browser_model": ("", "Model of the Claude session that reads a lane with meter: browser. Empty: its default."),
     "meter.browser_permission_mode": ("", "Permission mode of that session. It runs unattended in your own signed-in browser: a mode that asks cannot finish, one that does not ask may do anything there. Empty: its default."),
@@ -249,6 +255,8 @@ SETTINGS = {
     "prices.models": ({}, "Dollars per million tokens: part of a model id -> {in, out, cache}; the longest match counts. A model without a price is shown as unknown."),
     "pulse.targets": ({}, "Targets shown next to the figures in `swarm pulse`."),
     "pulse.baselines": ({}, "Earlier figures shown for comparison in `swarm pulse`."),
+    "pulse.box_state": ({"agent37": {"busy": "live/a37_busy", "boxes": ".a37_boxes.json"}}, "Box provider -> files under the swarm folder that say how many boxes are busy and alive, for `swarm pulse`."),
+    "pulse.box_budget_usd": (0, "Monthly box spend target in dollars for the box cost line in `swarm pulse`. 0: the selected provider's spend_month_usd setting, when it has one."),
     "media.base_url": ("", "Address of the media API (APIMart's request shape). Empty: media jobs are off."),
     "media.key": ("", "Its key, as env:NAME or file:PATH."),
     "media.default_models": ({}, "Media model per kind, video and music, each as MODEL or MODEL@VERSION (for video @RESOLUTION)."),
@@ -259,6 +267,10 @@ SETTINGS = {
     "spotlight.url": ("", "Address of a service that shortens long tool output, for lanes with `spotlight`. Empty: off."),
     "spotlight.key": ("", "Its key file. Empty: the address is a proxy that adds the key."),
     "telemetry.export_names": ({}, "Provider name in the public export: lane -> name. A lane that is not listed shows its provider."),
+    "telemetry.gateway_providers": ({"zen": "opencode zen", "opencode": "opencode zen", "opencode-go": "opencode go", "claudeapi": "anthropic api"}, "Gateway name of a lane -> provider name shown in reports."),
+    "telemetry.provider_gateways": ({"opencode": "go"}, "Provider name in a cost row -> gateway name of its lanes, for a provider whose row name is not its gateway."),
+    "telemetry.lineage_rules": ([["deepseek-v4.1-flash-astra", "unconfirmed"], ["deepseek-v4.1-flash", "family=deepseek-v4.1-flash"], ["particle-1", "post-trained on DeepSeek V4.1 Flash (Vercel listing)"], ["intellect-4", "likely DeepSeek V4 architecture, unconfirmed"], ["subq-savant", "unconfirmed"], ["swe-2-1-max", "unconfirmed"], ["swe-2-1", "unconfirmed"], ["alias:auto", "unconfirmed"]], "What is known of a model's lineage: list of [part of the model key, lineage]. The first match counts; otherwise unconfirmed."),
+    "telemetry.model_key_rules": ([["deepseek.*v4(?:\\.|-|p)1.*flash.*astra", "deepseek-v4.1-flash-astra"], ["deepseek.*v4(?:\\.|-|p)1.*flash", "deepseek-v4.1-flash"], ["subq-savant", "subq-savant-1.4"]], "Canonical model key rules: list of [regular expression, model key]. The first match counts."),
     "telemetry.study_from": ("", "First day (YYYY-MM-DD) of the daily token study of site.token_usage. Empty: the first recorded job."),
     "schedule.restart_min_gap_s": (0, "Seconds between two restarts of the service for new code; `swarm restart --now` ignores it."),
     "search.url": ("", "Address of a web search API for jobs. Empty: off."),
@@ -478,3 +490,11 @@ def reference():
 
 def _kind(default):
     return {bool: "true or false", int: "a number", float: "a number", str: "text", list: "a list", dict: "an object"}[type(default)]
+
+
+def commit_env(name, email, env=None):
+    """Environment for a commit the swarm makes: git.commit_name and git.commit_email as author and committer; empty keeps the repo's own."""
+    env = dict(os.environ if env is None else env)
+    if email: env.update(GIT_AUTHOR_EMAIL=email, GIT_COMMITTER_EMAIL=email)
+    if name: env.update(GIT_AUTHOR_NAME=name, GIT_COMMITTER_NAME=name)
+    return env

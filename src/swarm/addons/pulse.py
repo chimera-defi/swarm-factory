@@ -12,7 +12,7 @@ import sys
 import subprocess
 from swarm.boxes import providers
 from swarm.core import history as sr
-from swarm.core import release, settings
+from swarm.core import release, settings, tools as _tools
 from swarm.core.landing.restack import _active_holds, _branch_aliases
 
 from .reports import PLAN_PERIOD_DAYS, PULSE, UTC, columns, flat_lane, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, plan_renewal, quota_report_rows, quota_row, row, rows, scalar, study_lines
@@ -109,7 +109,7 @@ def measure_bottlenecks(con, now, root, unmerged=None, quota_age=None, telemetry
     jobs = con.execute("SELECT job, coalesce(tok_in_fresh,0)+coalesce(tok_output,0), landed, where_run FROM jobs WHERE ended>=?", (since,)).fetchall()
     fresh, landed = sum(r[1] for r in jobs), sum(1 for r in jobs if r[2])
     repair = sum(r[1] for r in jobs if re.match(REPAIR_JOBS, r[0] or ""))
-    off, host = sum(r[3] in ("box", "devin") for r in jobs), sum(r[3] == "host" for r in jobs)
+    off, host = sum(r[3] not in (None, "", "host", "local") for r in jobs), sum(r[3] == "host" for r in jobs)
     why = rows(con, "SELECT coalesce(s.host_reason,''), count(*) FROM jobs j JOIN job_settings s ON s.id=j.id WHERE j.ended>=? AND j.where_run='host' GROUP BY 1", (since,), default=None)
     fell = None if why is None else (dict(why).get("box fallback", 0) if dict(why).get("", 0) <= sum(dict(why).values()) / 10 else None)   # an older db has no column; most host jobs unrecorded: no guess
     land_6h, queue_to_land, finished_to_land, claude_per_land = landing_times(con, now, since, pathlib.Path(root).name)
@@ -184,32 +184,62 @@ def compare_lines(con, top=8):
     if rows: out.append("-- PROVIDERS 7d (success % (n) | first try % | tok/s (n)) --")
     out += [f"{pv}/{m} {lane} {bt}: {f(ok)} ({n}) | {f(first)} | {f(tps)} ({nt})" for pv, m, lane, bt, n, ok, first, tps, nt in rows]
     return out
+def _box_state(cfg, provider):
+    """Files under the swarm folder that say how many boxes of a provider are busy and alive (pulse.box_state)."""
+    try: entries = settings.get("pulse.box_state", cfg) or {}
+    except (Exception, SystemExit): entries = settings.SETTINGS["pulse.box_state"][0]
+    return entries.get(provider) or {} if isinstance(entries, dict) else {}
+
+
+def _box_spend_provider(cfg, costs):
+    """First configured box provider with a spend or balance row, or a state entry, else None."""
+    try: provs = list(settings.get("sandbox.provider", cfg) or [])
+    except (Exception, SystemExit): provs = []
+    try: state = settings.get("pulse.box_state", cfg) or {}
+    except (Exception, SystemExit): state = settings.SETTINGS["pulse.box_state"][0]
+    for p in provs:
+        if p in state or (p, "spend_7d_usd") in costs or (p, "balance_usd") in costs: return p
+    return next((p for p in state if any((p, k) in costs for k in ("spend_7d_usd", "balance_usd"))), None)
+
+
+def _box_budget(cfg, provider):
+    """Monthly box spend target in dollars: pulse.box_budget_usd, else the provider's spend_month_usd setting."""
+    try: budget = float(settings.get("pulse.box_budget_usd", cfg) or 0)
+    except (Exception, SystemExit): budget = 0
+    key = f"{provider}.spend_month_usd"
+    if not budget and key in settings.SETTINGS:
+        try: budget = float(settings.get(key, cfg))
+        except (Exception, SystemExit): budget = float(settings.SETTINGS[key][0])
+    return budget
+
+
 def offload_stats(con, root, cfg, now, cores=None):
     """Box share against tick.offload_target_pct, the top host reasons, boxes and the offload triggers; reads only."""
     root = pathlib.Path(root); tk, S = cfg.get("tick", {}), cfg.get("schedule", {}); cores = cores or os.cpu_count() or 1; share = {}
     for key, h in (("h1", 1), ("h24", 24)):
-        n = dict(con.execute("SELECT where_run, count(*) FROM jobs WHERE ended>=? AND where_run IN ('box','devin','host') GROUP BY 1", (iso(now - dt.timedelta(hours=h)),)))
+        n = dict(con.execute("SELECT where_run, count(*) FROM jobs WHERE ended>=? AND where_run IS NOT NULL AND where_run NOT IN ('', 'local') GROUP BY 1", (iso(now - dt.timedelta(hours=h)),)))
         t = sum(n.values()); share[key] = dict(jobs=t, pct=100.0 * (t - n.get("host", 0)) / t if t else None)
     reasons = [list(r) for r in con.execute("SELECT coalesce(s.host_reason,'not recorded') why, count(*) n FROM jobs j LEFT JOIN job_settings s ON s.id=j.id WHERE j.ended>=? AND j.where_run='host' GROUP BY 1 ORDER BY n DESC, why LIMIT 3", (iso(now - dt.timedelta(hours=24)),))] if "host_reason" in columns(con, "job_settings") else None
-    try: busy = (root / "live" / "a37_busy").read_text(errors="replace").strip() or None
-    except OSError: busy = None
-    try: alive = len(json.loads((root / ".a37_boxes.json").read_text(errors="replace")))
-    except (OSError, ValueError, TypeError): alive = None
     newest = parse_ts(con.execute("SELECT max(ended) FROM jobs").fetchone()[0]); costs = parse_costs(root)
-    spent, left = (costs.get(("agent37", k), (None, None))[1] for k in ("spend_7d_usd", "balance_usd"))
+    provider = _box_spend_provider(cfg, costs); state = _box_state(cfg, provider) if provider else {}
+    try: busy = (root / state["busy"]).read_text(errors="replace").strip() or None if state.get("busy") else None
+    except OSError: busy = None
+    try: alive = len(json.loads((root / state["boxes"]).read_text(errors="replace"))) if state.get("boxes") else None
+    except (OSError, ValueError, TypeError): alive = None
+    spent, left = (costs.get((provider, k), (None, None))[1] for k in ("spend_7d_usd", "balance_usd")) if provider else (None, None)
     jobs, landed = con.execute("SELECT count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND where_run='box'", (iso(now - dt.timedelta(days=7)),)).fetchone()
-    box = dict(month=spent / 7 * 30, budget=float(PULSE["sandbox_a37"].cfg("spend_month_usd")), days=left / (spent / 7) if left is not None else None, job=spent / jobs if jobs else None, landed=spent / landed if landed else None) if spent else None
+    box = dict(month=spent / 7 * 30, budget=_box_budget(cfg, provider), days=left / (spent / 7) if left is not None else None, job=spent / jobs if jobs else None, landed=spent / landed if landed else None) if spent else None
     ld = tk.get("offload_load")
     return dict(share=share, box=box, target=float(settings.get("tick.offload_target_pct", cfg)), reasons=reasons, busy=busy, alive=alive, age_min=(now - newest).total_seconds() / 60 if newest else None,
                 offload_load=cores * float(tk.get("offload_load_frac", 0.5)) if ld is None else ld, offload_jobs=tk.get("offload_jobs", 5), host_jobs=int(S.get("host_jobs", max(1, cores // 2))))
 def box_table(con, cfg, now, hours=24):
-    """Per box provider and the hamster tool over the window: ok, landed, wall, cpu/mem where known, tps, setup failures, cost per job.
+    """Per box provider and tool-owned box over the window: ok, landed, wall, cpu/mem where known, tps, setup failures, cost per job.
     A figure with no recorded source is None (shown as unknown), never zero."""
     since = iso(now - dt.timedelta(hours=hours)); lanes = cfg.get("lanes", {})
-    tools = {k: v.get("tool") for k, v in lanes.items() if isinstance(v, dict) and v.get("tool")}
+    lane_tools = {k: v.get("tool") for k, v in lanes.items() if isinstance(v, dict) and v.get("tool")}
     try:
         for lane, tool in con.execute("SELECT lane, tool FROM lane_hist WHERE tool IS NOT NULL ORDER BY ts"):
-            tools[lane] = tool
+            lane_tools[lane] = tool
     except Exception: pass
     try:
         calls = "tool_calls" if "tool_calls" in columns(con, "jobs") else "NULL"
@@ -223,15 +253,19 @@ def box_table(con, cfg, now, hours=24):
     except Exception: pass
     loaded, _ = providers.load(settings.path("sandbox.provider_dir", cfg))
     names = sorted(set(loaded).union(settings.get("sandbox.provider", cfg)))
-    names.append("hamster")  # Also count tool runs without a box_provider.
+    for tool in sorted({t for t in lane_tools.values() if t}):
+        own = _tools.of(tool).own_boxes({})
+        if own and own not in names: names.append(own)
     out = {p: dict(provider=p, jobs=0, ok=0, landed=0, wall_min=None, cpu_s=None, mem_mb=None, tps=None, tool_calls=None, setup_fail=0, cost_per_job=None) for p in names}
     grp = {p: [] for p in out}
     for r in rs:
         job, lane, bp, wr, ok, landed, dur, mem, cpu, bmem, bcpu, tps, cost, fc, calls, note = r
         p = (bp or "").lower()
         if p not in grp:
-            tool = tools.get(lane) or ""
-            p = "hamster" if tool == "hamster" or str(lane).startswith("hamster") else None
+            tool = lane_tools.get(lane) or ""
+            L = lanes.get(lane) if isinstance(lanes.get(lane), dict) else {}
+            own = _tools.of(tool).own_boxes(L) if tool else ""
+            p = own if own in grp else None
         if p in grp: grp[p].append((job, lane, ok, landed, dur, mem, cpu, bmem, bcpu, tps, cost, fc, calls, re.search(r"estimated text only in=(\d+) out=(\d+)", note or "")))
     def med(vs):
         vs = sorted(v for v in vs if v is not None); n = len(vs)
@@ -423,8 +457,10 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
             pc, share, basis = plan_cost(usd, pd, used=(qpct / 100 if qpct is not None else None), elapsed_days=(now - start).total_seconds() / 86400) if plan_lane else (None, None, None)
             total = pc if pc is not None else billed + est
             value.append(dict(lane=lane, flat=flat_lane(L), plan=(row or {}).get("plan") or p.get("source") or "-", jobs=jobs, ok=ok, landed=landed, success=ok, success_pct=100.0 * ok / jobs if jobs else None, ok_pct=100.0 * ok / jobs if jobs else None, tokens=tokens, billed=billed, estimated=est, cost_flagged=bool(est > 0 or (nullc or 0) > 0), cost=total, cost_basis=basis or "cash", plan_share=share, cost_per_ok=total / ok if ok else None, cost_per_success=total / ok if ok else None, cost_per_landed=total / landed if landed else None, plan_usd=usd, period=period, tokens_per_plan_dollar=tokens / usd if usd else None, jobs_per_plan_dollar=jobs / usd if usd else None, quota_pct=qpct, burn_per_day=burn, days_to_renewal=days, renewal=renewal.strftime("%Y-%m-%d") if renewal else None))
-        try: boxes = len(json.loads((root / ".a37_boxes.json").read_text(errors="replace")))
+        box_provider = _box_spend_provider(cfg, costs); box_state = _box_state(cfg, box_provider) if box_provider else {}
+        try: boxes = len(json.loads((root / box_state["boxes"]).read_text(errors="replace"))) if box_state.get("boxes") else 0
         except (OSError, ValueError, TypeError): boxes = 0
+        box_balance = costs.get((box_provider, "balance_usd"), (None, None))[1] if box_provider else None
         study = study_lines(root, 7, now); t24 = T.lane_rows(con, now, 24); t1 = T.lane_rows(con, now, 1)
         if only: t24 = {k: v for k, v in t24.items() if k == only}; t1 = {k: v for k, v in t1.items() if k == only}
         table = {lane: dict(h24=t24.get(lane), h1=t1.get(lane), target=T.lane_target(cfg, lane)) for lane in sorted(set(t24) | set(t1))}
@@ -439,7 +475,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         except Exception: cl = []
         try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=costs.get(("agent37", "balance_usd"), (None, None))[1], agent37_boxes=boxes, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):
@@ -449,7 +485,8 @@ def per_repo_line(daily):
 
 def render(d):
     T = PULSE["telemetry"]; out = []; o = out.append
-    o(f"swarm pulse {d['now']}  queue {sum(d['queue'].values())} ({', '.join(f'{k} {v}' for k, v in d['queue'].items()) or '0'})  run/cap {sum(d['run'].values())}/{sum(d['cap'].values())}  load {d['load']:.2f}/{d['cores']} cores" + (f"  Agent37 ${num_or_dash(d['agent37_balance'],2)} {d['agent37_boxes']} boxes" if d['agent37_balance'] is not None or d['agent37_boxes'] else ""))
+    bp = d.get("box_provider")
+    o(f"swarm pulse {d['now']}  queue {sum(d['queue'].values())} ({', '.join(f'{k} {v}' for k, v in d['queue'].items()) or '0'})  run/cap {sum(d['run'].values())}/{sum(d['cap'].values())}  load {d['load']:.2f}/{d['cores']} cores" + (f"  {bp.title()} ${num_or_dash(d['agent37_balance'],2)} {d['agent37_boxes']} boxes" if bp and (d['agent37_balance'] is not None or d['agent37_boxes']) else ""))
     if d.get("undeployed"): o(f"NOT LIVE: main is {d['undeployed']} merges ahead of the running release; run swarm deploy, then swarm restart")
     if d.get("unrecorded"): o(f"NOT RECORDED: {d['unrecorded']} jobs ended over an hour ago and have no row in {T.db_path(T.ROOT).name}; the numbers below are stale")
     if d.get("slots"): o(slot_line(d["slots"], d["now_ts"]))

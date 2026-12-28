@@ -3,6 +3,9 @@
 # Version "-" means the version on this machine; a sha256 "-" is taken from this machine's file.
 #   apt npm pip uv    source = the package name
 #   copy              this machine's binary of that name; source = its sha256
+#                     Optionally append |URL after the version command (https://, http:// or file://).
+#                     With a pinned sha256, push skips staging for URL rows. The box prefers a staged file.
+#                     name|version|copy|sha256|name --version|file:///path/to/name
 #   tree              a tool installed as <version>/bin/<name>, copied whole; source = the sha256 of the tar
 #   rust              rustup (source = sha256 of rustup-init), rustc (source = components;targets), rustc-<version> for more toolchains
 #   base              already on the server, compared only

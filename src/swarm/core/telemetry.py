@@ -25,7 +25,7 @@ from swarm.core import telemetry_export as _export
 from swarm.core import telemetry_ingest as _ingest
 from swarm.core import task as _task
 from swarm.core.flat import forward as _forward
-from swarm.core.telemetry_views import (GATEWAY_PROVIDERS, LINEAGE_RULES, RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
+from swarm.core.telemetry_views import (RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
     success_sql, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
     coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows)
 
@@ -303,11 +303,13 @@ def ingest_meter_readings(con, root, lanes, now=None):
             row(at, lane, k or "monthly", round(f / 100.0, 6), round(max(0.0, 1 - f / 100.0), 6) if f <= 100 else None)
     try: ptext = (root / "provider_costs.tsv").read_text(errors="replace")
     except OSError: ptext = ""
+    try: gateways = _settings.get("telemetry.provider_gateways", routing.load() or {})
+    except (Exception, SystemExit): gateways = _settings.SETTINGS["telemetry.provider_gateways"][0]
     for l in ptext.splitlines():
         p = l.split("\t")
         if len(p) != 5: continue
         ts, prov, metric, val, _src = p
-        lane = prov if prov in lanes else next((k for k, L in lanes.items() if ((L or {}).get("gateway") or "") == prov or provider_of(k, L) == prov or (prov == "opencode" and str((L or {}).get("gateway") or "").lower() == "go")), None)
+        lane = prov if prov in lanes else next((k for k, L in lanes.items() if ((L or {}).get("gateway") or "") == prov or provider_of(k, L) == prov or (prov in gateways and str((L or {}).get("gateway") or "").lower() == str(gateways[prov]).lower())), None)
         if not lane: continue
         try: v = float(val)
         except ValueError: continue
@@ -345,24 +347,31 @@ def query(sql, args=()):   # read-only: the `swarm sql` path
         cur = con.execute(sql, args); return [d[0] for d in cur.description], cur.fetchall()
     finally: con.close()
 
-def _zen_payg_lanes(con):
-    """Lanes whose latest lane_hist entry is the pay-as-you-go provider without a balance API (zen)."""
+def _payg_provider(provider=None):
+    """The provider key whose pay-as-you-go spend is taken from served jobs (spend.no_balance_provider)."""
+    return _settings.get("spend.no_balance_provider") if provider is None else provider
+
+def _zen_payg_lanes(con, provider=None):
+    """Lanes whose latest lane_hist entry is the pay-as-you-go provider without a balance API."""
+    provider = _payg_provider(provider)
+    if not provider: return set()
     try:
         latest = con.execute("SELECT lane, provider_key, billing FROM lane_hist h WHERE ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)").fetchall()
     except sqlite3.Error: return set()
-    return {lane for lane, pk, b in latest if pk == "opencode zen" and b == "payg"}
+    return {lane for lane, pk, b in latest if pk == provider and b == "payg"}
 
-def zen_days(root=None):
-    """[(UTC day, usd)] of served-job spend for the zen pay-as-you-go provider, from recorded job cost in the telemetry store (no balance API exists to read)."""
-    if not db_path(root).exists(): return []
+def zen_days(root=None, provider=None):
+    """[(UTC day, usd)] of served-job spend for the pay-as-you-go provider without a balance API, from recorded job cost in the telemetry store."""
+    provider = _payg_provider(provider)
+    if not provider or not db_path(root).exists(): return []
     try: con = open_ro(root)
     except sqlite3.Error: return []
     try:
-        lanes = _zen_payg_lanes(con)
+        lanes = _zen_payg_lanes(con, provider)
         ph = ",".join("?" * len(lanes)) or "NULL"
         rows = con.execute(f"SELECT substr(ended,1,10), cost_usd FROM jobs WHERE ended IS NOT NULL AND cost_usd IS NOT NULL "
-                           f"AND cost_source<>'unknown' AND billing='payg' AND (provider_key='opencode zen' OR lane IN ({ph}))",
-                           tuple(lanes)).fetchall()
+                           f"AND cost_source<>'unknown' AND billing='payg' AND (provider_key=? OR lane IN ({ph}))",
+                           (provider, *lanes)).fetchall()
     except sqlite3.Error: return []
     finally: con.close()
     days = {}
@@ -370,17 +379,18 @@ def zen_days(root=None):
         if d: days[d] = days.get(d, 0.0) + (c or 0.0)
     return [(d, round(v, 6)) for d, v in sorted(days.items())]
 
-def zen_unpriced_days(root=None):
-    """[(UTC day, jobs)] of served zen pay-as-you-go jobs with no recorded cost."""
-    if not db_path(root).exists(): return []
+def zen_unpriced_days(root=None, provider=None):
+    """[(UTC day, jobs)] of served pay-as-you-go jobs without a balance API that have no recorded cost."""
+    provider = _payg_provider(provider)
+    if not provider or not db_path(root).exists(): return []
     try: con = open_ro(root)
     except sqlite3.Error: return []
     try:
-        lanes = _zen_payg_lanes(con)
+        lanes = _zen_payg_lanes(con, provider)
         ph = ",".join("?" * len(lanes)) or "NULL"
         rows = con.execute(f"SELECT substr(ended,1,10), count(*) FROM jobs WHERE ended IS NOT NULL "
-                           f"AND (cost_usd IS NULL OR cost_source='unknown') AND billing='payg' AND (provider_key='opencode zen' OR lane IN ({ph})) "
-                           f"GROUP BY 1", tuple(lanes)).fetchall()
+                           f"AND (cost_usd IS NULL OR cost_source='unknown') AND billing='payg' AND (provider_key=? OR lane IN ({ph})) "
+                           f"GROUP BY 1", (provider, *lanes)).fetchall()
     except sqlite3.Error: return []
     finally: con.close()
     return [(d, n) for d, n in sorted(rows) if d]

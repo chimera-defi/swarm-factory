@@ -325,6 +325,7 @@ ETA_MIN_JOBS = 5   # fewer finished jobs than this and an ETA is a guess
 
 def held_why(tid=None):
     """'held: ...' when queued jobs wait on a drain, or this one cannot start (every lane that could take it already tried); else ''."""
+    if tid and (hold := _history.disk_hold(ROOT, _config._block("tidy"))): return f"held: {hold}; no job starts until space is freed"
     from swarm.core import claim as _claim
     drain = _claim.draining(ROOT)   # a waiting restart is not a manual drain: `swarm resume` would call it off
     if drain: return "held: drain on (swarm resume)" if drain == "manual" else "held: a restart is waiting; only box jobs start until then"
@@ -1900,7 +1901,10 @@ def _main():
                 for sn, sargs in sub:
                     sp = ns.add_parser(sn); sp.set_defaults(f=f)
                     for spec in sargs: _arg(sp, spec)
-    a = p.parse_args(["--help"] if sys.argv[1:] == ["help"] else None)
+    argv = sys.argv[1:]
+    if argv[:1] == ["help"]: argv = argv[1:] + ["--help"] if len(argv) > 1 else ["--help"]
+    a = p.parse_args(argv or None)
+    if sys.argv[1:2] == ["help"]: p.error("expected help [COMMAND [SUBCOMMAND]]")
     if acts(a): only_installed(f"swarm {a.cmd}")
     if a.cmd in READS_TELEMETRY: _telemetry.ready()
     a.f(a)

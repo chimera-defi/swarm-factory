@@ -6,6 +6,14 @@ A **brief** (a text file with a short header) enters the **queue**. The **alloca
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="images/architecture-dark.png"><img alt="Architecture: app.py wires three groups together: the core modules (paths, config, brief and history, the task database, slot allocation, landing, notices and scheduling), the plug-in box providers, and the add-ons for reports, read verbs and operator duties; reports and read verbs are active, while operator and feedback duties are opt-in." src="images/architecture-light.png" width="440"></picture>
 
+## Decisions
+
+- **Python.** We wrote the queue and lane allocator with the standard library. The runner needs no third-party Python packages.
+- **SQLite.** We keep tasks, attempts and events in one WAL database. Reports can read it while workers write.
+- **systemd.** User timers schedule our maintenance and landing passes. User scopes enforce job memory limits.
+- **Git worktrees.** Each job gets a separate checkout so workers can edit the same repo concurrently. Our runner finds the prior branch for retries.
+- **Docker or rootless Podman.** Our local box provider starts a disposable container with resource limits. It transfers files without mounting host folders.
+
 ## Rules
 1. The CLI imports add-ons, core and `adapters/probe.py`. Core imports neither adapters nor add-ons: `app.py` tells `core/tools.py` which folders hold tool adapters, and core asks `tools.of(lane)` for what a tool can do. An adapter imports only core tools, settings, config, secrets and paths, and the client of its own service in `boxes/`.
 2. An import inside a function counts like any other. It is not a way around rule 1.
@@ -58,7 +66,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/__init__.py | package root of core | - | - |
 | core/state.py | brief format and job history | `parse_brief(), append(), rows(), last(id)` | core/config, core/paths, core/secrets, core/settings, core/task, core/brief |
 | core/state_store.py | additive single-source WAL SQLite event log and projections (job_job, landing, drops), untouched by existing callers | `open_store, ensure_schema, emit_event, query_events, snapshot, import_baseline` | core/history |
-| core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config |
+| core/brief.py | canonical brief parser, checker and repair, and the brief write-file list | `parse(), render(), problems(), repair(), body_write_files(), review_sha()` | core/config, core/settings |
 | core/preflight.py | in-worker pre-flight canary before a review is queued: worktree diff checks (noop, syntax, secrets, stray reports, declared paths), off/shadow/enforce modes, job-id hash arm and repair prompt | `PreflightFinding, PreflightResult, preflight_mode, preflight_enabled, preflight_share, preflight_repos, arm_for, repair_used, run_preflight, format_repair_prompt` | core/brief, core/config, core/privacy, core/prompt, core/settings, core/landing/leaks |
 | core/receipt.py | structured JSON job receipt writer | `Receipt, write_receipt(), receipt_path()` | - |
 | core/causes.py | single canonical failure cause classifier | `classify_error()` | - |
@@ -145,7 +153,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | addons/__init__.py | package root of add-ons | - | - |
 | addons/reports.py | shared report helpers, the provider verdict, the daily scorecard and the routing blocks in the docs | `run, value_rows, daily_rows, render_doc` | core/config, core/settings, core/state, core/telemetry, addons/rework |
 | addons/rework.py | the git-history rework walk behind swarm stats: one history read and one file read per repo, landed shas classed kept, fixed later or reverted | `rework_counts` | core/config, - |
-| addons/pulse.py | the one-screen swarm picture, with the done-but-not-landed count and box provider table | `collect, render, measure_bottlenecks, per_repo_line, landing_holds, box_table, box_table_lines` | addons/reports, addons/unlanded, addons/weekly, core/config, core/settings, core/history, core/release, core/landing/proof, core/landing/state, core/landing/restack |
+| addons/pulse.py | the one-screen swarm picture, with the done-but-not-landed count and box provider table | `collect, render, measure_bottlenecks, per_repo_line, landing_holds, box_table, box_table_lines` | addons/reports, addons/unlanded, addons/weekly, core/config, core/settings, core/history, core/release, core/tools, core/landing/proof, core/landing/state, core/landing/restack |
 | addons/unlanded.py | the done-but-not-landed count and the `swarm unlanded` rows, including reviewer branches holding unmerged code | `done_unlanded, done_unlanded_line, unlanded_rows, render, print_rows` | addons/reports, core/brief, core/config, core/history, core/state, core/telemetry, core/landing/archive, core/landing/proof, core/landing/ready, core/landing/review, core/landing/state |
 | addons/weekly.py | the weekly 'is the swarm getting better' read behind one pulse line: this 7 d against the previous 7 d, telemetry only, and the per-day lines under it | `weekly_trend, weekly_line, weekly_lines` | addons/daily |
 | addons/daily.py | the per-day readback: seven UTC days of commits and net code/test lines in the swarm repo, builds run, share landed, landed own repo vs other, tokens per landed job, and the plain-words line | `daily_rows, daily_lines` | - |

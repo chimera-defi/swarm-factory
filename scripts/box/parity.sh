@@ -8,8 +8,9 @@ here=$(dirname "$(readlink -f "$0")")
 
 probe_script() {   # one script for both ends, so both are asked the same way
   echo 'cd /'; declare -f pyver version_of
-  local name ver method src cmd
-  while IFS='|' read -r name ver method src cmd; do   # cmd is last, so it may itself hold pipes
+  local name ver method src cmd url
+  while IFS='|' read -r name ver method src cmd; do
+    split_copy_url
     if [[ $name != '#'* && $method != absent ]]; then printf 'printf "%%s\\t%%s\\n" %q "$(version_of %q)"\n' "$name" "$cmd"; fi
   done < "$MANIFEST"
 }

@@ -825,9 +825,9 @@ def pool_can_take(pool, tid, want, cwd, body, opts, rv, tier, age):
     return any(_pool_member_can_start(k, tid, want, cwd, body, opts, rv, tier, age, now) for k in pool_members(pool))
 
 def go_plan_lane(lane):
-    """True when this lane draws on the OpenCode Go plan (its meter and hold are the Go one)."""
+    """True when this lane's gateway draws on a flat Go-style plan (its meter and hold are the Go one)."""
     provider = (LANES.get(lane) or (None, None))[1]
-    return provider == "go"   # the flat Go plan only; paid Zen (deepseek) and opencode-go free lanes are not Go quota
+    return provider in settings.get("quota.go_plan_gateways", R)
 
 def long_hold_backed(lane, hold, now=None):
     """A hold past the normal 2 h backoff needs the gateway meter to back it: on the Go plan, a rolling/weekly/monthly

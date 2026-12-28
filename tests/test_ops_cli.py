@@ -900,3 +900,24 @@ def test_research_bad_input_is_one_line(tmp_path, monkeypatch, capsys, argv, say
         cli._main()
     assert says in str(e.value.code) + capsys.readouterr().err
     assert research.load_ledger(tmp_path)["questions"]["q1"]["rounds"] == []
+
+
+def test_add_and_status_name_a_disk_hold(swarm_stack, tmp_path, monkeypatch, capsys):
+    import argparse, sys as _sys
+    from conftest import mkrepo
+    st = swarm_stack({"free": lane()})
+    sw = st.load("swarm.cli")
+    sw.ROOT = st.root
+    monkeypatch.setattr(sw, "only_installed", lambda *a, **k: None)
+    reason = "disk has 1 GB free (1%), under tidy.min_free_pct 15% and tidy.min_free_gb 20"
+    monkeypatch.setattr(sw._history, "disk_hold", lambda root, tidy=None: reason)
+    repo = mkrepo(tmp_path / "repo")
+    f = tmp_path / "held.md"
+    f.write_text(f"cwd: {repo}\nlane: free\nDo it.\n")
+    monkeypatch.setattr(_sys, "argv", ["swarm", "add", str(f)])
+    sw._main()
+    out = capsys.readouterr().out
+    assert "queued held" in out and "tidy.min_free_pct 15%" in out
+    sw.cmd_status(argparse.Namespace(ids=["held"], json=False, all=False))
+    out = capsys.readouterr().out
+    assert "held: " in out and "tidy.min_free_pct 15%" in out

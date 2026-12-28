@@ -21,11 +21,19 @@ mapfile -t apt < <(rows apt | cut -d'|' -f4)
 missing=(); for p in "${apt[@]}"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p"); done
 if [ ${#missing[@]} -gt 0 ]; then apt-get update -q; apt-get install -y -q --no-install-recommends "${missing[@]}"; fi
 
-while IFS='|' read -r name ver _ sum _; do
+while IFS='|' read -r name ver _ sum cmd; do
   dst=/opt/boxtools/$name-$ver/$name
   if ! { [ -e "$dst" ] && check "$dst" "$sum"; }; then
-    check "stage/$name" "$sum"
-    install -D -m 755 "stage/$name" "$dst"
+    (
+      src=stage/$name
+      if [[ ! -e $src && $cmd =~ \|((https?|file)://[^|]+)$ ]]; then
+        src=$(mktemp)
+        trap 'rm -f "$src"' EXIT
+        curl -fsSL -o "$src" -- "${BASH_REMATCH[1]}"
+      fi
+      check "$src" "$sum"
+      install -D -m 755 "$src" "$dst"
+    )
   fi
   ln -sfn "$dst" "/usr/local/bin/$name"
 done < <(rows copy)

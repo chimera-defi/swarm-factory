@@ -862,7 +862,7 @@ def paid_guard(st, now=None, *, env):
     return ""
 
 # ---- provider spend and balances -> provider_costs.tsv (swarm costbench); runway warnings for ops_loop
-PRIME_WALLET = "https://api.primeintellect.ai/api/v1/billing/wallet?limit=1"
+PRIME_WALLET = settings.SETTINGS["spend.readers"][0]["prime"]["url"]
 RUNWAY_DAYS = 3   # a prepaid balance under this many days at its 7-day burn raises an EXCEPTION line
 
 
@@ -908,27 +908,106 @@ def runway_warnings(text, now):
     return out
 
 
-def configured_providers(cfg):
-    """{provider: reads its key} of the usage APIs this installation has: behind a lane's gateway, or a rented box."""
+def _site_text(p):
+    return secrets.file_value(pathlib.Path(p).expanduser().read_text())
+
+
+def spend_readers(cfg=None):
+    """Configured provider spend readers: name -> {reader, gateway or box_provider or provider, url, key}, from spend.readers."""
+    try: return settings.get("spend.readers", cfg)
+    except (Exception, SystemExit): return settings.SETTINGS["spend.readers"][0]
+
+
+def active_readers(cfg):
+    """The configured spend readers this installation has: behind a lane's gateway, on a rented box, or from telemetry."""
     lanes = [L for L in (cfg.get("lanes") or {}).values() if isinstance(L, dict)]
     gateways = {L.get("gateway") for L in lanes}
-    keyed = sorted((L for L in lanes if L.get("gateway") == "prime" and L.get("key")), key=lambda L: L.get("billing") != "payg")
-    def text(p): return secrets.file_value(pathlib.Path(p).expanduser().read_text())
+    box_providers = set((cfg.get("sandbox") or {}).get("provider") or ())
     out = {}
-    if "go" in gateways: out["opencode"] = lambda: text(config.site_path("opencode_key"))
-    if "agent37" in (cfg.get("sandbox") or {}).get("provider", ()): out["agent37"] = lambda: text(config.site_path("agent37_key"))
-    if keyed:
-        ref = keyed[0]["key"]
-        out["prime"] = lambda: secrets.get(ref) if ref.startswith(("env:", "file:")) else text(ref)
-    if "hamster" in gateways: out["hamster"] = lambda: ""
+    for name, raw in spend_readers(cfg).items():
+        if not isinstance(raw, dict): continue
+        entry, reader = dict(raw), raw.get("reader")
+        if reader == "go":
+            ok = entry.get("gateway") in gateways
+            keyname = entry.get("key")
+            entry["key"] = (lambda k=keyname: _site_text(config.site_path(k))) if keyname else None
+            ok = ok and entry["key"] is not None
+        elif reader == "agent37":
+            ok = entry.get("box_provider", name) in box_providers
+            keyname = entry.get("key")
+            entry["key"] = (lambda k=keyname: _site_text(config.site_path(k))) if keyname else None
+            ok = ok and entry["key"] is not None
+        elif reader == "prime":
+            gw = entry.get("gateway", name)
+            keyed = sorted((L for L in lanes if L.get("gateway") == gw and L.get("key")), key=lambda L: L.get("billing") != "payg")
+            ok = bool(keyed)
+            if ok:
+                ref = keyed[0]["key"]
+                entry["key"] = (lambda ref=ref: secrets.get(ref) if ref.startswith(("env:", "file:")) else _site_text(ref))
+        elif reader == "hamster":
+            ok = entry.get("gateway") in gateways
+            entry["key"] = (lambda: "") if ok else None
+        elif reader == "zen":
+            ok = bool(entry.get("provider"))
+            entry["key"] = None
+        else:
+            ok = False
+        if ok: out[name] = entry
     return out
+
+
+def configured_providers(cfg):
+    """{provider: reads its key} of the active spend readers that call a usage API."""
+    return {name: entry["key"] for name, entry in active_readers(cfg).items() if entry.get("reader") != "zen"}
+
+
+def _read_go(entry, name, ctx):
+    url = entry["url"]
+    return [(name, url, lambda: go_rows(ctx["get"](url, ctx["key"]())["usage"]))]
+
+
+def _read_agent37(entry, name, ctx):
+    bill, use, get, key, now = entry["billing_url"], entry["usage_url"], ctx["get"], ctx["key"], ctx["now"]
+    day_cache = {}
+    def get_json(url): return get(url, key())
+    def days():
+        if "days" not in day_cache: day_cache["days"] = [(d["date"], d["total_micros"] / 1e6) for d in get_json(use)["days"]]
+        return day_cache["days"]
+    bal = lambda v: {"balance_usd": v}
+    return [(name, bill, lambda: bal(get_json(bill)["balance_usd"])),
+            (name, use, lambda: usage_rows(days(), now)),
+            (name + "_day", use, lambda: {day: round(usd, 6) for day, usd in days()})]
+
+
+def _read_prime(entry, name, ctx):
+    url = entry["url"]
+    return [(name, url, lambda: {"balance_usd": ctx["get"](url, ctx["key"]())["balance_usd"]})]
+
+
+def _read_hamster(entry, name, ctx):
+    def bill():
+        b = ctx["ham"]("get_billing"); return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
+    def usage():
+        return usage_rows([(d["day"], float(d["amount"])) for d in ctx["ham"]("get_usage")["daily"]], ctx["now"])
+    return [(name, hamster.ACCOUNT, bill), (name, hamster.ACCOUNT, usage)]
+
+
+def _read_zen(entry, name, ctx):
+    zen_spend_rows(ctx["root"], ctx["ts"], ctx["out"], name, entry.get("provider"))
+    return []
+
+
+SPEND_READERS = {"go": _read_go, "agent37": _read_agent37, "prime": _read_prime, "hamster": _read_hamster, "zen": _read_zen}
 
 
 def costbench(root, summary):
     """Hourly (costbench.timer): provider usage and balances -> provider_costs.tsv, opencode tokens/s -> SPEED.tsv, runway warnings."""
-    now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"
-    read_providers(now.isoformat(), out)
-    zen_spend_rows(root, now.isoformat(), out)
+    now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"; ts = now.isoformat()
+    cfg = config.load() or {}
+    read_providers(ts, out, cfg)
+    for name, entry in active_readers(cfg).items():
+        if entry.get("reader") == "zen":
+            _read_zen(entry, name, {"root": root, "ts": ts, "out": out})
     print(summary())
     if warn := runway_warnings(out.read_text() if out.exists() else "", now):
         print("costbench EXCEPTION runway: " + "; ".join(warn), file=sys.stderr)   # exit 0 (the service must not fail)
@@ -936,45 +1015,34 @@ def costbench(root, summary):
 def _append_costs(out, ts, name, got, source):
     with out.open("a") as f: f.writelines(f"{ts}\t{name}\t{k}\t{v}\t{source}\n" for k, v in got.items())
 
-def zen_spend_rows(root, ts, out):
-    """Daily spend rows for the pay-as-you-go provider with no balance API (zen), appended to provider_costs.tsv from served jobs."""
+def zen_spend_rows(root, ts, out, name="zen", provider=None):
+    """Daily spend rows for a pay-as-you-go provider with no balance API, appended to provider_costs.tsv from served jobs."""
     if not telemetry.db_path(root).exists(): return
     try:
-        now = _when(ts); days, unpriced = telemetry.zen_days(root), telemetry.zen_unpriced_days(root)
+        now = _when(ts); days, unpriced = telemetry.zen_days(root, provider), telemetry.zen_unpriced_days(root, provider)
         if not (days or unpriced): return
         cutoff = (now.date() - datetime.timedelta(days=7)).isoformat()
         got = {**usage_rows(days, now), "unpriced_jobs_7d": sum(n for d, n in unpriced if d > cutoff)}
-        _append_costs(out, ts, "zen", got, telemetry.db_path(root).name)
+        _append_costs(out, ts, name, got, telemetry.db_path(root).name)
     except (SystemExit, Exception) as e:
-        print(f"costbench: zen not read: {type(e).__name__}", file=sys.stderr)
+        print(f"costbench: {name} not read: {type(e).__name__}", file=sys.stderr)
 
-def read_providers(ts, out):
+def read_providers(ts, out, cfg=None):
     """Read-only usage and billing API calls of the configured providers, 1.5 s apart, appended to provider_costs.tsv. Keys are never printed."""
-    keys = configured_providers(config.load() or {})
+    cfg = config.load() or {} if cfg is None else cfg
+    active = active_readers(cfg)
     def get(url, key):
         req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key, "User-Agent": "swarm-meter"})
         return json.load(urllib.request.urlopen(req, timeout=30))
-    go, a37, use = "https://opencode.ai/inference/go/v1/usage", "https://api.agent37.com/v1/billing", "https://api.agent37.com/v1/usage"
     def ham(tool): return hamster.call(tool, {"organizationId": hamster.ORG}, url=hamster.ACCOUNT, key="token.json")
     now = _when(ts)
-    a37_get = lambda u: get(u, keys["agent37"]())
-    a37_days = {}
-    def a37_usage():
-        if "days" not in a37_days: a37_days["days"] = [(d["date"], d["total_micros"] / 1e6) for d in a37_get(use)["days"]]
-        return a37_days["days"]
-    def ham_bill():
-        b = ham("get_billing"); return {"balance_usd": b["available"], "month_to_date_usd": b["monthToDate"]}
-    bal = lambda v: {"balance_usd": v}
-    for name, source, read in (
-            ("opencode", go, lambda: go_rows(get(go, keys["opencode"]())["usage"])),
-            ("agent37", a37, lambda: bal(a37_get(a37)["balance_usd"])),
-            ("agent37", use, lambda: usage_rows(a37_usage(), now)),
-            ("agent37_day", use, lambda: {day: round(usd, 6) for day, usd in a37_usage()}),
-            ("prime", PRIME_WALLET, lambda: bal(get(PRIME_WALLET, keys["prime"]())["balance_usd"])),
-            ("hamster", hamster.ACCOUNT, ham_bill),
-            ("hamster", hamster.ACCOUNT, lambda: usage_rows([(d["day"], float(d["amount"])) for d in ham("get_usage")["daily"]], now))):
-        if name.removesuffix("_day") not in keys: continue
-        try: _append_costs(out, ts, name, read(), source)
-        except (SystemExit, Exception) as e:
-            print(f"costbench: {name} not read: {type(e).__name__}", file=sys.stderr)
-        time.sleep(1.5)
+    for name, entry in active.items():
+        reader = SPEND_READERS.get(entry.get("reader"))
+        if not reader or entry.get("reader") == "zen": continue
+        if entry.get("key") is None: continue
+        ctx = {"get": get, "key": entry["key"], "now": now, "ham": ham}
+        for label, source, read in reader(entry, name, ctx):
+            try: _append_costs(out, ts, label, read(), source)
+            except (SystemExit, Exception) as e:
+                print(f"costbench: {label} not read: {type(e).__name__}", file=sys.stderr)
+            time.sleep(1.5)

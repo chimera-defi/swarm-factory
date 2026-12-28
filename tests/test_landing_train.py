@@ -508,6 +508,22 @@ def test_priv_report_is_report_only_but_a_brief_requested_tracked_report_lands(s
     assert "reports/TRACKED_REPORT.md" in names
 
 
+def test_a_landed_review_fix_takes_the_configured_identity_not_the_job_author(swarm_stack, tmp_path, monkeypatch):
+    """A review fix made by a job (author s@s) lands with the configured git.commit_email as author and committer, never the host's own address."""
+    from swarm.core import config
+    monkeypatch.setattr(config, "_parsed", lambda *a, **k: {"git": {"commit_email": "123+owner@users.noreply.github.com"}})
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "rvid", [("f.txt", "build\n")])
+    git(repo, "branch", "lane/rv-rvid-rq-swarm", "lane/rvid-swarm")
+    git(repo, "checkout", "-q", "lane/rv-rvid-rq-swarm")
+    (repo / "f.txt").write_text("fixed\n"); git(repo, "commit", "-qam", "review fix", env={"GIT_AUTHOR_NAME": "s", "GIT_AUTHOR_EMAIL": "s@s"})
+    git(repo, "checkout", "-q", "main")
+    ready(root, "rvid")
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert (repo / "f.txt").read_text() == "fixed\n"
+    assert git(repo, "log", "-1", "--format=%ae|%ce", "--grep=review fix", "main").strip() == "123+owner@users.noreply.github.com|123+owner@users.noreply.github.com"
+
+
 def test_a_review_branch_with_code_commits_lands_the_fix_not_the_builders_sha(swarm_stack, tmp_path):
     """12-25: fx-581b landed the builder sha without the review branch's code fix; a report-only review branch still lands the builder sha."""
     M, root, repo = _train(swarm_stack, tmp_path)

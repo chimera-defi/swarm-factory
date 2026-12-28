@@ -41,6 +41,15 @@ release() {
 
 # A manifest row's last column is a command that prints a version, or a sha256 for a file without one.
 pyver() { python3 -c 'import sys; from importlib.metadata import version; print(version(sys.argv[1]))' "$1" 2>/dev/null; }
+# Only a trailing URL is separate. A version command can contain shell pipes.
+split_copy_url() {
+  url=
+  if [[ $method == copy && $cmd =~ ^(.*)\|((https?|file)://[^|]+)$ ]]; then
+    cmd=${BASH_REMATCH[1]}
+    url=${BASH_REMATCH[2]}
+  fi
+}
+
 version_of() {
   local out; out=$(eval "$1" 2>/dev/null </dev/null) || true
   if [[ $out =~ ^[0-9a-f]{64}( |$) ]]; then out=${out:0:64}; else out=$(grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)*' <<<"$out" | head -1) || true; fi

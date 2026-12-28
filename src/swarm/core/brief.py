@@ -21,6 +21,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from swarm.core import config as _config
+from swarm.core import settings
 
 # One header-key list (routing.HEADER_KEYS, which is core.config's). `timeout:` is honoured by the
 # runner, so it must be recognised here too.
@@ -367,8 +368,10 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append(f"by {headers['by']!r} must match [A-Za-z0-9_.:-]+")
     if headers.get("where") not in (None, "host", "sandbox", "sandbox-or-local"):
         err.append("where must be host, sandbox or sandbox-or-local")
-    if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") != "devin":
-        err.append("where needs run: CMD (any lane) or lane: devin")
+    try: where_lanes = settings.get("brief.where_without_run_lanes", _config.load())
+    except (Exception, SystemExit): where_lanes = settings.SETTINGS["brief.where_without_run_lanes"][0]
+    if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") not in where_lanes:
+        err.append("where needs run: CMD (any lane) or a lane in brief.where_without_run_lanes")
     if headers.get("parallel") not in (None, "yes", "no"):
         err.append("parallel must be yes or no")
     if headers.get("review") not in (None, "none", "owner"):

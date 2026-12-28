@@ -7,18 +7,21 @@ from swarm.core.telemetry_parse import iso
 
 _cfg_lanes = lambda: {}
 
-GATEWAY_PROVIDERS = {"zen": "opencode zen", "opencode": "opencode zen", "opencode-go": "opencode go", "claudeapi": "anthropic api"}   # gateways whose provider has another name
+def _setting(key):
+    try: return _settings.get(key)
+    except (Exception, SystemExit): return _settings.SETTINGS[key][0]
 
-LINEAGE_RULES = (   # (what the model key contains, lineage)
-    ("deepseek-v4.1-flash-astra", "unconfirmed"),
-    ("deepseek-v4.1-flash", "family=deepseek-v4.1-flash"),
-    ("particle-1", "post-trained on DeepSeek V4.1 Flash (Vercel listing)"),
-    ("intellect-4", "likely DeepSeek V4 architecture, unconfirmed"),
-    ("subq-savant", "unconfirmed"),
-    ("swe-2-1-max", "unconfirmed"),
-    ("swe-2-1", "unconfirmed"),
-    ("alias:auto", "unconfirmed"),
-)
+def gateway_providers():
+    """Gateway name of a lane -> provider name shown in reports."""
+    return _setting("telemetry.gateway_providers")
+
+def lineage_rules():
+    """(part of the model key, lineage) pairs, first match wins."""
+    return _setting("telemetry.lineage_rules")
+
+def model_key_rules():
+    """(regular expression, canonical model key) pairs, first match wins."""
+    return _setting("telemetry.model_key_rules")
 
 RESULTS = ("complete", "waiting", "replaced", "not done")
 
@@ -39,7 +42,7 @@ def provider_of(lane, L=None, raw_provider=None):
     """Who serves and bills: the lane's provider setting, else its gateway, else the provider the job recorded, else the lane's own name."""
     if name := _settings.lane(L or lane or "", "provider"): return name
     served = _gw(lane, L) or raw_provider
-    return GATEWAY_PROVIDERS.get(served, served) or (lane if lane not in (None, "", "-") else "unknown")
+    return gateway_providers().get(served, served) or (lane if lane not in (None, "", "-") else "unknown")
 
 def model_key(raw):
     """Canonical model name, None for an empty one; a router alias stays 'alias:auto'."""
@@ -47,14 +50,14 @@ def model_key(raw):
     if not s: return None
     low = s.rstrip("/").rsplit("/", 1)[-1].lower()
     if low == "auto" or s.lower() == "alias:auto": return "alias:auto"
-    if "deepseek" in low and re.search(r"v4(\.|-|p)1", low) and "flash" in low: return "deepseek-v4.1-flash" + ("-astra" if "astra" in low else "")
-    if "subq-savant" in low: return "subq-savant-1.4"
+    for rx, key in model_key_rules():
+        if re.search(rx, low): return key
     return low
 
 def lineage_of(model):
     """What is known of a model's lineage (a family, a post-training claim or 'unconfirmed'), never a guess."""
     low = (model_key(model) or (model or "")).strip().lower()
-    for k, v in LINEAGE_RULES:
+    for k, v in lineage_rules():
         if k in low: return v
     return "unconfirmed"
 

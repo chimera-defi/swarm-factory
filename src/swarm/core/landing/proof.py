@@ -699,7 +699,12 @@ def landed_proof(repo, branch, main, status_file=None):
         creation = _creation_base(repo, branch_ref)
         if creation and creation == tip: return False, "empty"   # hard rule: a branch that never advanced past creation never landed
         if tip in _merge_second_parents(repo, main_sha): return True, "merge-parent"
-        if _status_proves(status_file or STATUS_F, _tid(branch)): return True, "status-commits"
+        if _status_proves(status_file or STATUS_F, _tid(branch)):
+            head = status_shas(status_file or STATUS_F).get(_tid(branch), "")
+            full_head = _rev(repo, head) if head else ""
+            if not head or not full_head: return True, "status-commits"   # old row without a head git still knows
+            if _on(repo, full_head, main_sha) or copied(repo, full_head, main_sha): return True, "status-commits"
+            return False, "job-head-not-on-main"
         if creation:
             rc, out = _run(repo, "rev-list", "--count", f"{creation}..{tip}")
             if rc == 0 and out.isdigit() and int(out) > 0: return True, "own-commits"

@@ -322,8 +322,10 @@ def _lane_models(L):
 
 
 def deepseek(L):
-    """True when the lane serves any DeepSeek model."""
-    return any("deepseek" in s for s in _lane_models(L))
+    """True when the lane serves a model named by frames.deepseek_line_models."""
+    try: parts = settings.get("frames.deepseek_line_models", _config.load())
+    except (Exception, SystemExit): parts = settings.SETTINGS["frames.deepseek_line_models"][0]
+    return any(part and str(part).lower() in s for s in _lane_models(L) for part in parts)
 
 
 PACK_PATH = re.compile(r"[\w./-]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|go|rs|rb|java|kt|kts|cs|c|h|cc|cpp|hpp|sh|md|toml|json|yaml|yml|txt|sql|proto|css|html)\b")

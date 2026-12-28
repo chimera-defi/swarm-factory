@@ -50,3 +50,17 @@ def test_status_bounced_brief(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "queue_eta", lambda tid: "queued")
     cli.main()
     assert "bad: queued" in capsys.readouterr().out
+
+
+def test_help_verb_matches_its_own_help(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.setattr("sys.argv", ["swarm", "status", "--help"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    want = capsys.readouterr().out
+    assert e.value.code == 0
+    monkeypatch.setattr("sys.argv", ["swarm", "help", "status"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == 0
+    assert capsys.readouterr().out == want

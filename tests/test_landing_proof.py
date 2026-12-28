@@ -119,6 +119,40 @@ def test_status_commits_is_the_evidence_for_a_fast_forward(tmp_path):
     assert P.landed_proof(repo, "lane/status-swarm", "main", status) == (True, "status-commits")
 
 
+def test_status_head_must_be_on_main_or_copied(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
+    repo = mkrepo(tmp_path)
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "lane/head-swarm")
+    (repo / "h").write_text("h\n"); git(repo, "add", "h"); git(repo, "commit", "-qm", "job head")
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n"); git(repo, "add", "m"); git(repo, "commit", "-qm", "main move")
+    moved = git(repo, "rev-parse", "HEAD")
+    status = tmp_path / "STATUS.tsv"
+    # a branch tip that is a plain main commit: created at base, moved to moved; its job head is only on the lane
+    git(repo, "branch", "-f", "lane/head-swarm", moved)
+    status.write_text(f"00:00Z\tfw\thead\tok\tcommits=1 sha={head[:10]}\n")
+    assert P.landed_proof(repo, "lane/head-swarm", "main", status) == (False, "job-head-not-on-main")
+    status.write_text("00:00Z\tfw\thead\tok\tcommits=1\n")   # no head named in the row
+    assert P.landed_proof(repo, "lane/head-swarm", "main", status) == (True, "status-commits")
+    status.write_text("00:00Z\tfw\thead\tok\tcommits=1 sha=deadbeef\n")   # head unknown to git
+    assert P.landed_proof(repo, "lane/head-swarm", "main", status) == (True, "status-commits")
+    git(repo, "cherry-pick", head)   # copies the head onto main under another sha
+    status.write_text(f"00:00Z\tfw\thead\tok\tcommits=1 sha={head[:10]}\n")
+    assert P.landed_proof(repo, "lane/head-swarm", "main", status) == (True, "status-commits")
+    status.write_text(f"00:00Z\tfw\thead\tok\tcommits=1 sha={head}\n")
+    assert P.landed_proof(repo, "lane/head-swarm", "main", status) == (True, "status-commits")
+    # head itself on main (the fast-forward case), including a short sha
+    git(repo, "checkout", "-qb", "lane/onmain-swarm", "main")
+    (repo / "s").write_text("s\n"); git(repo, "add", "s"); git(repo, "commit", "-qm", "status")
+    own = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "--ff-only", "-q", "lane/onmain-swarm")
+    status.write_text(f"00:00Z\tfw\tonmain\tok\tcommits=1 sha={own[:10]}\n")
+    assert P.landed_proof(repo, "lane/onmain-swarm", "main", status) == (True, "status-commits")
+
+
 def test_a_rebuilt_pr_copy_is_landed_proof(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "ROOT", tmp_path / "state")
     repo = mkrepo(tmp_path)

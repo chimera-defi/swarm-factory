@@ -76,7 +76,8 @@ def test_unreadable_diff_means_the_diff_itself_was_not_read():
 
 def test_a_newer_reading_beats_an_older_operator_one(tmp_path):
     now = time.time()
-    R = {"lanes": {"x": {"model": "a/b", "gateway": "gx", "windows": [{"kind": "weekly", "resets": "fixed mon 00:00Z"}]}}}
+    day = time.strftime("%a", time.gmtime(now + 3 * 86400)).lower()   # a reset days away, so the 2 h old reading is never behind it
+    R = {"lanes": {"x": {"model": "a/b", "gateway": "gx", "windows": [{"kind": "weekly", "resets": f"fixed {day} 00:00Z"}]}}}
     probe.write_operator_meter(tmp_path, R, "x", "reset", now - 7200)
     read = lambda: {w["kind"]: w["pct"] for w in probe.quota_readings(tmp_path, R, now)["x"]["windows"]}
     assert read()["weekly"] == 0

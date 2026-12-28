@@ -35,9 +35,8 @@ def commit_all(path, task, msg):
     --no-verify so only commit-msg is skipped; a failing pre-commit blocks the commit and raises."""
     subprocess.run(["git", "-C", path, "add", "-A"], capture_output=True)
     if not re.search(r"(?i)\bsubmodule", task.get("brief", "")): unstage_pins(path)
-    env = dict(os.environ)
-    if e := settings.get("git.commit_email"): env.update(GIT_AUTHOR_EMAIL=e, GIT_COMMITTER_EMAIL=e)
-    if n := settings.get("git.commit_name"): env.update(GIT_AUTHOR_NAME=n, GIT_COMMITTER_NAME=n)
+    env = settings.commit_env(settings.get("git.commit_name"), settings.get("git.commit_email"))
+    e = settings.get("git.commit_email")
     cfg = ["-c", f"user.email={e}"] if e else []
     def git(*a):
         try: return subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, env=env, timeout=COMMIT_S)

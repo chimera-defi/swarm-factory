@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """box/parity.sh --compare: a version mismatch or a missing tool fails, a warn row does not."""
+import hashlib
 import json
 import pathlib
 import subprocess
@@ -47,6 +48,44 @@ def test_the_scripts_take_the_box_from_the_swarm_config(tmp_path):
     assert sent[1] == "1.2.3" and len(sent[3]) == 64, "version and sha256 come from this host"
     log = (tmp_path / "log").read_text()
     assert "boss@192.0.2.10" in log and "acquire first" in log and "jobctl release job1" in log
+
+
+def test_copy_url(tmp_path):
+    source = tmp_path / "download"
+    source.write_bytes(b"verified tool")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    row = f"mytool|-|copy|{digest}|mytool --version | cat|{source.as_uri()}\n"
+    env = _fake_box(tmp_path, row)
+    subprocess.run([BOX / "push.sh"], env=env, check=True)
+    sent = tmp_path / "sent"
+    manifest = sent / "tools.manifest"
+    assert manifest.read_text() == row.replace("|-|", "|1.2.3|")
+    (sent / "stage").rmdir()
+
+    # Run only the copy loop with local destinations. The other steps change the host.
+    script = (sent / "install_tools.sh").read_text()
+    helpers = script[script.index("rows()"):script.index("mapfile")]
+    loop = script[script.index("while IFS="):script.index("done < <(rows copy)")] + "done < <(rows copy)"
+    loop = loop.replace("/opt/boxtools", "$PWD/tools").replace("/usr/local/bin", "bin")
+    (sent / "bin").mkdir()
+
+    def install():
+        return subprocess.run(["bash", "-euc", helpers + loop], cwd=sent).returncode
+
+    link = sent / "bin/mytool"
+    binary = sent / "tools/mytool-1.2.3/mytool"
+    source.write_bytes(b"wrong")
+    assert install() != 0 and not binary.exists() and not link.is_symlink()
+    source.write_bytes(b"verified tool")
+    assert install() == 0 and link.samefile(binary) and link.read_bytes() == source.read_bytes()
+    binary.unlink()
+    (sent / "stage").mkdir()
+    staged = sent / "stage/mytool"
+    staged.write_bytes(b"wrong")
+    assert install() != 0 and not binary.exists()
+    staged.write_bytes(source.read_bytes())
+    manifest.write_text(manifest.read_text().removesuffix(f"|{source.as_uri()}\n") + "\n")
+    assert install() == 0 and binary.read_bytes() == staged.read_bytes()
 
 
 def test_without_a_server_the_scripts_say_what_to_set(tmp_path):
