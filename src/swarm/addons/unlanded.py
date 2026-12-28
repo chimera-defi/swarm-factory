@@ -94,7 +94,121 @@ def _checkout(cache, cwd):
     return cache[cwd]
 
 
-def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
+_UNSET = object()
+
+
+def _parse_merge_results(out, n):
+    """[(clean, tree, has_messages)] for n merge-tree --stdin results, or None when the output is not what we understand."""
+    fields, got, i = out.split("\0"), [], 0
+    while i < len(fields):
+        if fields[i] == "" and i == len(fields) - 1: break
+        if fields[i] not in ("0", "1") or i + 1 >= len(fields): return None
+        flag, tree, i = fields[i], fields[i + 1], i + 2
+        extra = False
+        while i < len(fields) and fields[i] != "":
+            extra, i = True, i + 1
+        if i < len(fields): i += 1
+        got.append((flag, tree, extra))
+    return got if len(got) == n else None
+
+
+class _RepoScan:
+    """One repo's reads batched for a single unlanded pass; None from a method means fall back to the per-item proof."""
+    def __init__(self, root, repo, f):
+        self.root, self.repo, self.f, self.main = root, repo, f, f["main"]
+        self._resolved, self._graph, self._done, self._same, self._tree = {}, {}, set(), {}, None
+        self._graph_ok = True
+
+    def resolve(self, names):
+        names = list(dict.fromkeys(n for n in names if n))
+        missing = [n for n in names if n not in self._resolved]
+        if missing:
+            got = proof.revs(self.repo, missing)
+            for n in missing: self._resolved[n] = got.get(n, "")
+        return {n: self._resolved[n] for n in names}
+
+    def load_graph(self, tips):
+        tips = [t for t in dict.fromkeys(tips) if t and t not in self._done]
+        if not tips: return self._graph_ok
+        if not self._graph_ok: return False
+        args = ["log", "--no-renames", "--numstat", "--format=%x1e%H%x09%P%x09%at%x09%s", self.main]
+        args += [f"{self.main}..{t}" for t in tips]
+        rc, out = landing_state.git_output(self.repo, *args, timeout=120, errors="replace", strip=False)
+        if rc:
+            self._graph_ok = False; return False
+        for block in out.split("\x1e"):
+            if not block: continue
+            lines = block.split("\n")
+            parts = lines[0].split("\t", 3)
+            if len(parts) != 4 or not re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+                self._graph_ok = False; return False
+            sha, par, at, subj = parts
+            self._graph[sha] = (par.split(), (at, subj), "\n".join(lines[1:]).strip())
+        self._done.update(tips)
+        return True
+
+    def commits(self, full):
+        if not full or not self._graph_ok: return None
+        if full in self.f["parents"]: return []
+        seen, todo, out = set(), [full], []
+        while todo:
+            c = todo.pop()
+            if c in seen or c in self.f["parents"]: continue
+            got = self._graph.get(c)
+            if got is None: return None
+            seen.add(c); out.append(c); todo.extend(got[0])
+        return out
+
+    def main_ids(self):
+        return landing_state.main_identities(self.repo, self.main)
+
+    def identity_ok(self, full):
+        commits = self.commits(full)
+        if commits is None: return None
+        ids = self.main_ids()
+        if not ids: return False
+        return bool(commits) and all(self._graph[c][1] in ids for c in commits)
+
+    def copied(self, full):
+        commits = self.commits(full)
+        if commits is None: return None
+        if not commits: return None
+        mine = [b for c in commits if len(p := self._graph[c][0]) <= 1 and (b := self._graph[c][2])]
+        theirs = proof._main_numstats(self.repo, self.main)
+        if mine and theirs is not None and not theirs.issuperset(proof._digests(mine)): return False
+        return None
+
+    def prep_same_trees(self, fulls):
+        need = [t for t in dict.fromkeys(fulls) if t and t not in self._same]
+        if not need: return
+        if self._tree is None: self._tree = proof._tree(str(self.repo), self.main) or ""
+        if not self._tree: return
+        inp = "".join(f"{self.main} {t}\n" for t in need)
+        r = landing_state.run_git(self.repo, "merge-tree", "--write-tree", "--stdin", input=inp, timeout=120, errors="replace")
+        if r is None or r.returncode != 0: return
+        got = _parse_merge_results(r.stdout, len(need))
+        if got is None: return
+        for t, (flag, tree, extra) in zip(need, got):
+            self._same[t] = flag == "1" and not extra and tree == self._tree
+
+    def same_tree(self, full):
+        if not full: return False
+        return self._same.get(full)
+
+    def branch_files(self, branch, main):
+        if main != self.main: return None
+        tip = self._resolved.get(branch, "")
+        commits = self.commits(tip)
+        if commits is None: return None
+        if not commits: return []
+        if len(commits) == 1:
+            parents, _, body = self._graph[commits[0]]
+            if len(parents) <= 1:
+                return [p[2] for line in body.splitlines() if len(p := line.split("\t", 2)) == 3]
+        return None
+
+
+def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_cache=None):
     """Build jobs that ended ok with a commit after_h to days ago whose work main does not hold (core.landing.proof.done_gaps).
     Git takes tens of seconds, so last (the tick state's copy of the previous answer) is reused for every_s. Rows the ledger
     marks landed, and jobs an earlier count found on main, are not re-read. Not counted: jobs that rebase, review or land another job's
@@ -116,7 +230,7 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
     found = proof.done_found([r[:4] for r in raw], sr.status_file(root))
     dropped = {r.job_id for r in sr.latest_by_id(sr.status_file(root)).values() if r.status == "dropped"}
     dropped_branches = sr.dropped_branches(root)
-    repos, todo, gone, unread = {}, {}, [], 0
+    repos, todo, gone, unread = (cwd_cache if cwd_cache is not None else {}), {}, [], 0
     seen = landed_before & {f"{job} {sha}" for job, sha, _landed in found}   # jobs out of the window are forgotten
     def checkout(cwd): return _checkout(repos, cwd)
     def not_landable(cwd):
@@ -139,6 +253,20 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
             if hits := [r for r in held if sha in held[r]]: todo[job, sha] = hits
             else: unread += 1
     rows, read, unowned = [], {}, config.unowned()
+    scans, grouped = {}, {}
+    for (job, sha), where in todo.items():
+        for r in where:
+            if os.path.basename(r) not in unowned: grouped.setdefault(r, []).append((job, sha))
+    for r, entries in grouped.items():
+        if r not in read: read[r] = proof.done_facts(r, config.default_branch(r), root)
+        f = read[r]
+        if f is None: continue
+        sc = _RepoScan(root, r, f)
+        names = [n for job, sha in entries for n in (sha, f"lane/{job}-swarm")]
+        sc.resolve(names)
+        sc.load_graph([t for t in sc._resolved.values() if t])
+        sc.prep_same_trees(list(dict.fromkeys(sc._resolved.get(sha, "") for _, sha in entries)))
+        scans[r] = sc
     for (job, sha), where in todo.items():
         if not (where := [r for r in where if os.path.basename(r) not in unowned]): continue
         for repo in where:
@@ -148,12 +276,18 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600):
         facts = [f for _, f in pairs]
         name = f"lane/{job}-swarm"
         if all(name in f["archived"] and "refs/heads/" + name not in f["heads"] for f in facts): continue
-        if any(_train_report_only(root, r, name, f["main"], job) for r, f in pairs): continue
+        if any(_train_report_only(root, r, name, f["main"], job, files=(scans[r].branch_files(name, f["main"]) if r in scans else None)) for r, f in pairs): continue
         counted = True
         for r, f in pairs:
-            if "merge" not in proof.done_gaps(f, [job], sha): counted = False; break
-            if proof.same_tree(r, f["main"], sha) or proof.copied(r, sha, f["main"]): counted = False; break
-            if _same_subject_and_author_every_commit(r, f["main"], sha): counted = False; break
+            sc = scans.get(r)
+            full = sc._resolved.get(sha, "") if sc is not None else None
+            if "merge" not in proof.done_gaps(f, [job], sha, full=full if sc is not None else None): counted = False; break
+            st = sc.same_tree(full) if sc is not None else None
+            if (proof.same_tree(r, f["main"], sha) if st is None else st) or (
+                    (False if sc is not None and sc.copied(full) is False else bool(proof.copied(r, sha, f["main"])))):
+                counted = False; break
+            ss = sc.identity_ok(full) if sc is not None else None
+            if (_same_subject_and_author_every_commit(r, f["main"], sha) if ss is None else ss): counted = False; break
         if not counted: seen.add(f"{job} {sha}"); continue
         v = _verdict(root, job)
         rows.append(dict(id=job, repo=os.path.basename(pairs[0][0]), branch=name, age=_age(now, ended.get(job, "")), verdict=v,
@@ -176,16 +310,19 @@ def _report_path(p):
                 or re.search(r"(?:^|/)(?:REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT[-_][^/]*|review\.notes)\.(?:md|txt|json|log|csv|tsv|html|pdf)$", p, re.I))
 
 
-def _train_report_only(root, repo, branch, main, job):
+def _train_report_only(root, repo, branch, main, job, files=_UNSET):
     """Report-only by the train's own rule, brief included: what the train skips as report-only is not unlanded work."""
     from swarm.core.landing import branch as land_branch
     tid = land_branch._base_tid(job, root)
     brief = landing_state.brief_text(root, tid)
+    if files is not _UNSET and files is not None:
+        if files and all(landing_state.REPORT_FILE.search(f) for f in files): return True
+        if not config.WRITES_NOTHING.search(brief or ""): return False
     return land_branch._report_only_branch(repo, branch, main, (), brief)
 
 
-def _report_only_path(repo, branch, main):
-    files = landing_state._changed_files(repo, branch, main)
+def _report_only_path(repo, branch, main, files=_UNSET):
+    if files is _UNSET or files is None: files = landing_state._changed_files(repo, branch, main)
     return bool(files) and all(_report_path(p) for p in files)
 
 
@@ -196,18 +333,54 @@ def _ported_to_main(f):
     return f["_ported"]
 
 
-def _rv_commits(repo, f, br, build):
+def _rv_commits(repo, f, br, build, scan=None):
     """br's own code commits (not the build's) that main holds neither as they are nor as a copy, by patch, by author time
     and subject on main or on the build lane, or by a main cherry-pick trailer naming them."""
     built = f"refs/heads/{build}" if f"refs/heads/{build}" in f["heads"] else (f["archived"].get(build) or ("",))[0]
     def git(*a): return landing_state.git_output(repo, *a)[:2]
-    rc, out = git("log", "--cherry-pick", "--right-only", "--no-merges", "--format=%H%x09%at %s", f"{f['main']}...{br}", *(["^" + built] if built else []))
+    if scan is not None and scan._graph_ok:
+        bt = scan._resolved.get(built, "") if built else ""
+        built_commits = set(scan.commits(bt) or ()) if built else set()
+        if not built or built_commits or scan.commits(bt) == []:
+            rc, ch = git("cherry", f["main"], br)
+            lines = [l.split(None, 1) for l in (ch or "").splitlines() if l.strip()] if rc == 0 else []
+            plus = [p[1].split()[0] for p in lines if len(p) > 1 and p[0] == "+"][::-1]
+            if rc == 0 and all(c in scan._graph for c in plus):
+                ids = set(scan.main_ids() or ()) | {scan._graph[c][1] for c in built_commits}
+                ported = _ported_to_main(f)
+                own = []
+                for c in plus:
+                    parents, ident, body = scan._graph[c]
+                    if len(parents) > 1 or c in built_commits or ident in ids or c in ported: continue
+                    files = [p[2] for line in body.splitlines() if len(p := line.split("\t", 2)) == 3]
+                    if any(not _report_path(p) for p in files): own.append(c)
+                return own
+    rc, out = git("log", "--cherry-pick", "--right-only", "--no-merges", "--no-renames", "--name-only",
+                  "--format=%x1e%H%x09%at %s", f"{f['main']}...{br}", *(["^" + built] if built else []))
     if rc: return []
-    ids = landing_state.main_identities(repo, f["main"]) or ()
-    if built: ids = set(ids) | set(landing_state.main_identities(repo, built) or ())   # a port onto the build lane (same author time and subject)
+    ids = set((scan.main_ids() if scan is not None else landing_state.main_identities(repo, f["main"])) or ())
+    if built:
+        bt = scan._resolved.get(built, "") if scan is not None else ""
+        commits = scan.commits(bt) if scan is not None and bt else None
+        if commits is not None:
+            ids |= {scan._graph[c][1] for c in commits}
+        else:
+            ids |= set(landing_state.main_identities(repo, f"{f['main']}..{built}") or ())   # a port onto the build lane (same author time and subject)
     ported = _ported_to_main(f)
-    own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
-    own = [c for c in own if c not in ported and any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+    own = []
+    for block in out.split("\x1e"):
+        if not block.strip(): continue
+        head = block.split("\n", 1)[0]
+        if "\t" not in head: continue
+        c, meta = head.split("\t", 1)
+        if not meta or tuple(meta.split(" ", 1)) in ids or c in ported: continue
+        files = None
+        if scan is not None and c in scan._graph:
+            parents, _, body = scan._graph[c]
+            if len(parents) <= 1:
+                files = [p[2] for line in body.splitlines() if len(p := line.split("\t", 2)) == 3]
+        if files is None: files = git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines()
+        if any(not _report_path(p) for p in files): own.append(c)
     rc, ch = git("cherry", f["main"], br)
     proven = {l.split()[1] for l in (ch or "").splitlines() if l.startswith("- ")} if rc == 0 else set()
     return [c for c in own if c not in proven]
@@ -243,12 +416,24 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
             landed = {}
         f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
         if f is None: continue
+        sc = _RepoScan(root, repo, f)
+        builds = {}
+        names = []
         for ts, br, tid, job in cand:
-            if f.get("main") and _report_only_path(repo, br, f["main"]): continue
+            build = f"lane/{job}-swarm"
+            built = f"refs/heads/{build}" if f"refs/heads/{build}" in f["heads"] else (f["archived"].get(build) or ("",))[0]
+            builds[br] = built
+            names += [br] + ([built] if built else [])
+        if names:
+            sc.resolve(names)
+            sc.load_graph([t for t in sc._resolved.values() if t])
+        for ts, br, tid, job in cand:
+            if f.get("main") and _report_only_path(repo, br, f["main"], files=sc.branch_files(br, f["main"])): continue
             if tid in landed:
                 heads = landed[tid] - {""}
-                if not heads or landing_state.git_output(repo, "rev-parse", br)[1] in heads: continue
-            if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm")): continue
+                head = sc._resolved.get(br, "")
+                if not heads or head in heads: continue
+            if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm", scan=sc)): continue
             out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
                             reason=f"reviewer's own code not on main: {len(own)} commit{'s' * (len(own) > 1)}, last {own[0][:9]}"))
     return out
@@ -257,9 +442,10 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
 def unlanded_rows(root, now=None):
     """Rows behind the done-unlanded count, plus reviewer branches with unmerged code commits."""
     now = now or dt.datetime.now(dt.timezone.utc)
-    _sum, rows, read, dropped = _done_unlanded(root, now)
     cache = {}
-    return sorted([*rows, *_rv_rows(root, now, read, dropped, lambda cwd: _checkout(cache, cwd))], key=lambda r: (r["repo"], r["id"]))
+    with proof.ref_pass():
+        _sum, rows, read, dropped = _done_unlanded(root, now, cwd_cache=cache)
+        return sorted([*rows, *_rv_rows(root, now, read, dropped, lambda cwd: _checkout(cache, cwd))], key=lambda r: (r["repo"], r["id"]))
 
 
 def render(rows):

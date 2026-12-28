@@ -211,3 +211,41 @@ def test_reviewer_report_only_branches_in_any_report_format_do_not_count(swarm_s
     ids = {r["id"] for r in rows}
     assert {"rv-code-fix", "rv-reports-py"} <= ids, rows
     assert not ({"rv-report-txt", "rv-review-txt", "rv-audit-json"} & ids), rows
+
+
+def test_unlanded_batches_git_reads_across_jobs_in_a_repo(swarm_stack, tmp_path, monkeypatch):
+    swarm_stack({"a": lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep
+    from swarm.core.landing import state as ls
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setitem(rep.PULSE, "ROOT", root)
+    monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
+    repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
+    when = now.timestamp() - 8 * 3600
+    shas = {}
+    for j in range(5):
+        job = f"batch-{j}"
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        shas[job] = commit(repo, job, when)
+        git(repo, "checkout", "-q", "main")
+        (root / "done").mkdir(exist_ok=True)
+        (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\nDo {job}\n")
+    con = T.connect()
+    ended = pulse.iso_minute(now - dt.timedelta(hours=8))
+    for job, sha in shas.items():
+        con.execute("INSERT INTO jobs (job, lane, brief_type, ok, head_sha, base_sha, ended) VALUES (?, 'a', 'build', 1, ?, '', ?)", (job, sha, ended))
+    con.commit(); con.close()
+    calls, real = [], ls.git_process
+    def counted(repo, *a, **kw):
+        calls.append(a)
+        return real(repo, *a, **kw)
+    monkeypatch.setattr(ls, "git_process", counted)
+    from swarm.addons import unlanded
+    rows = unlanded.unlanded_rows(root, now)
+    assert len(rows) == 5, rows
+    assert sum(1 for a in calls if a[:2] == ("rev-parse", "--verify")) <= 2, calls
+    assert sum(1 for a in calls if a and a[0] == "diff") == 0, calls
+    assert len(calls) <= 20, calls

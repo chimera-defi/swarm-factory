@@ -77,7 +77,7 @@ def check_shared_inputs(raws, public_only=False):
 def _shared_snapshot(files):
     """One deduplicated tar.gz of every shared input, member paths absolute minus the leading slash."""
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
         for f in files:
             tf.add(str(f), arcname=str(f).lstrip("/"), recursive=False)
     return buf.getvalue()

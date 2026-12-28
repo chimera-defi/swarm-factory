@@ -814,15 +814,17 @@ def _brings_code(f, land):
     return f["code"][land]
 
 
-def done_gaps(f, jobs, tip, branches=(), landed=False):
+def done_gaps(f, jobs, tip, branches=(), landed=False, full=None):
     """The DONE_CHECKS this work fails. tip is its commit (or the sha it landed as); unmerged work fails only "merge".
-    branches: refs to check besides the jobs' lane branches; landed: the caller proved main holds the content."""
+    branches: refs to check besides the jobs' lane branches; landed: the caller proved main holds the content.
+    full: tip already resolved to a commit (or ""), so a batched caller spends no rev-parse per job."""
     repo = f["repo"]
     jobs = [j for j in jobs if j]
     names = {f"lane/{j}-swarm" for j in jobs} | {b.removeprefix("refs/heads/") for b in branches if b}
     refs = {"refs/heads/" + n for n in names}
     rows = [f["train"].get(n, {}) for n in sorted(names)]
-    full = tip if tip in f["parents"] else (_rev(repo, tip) or _rev(repo, lane_ref(repo, tip) or tip)) if tip else ""
+    if full is None:
+        full = tip if tip in f["parents"] else (_rev(repo, tip) or _rev(repo, lane_ref(repo, tip) or tip)) if tip else ""
     land, how = f["land"].get(full), ""
     for n in sorted(names) if full and not land else ():   # a rebased landing: tip is the lane's own commit, main has the train's
         got, how = landing(f["root"], repo, n, full, f["main"])

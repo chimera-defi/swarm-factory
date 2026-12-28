@@ -337,6 +337,39 @@ def _branch_bundle(tree, snap, branches):
     return path, refs
 
 
+def _snap_gzip_state(tree_path):
+    """Small per-repo state file in the snapshot cache: the last snapshot's compressed and uncompressed bytes."""
+    top = _project_top(tree_path)
+    key = f"{pathlib.Path(top).name}-{hashlib.sha1(top.encode()).hexdigest()[:10]}"
+    d = snap_cache() / ".snap-gzip"
+    d.mkdir(parents=True, exist_ok=True)
+    return d / f"{key}.txt"
+
+
+def snap_gzip_level(tree_path):
+    """Box snapshot gzip level: 1 everywhere, 0 only for a repo whose last snapshot shrank under 5%; unknown repo: 1."""
+    try:
+        c, u = _snap_gzip_state(tree_path).read_text().split()[:2]
+        return 0 if int(c) / max(int(u), 1) > 0.95 else 1
+    except Exception:
+        return 1
+
+
+def _remember_gzip(tree_path, payload):
+    """Remember this snapshot's compression ratio for the repo's next snapshot."""
+    try:
+        if isinstance(payload, (bytes, bytearray)):
+            c, tail = len(payload), payload[-4:]
+        else:
+            c = pathlib.Path(payload).stat().st_size
+            with open(payload, "rb") as f:
+                f.seek(-4, 2); tail = f.read(4)
+        u = int.from_bytes(tail, "little")
+        _snap_gzip_state(tree_path).write_text(f"{c} {max(u, 1)}\n")
+    except Exception:
+        pass
+
+
 def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=None, load_stop=None, other_running=None):
     b = backend
     keep = ["deps/apt.txt", "requirements.txt", "package.json", "package-lock.json", "pyproject.toml", "uv.lock", ".python-version"]
@@ -371,9 +404,13 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
                 big = tar.stat().st_size > getattr(b, "CACHE_MIN", 0); kind = "full"
         elif cap is None:
             tar = pathlib.Path(snap.name) / "snap.tgz"
-            subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", "-o", str(tar), "HEAD", *(["--", *have] if have else [])], capture_output=True, check=True)
+            lvl = snap_gzip_level(tree_path)
+            subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", f"-{lvl}", "-o", str(tar), "HEAD", *(["--", *have] if have else [])], capture_output=True, check=True)
+            _remember_gzip(tree_path, tar)
         else:
-            tar = _git(tree_path, "archive", "--format=tar.gz", "HEAD", *(["--", *have] if have else []), check=True).stdout
+            lvl = snap_gzip_level(tree_path)
+            tar = _git(tree_path, "archive", "--format=tar.gz", f"-{lvl}", "HEAD", *(["--", *have] if have else []), check=True).stdout
+            _remember_gzip(tree_path, tar)
         bb = _branch_bundle(tree_path, snap.name, branches) if branches and not history else None
     finally:
         if slot: slot.close()
@@ -424,7 +461,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
         if len(tar) <= cap: break
         ls = _git(tree_path, "ls-tree", "-r", "-l", "-z", "HEAD", *(["--", *have] if have else []), check=True).stdout.decode(errors="replace")
         keepf = [e.split("\t", 1)[1] for e in ls.split("\0") if "\t" in e and e.split("\t", 1)[0].split()[-1].isdigit() and int(e.split("\t", 1)[0].split()[-1]) <= lim]
-        tar = subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", "HEAD", "--", *keepf], capture_output=True, check=True, env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"}).stdout
+        tar = subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", f"-{snap_gzip_level(tree_path)}", "HEAD", "--", *keepf], capture_output=True, check=True, env={**os.environ, "GIT_LITERAL_PATHSPECS": "1"}).stdout
     if cap is not None and len(tar) > cap: raise RuntimeError(f"snapshot {len(tar)} bytes over {cap}")
     w = f"{TMP}/job-{tid}"
     step("snapshot")
