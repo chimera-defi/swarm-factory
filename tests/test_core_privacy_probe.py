@@ -143,6 +143,29 @@ def test_probe_quota_pulse_shows_real_reading_or_no_reading(tmp_path):
     assert any(l.startswith("devin") and "no reading" in l for l in lines)
 
 
+def test_probe_quota_pulse_names_cap0_lanes_from_pool_tune(tmp_path):
+    cfg = {"lanes": {"omp": {"model": "omp/m", "gateway": "omp", "reset": "daily", "budget_jobs": 100, "cap": 0, "plan_usd": 120},
+                     "fw": {"model": "fw/m", "gateway": "fw", "reset": "daily", "budget_jobs": 10, "cap": 0},
+                     "quiet": {"model": "q/m", "gateway": "q", "reset": "daily", "budget_jobs": 10, "cap": 0, "plan_usd": 50},
+                     "bnd": {"model": "b/m", "gateway": "b", "reset": "daily", "budget_jobs": 10, "cap": 5, "plan_usd": 9},
+                     "run": {"model": "r/m", "gateway": "r", "reset": "daily", "budget_jobs": 10, "cap": 3, "plan_usd": 7}}}
+    cfg["bounds"] = {"bnd": [0, 0]}
+    _configure_probe(cfg)
+    now = time.time()
+    def iso(t): return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    (tmp_path / "POOL_TUNE.tsv").write_text(
+        "ts\tlane\told\tnew\treason\n"
+        f"{iso(now - 6 * 86400)}\tfw\t3\t0\tcap cut\n"
+        f"{iso(now - 2 * 86400)}\tfw\t0\t2\tback\n"
+        f"{iso(now - 3600)}\tomp\t8\t0\tquota spent\n")
+    lines = PR.quota_pulse_lines(cfg, tmp_path, now)
+    assert "PLAN OFF: omp 0d (quota spent)" in lines
+    assert "PLAN OFF: quiet since ?" in lines
+    assert "PLAN OFF: bnd since ?" in lines
+    assert "off: fw 6d" in lines
+    assert not any(l.startswith("PLAN OFF: run") for l in lines)
+
+
 def test_probe_quota_readings_skips_report_when_no_providers(tmp_path):
     cfg = {"lanes": {"omp": {"model": "omp/m", "gateway": "omp", "reset": "rolling:18000", "budget_jobs": 100}}}
     _configure_probe(cfg)

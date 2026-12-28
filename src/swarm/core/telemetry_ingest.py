@@ -702,7 +702,8 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
-                if any(v is None for v in row[1:-3]):
+                late = (now - t).total_seconds() <= LATE_INGEST_H * 3600   # retry late fills only while the job ended recently enough that the figures can still arrive
+                if any(v is None for v in row[1:-3]) and late:
                     sv, d, _, bv, srec, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
                     if row[-4] is None and row[1]:   # rows already claiming their sessions still get their tool count
                         tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
@@ -834,6 +835,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
     return n
 TOKEN_USAGE = os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage")   # the study's scripts; unset: no study
 STAMP = ".telemetry_ingested"   # its time is the last ingest, its text the seconds that took
+LATE_INGEST_H = 6   # late figure fills retry only while the job ended this recently; older rows keep their insert-time fill
 
 def _study():
     d = str(TOKEN_USAGE)

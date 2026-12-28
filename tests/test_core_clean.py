@@ -722,3 +722,26 @@ def test_tidy_landed_proof_calls_the_landed_proof_hook(tmp_path):
     ok, how = clean._landed_proof(tmp_path, "lane/x", base="main", env=E())
     assert (ok, how) == (True, "hook")
     assert seen["call"][3] == tmp_path / "STATUS.tsv"
+
+
+def test_tidy_worktree_git_reads_are_memoized_per_pass(env):
+    """One pass reuses one worktree's read-only git answers: a second lookup of the same tree adds no rev-list count."""
+    root, repo, e = env
+    wt(root, repo, "m", merged=True)
+    calls = []
+    orig = e.gq
+
+    def counting(d, *a):
+        calls.append(a)
+        return orig(d, *a)
+
+    e.gq = counting
+    cache = {}
+    c = {"cwds": [], "cmds": [], "procs": [], "stems": [], "texts": []}
+    clean.tidy_committed("m", {}, c, {}, e, cache=cache)
+    first = sum(1 for a in calls if a[:2] == ("rev-list", "--count"))
+    assert first >= 1
+    calls.clear()
+    clean.tidy_committed("m", {}, c, {}, e, cache=cache)
+    again = sum(1 for a in calls if a[:2] == ("rev-list", "--count"))
+    assert again == 0

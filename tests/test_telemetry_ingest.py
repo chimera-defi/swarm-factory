@@ -451,3 +451,33 @@ def test_box_failure_header_at_log_head_is_sandbox_error_only_without_job_output
         assert con.execute("SELECT cause, blame FROM failures WHERE job='boxlong'").fetchone() == ("billing_402", "provider")
     finally:
         con.close()
+
+
+def test_a_second_ingest_over_old_rows_reads_no_sources(tmp_path, monkeypatch):
+    """Late figure fills retry only while they can still succeed: a later pass over rows whose job ended
+    long ago must not re-read sources for figures that never arrive."""
+    root = tmp_path
+    for n in ("done", "out", "taken", "queue", "work"):
+        (root / n).mkdir()
+    (root / "routing.json").write_text(json.dumps({"lanes": LANES}))
+    (root / "done" / "latej.md").write_text("cwd: /w\nlane: fw\nfix the thing\n")
+    end = dt.datetime(2026, 12, 19, 10, 0, tzinfo=dt.timezone.utc)
+    iso = lambda d: d.strftime("%Y-%m-%dT%H:%MZ")
+    (root / "STATUS.tsv").write_text(
+        f"{iso(end - dt.timedelta(minutes=10))}\tfw\tlatej\tstart\n"
+        f"{iso(end)}\tfw\tlatej\tok\tcommits=1 sha=abc\t300s\tlatej.fw.log\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    T.ingest(end + dt.timedelta(hours=1), LANES, db=root / "none.db")
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        assert con.execute("SELECT tokens_in IS NULL AND session_ids IS NULL FROM jobs WHERE job='latej'").fetchone()[0]
+    finally:
+        con.close()
+    real = telemetry_ingest._collect_sources
+    calls = []
+    def counting(*a, **k):
+        calls.append(1); return real(*a, **k)
+    monkeypatch.setattr(telemetry_ingest, "_collect_sources", counting)
+    T.ingest(end + dt.timedelta(hours=40), LANES, db=root / "none.db")
+    assert not calls, "old rows with NULL figures must not re-read sources on a later pass"

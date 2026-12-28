@@ -283,11 +283,15 @@ def tidy_wt(d, cache=None, env=None):
     gitdir = (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
     busy = bool(gitdir) and any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
     base, ahead = tidy_base(repo, env, cache), None
-    if base:
-        cnt = env.gq(d, "rev-list", "--count", f"{base}..HEAD")
-        ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
-    bad, ignored, regen = tidy_changes(d, env)
     head = (env.gq(d, "rev-parse", "HEAD") or "").strip()
+    if base:
+        ak = ("ahead", p, base, head)
+        if cache is not None and ak in cache: ahead = cache[ak]
+        else:
+            cnt = env.gq(d, "rev-list", "--count", f"{base}..HEAD")
+            ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
+            if cache is not None: cache[ak] = ahead
+    bad, ignored, regen = tidy_changes(d, env)
     ref_sha = (env.gq(d, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") or "").strip() if branch else ""
     merged = bool(branch and base and branch in _tidy_candidates(repo, base, cache, env) and _tidy_proof(repo, branch, base, None, cache, env))
     return {"repo": repo, "branch": branch, "dirty": bad, "ignored": ignored, "regen": regen, "busy": busy,
@@ -414,11 +418,11 @@ def tidy_leftover_dir(d, env=None):
     return d.parent == env.root / "work" / "land"
 
 
-def tidy_committed(bid, rec, c, statuses, env=None):
+def tidy_committed(bid, rec, c, statuses, env=None, cache=None):
     """True only with proof the producer's work is committed/landed."""
     branch, w, repo = f"lane/{bid}-swarm", env.root / "work" / bid, ""
     if w.is_dir():
-        info = tidy_wt(w, env=env)
+        info = tidy_wt(w, cache=cache, env=env)
         if info:
             repo = info["repo"]
             if info["dirty"]: return False
@@ -426,7 +430,7 @@ def tidy_committed(bid, rec, c, statuses, env=None):
     if not repo and rec.get("cwd"):
         top = env.gq(rec["cwd"], "rev-parse", "--show-toplevel")
         if top: repo = os.path.realpath(top.strip())
-    if repo and (base := tidy_base(repo, env)) and _tidy_proof(repo, branch, base, statuses, env=env): return True
+    if repo and (base := tidy_base(repo, env, cache)) and _tidy_proof(repo, branch, base, statuses, cache=cache, env=env): return True
     row = statuses.get(bid)
     if row and len(row) > 3 and row[3] == "ok":
         for x in row[4:]:
@@ -601,10 +605,20 @@ def _tidy_discover_repos(wts, cache, env):
     return discovered
 
 
+def _wt_ct(cache, d, env, head=""):
+    """Newest commit time of a worktree, memoized per path and HEAD for one pass."""
+    p = os.path.realpath(str(d))
+    k = ("ct", p, head)
+    if cache is not None and k in cache: return cache[k]
+    ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+    if cache is not None: cache[k] = ct
+    return ct
+
+
 def _tidy_dirty_worktree(run, ctx, d, info):
     """Keep a dirty tree younger than a day; otherwise archive small ignored paths, pin and force-remove it."""
     env, now = ctx.env, ctx.now
-    ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+    ct = _wt_ct(ctx.cache, d, env, info["head"])
     if now - ct < 86400 or now - max(ct, env.newest(d)) < 86400:
         run.keep("dirty <24h", d, None); return
     sha = None
@@ -639,7 +653,7 @@ def _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size):
     finished = (row and row[3] in {"ok", "reviewed", "dropped"} and not train
                 and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
     if not finished:
-        ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+        ct = _wt_ct(ctx.cache, d, env, info["head"])
         last = ct if (not ctx.work_over and now - ct < ctx.job_age) else max(ct, env.newest(d))
         if now - last < ctx.job_age:
             if ctx.work_over:
@@ -710,7 +724,7 @@ def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
             if run.protected(rp): run.keep("systemd unit", rp, None); continue
             info = tidy_wt(rp, ctx.cache, env)
             if not info or info["dirty"] or info["busy"]: continue
-            if not info["merged"] and not (tmp and now - max(int(env.gq(rp, "log", "-1", "--format=%ct") or 0), env.newest(rp)) > 86400): continue
+            if not info["merged"] and not (tmp and now - max(_wt_ct(ctx.cache, rp, env, info["head"]), env.newest(rp)) > 86400): continue
             size = env.du(rp)
             if tidy_busy(pathlib.Path(rp), ctx.c, env): run.keep("in use", rp, size); continue
             if info["ignored"] and not ctx.dry and not env.archive_ignored(pathlib.Path(rp).name, rp, info["ignored"]):
@@ -766,7 +780,7 @@ def _tidy_sweep_scratch(run, ctx, briefs, roots, known):
         if any((row := ctx.statuses.get(bid)) and row[3] == "ok" for bid in consumers): trigger = "consumer ok"
         if not trigger:
             for bid in prods:
-                if tidy_committed(bid, briefs.get(bid, {}), ctx.c, ctx.statuses, env): trigger = "producer merged/report committed"; break
+                if tidy_committed(bid, briefs.get(bid, {}), ctx.c, ctx.statuses, env, cache=ctx.cache): trigger = "producer merged/report committed"; break
         exists = os.path.lexists(ap)
         size = (env.du(ap) if os.path.isdir(ap) and not os.path.islink(ap) else (os.lstat(ap).st_size if exists else 0))
         if not trigger:

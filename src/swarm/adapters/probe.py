@@ -415,6 +415,22 @@ def _hand_reading(root, lane, now):
     if at is None or pct is None or now >= reading_reset({"kind": "daily", "resets": "rolling"}, at): return None
     return {"windows": [{"kind": "daily", "used_pct": pct}], "used_pct": pct, "age_s": now - at, "source": "operator"}
 
+def _zero_tune(root, lane, now):
+    """(epoch, reason) of the newest POOL_TUNE.tsv row that set this lane's cap to 0, else None."""
+    try: rows = (pathlib.Path(root or ".") / "POOL_TUNE.tsv").read_text(errors="replace").splitlines()
+    except OSError: return None
+    best = None
+    for l in rows:
+        c = l.split("\t")
+        if len(c) < 5 or c[1] != lane: continue
+        try: new = float(c[3])
+        except ValueError: continue
+        if new: continue
+        t = _ts(c[0], now)
+        if t is None: continue
+        if best is None or t > best[0]: best = (t, c[4])
+    return best
+
 def quota_pulse_lines(R, root=None, now=None):
     """Per-lane pulse rows: windows, used%, target, next reset, meter age and source."""
     now = _now(now); rows = []
@@ -430,6 +446,17 @@ def quota_pulse_lines(R, root=None, now=None):
         lines.append(f"{q['lane']:12} {quota_window_cell(q)}{tp} ({q['source']})")
     for lane, url, note in no_api_lanes(root, R):
         if lane in (R.get("lanes") or {}): lines.append(f"no API: {lane} read {url} in Chrome ({note})")
+    plan, other = [], []
+    for lane, v in (R.get("lanes") or {}).items():
+        b = (R.get("bounds") or {}).get(lane) or []
+        if (v.get("cap") or 0) and not (b and not any(b)): continue   # running lanes stay unlisted
+        hit = _zero_tune(root, lane, now)
+        age = "since ?" if hit is None else f"{int((now - hit[0]) // 86400)}d"
+        (plan if float(v.get("plan_usd") or 0) > 0 else other).append((lane, age, hit))
+    for lane, age, hit in plan:
+        lines.append(f"PLAN OFF: {lane} {age} ({hit[1]})" if hit else f"PLAN OFF: {lane} since ?")
+    if other:
+        lines.append("off: " + ", ".join(f"{lane} {a}" for lane, a, _ in other))
     return lines
 
 def write_operator_meter(root, R, lane, value, now=None):
