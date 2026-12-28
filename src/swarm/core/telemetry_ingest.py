@@ -351,10 +351,10 @@ def lane_tool(con, lane, L=None):
     except sqlite3.Error: r = None
     return (r[0] if r else "") or ""
 
-def _tool_vals(con, job, lane, tool=None, L=None, st=None, en=None, cwd=None, head=None):
+def _tool_vals(con, job, lane, tool=None, L=None, st=None, en=None, cwd=None, head=None, homes=None, files=None):
     tool = tool or lane_tool(con, lane, L)
     if tool == "codex":
-        return _tp.codex_job_vals(job, lane, st, en, cwd=cwd, head=head)
+        return _tp.codex_job_vals(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files)
     if not _tools.of(tool).log_usage: return {}
     try: text = (_T["ROOT"] / "out" / f"{job}.{lane}.log").read_text(errors="replace")
     except OSError: text = ""
@@ -493,14 +493,20 @@ def _fill_trace(con, now=None, days=7):
             cur = con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.campaign',?) WHERE id=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (c, rid))
             n += cur.rowcount
     # reviews carry no campaign header of their own: inherit the reviewed job's ask (rvb-* batches can span asks and stay null)
+    ask_idx = {}
+    for job, brief, ask, ended, rid in con.execute("SELECT job, brief_id, ask_id, ended, rowid FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>''"):
+        rec = (ended is not None, ended or "", rid, ask)
+        for k in dict.fromkeys((job, brief) if brief else (job,)):
+            slot = ask_idx.setdefault(k, rec)
+            ask_idx[k] = rec if rec[:3] > slot[:3] else slot   # ORDER BY ended DESC, rowid DESC LIMIT 1, one scan
     for rid, job in con.execute("SELECT id, job FROM jobs WHERE ended>=? AND ask_id IS NULL AND job LIKE 'rv%'", (cut,)).fetchall():
         target = _rv_base(job)
         if not target: continue
         target_base = CHAIN.sub("", target)
-        row = con.execute("""SELECT ask_id FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>'' AND (job IN (?,?) OR brief_id IN (?,?))
-            ORDER BY ended DESC, rowid DESC LIMIT 1""", (target, target_base, target, target_base)).fetchone()
+        cands = [ask_idx[k] for k in (target, target_base) if k in ask_idx]
+        row = max(cands)[3] if cands else None
         if row:
-            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row[0], rid))
+            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row, rid))
             n += cur.rowcount
     n += fill_review_links(con, cut) + backfill_stamps(con, cut)
     # outcome from landing records: landed tasks keep their merge sha
@@ -737,6 +743,10 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             if m["dur"] and m["out"]: o = tps.setdefault(m["sid"], [0, 0]); o[0] += m["out"]; o[1] += m["dur"]
     except (sqlite3.Error, OSError): pass
     has_claude = any(_tp.claude_lane(l) for l in lanes.values())   # no Claude lane (or a test lane set): never read the transcripts
+    cx_homes = cx_files = None
+    if any(isinstance(l, dict) and l.get("tool") == "codex" for l in lanes.values()):
+        cx_homes = _tp._codex_homes()
+        cx_files = _tp.codex_rollout_files(home=cx_homes)   # one scan per pass, not one per codex job
     job_cwd, _cr = {}, []
     def claude_recs():
         if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1))
@@ -762,7 +772,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                         bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
                     tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t,
                                     cwd=(srec or {}).get("cwd") or job_cwd.get(job),
-                                    head=row[7] or (srec or {}).get("base_sha"))
+                                    head=row[7] or (srec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
                     if vals := _merge_vals(sv, bv, rv, tv): enrich(con, row[0], vals, "late ingest")
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
@@ -789,7 +799,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             # read every source before the first write so the write lock is never held for I/O
             sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
             tv = _tool_vals(con, job, lane, L.get("tool"), L0, st, t, cwd=(rec or {}).get("cwd") or cwd,
-                            head=(rec or {}).get("base_sha"))
+                            head=(rec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
             ti, to, tv_tps, tvr = _apply_tool_vals({}, tv, ti, to, None)
             tv_note = tvr.pop("usage_note", None)
             if tvr.get("tokens_est") is not None and (ti is not None or to is not None):

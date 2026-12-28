@@ -155,11 +155,13 @@ def _clause(line, pos):
     left = max(line.rfind(x, 0, pos) for x in ".;\n!?") + 1
     right = min((x for x in (line.find(c, pos) for c in ".;\n!?") if x >= 0), default=len(line))
     return left, right
-def _write_noun_or_command(line, m):
+def _write_noun_or_command(line, m, raw=""):
     """A word WRITE_MENTION knows as prose or a command name, not as an edit of a file: 'swarm add ETA', 'rejected on add', 'the save path'."""
     word, before, after = m.group(0).lower(), line[:m.start()].rstrip(), line[m.end():].lstrip()
     if word.startswith(("add", "drop")) and (re.search(r"(?i)(?:\bswarm|\bgit)\s*$", before) or re.search(r"(?i)\b(?:at|on|during|before|after)\s*$", before)): return True
-    return bool(word.startswith("sav") and re.match(r"(?i)path\b", after))
+    if word.startswith("sav") and re.match(r"(?i)path\b", after):
+        return not raw or not any(s.start() >= m.end() for s in re.finditer(re.escape(raw), line))
+    return False
 def _write_reaches(line, m, raw):
     """The write word's object is this file: the file after it in the same clause, or an earlier file named by 'it'/'in place'."""
     spans = list(re.finditer(re.escape(raw), line))
@@ -171,7 +173,9 @@ def _write_reaches(line, m, raw):
             between = line[s.end():m.start()]
             if re.search(r"(?i)(?:\b(?:is|are|was|were|be|been|being|gets?|must|should|needs?)\s+)+\s*$", between): return True
             after = line[m.end():right]
-            if re.match(r"(?i)\s*(?:[\w-]+\s+){0,3}?(?:to\s+)?(?:it|there)\b", after) or re.search(r"(?i)\bin place\b", after): return True
+            if re.match(r"(?i)\s*(?:[\w-]+\s+){0,3}?(?:to\s+)?(?:it|there|them|these|those|here|this)\b", after) or re.search(r"(?i)\bin place\b", after): return True
+            if re.search(r"(?i)\b(?:is|are)\s+where\b", between) and re.search(r"(?i)\b(?:we|they|it|rows?)\b", after[:12]): return True
+            if re.sub(r"(?i)[\w-]", "", between).strip(" \t") in (";", ":", "; ", ": ") and not re.search(r"(?i)\w", between): return True
     return False
 def _writes(line, m, raw):
     if _negated(line, m.start()): return False
@@ -179,7 +183,7 @@ def _writes(line, m, raw):
     after = re.split(r"[.;\n!?]", line[m.end():])[0][:40]
     if _says_read_only(clause) or _READ_AFTER.match(after) or re.match(r"(?i)^\s*(?:is|are)\s+read[- ]?only\b", after): return False
     if m.group(0).lower().startswith("touch"): return True
-    return not _write_noun_or_command(line, m) and _write_reaches(line, m, raw)
+    return not _write_noun_or_command(line, m, raw) and _write_reaches(line, m, raw)
 def reads_only(text, raw, p):
     """Every line that names the file only reads it: a write word whose object is that file on any such line means a copy would lose the work."""
     lines = [l for l in (text or "").splitlines() if raw in l or any(q == p for _, q, _ in named_mentions(l))]

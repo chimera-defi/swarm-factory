@@ -612,7 +612,7 @@ def _codex_homes():
 
 def codex_rollout_files(home=None):
     """rollout-*.jsonl under every codex home's sessions/ (YYYY/MM/DD day dirs, rglob as fallback)."""
-    roots = [pathlib.Path(home)] if home else _codex_homes()
+    roots = list(home) if isinstance(home, (list, tuple)) else ([pathlib.Path(home)] if home else _codex_homes())
     files = []
     for root in roots:
         s = root / "sessions"
@@ -741,11 +741,11 @@ def _codex_meta_cached(path):
     except OSError: return None
     return _codex_meta_at(str(path), st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
 
-def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
+def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None, files=None):
     """The one rollout that certainly belongs to this job: session created inside the job window and, when both are
     known, matching both cwd and the job's base commit as the session's git commit (the commit checked out when the
     session started). None when not certain."""
-    files = codex_rollout_files(home=homes)
+    files = files if files is not None else codex_rollout_files(home=homes)
     if st is None: return None, "none"
     lo = (st.timestamp() if hasattr(st, "timestamp") else float(st)) - 900
     hi = ((en.timestamp() if hasattr(en, "timestamp") else float(en)) + 900) if en else lo + 86400 * 2
@@ -777,9 +777,9 @@ def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None):
     if len(keep) == 1: return keep[0][0], "ok"
     return None, "ambiguous" if len(keep) > 1 else "none"
 
-def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None):
+def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None, files=None):
     """jobs columns from the codex rollout matched to this job, with a usage_note when nothing could be recorded."""
-    path, status = codex_match_rollout(job, lane, st, en, cwd=cwd, head=head, homes=homes)
+    path, status = codex_match_rollout(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files)
     if path is None:
         note = ("several rollouts match this codex job; none taken" if status == "ambiguous"
                 else "no rollout file matched this codex job")
