@@ -821,21 +821,21 @@ def review_verdict_shas(path, tid, prefix="") -> tuple[bool, list[str]]:
 
 
 CHAIN_RE = re.compile(r"(-cont|-retry|-rq\d*)+$")
+_NOTE_STATUSES = {"task row skipped", "requeue skipped", "take failed", "output taken from"}
+def _is_note(r): return r.lane == "-" and r.status in _NOTE_STATUSES
 
 
 def latest_rows_all(root, tail=6000):
-    """{job id: last status row}; tail=0 searches the whole ledger."""
-    found = rows(status_file(root))
-    return {r.job_id: r.cells for r in (found[-tail:] if tail else found) if r.job_id != "-"}
+    """{job id: last status row}; tail=0 searches the whole ledger; a lane-less note loses to a real row."""
+    found = rows(status_file(root)); found = found[-tail:] if tail else found
+    notes = {r.job_id: r.cells for r in found if _is_note(r) and r.job_id != "-"}
+    return {**notes, **{r.job_id: r.cells for r in found if not _is_note(r) and r.job_id != "-"}}
 
 
 def final_row(root, tid):
-    """The last status row of the job's -cont/-retry/-rq chain."""
-    base = CHAIN_RE.sub("", tid)
-    last = None
-    for r in rows(status_file(root))[-6000:]:
-        if r.job_id != "-" and CHAIN_RE.sub("", r.job_id) == base: last = r.raw.split("\t")
-    return last
+    """The last status row of the job's -cont/-retry/-rq chain; a lane-less note loses to a real row."""
+    base = CHAIN_RE.sub("", tid); rws = [r for r in rows(status_file(root))[-6000:] if r.job_id != "-" and CHAIN_RE.sub("", r.job_id) == base]
+    real = [r for r in rws if not _is_note(r)]; return (real or rws)[-1].raw.split("\t") if rws else None
 
 
 def brief_line(root, conf, ids=None):

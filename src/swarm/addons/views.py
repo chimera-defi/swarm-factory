@@ -93,10 +93,20 @@ def job_show(root, tid, place, brief_path, header, queued_block, host_reason="")
         except Exception: why = ""
         if why: print(f"blocked: {why}")
         if host_reason: print(host_reason)
+    review_file = ""
     for name in [f"{tid}.md"] + ([] if tid.startswith("rv") else [f"rv-{tid}.md"]):
         p = root / "reports" / name
         if p.exists():
-            verdict = [l for l in p.read_text(errors="replace").splitlines() if re.search(r"(?i)\bVERDICT:", l)]; print(verdict[-1].strip()) if verdict else None; break
+            verdict = [l for l in p.read_text(errors="replace").splitlines() if re.search(r"(?i)\bVERDICT:", l)]; print(verdict[-1].strip()) if verdict else None
+            review_file = f"reports/{name}"; break
+    if not review_file:
+        try:
+            rec = json.loads((root / "out" / f"{tid}.json").read_text(errors="replace"))
+            files = [f for f in (rec.get("files_changed") or []) if isinstance(f, str) and re.search(r"(^|/)(?:reports/|REVIEW[-_]|RV\d?[-_]|REPORT|AUDIT-).*\.md$", f, re.I)]
+            review_file = files[0] if files else ""
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    if review_file: print(f"review: {review_file}")
     if c and c[3] == "skipped": print(f"skipped: {c[4] if len(c) > 4 else '-'}")
     if c and c[3] == "archived": print(f"reason: archived from {c[4] if len(c) > 4 else '-'}")
     if c and "check failed on the base too" in " ".join(c[3:6]):
