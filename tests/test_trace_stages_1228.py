@@ -78,3 +78,30 @@ def test_backfill_stamps_reads_the_settings_record(tmp_path, monkeypatch):
         assert row == ("2026-12-20T10:02:30Z", "2026-12-20T10:03:10Z", "2026-12-20T10:04:50Z"), row
     finally:
         con.close()
+
+
+def test_fill_live_resolves_the_common_dir_from_outside_the_checkout(tmp_path, monkeypatch):
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "a@b"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "a"], check=True)
+    (repo / "f").write_text("x\n")
+    subprocess.run(["git", "-C", str(repo), "add", "f"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "one"], check=True)
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    (repo / "releases" / "rel1").mkdir(parents=True)
+    (repo / "releases" / "rel1" / "VERIFIED").write_text("ok\n")
+    (repo / "releases" / "LOG.tsv").write_text("2026-12-20T10:40Z\trel1\tdeploy\n")
+    subprocess.run(["git", "-C", str(repo), "tag", "rel1"], check=True)
+    con, _ = _mkdb(tmp_path, monkeypatch)
+    try:
+        con.execute("INSERT INTO lands (brief_id,repo,merge_sha,outcome,live_ts) VALUES (?,?,?,?,NULL)",
+                    ("bf-1228-d", str(repo / ".git"), sha, None))
+        con.commit()
+        monkeypatch.chdir(tmp_path)   # ingest can run from any cwd
+        assert ingest.fill_live(con, repo) == 1
+        assert con.execute("SELECT live_ts FROM lands WHERE brief_id='bf-1228-d'").fetchone() == ("2026-12-20T10:40Z",)
+    finally:
+        con.close()

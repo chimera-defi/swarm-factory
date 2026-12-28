@@ -839,7 +839,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
                     gopts = gt.get("opts") or {}
                     glimit = int(gopts["timeout"]) if str(gopts.get("timeout", "")).isdigit() else L.get("time_limit_s", limit)
                     framed, frame_name, prompt_version = _run.frames.wrap_version(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts, cwd=gt.get("cwd"))
-                    gt["frame_name"] = frame_name; gt["prompt_version"] = prompt_version
+                    gt["frame_name"] = frame_name; gt["prompt_version"] = prompt_version; gt.setdefault("routing_version", _config.version() or None)
                     gbrief = _run.job_prompt(framed, gt["cwd"], gt["tree"], glimit, pools.LANES[lane][2], gt["brief"], output=gopts.get("output") or "")
                     gbrief = "\n".join(l for l in gbrief.splitlines() if "swarm search QUERY" not in l)
                     greports = done_reports_named(gbrief, read_only_job(gt["id"]), cwd=gt.get("cwd"))

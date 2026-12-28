@@ -210,16 +210,20 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
         try:
             con = telemetry.open_ro(root=root)
             try:
-                landed_ids = {r[0] for r in con.execute(f"SELECT job FROM jobs WHERE coalesce(landed,0)=1 AND job IN ({','.join('?' * len(ids))})", ids)}
+                landed = {}
+                for job, head in con.execute(f"SELECT job, coalesce(head_sha,'') FROM jobs WHERE coalesce(landed,0)=1 AND job IN ({','.join('?' * len(ids))})", ids):
+                    landed.setdefault(job, set()).add(head)
             finally:
                 con.close()
         except Exception:
-            landed_ids = set()
+            landed = {}
         f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
         if f is None: continue
         for ts, br, tid, job in cand:
             if f.get("main") and landing_state.report_only_branch(repo, br, f["main"]): continue
-            if tid in landed_ids: continue
+            if tid in landed:
+                heads = landed[tid] - {""}
+                if not heads or landing_state.git_output(repo, "rev-parse", br)[1] in heads: continue
             if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm")): continue
             out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
                             reason=f"reviewer's own code not on main: {len(own)} commit{'s' * (len(own) > 1)}, last {own[0][:9]}"))

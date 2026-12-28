@@ -350,5 +350,10 @@ def test_write_settings_records_routing_and_prompt_versions_at_job_start(tmp_pat
     task = {"id": "bf-1084-start", "opts": {}, "prompt_version": "build-frame@1:" + "d" * 64, "t_start": 100.0}
     worker.write_settings("fw", task, "fireworks/x", None, "local")
     rec = json.loads((tmp_path / "bf-1084-start.fw.json").read_text())
-    assert rec["routing_version"] == hashlib.sha256(raw).hexdigest()
+    first_sha = hashlib.sha256(raw).hexdigest()
+    assert rec["routing_version"] == first_sha
     assert rec["prompt_version"] == task["prompt_version"]
+    rp.write_bytes(b'{"lanes": {"fw": {"model": "fireworks/y"}}}')
+    held = {"id": "bf-1084-held", "opts": {}, "routing_version": first_sha, "t_start": 100.0}
+    worker.write_settings("fw", held, "fireworks/x", None, "local")
+    assert json.loads((tmp_path / "bf-1084-held.fw.json").read_text())["routing_version"] == first_sha

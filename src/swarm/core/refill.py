@@ -1,7 +1,7 @@
 """Refill the queue from the open rows of site.asks_file and from dropped jobs when it runs low or slots sit idle. Off until refill.enabled is set.
 
 Unlike queue.backfill this waits on no model loop. A duty of the ops tick, run before supply so open asks come first.
-An item is never queued while it has a live job, a row never after a job that passed, and refill.json caps the tries."""
+An item is never queued while it has a live job, a row never after a job that passed its work (a no-change, no-op or probe ending passed nothing), and refill.json caps the tries."""
 import calendar, json, pathlib, re, time
 
 from swarm.core.brief import PRIV_REPORT_REL
@@ -42,9 +42,15 @@ def parked(cells, now):
 
 
 def names(rid, ids, rids):
-    """True when one of the job ids, or a brief's campaign line, names ask row rid."""
-    rx = re.compile(r"(?<![0-9A-Za-z])(?:asks?)?" + re.escape(rid) + r"(?![0-9A-Za-z])", re.I)
-    return rid in rids or any(rx.search(i) for i in ids)
+    """True when one of the job ids, or a brief's campaign line, names ask row rid.
+
+    A bare number inside another repo's job id (blood-trial-python-1-1223) is not row 1 here: only an
+    explicit asks-<rid> token or the swarm's own <prefix>-<rid>-<stamp> id shape names the row."""
+    rx = re.compile(r"(?<![0-9A-Za-z])asks?[ \t]*" + re.escape(rid) + r"(?![0-9A-Za-z])", re.I)
+    pre = tuple(p.rstrip("-") for p in (*_config.noop_ids(), "bf", "refill", "rv-bf"))
+    flat = re.sub(r"[^0-9A-Za-z]", "", rid)
+    own = re.compile(r"(?<![0-9A-Za-z])(?:%s)-%s(?![0-9A-Za-z])|(?<![0-9A-Za-z])%s$" % ("|".join(map(re.escape, pre)), re.escape(flat or rid), re.escape(flat or rid)))
+    return rid in rids or any(rx.search(i) or own.search(i) for i in ids)
 
 
 def brief_rid(bid, text):
@@ -52,10 +58,17 @@ def brief_rid(bid, text):
     return m[1] if m else _queue.ask_rid_of(bid, text)
 
 
+def passed_job(r):
+    """True when the job ended with the row's work done: a no-change, no-op or probe ending passed nothing."""
+    if len(r) < 4 or r[3] != "ok": return False
+    det = " ".join(str(x) for x in r[4:])
+    return not det.startswith(("no-change", "commits=0"))
+
+
 def jobs(env):
     """(live ids, their ask rows, passed ids, their ask rows)."""
     live = {f.stem: f for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
-    passed = {r[2] for r in env.sw.status_rows(14 * 24) if len(r) > 3 and r[3] in ("ok", "noop", "no_work")}
+    passed = {r[2] for r in env.sw.status_rows(14 * 24) if len(r) > 3 and passed_job(r)}
     live_rids = {brief_rid(i, env.read(f)) for i, f in live.items()}
     done_rids = {brief_rid(i, env.read(env.ROOT / "done" / f"{i}.md")) for i in passed}
     return set(live), live_rids - {None}, passed, done_rids - {None}
@@ -102,6 +115,19 @@ def unowned_text(text, names):
     return any(re.search(rf"(?<![\w.-]){re.escape(n)}/|/{re.escape(n)}(?![\w-])", text) for n in names)
 
 
+def probe_nochange(env, rid):
+    """True when one of the swarm's own read-only probes for rid ended no-change: another read-only check would only repeat it."""
+    flat = re.sub(r"[^0-9A-Za-z]", "", rid)
+    for r in env.sw.status_rows(14 * 24):
+        if len(r) < 4 or r[3] != "ok": continue
+        jid = str(r[2] or "")
+        if not jid.startswith("refill-"): continue
+        det = " ".join(str(x) for x in r[4:]).lower()
+        if det.startswith(("no-change", "commits=0")) or "read-only" in det[:80]:
+            if jid.startswith(f"refill-{flat}-") or re.search(rf"(?<![0-9A-Za-z]){re.escape(rid)}(?![0-9A-Za-z])", jid): return True
+    return False
+
+
 def rows(env, st, now, busy, stamp):
     """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> ({session: [row]}, ids, skips)."""
     live, live_rids, passed, done_rids = busy
@@ -112,6 +138,7 @@ def rows(env, st, now, busy, stamp):
     for rid, words, check, line in sorted(found, key=lambda r: book.get(str(r[0]), {}).get("n", 0)):
         rid, cells, words = str(rid), line.split(" | "), str(words or "")
         why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
+               or (probe_nochange(env, rid) and "probe no-change")
                or (spent(book.get(rid), now, MAX_TRIES) and "tried") or "")
         if not why and len(ids) >= cap: why = "over cap"
         if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"

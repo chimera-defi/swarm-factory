@@ -572,7 +572,8 @@ def fill_live(con, root):
     deploys = [(r[0], r[1]) for r in _release.history(root) if len(r) > 2 and r[2] == "deploy"]
     if not deploys: return 0
     try:
-        gdir = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
+        gdir = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
+        if gdir and not os.path.isabs(gdir): gdir = str(pathlib.Path(root) / gdir)
     except Exception:
         gdir = ""
     n = 0
@@ -609,15 +610,16 @@ def _revert_of(cwd, main, merge, cache):
     """The revert commit that took merge out, via proof.reverted(); None when it still stands or git cannot answer."""
     key = (cwd, main)
     if key not in cache:
-        cache[key] = _git_log_pairs(cwd, f"refs/heads/{main}") if main else []
-    from swarm.core.landing import proof as _proof
-    pairs = cache[key]
-    prev = set()
-    for i, (sha, _msg) in enumerate(pairs):
+        from swarm.core.landing import proof as _proof
+        pairs = _git_log_pairs(cwd, f"refs/heads/{main}") if main else []
+        cache[key] = (pairs, [_proof._REVERTS.findall(msg) for _sha, msg in pairs])
+    pairs, revs = cache[key]
+    out, prev = set(), set()
+    for (sha, _msg), r in zip(pairs, revs):   # one pass: reverted(pairs[:i+1]) per i rebuilt the prefix each time
         if sha == merge: break
-        now = _proof.reverted(pairs[:i + 1])
-        if merge in now - prev: return sha
-        prev = now
+        if sha not in out: out.update(r)
+        if merge in out - prev: return sha
+        prev = set(out)
     return None
 
 
@@ -631,6 +633,7 @@ def _land_ask(con, brief, job_row_id):
 
 def fill_after_lands(con, root=None):
     """NULL-only fill of lands after-landing outcomes: reverted_sha (proof.reverted over the repo main log), repaired_brief/repaired_ts (a later landed row naming the same ask or brief within 7 days) and asked_again_ts (a later job on the same ask or brief)."""
+    from bisect import bisect_right
     from swarm.core.landing import restack as _rebase
     root = pathlib.Path(root or _T["ROOT"])
     cols = ("brief_id", "repo", "merge_sha", "job_row_id", "ts", "outcome", "reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts")
@@ -644,27 +647,41 @@ def fill_after_lands(con, root=None):
     for job, brief, aid, ts in jobs:
         by_ask[aid].append((job, brief, ts))
         by_brief[brief].append((job, brief, ts))
-    git_cache, n = {}, 0
+    git_cache, branch_cache, n = {}, {}, 0
+    eps = []
+    for i, x in enumerate(lands):
+        try: eps.append((_epoch(x["ts"]), i) if x.get("ts") else None)
+        except Exception: eps.append(None)
+    order = [i for e, i in sorted((p for p in eps if p), key=lambda p: (p[0], p[1]))]
+    es = [eps[i][0] for i in order]
+    askA = [land_info.get(lands[i]["brief_id"]) for i in order]
+    jobsA = [by_brief.get(lands[i]["brief_id"], []) for i in order]
+    briefA = [lands[i]["brief_id"] or "" for i in order]
     for l in lands:
         aid, brief, ts, repo, merge = land_info[l["brief_id"]], l["brief_id"], l.get("ts"), l.get("repo") or "", l.get("merge_sha") or ""
         vals = {}
         if not l.get("reverted_sha") and merge:
             cwd = repo if repo and pathlib.Path(repo).exists() else str(root)
-            try: main = _rebase.default_branch(cwd) or ""
-            except Exception: main = ""
+            if cwd not in branch_cache:
+                try: branch_cache[cwd] = _rebase.default_branch(cwd) or ""
+                except Exception: branch_cache[cwd] = ""
+            main = branch_cache[cwd]
             try:
                 rev = _revert_of(str(cwd), main, merge, git_cache)
                 if rev: vals["reverted_sha"] = rev
             except Exception: pass
         if not l.get("repaired_brief") and ts:
             t0 = _epoch(ts)
-            for x in lands:
-                if x["brief_id"] == brief or not x.get("ts"): continue
-                try: t1 = _epoch(x["ts"])
+            lo = bisect_right(es, t0)
+            hi = bisect_right(es, t0 + dt.timedelta(days=7))
+            for k in range(lo, hi):
+                x = lands[order[k]]
+                if x["brief_id"] == brief: continue
+                try: t1 = eps[order[k]][0]
                 except Exception: continue
-                if t1 <= t0 or (t1 - t0).total_seconds() > 7 * 86400: continue
-                if (aid and land_info.get(x["brief_id"]) == aid) or brief in (x["brief_id"] or "") or any(
-                        brief in (job or "") for job, _b, _ts in by_brief.get(x["brief_id"], [])):
+                if t1 <= t0: continue
+                if brief in briefA[k] or (aid and askA[k] == aid) or any(
+                        brief in (job or "") for job, _b, _ts in jobsA[k]):
                     vals["repaired_brief"], vals["repaired_ts"] = x["brief_id"], x["ts"]
                     break
         if not l.get("asked_again_ts") and ts:

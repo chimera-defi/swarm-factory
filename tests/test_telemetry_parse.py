@@ -104,6 +104,9 @@ def test_report_prose_is_not_a_tool_error():
     assert P.classify("fail rc=1", "", "Error: no such file or directory\n", "j") == ("tool_error", "swarm")
     assert P.classify("fail rc=1", "", "Error: invalid config\n", "j") == ("tool_error", "swarm")
     assert P.classify("fail rc=1", "", "TypeError: Object is not JSON serializable\n", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "RuntimeError: snapshot 123 bytes over 456\n", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "RuntimeError: upload size not reached: agent37 halted\n", "j") == ("tool_error", "swarm")
+    assert P.classify("fail rc=1", "", "bad paths: foo\n", "j") == ("tool_error", "swarm")
 
 
 def test_a_box_header_with_job_output_does_not_hide_the_real_cause():

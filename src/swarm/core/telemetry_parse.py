@@ -522,8 +522,8 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
                  r"\b(?:error|failed|failure|invalid|missing|bad|cannot|can't|unable to|unexpected)\b[^\n]{0,40}(?:config(?:uration)?|serializ\w*|snapshot|bootstrap)\b|"
                  r"\bnot\b[^\n]{0,30}serializ|"
                  r"(?:config(?:uration)?|serializ\w*|snapshot|uv bootstrap|bad paths|upload size|pathspec)\b[^\n]{0,40}"
-                 r"(?:error|failed|failure|invalid|missing|not found|did not match|unreadable|exceeded|too large|mismatch)\b|"
-                 r"pathspec[^\n]{0,60}did not match|worktree add failed|already checked out|requeue race|cannot lock|lock timeout|lock held", both): return "tool_error", "swarm"
+                 r"(?:error|failed|failure|invalid|missing|not found|not reached|did not match|unreadable|exceeded|too large|mismatch|over \d+)\b|"
+                 r"pathspec[^\n]{0,60}did not match|worktree add failed|already checked out|requeue race|cannot lock|lock timeout|lock held|bad paths\b", both): return "tool_error", "swarm"
     if e.startswith("fail ") and not e.startswith("fail rc="): return "tool_error", "swarm"   # exception from run() before the tool ran, not a worker crash
     if e.startswith("fail"): return "crash", "swarm"
     return "other", "swarm"

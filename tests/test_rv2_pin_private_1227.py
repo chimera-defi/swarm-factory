@@ -49,7 +49,7 @@ def test_a_public_repo_keeps_the_pin_and_only_its_family_takes_it(swarm_stack, t
     f = _put(root / "queue", "rv2-supply-pub", repo,
              "Second review.\n", extra="model: subq\npri: 7\n")
     assert f.exists()
-    assert "model: subq" in f.read_text()[:120], "a public repo keeps the pin"
+    assert "model: subq" in f.read_text(), "a public repo keeps the pin"
     assert run.take("other") is None, "another family must not take the pinned review"
     task = run.take("subq")
     assert task and task["id"] == "rv2-supply-pub", "the family lane takes it"

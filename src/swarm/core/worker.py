@@ -32,7 +32,7 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
                "boost": int(bool(b) and model == b.get("model")), "variant": variant,
                "speed": opts.get("speed") or None, "model_pin": pin if pin == model else None,
                "frame": task.get("frame_name"), "templates": task.get("template_arms") or {},
-               "prompt_version": task.get("prompt_version") or None, "routing_version": _config.version() or None,
+               "prompt_version": task.get("prompt_version") or None, "routing_version": task["routing_version"] if "routing_version" in task else (_config.version() or None),
                "surge": int(str(task.get("id", "")).startswith("surge-")),
                "codemode": int(bool(task.get("codemode"))), "spotlight": int(bool(task.get("spotlight"))),
                "cap": pools.eff_cap(lane), "running": pools.active.get(lane, 0),
@@ -499,6 +499,7 @@ def run(lane, task):
     tid = task["id"]; opts = task.get("opts") or {}; cfg = _lane_conf(lane)
     if cancel_requested(tid): return "cancelled", "-", "-"
     if _run.disk_low(): return "held: disk", "-", "-"
+    task.setdefault("routing_version", _config.version() or None)
     cwd, tree = _run.worktree(task); task["tree"] = tree; path = tree[1] if tree else None
     task["start"] = git(path, "rev-parse", "HEAD") if tree else None
     shared = task["shared"] = _run.main_worktree(path) if tree else None
