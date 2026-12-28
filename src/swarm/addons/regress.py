@@ -265,15 +265,30 @@ def verdict(m, v, base):
     return v > base * (1 + rel) and v - base >= floor
 
 
+def pass_budget(root=None, conf=None):
+    """landing.pass_budget_s in seconds; 600 when unset or unreadable."""
+    try:
+        conf = conf if conf is not None else _config.load()
+        return float((conf.get("landing") or {}).get("pass_budget_s", 600))
+    except Exception:
+        return 600.0
+
+
 def budget_over(m, v, root, conf=None):
     if not m.get("budget") or v is None:
         return False
-    try:
-        conf = conf if conf is not None else _config.load()
-        bud = float((conf.get("landing") or {}).get("pass_budget_s", 600))
-    except Exception:
-        bud = 600.0
-    return v > bud
+    return v > pass_budget(root, conf)
+
+
+def alert_reason(rec, root=None):
+    """The real reason a flagged metric alerts: over budget N s (value, budget), else the baseline value."""
+    if rec.get("over_budget"):
+        v = rec.get("now")
+        v = float(v) if isinstance(v, (int, float)) else 0.0
+        bud = pass_budget(root)
+        return f"over budget {max(0.0, v - bud):.0f} s (value {v:g}, budget {bud:g})"
+    base = rec.get("base_24h") if rec.get("bad_24h") else rec.get("base_last_hour")
+    return f"baseline {base}" if base is not None else "flagged"
 
 
 def stored_values(rows, now):
@@ -413,9 +428,8 @@ def send_alerts(root, now, comp, send=None, dry=False):
             continue
         if now - st.get(m["name"], 0) < 24 * 3600:
             continue  # one message per metric per 24h: a second run stays silent
-        base = rec.get("base_24h")
-        text = (f"regress alarm {m['name']}: now {rec.get('now')} baseline {base} window last24h "
-                f"(last-hour bad {rec.get('bad_last_hour')}); metric {m['name']} regressed against its 7-day baseline")
+        text = (f"regress alarm {m['name']}: now {rec.get('now')} window last24h "
+                f"(last-hour bad {rec.get('bad_last_hour')}); {alert_reason(rec, root)}")
         if dry:
             sent.append((m["name"], text))
             continue
@@ -450,7 +464,9 @@ def flagged_lines(root=None, now=None, only_flagged=False):
     for m in METRICS:
         rec = comp[m["name"]]
         if (rec.get("flagged") or (rec.get("missing") and not only_flagged)):
-            out.append(f"regress {m['name']}: {'MISSING DATA' if rec.get('missing') else 'flagged'} now {rec.get('now')} baseline {rec.get('base_24h')}")
+            head = "MISSING DATA" if rec.get("missing") else "flagged"
+            reason = f"baseline {rec.get('base_24h')}" if rec.get("missing") else alert_reason(rec, root)
+            out.append(f"regress {m['name']}: {head} now {rec.get('now')} {reason}")
     return out
 
 

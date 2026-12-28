@@ -9,7 +9,7 @@ ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "fly
 
 READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top", "trace", "regress"}
 
-READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "sql", "stats", "study", "tokens", "top", "trace"}   # unlanded asks for it only without fresh cached rows
+READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "regress", "sql", "stats", "study", "tokens", "top", "trace"}   # unlanded asks for it only without fresh cached rows
 
 # Commands that work one provider's account: not listed, and one line instead of a run, until that provider is configured.
 NEEDS = {"hamster-feed": ("tool", "hamster"), "fw-meter": ("gateway", "fireworks"), "flyrouter-guard": ("gateway", "flyrouter"), "a37-watch": ("sandbox", "agent37")}

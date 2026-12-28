@@ -158,3 +158,34 @@ def test_work_size_measured_once_per_hourly_row(tmp_path, monkeypatch):
     assert len(du) == 1, "one work/ measure for the new hourly row"
     reg.run(root=str(root), now=base + 120)
     assert len(du) == 1, "the stored hourly row is reused, not remeasured on a later tick"
+
+
+def test_over_budget_alert_and_top_line_say_over_budget_not_baseline_none(tmp_path, monkeypatch):
+    root = tmp_path / "swarm"; root.mkdir()
+    metric = "train_pass_s"
+    synth(root, metric, {"base": 300.0})
+    monkeypatch.setattr(reg, "measure", lambda r, now, m: 5000.0 if m["name"] == metric else None)
+    now = dt.datetime.now(UTC).timestamp()
+    comp = reg.compare(root, now)
+    sent = []
+    reg.send_alerts(root, now, comp, send=lambda s, t: sent.append(t) or True)
+    assert sent and "over budget 4400 s (value 5000, budget 600)" in sent[0], sent
+    assert "baseline None" not in sent[0]
+    rows = reg.read_rows(root)
+    rows.append((ts(1), metric, 5000.0))
+    reg.write_rows(root, rows)
+    lines = reg.flagged_lines(str(root), now)
+    assert any(metric in l and "over budget 4400 s (value 5000, budget 600)" in l for l in lines), lines
+
+
+def test_regress_reads_telemetry_ready_so_a_missing_db_exits_usual_way(tmp_path, monkeypatch):
+    from swarm import cli
+    from swarm.core import telemetry
+    (tmp_path / "REGRESS.tsv").write_text("")
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setattr(telemetry, "ROOT", tmp_path)
+    monkeypatch.setattr(telemetry, "installed", lambda: False)
+    monkeypatch.setattr("sys.argv", ["swarm", "regress"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert "no telemetry in" in str(e.value.code)
