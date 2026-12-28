@@ -62,6 +62,7 @@ class Pass:
         self.tests = cfg.get("tests", {}) or {}
         self.per_tick = self.opt("landing.per_tick")
         self.tested_any = False
+        self.marked = (time.monotonic(), sum(os.times()[:4]))
         self.lock, self.parallel, self.no_test = threading.RLock(), False, False
 
     def opt(self, key):
@@ -261,8 +262,15 @@ class Pass:
         ref = _candidate(repo, v, branch)
         return (v["tested"] == git(repo, "rev-parse", ref) and v.get("base") == git(repo, "rev-parse", _main_ref(repo))
                 and not _review_branches(repo, self.root, job_tid))
+    def mark(self, phase):
+        """Where a pass's time goes, in the journal: wall and CPU seconds (children included) since the last mark."""
+        now = (time.monotonic(), sum(os.times()[:4]))
+        print(f"phase: {phase} {now[0] - self.marked[0]:.0f}s cpu {now[1] - self.marked[1]:.0f}s", flush=True)
+        self.marked = now
+
     def run(self):
         repos = self.order()
+        self.mark("order")
         deadline = self.deadline = time.monotonic() + float(self.cfg.get("pass_budget_s", 600))
         for repo in repos:   # proven work first, in every repo the pass has time for
             if self.runs and time.monotonic() >= deadline: break
@@ -290,9 +298,13 @@ class Pass:
                 if run.pending and (not nxt or nxt[0] not in run.passed): self.settle(run)   # may put branches back at the front
                 elif not nxt: break
                 else: self.branch(run, run.approved.pop(0))
+        self.mark("proven")
         self._fan(repos, approved)
+        self.mark("approved")
         self._untested(repos, deadline)
+        self.mark("untested")
         self._drain(repos)
+        self.mark("drain")
         self.account()
     def _untested(self, repos, deadline):
         """Then the untested. Past the budget one forced test per pass, and a repo it skips keeps its wait, so it is served first next pass.
@@ -845,9 +857,13 @@ def run_pass(root, cfg=None, now=None, only_repo=None, only_branch=None):
     cfg = cfg if isinstance(cfg, dict) else {}
     p = Pass(root, cfg, now)
     _refresh_tested(root, p.st, only_repo, only_branch)
+    p.mark("refresh")
     p.gather(only_repo, only_branch)
+    p.mark("gather")
     p.run()
-    return p.finish()
+    out = p.finish()
+    p.mark("finish")
+    return out
 
 
 def run_tick(root=None, cfg=None, now=None, dry=False, only_repo=None, only_branch=None, wait=0):

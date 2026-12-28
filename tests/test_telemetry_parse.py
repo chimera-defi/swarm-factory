@@ -35,6 +35,22 @@ def test_parse_classify_and_kept_causes_difference():
     assert P.classify("fail rc=1", "", "authentication failed", "j") == ("crash", "swarm")
 
 
+def test_opencode_outer_errors_and_sigkill_are_not_worker_crashes():
+    """OpenCode's own stderr line sits outside the JSONL events; a provider timeout or memory-cap SIGKILL is not a swarm crash."""
+    event = '{"type":"step_start","timestamp":1,"sessionID":"s","part":{"id":"p","messageID":"m","sessionID":"s","type":"step-start"}}'
+    outer = ('timestamp=2026-12-27T12:11:08.569Z level=ERROR run=ec76b0a3 message="stream error" providerID=fireworks '
+             'modelID=accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex error.error="ProviderHeaderTimeoutError: '
+             'Provider response headers timed out after 300000ms"')
+    plain = P.oc2_plain(event + "\n" + outer + "\n")
+    assert outer in plain
+    for detail in ("commits=4 sha=1cf29ad dirty=0 model=fireworks/x", "no-change"):
+        assert P.classify("fail rc=1", detail, plain, "j") == ("server_5xx", "provider")
+    sigkill = "Error: Agent connection lost: agent exited (signal: 9 (SIGKILL))"
+    assert P.classify("fail rc=1", sigkill, sigkill, "j") == ("oom", "host")
+    from swarm.core import causes
+    assert causes.classify_error(sigkill, rc=1) == "oom"
+
+
 def test_a_cancel_is_not_a_restart():
     assert P.classify("stopped", "cancelled: stop", "", "j") == ("cancelled", "self")
     assert P.classify("stopped", "some other stop", "", "j") == ("stopped_requeued", "restart")

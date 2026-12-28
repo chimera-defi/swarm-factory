@@ -735,7 +735,7 @@ def fails_view(telemetry, root, submitter, cause, limit, as_json=False):
     """Recent failures with cause, blame, detail and brief_head."""
     old = telemetry.ROOT; telemetry.ROOT = root
     try:
-        cols, rows = query_or_exit(telemetry, "fails", "SELECT ts, lane, job, submitter, cause, blame, detail, brief_head FROM failures WHERE (? IS NULL OR submitter=?) AND (? IS NULL OR cause=?) AND (? IS NOT NULL OR NOT (cause='restart_stopped' OR (cause='stopped_requeued' AND blame='restart'))) ORDER BY ts DESC, job LIMIT ?", (submitter, submitter, cause, cause, cause, limit))
+        cols, rows = query_or_exit(telemetry, "fails", "SELECT ts, lane, job, submitter, cause, blame, detail, brief_head FROM failures WHERE (? IS NULL OR submitter=?) AND (? IS NULL OR cause=?) AND (? IS NOT NULL OR NOT (cause IS 'restart_stopped' OR (cause IS 'stopped_requeued' AND blame IS 'restart'))) ORDER BY ts DESC, job LIMIT ?", (submitter, submitter, cause, cause, cause, limit))
     finally: telemetry.ROOT = old
     cell = lambda v: re.sub(r"\s+", " ", "" if v is None else str(v)).strip()
     if as_json: print(json.dumps([dict(zip(cols, map(cell, r))) for r in rows]))

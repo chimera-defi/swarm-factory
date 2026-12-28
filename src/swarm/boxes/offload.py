@@ -803,6 +803,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
     writes = write_targets(task, tree); shown = box_brief(brief, reports, tree and tree[1], writes, cwd=task.get("cwd")) + box_land_note(task["id"])
     if scan_tree and "ssh_only" not in task:
         task["ssh_only"] = True
+    t2 = None
     try:
         stall = _run.sandbox_a37.REVIEW_STALL_S if read_only_job(task["id"]) else _run.sandbox_a37.STALL_S
         job_env = {} if login else pools.pool_env_attempt(L, ta)
@@ -948,7 +949,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
             pools.paused["agent37"] = max(pools.paused.get("agent37", 0), time.time() + 300); _run.note("-", "-", "agent37 box pool held 5 min", "HTTP 409 instance_limit_reached"); return "held", "-", log.name
         if "did not reach the box" in msg or "done report unreadable" in msg:
             _run.note(lane, task["id"], "offload kept the reports on the host", msg); return None
-        return failed(None, "offload failed, needs host", msg)
+        retry = bool((t2 or task).get("_box_started")) and not task.get("no_retry") and not isinstance(e, outputs.KeyInResult)
+        return failed("offload failed, fresh box retry" if retry else None, "offload failed, needs host", msg)
 def spend_pace_month(text=None, now=None):
     """Projected Agent37 USD/month from the latest observed daily spend in provider_cos."""
     if text is None:

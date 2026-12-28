@@ -54,7 +54,11 @@ TOOL_ERROR = re.compile(
     r"already checked out|worktree add failed|cannot lock|lock timeout|lock held",
     re.I,
 )
-OOM = re.compile(r"out of memory|cannot allocate memory|memoryerror|\boom\b|rc=-9\b|rc=137\b", re.I)
+OOM = re.compile(
+    r"out of memory|cannot allocate memory|memoryerror|\boom\b|rc=-9\b|rc=137\b|"
+    r"agent exited \(signal:\s*9\s*\(sigkill\)\)",
+    re.I,
+)
 PREFLIGHT = re.compile(r"\bpreflight:([a-z0-9_]+)\b", re.I)
 
 

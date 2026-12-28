@@ -1,6 +1,6 @@
 """A report job whose output: file is written outside the repo is ok when the file exists and is new; without it, no-change."""
 import time
-from conftest import lane, point_root
+from conftest import git, lane, mkrepo, point_root
 
 
 def _task(out, start):
@@ -82,3 +82,43 @@ def test_a_boxed_scan_output_lands_at_its_named_path_and_satisfies_output_gate(s
     assert out.read_text() == "row\t1\n"
     assert run.named_output(task) is True
     assert run.output_gate(task, "ok") is None
+
+
+def test_a_report_committed_under_the_jobs_work_folder_counts_as_its_output(swarm_stack, tmp_path):
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    repo = mkrepo(tmp_path / "repo")
+    wt = repo / "work" / "j1"
+    git(repo, "worktree", "add", "-q", "-b", "lane/j1-swarm", str(wt))
+    start = git(wt, "rev-parse", "HEAD").strip()
+    nested = wt / "work" / "j1" / "reports"
+    nested.mkdir(parents=True)
+    (nested / "ASK1.md").write_text("report\n")
+    git(wt, "add", "-f", "work/j1/reports/ASK1.md")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "report")
+    task = {"id": "j1", "cwd": str(repo), "tree": (str(repo), str(wt), "lane/j1-swarm", start),
+            "opts": {"output": "reports/ASK1.md", "check": "test -s reports/ASK1.md"}, "t_start": time.time() - 10}
+    assert run.output_gate(task, "ok") is None
+    assert (wt / "reports" / "ASK1.md").read_text() == "report\n"
+
+
+def test_the_canonical_reports_copy_wins_over_a_nested_work_copy(swarm_stack, tmp_path):
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    repo = mkrepo(tmp_path / "repo")
+    wt = repo / "work" / "j1"
+    git(repo, "worktree", "add", "-q", "-b", "lane/j1-swarm", str(wt))
+    start = git(wt, "rev-parse", "HEAD").strip()
+    (wt / "work" / "j1" / "reports").mkdir(parents=True)
+    (wt / "reports").mkdir()
+    (wt / "reports" / "ASK1.md").write_text("canonical\n")
+    (wt / "work" / "j1" / "reports" / "ASK1.md").write_text("nested\n")
+    git(wt, "add", "-f", "reports/ASK1.md", "work/j1/reports/ASK1.md")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "reports")
+    out = tmp_path / "out" / "ASK1.md"
+    task = {"id": "j1", "cwd": str(repo), "tree": (str(repo), str(wt), "lane/j1-swarm", start),
+            "opts": {"output": str(out)}, "t_start": time.time() - 10}
+    assert run.output_gate(task, "ok") is None
+    assert out.read_text() == "canonical\n"

@@ -7,6 +7,7 @@ from swarm.core.paths import ROOT
 
 KEY_RE = re.compile(r"(?i)(?:key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?[A-Za-z0-9._+/=-]{12,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{12,}|-----BEGIN [A-Z ]*PRIVATE KEY")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+OC2_ERROR_RE = re.compile(r"^timestamp=\S+ level=ERROR\b")
 
 # ---- OpenCode 2 `--format json` logs (JSONL events: step_start, tool_use, text, step_finish)
 def oc2_events(text):
@@ -38,7 +39,10 @@ def oc2_plain(text):
     """Readable text of an OpenCode 2 JSONL log (assistant text and errors); a plain log comes back unchanged."""
     ev = oc2_events(text)
     if not ev: return text or ""
-    parts = []
+    parts, stream_errors = [], []
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if OC2_ERROR_RE.match(s): stream_errors.append(s)
     for d in ev:
         p = d.get("part") or {}
         if d.get("type") == "text" and isinstance(p.get("text"), str): parts.append(p["text"])
@@ -47,7 +51,7 @@ def oc2_plain(text):
             data = e.get("data") if isinstance(e.get("data"), dict) else {}
             msg = e.get("message") or data.get("message") or p.get("error") or p.get("text")
             if isinstance(msg, str) and msg: parts.append(msg)
-    return "\n".join(parts)
+    return "\n".join(parts + stream_errors)
 
 def oc2_usage(text):
     """Token totals, tool calls and reported cost from an OpenCode 2 JSONL log's events, else None."""
@@ -502,7 +506,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
         if d.split(" saved")[0].strip() in ("requeued", "cont queued", "parked cont cap"): return "restart_stopped", "restart"
         return "stopped_requeued", "restart"
     if re.search(causes.KEY_IN_DIFF.pattern, f"{e} {d}"): return "key_in_diff", "swarm"
-    if e in ("oom", "fail rc=-9", "fail rc=137") or re.search(r"out of memory|cannot allocate memory|memoryerror", both): return "oom", "host"
+    if e in ("oom", "fail rc=-9", "fail rc=137") or causes.OOM.search(both): return "oom", "host"
     if e == "fail rc=-15": return "killed_sigterm", "self" if sigterm_self else "host"
     if hit := _match_rules(both, _HOST_RULES): return hit
     if e == "outage": return "provider_outage", "provider"

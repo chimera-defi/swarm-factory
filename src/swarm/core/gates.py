@@ -284,18 +284,22 @@ def check_fails_on_base(tree, cmd, env, rc, text):
 
 
 def committed_report(task, path):
-    """The one report file of the same type this job's own commits added, standing in for a missing output: file; copied to `path` when that is outside the worktree. None when there is no such file, or more than one.
-    The copy the prompt asks for (reports/<name>) wins; a private report never counts."""
+    """The one report file of the same type this job's own commits added, standing in for a missing output: file; copied to `path` when it is not there already. None when there is no such file, or more than one.
+    The copy the prompt asks for (reports/<name>) wins; a report committed under this job's work/<id>/ folder counts as that same path; a private report never counts."""
     tree = task.get("tree"); start = task.get("start") or (tree and tree[3])
     if not start: return None
     added = [f for f in (_run.git(tree[1], "diff", "--no-renames", "--diff-filter=A", "--name-only", f"{start}..HEAD") or "").splitlines() if f.endswith(path.suffix) and _config.site_path("priv_reports").name + "/" not in f]
-    want = f"reports/{path.name}"
-    added = [f for f in added if f == want] or [f for f in added if f.lower() == want.lower()] or [f for f in added if _run.merge_train.REPORT_FILE.search(f)]
+    want = f"reports/{path.name}"; pre = f"work/{task.get('id')}/"
+    norm = lambda f: f[len(pre):] if f.startswith(pre) else f
+    added = [f for f in added if norm(f) == want] or [f for f in added if norm(f).lower() == want.lower()] or [f for f in added if _run.merge_train.REPORT_FILE.search(norm(f))]
+    if added:
+        pick = min(added, key=lambda f: (f != want, f != want.lower(), f.startswith(pre)))
+        added = [f for f in added if norm(f) != norm(pick) or f == pick]
     if len(added) != 1: return None
     found = pathlib.Path(tree[1]) / added[0]
     if not found.is_file() or found.is_symlink(): return None
     _run.note("-", task["id"], "output taken from", added[0])
-    if path.is_relative_to(tree[1]): return found
+    if found.resolve() == path.resolve(): return found
     try: path.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(found, path)
     except OSError: return None
     return path

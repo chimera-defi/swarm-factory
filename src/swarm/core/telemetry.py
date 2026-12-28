@@ -235,7 +235,7 @@ def connect(ro=False, path=None, timeout=30):
     return con
 
 def ready():
-    """Before a report reads: create the store on first use, and take in finished jobs when no tick has done so lately (waiting a hundred times what the last pass took)."""
+    """Before a report reads: create the store on first use, and take in finished jobs whenever the status ledger has changed since the last ingest."""
     if not installed():
         if db_path().exists(): return
         raise SystemExit(f"no telemetry in {ROOT} yet")
@@ -243,8 +243,8 @@ def ready():
         try: return value(path)
         except (OSError, ValueError): return 0
     written, stamp = lambda p: p.stat().st_mtime, ROOT / _ingest.STAMP
-    last, took = read(stamp, written), read(stamp, lambda p: float(p.read_text()))
-    if db_path().exists() and (read(sr.status_file(ROOT), written) < last or time.time() - last < 100 * took): return
+    last = read(stamp, written)
+    if db_path().exists() and read(sr.status_file(ROOT), written) < last: return
     try: _ingest.ingest(); _ingest.ingest_failures()
     except sqlite3.OperationalError as e: print(f"telemetry is busy ({e}): showing what is already recorded", file=sys.stderr)
 

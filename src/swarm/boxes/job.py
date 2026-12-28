@@ -376,12 +376,18 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
 
 def _safe_diff(tid, only, ref="HEAD", tree=False, base_ref=None):
     """Patch from base to HEAD (or ref): merge-tree when the work does not descend from base instead of reverting newer main."""
+    trunk = ('tr=$(git rev-parse -q --verify main 2>/dev/null || git rev-parse -q --verify master 2>/dev/null); '
+             'cur=$(git symbolic-ref -q --short HEAD 2>/dev/null || true); '
+             f'[ -n "$tr" ] && [ "$cur" != main ] && [ "$cur" != master ] && [ "$(git rev-parse -q --verify {ref} 2>/dev/null)" != "$tr" ] && git merge-base --is-ancestor "$tr" {ref} 2>/dev/null')
+    mt = f'git merge-tree --write-tree \"$base\" \"$box\" > {TMP}/{tid}.mt 2>&1'
     if tree:
         pick = f"git merge-base --is-ancestor {base_ref} {ref} 2>/dev/null && base={base_ref}; " if base_ref else ""
         return (f"base=$(cat {TMP}/{tid}.base); {pick}if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --binary \"$base\" {ref} {only} > {TMP}/{tid}.patch; "
-                f"else box=$(git commit-tree \"$(git rev-parse {ref}^{{tree}})\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; fi")
+                f"elif {trunk}; then git diff --binary \"$base\" {ref} {only} > {TMP}/{tid}.patch; "
+                f"else box=$(git commit-tree \"$(git rev-parse {ref}^{{tree}})\" -p {ref} -m wip) && if {mt}; then t=$(head -n1 {TMP}/{tid}.mt) && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; else cat {TMP}/{tid}.mt >&2; false; fi; fi")
     return (f"base=$(cat {TMP}/{tid}.base); if git merge-base --is-ancestor \"$base\" {ref} 2>/dev/null; then git diff --cached --binary \"$base\" {only} > {TMP}/{tid}.patch; "
-            f"else box=$(git commit-tree \"$(git write-tree)\" -p {ref} -m wip) && t=$(git merge-tree --write-tree \"$base\" \"$box\") && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; fi")
+            f"elif {trunk}; then git diff --cached --binary \"$base\" {only} > {TMP}/{tid}.patch; "
+            f"else box=$(git commit-tree \"$(git write-tree)\" -p {ref} -m wip) && if {mt}; then t=$(head -n1 {TMP}/{tid}.mt) && git diff --binary \"$base\" \"$t\" {only} > {TMP}/{tid}.patch; else cat {TMP}/{tid}.mt >&2; false; fi; fi")
 
 
 def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat):
@@ -554,7 +560,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
         out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>{TMP}/{tid}.err; st=$?; tar czf {TMP}/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P={TMP}/{tid}.patch; F={TMP}/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else echo \"<<<$st>>>\"; fi", 500)[1]
         out, *inline = out.strip().split("|")
         if out != "0" and not from_job:
-            why = f"box work could not be read back (git exit {out[:20]}): " + " ".join(drs(did, f"echo \"<<<$(head -c 200 {TMP}/{tid}.err)>>>\"", 60)[1].split())
+            why = f"box work could not be read back (git exit {out[:20]}): " + " ".join(drs(did, f"echo \"<<<$(tail -c 300 {TMP}/{tid}.err)>>>\"", 60)[1].split())
             if rc != 124: raise RuntimeError(why)
             log, patch, files = f"{log}\n{why}\n", b"", b""   # out of time: the log is what is left of the run
         else:
