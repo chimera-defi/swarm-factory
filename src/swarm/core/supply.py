@@ -175,7 +175,9 @@ def supply(st, now=None, *, env):
             if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
             tid = f"supply-{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
             kind = "sec" if len(added) % 2 else "hunt"
-            if env.add_brief(tid, f"cwd: {repo}\nlane: any\ntier: 2\npri: 4\npaths: {path}\n{fm.SUPPLY.format(path=path, focus=fm.FOCUS[kind])}{fm.TAIL}"):
+            prev = [t for t, open_, _ in passes.get(repo, {}).values() if not open_]
+            note = fm.repeat_note(repo, max(prev)) if prev else ""
+            if env.add_brief(tid, f"cwd: {repo}\nlane: any\ntier: 2\npri: 4\npaths: {path}\n{fm.SUPPLY.format(path=path, focus=fm.FOCUS[kind])}{note}{fm.TAIL}"):
                 added.append(tid); item[2] -= 1
     if added: return f"queue {queued}/{target}, under 50%: {', '.join(lanes)}; queued {len(added)}: {', '.join(added)}"
     line = _gates_line()

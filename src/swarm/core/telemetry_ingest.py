@@ -584,12 +584,16 @@ def fill_drop_reasons(con, root=None):
         job = re.sub(r"-(?:swarm|train|rs)$", "", job)
         if job and job != "-":
             last[job] = why
-    n = 0
-    for job, why in last.items():
+    rank = {job: i for i, job in enumerate(last)}   # a row named by two entries takes the later one
+    changed = []
+    for rid, job, bid, old in con.execute("SELECT id, job, brief_id, drop_reason FROM jobs"):   # one scan, not one per dropped.tsv name
+        hit = max((k for k in (job, bid) if k in rank), key=rank.get, default=None)
+        if hit is None: continue
+        why = last[hit]
         val = None if why.lower().startswith("landed") else (why or None)
-        cur = con.execute("UPDATE jobs SET drop_reason=? WHERE drop_reason IS NOT ? AND (job=? OR brief_id=?)", (val, val, job, job))
-        n += cur.rowcount
-    return n
+        if val != old: changed.append((val, rid))
+    con.executemany("UPDATE jobs SET drop_reason=? WHERE id=?", changed)
+    return len(changed)
 
 
 def fill_review_links(con, cut=None):

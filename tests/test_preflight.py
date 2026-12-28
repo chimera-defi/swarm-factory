@@ -95,6 +95,15 @@ def test_out_of_scope_path_flagged_and_declared_test_allowed(tmp_path):
     assert [f.path for f in scope] == ["other/b.py"]
 
 
+def test_test_files_and_requirements_are_not_flagged_out_of_scope(tmp_path):
+    repo, base = _repo(tmp_path)
+    _commit(repo, {"src/a.py": "x = 1\n", "tests/test_new.py": "def test_new():\n    assert True\n",
+                   "pkg/tests/test_pkg.py": "def test_pkg():\n    assert True\n", "REQUIREMENTS.md": "| row |\n",
+                   "other/b.py": "y = 2\n"})
+    res = run_preflight(repo, base, "cwd: %s\nlane: any\npaths: src/a.py\n" % repo)
+    assert [f.path for f in res.findings if f.check == "paths"] == ["other/b.py"]
+
+
 def test_declared_paths_allow_directory_and_glob(tmp_path):
     repo, base = _repo(tmp_path)
     _commit(repo, {"src/pkg/mod.py": "x = 1\n", "tests/test_mod.py": "y = 2\n"})

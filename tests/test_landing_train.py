@@ -1017,6 +1017,25 @@ def test_train_refreshes_land_ready_after_a_merge(swarm_stack, tmp_path):
     assert "lane/aa-swarm" not in (root / "LAND_READY.tsv").read_text()
 
 
+def test_a_closed_branch_still_marked_ready_is_cleared_without_a_merge(swarm_stack, tmp_path):
+    """merged/empty must leave the READY column even when this pass merged nothing."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    br = make_branch(repo, "aa", [("a.txt", "a\n")])
+    line = f"repo\t{br}\t1\tland\tnone\tREADY\t\n"
+    (root / "LAND_READY.tsv").write_text(line)
+    cfg = land_cfg(repo)
+    stayed = M.Pass(root, cfg, time.time())
+    stayed.st.setdefault("branches", {})[br] = {"state": "tested", "repo": str(repo), "note": "test pass"}
+    stayed.results = [f"repo {br}: tested on the same main and branch"]
+    stayed.finish()
+    assert (root / "LAND_READY.tsv").read_text() == line
+    closed = M.Pass(root, cfg, time.time())
+    closed.st.setdefault("branches", {})[br] = {"state": "empty", "repo": str(repo), "note": "no change against main"}
+    closed.results = [f"repo {br}: no change against main (not landed)"]
+    closed.finish()
+    rows = [c.split("\t") for c in (root / "LAND_READY.tsv").read_text().splitlines()]
+    assert not any(len(c) > 5 and c[1] == br and c[5] == "READY" for c in rows)
+
 def test_union_merges_keep_one_requirements_row_from_the_incoming_branch(swarm_stack, tmp_path):
     """merge=union leaves the old and new row; the train lands one row per first cell, the incoming branch's version."""
     M, root, repo = _train(swarm_stack, tmp_path, [(".gitattributes", "REQUIREMENTS.md merge=union\n"),

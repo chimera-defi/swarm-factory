@@ -862,11 +862,15 @@ class Pass:
         st["last_pass"] = stats
         _save(root, st)
         _write_landing(root, results)
-        if any(": merged " in r for r in results):   # the merge is final and on disk: archive what it proved, then refresh the table land prints from
+        merged = [r for r in results if ": merged " in r]
+        if merged:   # the merge is final and on disk: archive what it proved
             try:
-                _ARCHIVE(root, {r.split(": merged ")[0].split()[-1] for r in results if ": merged " in r})
+                _ARCHIVE(root, {r.split(": merged ")[0].split()[-1] for r in merged})
             except Exception:
                 pass
+        # merged/empty used to stay READY until a later pass actually merged something else
+        closed = {b for b, v in st.get("branches", {}).items() if isinstance(v, dict) and v.get("state") in ("merged", "empty")}
+        if merged or closed & landing_state.ready_set(root):
             try: _rd.save_table(root, self.cfg)
             except Exception: pass
         _sandbox_drain()

@@ -216,7 +216,7 @@ SETTINGS = {
     "fill.skip": (["gaps", "docs", "audit", "perf", "edge", "lint", "cover", "docs2", "slim"], "Scans that `swarm fill` does not queue."),
     "fill.surge": (["lint", "cover", "docs2", "edge", "perf", "slim"], "Scans used to fill free slots."),
     "fill.surge_max": (0, "Most scans and module passes queued by the swarm itself in one tick to fill free slots. 0: none."),
-    "fill.swarm_repeat_h": (6, "Hours before a scan of a repo repeats when only the swarm has changed it."),
+    "fill.swarm_repeat_h": (6, "Hours before a scan of a repo repeats when only the swarm has changed it: the first repeat after an outside commit, then 24 h, then weekly by the finished passes since the last outside commit."),
     "fill.supply_open": (6, "Module passes of one repo that may wait or run at a time."),
     "tick.refill_below": (0, "The tick runs `swarm fill` when fewer briefs than this are queued. 0: never."),
     "refill.enabled": (False, "Draft new briefs from the asks file when the queue runs low."),

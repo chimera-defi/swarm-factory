@@ -702,7 +702,9 @@ def _surge(st, *, env):
         stem = f"surge-{kind}-{name.lower()}"
         tid = env.next_surge_id(stem)
         text = fm.KIND.get(kind, "")
-        if env.add_brief(tid, f"cwd: {cwd}\nlane: any\n{text}{fm.TAIL}"):
+        ran = fm.finished(stem)
+        note = fm.repeat_note(cwd, max(ran)) if ran and kind in ("sec", "supply") else ""
+        if env.add_brief(tid, f"cwd: {cwd}\nlane: any\n{text}{note}{fm.TAIL}"):
             added.append(tid); env._sweep_pending(st, sweep_key(kind, name), tid, now)
     return f"surged {len(added)}: {', '.join(added)}" if added else ""
 

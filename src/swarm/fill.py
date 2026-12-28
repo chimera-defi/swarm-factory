@@ -28,6 +28,25 @@ FOCUS = {"hunt": "Bug hunt for incorrect behaviour", "sec": "Security pass on in
 SUPPLY = ("{focus} in {path}. Read the module and its callers. Reproduce one real defect, fix it and commit. "
           "If it does not reproduce, say so and change nothing. "
           "Verify by running the tests that cover {path} and name the command. Under one hour, this module only.")
+def changed_since(cwd, since, cap=40):
+    """Files changed since `since`, newest commit first, unique, capped at ~40; empty when none."""
+    r = subprocess.run(["git", "-C", cwd, "log", "--no-merges", f"--since=@{int(since)}", "--name-only", "--format=%x01"], capture_output=True, text=True).stdout
+    out, seen = [], set()
+    for block in r.split("\x01")[1:]:
+        for line in block.splitlines():
+            line = line.strip()
+            if line and line not in seen:
+                seen.add(line); out.append(line)
+    return out[:cap]
+
+
+def repeat_note(cwd, since):
+    """A repeat brief names what changed since the previous pass and sends the job to those files, not the whole repo; no changed file: no note (the old text stands)."""
+    files = changed_since(cwd, since)
+    if not files: return ""
+    return "\nChanged since the last pass: " + ", ".join(files) + "\nReview those files, not the whole repo."
+
+
 def skip_kinds(conf=None): return set(settings.get("fill.skip", CONF if conf is None else conf))
 def surge_kinds(conf=None): return list(settings.get("fill.surge", CONF if conf is None else conf))
 def surge_max(conf=None): return int(settings.get("fill.surge_max", CONF if conf is None else conf))
@@ -37,15 +56,47 @@ def swarm_authors(conf):
     names = {t.split(" <")[0].strip() for L in rows for t in (L.get("trailer"), *(L.get("trailer_by_model") or {}).values()) if t}
     return re.compile(r"(?i)Co-Authored-By: (" + "|".join(map(re.escape, sorted(names))) + r")\s*(<|$)" if names else r"(?!)", re.M)
 SWARM = swarm_authors(CONF)
+def finished(stem):
+    """Mtimes of the finished briefs of this stem (kept in done/, as fresh() counts them)."""
+    return [f.stat().st_mtime for f in (ROOT / "done").glob(f"{stem}*.md") if re.fullmatch(re.escape(stem) + r"(-\d{8}|-[rt]\d+)?(-cont)*", f.stem)]
+
+
+_OUTSIDE_CACHE = {}
+
+
+def outside_time(cwd, back=None):
+    """Committer time of the newest commit whose body is not the swarm's, however old; None when only the swarm committed (cached 5 min per repo)."""
+    now = time.time()
+    hit = _OUTSIDE_CACHE.get(cwd)
+    if hit and now - hit[0] < 300: return hit[1]
+    r = subprocess.run(["git", "-C", cwd, "log", "--no-merges", *([] if back is None else [f"--since={back}.days"]), "--format=%x01%ct%x02%B"], capture_output=True, text=True).stdout
+    out = None
+    for rec in r.split("\x01")[1:]:
+        ct, _, body = rec.partition("\x02")
+        if not SWARM.search(body): out = float(ct); break
+    _OUTSIDE_CACHE[cwd] = (now, out)
+    return out
+
+
+def repeat_window(stem, cwd):
+    """Seconds a repeat of stem waits when only the swarm changed the repo: the setting for the first repeat after an outside commit, then 24 h, then weekly, by the finished passes of that kind and repo since the last outside commit. Weekly is the ceiling."""
+    ran = finished(stem)
+    if not ran: return 0.0
+    t_out = outside_time(cwd) or 0
+    passes = sum(1 for t in ran if t > t_out)
+    base = float(settings.get("fill.swarm_repeat_h", CONF)) * 3600
+    steps = (base, 24 * 3600, 7 * 86400)
+    return steps[min(passes, 3) - 1] if passes else base
+
+
 def fresh(stem, cwd):
-    """A sweep repeats at once after a commit from outside the swarm, and after fill.swarm_repeat_h hours when only the swarm committed. No new commit: no repeat, except below the queue floor (SWARM_SWEEP_FLOOR) where an untouched repo repeats once its repeat window passed."""
-    ran = [f.stat().st_mtime for f in (ROOT / "done").glob(f"{stem}*.md") if re.fullmatch(re.escape(stem) + r"(-\d{8}|-[rt]\d+)?(-cont)*", f.stem)]
+    """A sweep repeats at once after a commit from outside the swarm; otherwise it backs off by its finished passes since the last outside commit: fill.swarm_repeat_h, then 24 h, then weekly (the ceiling). No new commit: no repeat, except below the queue floor (SWARM_SWEEP_FLOOR) where an untouched repo repeats once its repeat window passed."""
+    ran = finished(stem)
     if not ran: return True
     log = subprocess.run(["git", "-C", cwd, "log", "--no-merges", f"--since=@{int(max(ran))}", "--format=%x01%B"], capture_output=True, text=True).stdout
     bodies = log.split("\x01")[1:]
-    repeat = float(settings.get("fill.swarm_repeat_h", CONF)) * 3600
     if any(not SWARM.search(body) for body in bodies): return True
-    aged = time.time() - max(ran) >= repeat
+    aged = time.time() - max(ran) >= repeat_window(stem, cwd)
     if aged and (bool(bodies) or FLOOR): return True   # only the swarm changed it (or nothing did, below the floor): repeat once the window passed
     return False
 SWEEP_WINDOW = {"hunt": "1.day", "gaps": "3.days", "audit": "7.days"}   # the change window each brief names itself
@@ -158,9 +209,14 @@ def add(tid, cwd, lane, text):
     if not work_exists(kind, cwd): return _ref("work", tid)
     if active_template(tid): return _ref("active", tid)
     # a due-gated sweep may repeat within a day (3 h step), so it is named by the round
+    base = tid
     tid = f"{tid}-{ROUND if DUE is not None else time.strftime('%Y%m%d')}"
     if any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")): return _ref("id", tid)
-    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {lane}\n{text}{TAIL}"
+    note = ""
+    if kind.lower() in ("sec", "supply"):
+        ran = finished(base)
+        if ran: note = repeat_note(cwd, max(ran))
+    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {lane}\n{text}{note}{TAIL}"
     if sw.dup_of(cwd, sw.header(brief)[1], ROOT, dirs=("queue", "taken")): return _ref("dup", tid)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{tid}.md"; f.write_text(brief)

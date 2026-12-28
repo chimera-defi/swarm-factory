@@ -161,6 +161,16 @@ def _in_scope(path, declared):
     return False
 
 
+def _ancillary(path):
+    """Test files and the repo's REQUIREMENTS.md are expected beside a scoped change, not out of scope."""
+    pure = pathlib.PurePosixPath(path)
+    if pure.as_posix() == "REQUIREMENTS.md":
+        return True
+    if any(part in ("tests", "test") for part in pure.parts[:-1]):
+        return True
+    return bool(fnmatch.fnmatchcase(pure.name, "test_*.py") or fnmatch.fnmatchcase(pure.name, "*_test.py"))
+
+
 def _requested(path, brief_text):
     text = brief_text or ""
     allowed = _brief.allowed_text(text)
@@ -335,7 +345,7 @@ def run_preflight(wt, base_sha, brief_text, *, noop_expected=False, timeout_s=30
     declared = _declared_paths(brief_text)
     if declared:
         for path in sorted(changes):
-            if not _in_scope(path, declared):
+            if not _in_scope(path, declared) and not _ancillary(path):
                 findings.append(PreflightFinding("paths", f"path outside declared paths: {path}", path=path))
 
     ok = not any(f.severity == "error" for f in findings)
