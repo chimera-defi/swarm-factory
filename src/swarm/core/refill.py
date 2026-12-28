@@ -71,7 +71,7 @@ def brief(env, rid, words, by, stamp):
     # Intake scans even quoted text. The worker can read the full row in ASKS.
     excerpt = f" ({words[:300]})"
     if PRIV_REPORT_REL.search(excerpt): excerpt = ""
-    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nframe: scan\nprivacy: private\ncampaign: refill-{stamp}-{by}\n"
+    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nframe: scan\nprivacy: private\ncampaign: refill-{stamp}-{by}\noutput: {out}\n"
             f"Move ask {rid} forward{excerpt}. Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"
@@ -159,7 +159,7 @@ def unlanded(env, st, now, stamp):
     if not isinstance(book, dict): book = st["unlanded"] = {}
     if spent(book.get(day), now, MAX_TRIES): return []
     bid = f"refill-unlanded-{stamp}"
-    ok = env.add_brief(bid, f"cwd: {env.ROOT}\nlane: any\nwhere: host\nby: {boss or 'swarm-refill'}\nprivacy: private\n"
+    ok = env.add_brief(bid, f"cwd: {env.ROOT}\nlane: any\nwhere: host\nby: {boss or 'swarm-refill'}\nprivacy: private\noutput: {out}\n"
                        "Read-only. `swarm status` counts build jobs done but not landed. List each (job, branch, repo) with what blocks it "
                        "(no review, verdict fix, conflict, owner lands, already on main) from the land ledgers and git. Change nothing, "
                        f"do not search work/ or out/.\nWrite {out}, at most 30 lines, one per job with the next step and owner.\n")

@@ -183,7 +183,10 @@ def _rv_commits(repo, f, br, build):
     if rc: return []
     ids = landing_state.main_identities(repo, f["main"]) or ()
     own = [l.split("\t", 1)[0] for l in out.splitlines() if "\t" in l and tuple(l.split("\t", 1)[1].split(" ", 1)) not in ids]
-    return [c for c in own if any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+    own = [c for c in own if any(not _report_path(p) for p in git("diff-tree", "--no-commit-id", "--name-only", "-r", c)[1].splitlines())]
+    rc, ch = git("cherry", f["main"], br)
+    proven = {l.split()[1] for l in (ch or "").splitlines() if l.startswith("- ")} if rc == 0 else set()
+    return [c for c in own if c not in proven]
 
 
 def _rv_rows(root, now, read, dropped, checkout, days=3):
@@ -203,9 +206,20 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
             if not 3600 <= now.timestamp() - int(ts) <= days * 86400 or not re.match(r"rv2?-", tid) or br in dropped_branches or tid in dropped or job in dropped: continue
             cand.append((int(ts), br, tid, job))
         if not cand: continue
+        ids = [tid for _, _, tid, _ in cand]
+        try:
+            con = telemetry.open_ro(root=root)
+            try:
+                landed_ids = {r[0] for r in con.execute(f"SELECT job FROM jobs WHERE coalesce(landed,0)=1 AND job IN ({','.join('?' * len(ids))})", ids)}
+            finally:
+                con.close()
+        except Exception:
+            landed_ids = set()
         f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
         if f is None: continue
         for ts, br, tid, job in cand:
+            if f.get("main") and landing_state.report_only_branch(repo, br, f["main"]): continue
+            if tid in landed_ids: continue
             if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm")): continue
             out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
                             reason=f"reviewer's own code not on main: {len(own)} commit{'s' * (len(own) > 1)}, last {own[0][:9]}"))

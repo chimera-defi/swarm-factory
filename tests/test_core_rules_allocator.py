@@ -17,6 +17,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from swarm.core import allocator as A  # noqa: E402
+from swarm.core import config as _config  # noqa: E402
+from conftest import lane  # noqa: E402
 
 
 def test_allocate_preserves_total_and_fills_healthy_headroom():
@@ -406,5 +408,45 @@ def test_a_paid_lane_gets_its_share_back_when_quota_returns(tmp_path):
     spent["up"] = False
     A.rebalance(st, now=time.time() + 1, env=env)
     assert R["lanes"]["paid"]["cap"] == 2 and R["lanes"]["room"]["cap"] == 4, ("a lent-out paid lane rejoins at its share", R["lanes"])
+
+
+def test_a_rebalancer_save_keeps_a_cap_mult_cut_below_the_lower_bound(tmp_path, capsys):
+    from conftest import write_routing
+    p = tmp_path / "routing.json"
+    write_routing(p, {"prime": lane(cap=6)}, schedule={"total": 6}, bounds={"prime": [6, 8]})
+    root = tmp_path / "root"; root.mkdir()
+    env = types.SimpleNamespace(
+        ROOT=root,
+        sw=types.SimpleNamespace(save_routing=lambda mut: _config.save_routing(mut, path=str(p))),
+        tele=lambda: types.SimpleNamespace(log_tune=lambda *a: None))
+    A.save_caps({"prime": (6, 3, "429 backoff below the lower bound")}, env=env)
+    saved = json.loads(p.read_text())["lanes"]["prime"]["cap"]
+    assert saved == 3, ("a rebalancer cut below the lane's lower bound stays cut", saved)
+    err = capsys.readouterr().err
+    assert "prime" in err and "3" in err, ("the log shows what was saved", err)
+
+
+def test_a_rebalancer_save_clamps_the_lanes_it_did_not_cut(tmp_path):
+    from conftest import write_routing
+    p = tmp_path / "routing.json"
+    write_routing(p, {"prime": lane(cap=6), "other": lane(cap=2)}, schedule={"total": 8}, bounds={"prime": [6, 8], "other": [4, 8]})
+    root = tmp_path / "root"; root.mkdir()
+    env = types.SimpleNamespace(
+        ROOT=root,
+        sw=types.SimpleNamespace(save_routing=lambda mut: _config.save_routing(mut, path=str(p))),
+        tele=lambda: types.SimpleNamespace(log_tune=lambda *a: None))
+    A.save_caps({"prime": (6, 3, "429 backoff below the lower bound")}, env=env)
+    R = json.loads(p.read_text())["lanes"]
+    assert R["prime"]["cap"] == 3 and R["other"]["cap"] == 4, ("only the cut lane keeps its cut", R)
+
+
+def test_a_hand_edit_save_still_clamps_to_the_lower_bound(tmp_path, capsys):
+    from conftest import write_routing
+    p = tmp_path / "routing.json"
+    write_routing(p, {"prime": lane(cap=6)}, schedule={"total": 6}, bounds={"prime": [6, 8]})
+    _config.save_routing(lambda r: r["lanes"]["prime"].__setitem__("cap", 3), path=str(p))
+    saved = json.loads(p.read_text())["lanes"]["prime"]["cap"]
+    assert saved == 6, ("a hand edit keeps the clamp", saved)
+    assert "clamped" in capsys.readouterr().err
 
 

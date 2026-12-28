@@ -650,7 +650,7 @@ def kind(name):
 def backlog(root=ROOT, now=None, R=None):
     """{"unmerged", "oldest_days", "superseded", "by_repo", "by_kind"} over the archive repos' lane heads (archived ones are not heads); None without one."""
     root, now = pathlib.Path(root), time.time() if now is None else now
-    dropped = {c[0] for c in landing_state.tsv_rows(root / "dropped.tsv") if len(c) > 1 and c[1].startswith("superseded-by:")}
+    dropped = {c[0] for c in landing_state.tsv_rows(root / "dropped.tsv") if len(c) > 1 and c[1].startswith(("superseded-by:", "carried-by:"))}
     dm = _dropped_map(root)
     ages, superseded, seen = [], 0, False
     by_repo, by_kind = collections.Counter(), collections.Counter()

@@ -20,7 +20,7 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 31
+EXPECTED_VERSION = 32
 EXPECTED_MASTER_ROWS = 74
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
@@ -182,3 +182,28 @@ def test_v27_upgrade_rebuilds_v_landed_cost_day_for_duplicate_lands(isolated_roo
         assert con.execute("SELECT landed_jobs, cost_usd, cost_per_landed FROM v_landed_cost_day").fetchone() == (1, 2.0, 2.0)
     finally:
         con.close()
+
+
+def test_m32_rewrites_malformed_meter_stamps_merging_collisions(isolated_root):
+    db = isolated_root / "telemetry.db"
+    con = T.connect()
+    con.execute("PRAGMA user_version=31")
+    con.executemany("INSERT INTO meter VALUES (?,?,?,?,?,?)", [
+        ("2026-12-18T05:57:26.080523+00:00Z", "godeepseek", "rolling", 0.25, 0.75, None),
+        ("2026-12-18T06:00:00.256436+00:00Z", "godeepseek", "weekly", 1.0, None, None),
+        ("2026-12-18T06:00Z", "godeepseek", "weekly", 1.0, 0.0, None),
+        ("2026-12-19T07:30:00.999999+00:00Z", "hamster", "balance_usd", None, None, 12.5),
+        ("2026-12-19T07:30Z", "hamster", "balance_usd", None, None, None),
+    ])
+    con.commit(); con.close()
+    with T.connect() as con:
+        rows = con.execute("SELECT ts, lane, window, used_frac, remaining, spend FROM meter ORDER BY ts, lane, window").fetchall()
+        assert rows == [
+            ("2026-12-18T05:57Z", "godeepseek", "rolling", 0.25, 0.75, None),
+            ("2026-12-18T06:00Z", "godeepseek", "weekly", 1.0, 0.0, None),
+            ("2026-12-19T07:30Z", "hamster", "balance_usd", None, None, 12.5),
+        ]
+        assert con.execute("SELECT count(*) FROM meter WHERE ts NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]Z'").fetchone() == (0,)
+    with T.connect() as con:
+        assert con.execute("SELECT count(*) FROM meter").fetchone() == (3,)
+    assert_golden(db)

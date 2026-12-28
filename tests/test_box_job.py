@@ -848,6 +848,36 @@ def test_a_commit_carries_the_configured_noreply_email(tmp_path, monkeypatch):
     assert out == "123+owner@users.noreply.github.com | 123+owner@users.noreply.github.com", out
 
 
+def test_named_lane_supplies_missing_test_to_intake_and_box(tmp_path, swarm_stack, monkeypatch):
+    from conftest import lane
+    from swarm.core.landing import state
+
+    run = swarm_stack({"plain": lane()}).load("run")
+    repo, wt = _repo_with_worktree(tmp_path)
+    _git(repo, "checkout", "-qb", "lane/hold")
+    (repo / "tests").mkdir()
+    path = "tests/test_mycelium.py"
+    (repo / path).write_text("from sibling\n")
+    _git(repo, "add", path)
+    _git(repo, "commit", "-qm", "hold the test")
+    _git(repo, "checkout", "-q", "main")
+
+    brief = f"Merge lane/hold and run {path}."
+    assert state.input_file_warnings(str(repo), brief) == []
+    assert any(path in w for w in state.input_file_warnings(str(repo), f"Run {path}."))
+    branches = run.box_branches(brief, str(wt))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "init.defaultBranch")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "main")
+    cmd = f"git rev-parse --verify main && git show lane/hold:{path}"
+    for paths, cap in (("", None), ("a.txt", None), ("", 100_000)):
+        box = FakeBox()
+        box.MAX_IN = cap
+        rc, log, *_ = job.run_job("box", "bj", str(wt), cmd, "", 60, backend=box,
+                                  branches=branches, paths=paths)
+        assert rc == 0 and "from sibling" in log, (paths, cap, log)
+
+
 def test_box_copy_ships_named_tags_remote_refs_and_short_commits(tmp_path, swarm_stack):
     from conftest import lane
     st = swarm_stack({"plain": lane()}); run = st.load("run")

@@ -226,7 +226,7 @@ def superseded_ids(root):
     out = set()
     for cells in _HOOKS["lstate"].tsv_rows(pathlib.Path(root) / "dropped.tsv"):
         br, why, succ = (cells + ["", "", ""])[:3]
-        if (m := re.match(r"(?:lane|held)/(.+)-(?:swarm|train)$", br)) and why.startswith("superseded-by:") and base(succ) != base(m[1]):
+        if (m := re.match(r"(?:lane|held)/(.+)-(?:swarm|train)$", br)) and why.startswith(("superseded-by:", "carried-by:")) and base(succ) != base(m[1]):
             out.add(base(m[1]))
     return out
 

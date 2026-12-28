@@ -330,7 +330,7 @@ def fb_human_post(key, text, *, env):
 
 
 def fb_draft_text(listing, *, env):
-    return (f"cwd: {env.DRAFTS}\nlane: {settings.get("feedback.lane")}\nRead {listing}: swarm feedback rows. Group near-duplicates; for each key that is bounded code work "
+    return (f"cwd: {env.ROOT}\nlane: {settings.get("feedback.lane")}\nRead {listing}: swarm feedback rows. Group near-duplicates; for each key that is bounded code work "
             f"(under 20 min) in a repo you can find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/fb-<key>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', "
             "then under 1200 bytes: the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup; list unclear or non-code keys as human: <key> <reason>.\n"

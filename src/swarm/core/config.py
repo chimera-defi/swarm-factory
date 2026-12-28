@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
+from contextlib import contextmanager
 
 from . import tools
 
@@ -416,6 +417,20 @@ def load(path=None, strict=None):
         raise
 
 
+_REBAL_SAVE = frozenset()   # lanes a rebalancer save is cutting: their cap_mult cuts below a lane's lower bound stay cut
+
+
+@contextmanager
+def rebal_save(lanes):
+    """Mark these lanes' caps in the saves of this block as rebalancer cuts: a cut below the lane's lower bound while it backs off stays cut."""
+    global _REBAL_SAVE
+    _REBAL_SAVE = frozenset(lanes)
+    try:
+        yield
+    finally:
+        _REBAL_SAVE = frozenset()
+
+
 def save_routing(mut, path=None):
     """Edit routing.json atomically (with a backup beside it), validating with load; the running service reloads within 10 s."""
     p = pathlib.Path(path) if path else _env_path()
@@ -423,7 +438,14 @@ def save_routing(mut, path=None):
         fcntl.flock(lock, fcntl.LOCK_EX); r = json.loads(p.read_text()); mut(r)
         for k, v in (r.get("lanes") or {}).items():
             b = (r.get("bounds") or {}).get(k)
-            if b and v.get("cap") and isinstance(v["cap"], int): v["cap"] = max(int(b[0]), min(int(b[1]), v["cap"]))
+            if b and v.get("cap") and isinstance(v["cap"], int):
+                old = v["cap"]
+                hi = min(int(b[1]), old)   # the upper bound always binds; a hand edit keeps the lower one too
+                cut = k in _REBAL_SAVE
+                v["cap"] = hi if cut else max(int(b[0]), hi)
+                if v["cap"] != old or (cut and old < int(b[0])):
+                    why = "rebalancer cut kept below the lower bound" if cut and v["cap"] < int(b[0]) else "clamped to the lane bounds"
+                    print(f"routing save {k}: cap {old}->{v['cap']} ({why} [{int(b[0])},{int(b[1])}])", file=sys.stderr)
         tmp = _tmp_write(p, json.dumps(r, indent=2))
         try:
             if errs := _validate_routing(json.loads(tmp.read_text())): raise SystemExit(f"{tmp}: invalid routing ({'; '.join(errs)})")

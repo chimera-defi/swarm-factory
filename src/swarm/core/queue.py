@@ -447,7 +447,7 @@ def _draft(st, rows, *, env):
     listing = env.DRAFTS / f"rows-{name}.md"
     if not env.DRY:
         env.DRAFTS.mkdir(parents=True, exist_ok=True); listing.write_text("Eligible repos: " + ", ".join(eligible) + "\n\n" + "\n\n".join(f"{r[0]}: {r[1]}\ncheck: {r[2]}" for r in todo_rows))
-    text = (f"cwd: {env.DRAFTS}\nlane: {settings.get('refill.lane', config)}\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
+    text = (f"cwd: {env.ROOT}\nlane: {settings.get('refill.lane', config)}\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
             f"find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/<row id>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', then under 1200 bytes: "
             "the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup.\nLast line: REPORT: ids written, ids skipped and why.\n")
@@ -1009,7 +1009,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
                                                   repos=repos, equivalent=_landed_equivalent)
     if not ok: sys.exit("drop: " + err)
     if kind == "landed" and "@" in target: why = "landed:" + target
-    if kind in ("dup-of", "superseded-by"):
+    if kind in ("dup-of", "superseded-by", "carried-by"):
         rec = _history.latest_rows_all(root, 0).get(target)
         done = (root / "done" / f"{target}.md").exists() or (root / "queue-merged" / f"{target}.md").exists()
         known = target != tid and not (rec and _history.report_outcome(rec) == "fail") and (
@@ -1026,7 +1026,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
         if not c: sys.exit(f"drop: no brief {tid} in the queue")
         if c[3] == "dropped": sys.exit(f"drop: {tid} already closed")
         record(); print(f"closed {tid} (already ended {c[3]})" + _history.ahead_note(_history.ahead_counts(cwd, branches)))
-        if kind in ("void", "rejected", "operator"):   # the job is not wanted: neither is the brief that continues it
+        if kind in ("void", "rejected", "operator", "carried-by"):   # the job is not wanted or carried elsewhere: neither is the brief that continues it
             for p in sorted(p for d in ("queue", "taken") for p in (root / d).glob(f"{tid}-*.md") if _history.CHAIN_RE.fullmatch(p.stem[len(tid):])):
                 if p.parent.name == "taken": print(f"{p.stem} continues it and is running: swarm cancel {p.stem}")
                 else: drop(root, p.stem, why, header={"cwd": cwd, **_brief.parse_headers(p.read_text(errors="replace"))[0]}, place_of=place_of, db_path=db_path, tidy_reap=tidy_reap)

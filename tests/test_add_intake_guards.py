@@ -266,3 +266,46 @@ def test_bad_by_cannot_queue_split_parts(swarm_stack, tmp_path):
     with pytest.raises(SystemExit, match="--by"):
         sw.cmd_add(args)
     assert not list((st.root / "queue").glob("badby*"))
+
+
+def test_add_warns_for_a_build_brief_outside_a_checkout_without_an_output_line(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    plain = tmp_path / "not-a-checkout"; plain.mkdir()
+    _add(sw, tmp_path, "outside", _brief(plain, "Fix the parser and run the narrow test.\n"))
+    out = capsys.readouterr().out
+    assert (st.root / "queue" / "outside.md").exists()
+    assert "is not a git checkout" in out and "repo: NAME" in out and "output:" in out
+    _add(sw, tmp_path, "outsideout", _brief(plain, "Fix the parser and run the other test.\n", "output: report.md\n"))
+    assert "is not a git checkout" not in capsys.readouterr().out
+    _add(sw, tmp_path, "insiderepo", _brief(repo, "Fix the parser and run the narrow test.\n"))
+    assert "is not a git checkout" not in capsys.readouterr().out
+
+
+def test_add_and_lint_warn_when_a_job_names_data_it_cannot_see(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    glass = (f"cwd: {repo}\nlane: free\nwhere: sandbox\nrun: true\n"
+             "Read ~/.claude/projects and summarize the transcripts.\n")
+    _add(sw, tmp_path, "hostdata", glass)
+    out = capsys.readouterr().out
+    assert "host data outside its cwd" in out and ".claude/projects" in out, out
+    lint = tmp_path / "hostdata-lint.md"
+    lint.write_text(glass)
+    sw.cmd_lint(argparse.Namespace(file=str(lint)))
+    assert "host data outside its cwd" in capsys.readouterr().out
+    vault = (f"cwd: {repo}\nlane: free\nwhere: host\nprivacy: private\n"
+             "Read the private ledger and report what changed.\n")
+    _add(sw, tmp_path, "privhost", vault)
+    out = capsys.readouterr().out
+    assert "jailed job user" in out and str(repo) in out, out
+
+
+def test_add_warns_when_a_sandbox_brief_names_home_env_host_data(swarm_stack, tmp_path, capsys):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    glass = (f"cwd: {repo}\nlane: free\nwhere: sandbox\nrun: true\n"
+             "Read $HOME/.aws/creds and ${HOME}/cfg.\n")
+    _add(sw, tmp_path, "homeenv", glass)
+    out = capsys.readouterr().out
+    assert "host data outside its cwd" in out and ".aws/creds" in out, out

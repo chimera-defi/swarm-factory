@@ -1002,7 +1002,7 @@ SPEND_READERS = {"go": _read_go, "agent37": _read_agent37, "prime": _read_prime,
 
 def costbench(root, summary):
     """Hourly (costbench.timer): provider usage and balances -> provider_costs.tsv, opencode tokens/s -> SPEED.tsv, runway warnings."""
-    now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"; ts = now.isoformat()
+    now = datetime.datetime.now(datetime.timezone.utc); out = root / "provider_costs.tsv"; ts = now.strftime("%Y-%m-%dT%H:%MZ")
     cfg = config.load() or {}
     read_providers(ts, out, cfg)
     for name, entry in active_readers(cfg).items():

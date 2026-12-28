@@ -32,7 +32,7 @@ The command table below covers the common ones. The full registry, with aliases 
 | `wait ID... [--timeout S]` | Block until the jobs end. |
 | `search WORDS` | Search the web (not swarm jobs). |
 | `cancel ID --why TEXT` | Stop a job in any state, without requeuing it. |
-| `drop ID --why REASON` | Close a queued brief you no longer want. REASON starts with one of `dup-of:ID`, `landed:SHA`, `superseded-by:ID`, `operator: text`, `void: text` or `rejected:CODE`; `drop --help` lists the codes. A dropped id cannot be used again. |
+| `drop ID --why REASON` | Close a queued brief you no longer want. REASON starts with one of `dup-of:ID`, `landed:SHA`, `superseded-by:ID`, `carried-by:ID` (or `carried by ID`), `operator: text`, `void: text` or `rejected:reason`; `drop --help` lists the forms. A dropped id cannot be used again. |
 
 ### Land and maintain
 

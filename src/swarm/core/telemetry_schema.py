@@ -475,7 +475,29 @@ def _m31(con, T=None):
             ORDER BY {order} LIMIT 1""", args).fetchone()
         if row: con.execute("UPDATE jobs SET ask_id=? WHERE id=?", (row[0], rid))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31]
+def _m32(con, T=None):
+    """Rewrite meter stamps outside %Y-%m-%dT%H:%MZ (such as ISO +00:00Z) to the UTC minute; a key collision merges non-null readings and removes the duplicate."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meter'").fetchone(): return
+    rows = con.execute("SELECT rowid, ts, lane, window, used_frac, remaining, spend FROM meter " \
+        "WHERE ts IS NOT NULL AND ts NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]Z'").fetchall()
+    for rid, ts, lane, window, used, remaining, spend in rows:
+        s = str(ts).strip()
+        try:
+            x = dt.datetime.fromisoformat(s[:-1] if s.endswith("Z") else s)
+        except ValueError:
+            continue
+        if x.tzinfo is None: x = x.replace(tzinfo=dt.timezone.utc)
+        new = x.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+        if new == ts: continue
+        hit = con.execute("SELECT rowid FROM meter WHERE ts=? AND lane=? AND window=?", (new, lane, window)).fetchone()
+        if hit is None:
+            con.execute("UPDATE meter SET ts=? WHERE rowid=?", (new, rid))
+        else:
+            con.execute("UPDATE meter SET used_frac=coalesce(?,used_frac), remaining=coalesce(?,remaining), spend=coalesce(?,spend) WHERE rowid=?",
+                        (used, remaining, spend, hit[0]))
+            con.execute("DELETE FROM meter WHERE rowid=?", (rid,))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

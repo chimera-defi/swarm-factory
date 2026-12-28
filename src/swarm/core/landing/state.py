@@ -84,11 +84,13 @@ def _rel_in(cwd, top, tok):
 
 
 def input_file_warnings(cwd, text):
-    """Warnings for test files missing even in the brief's named commit, and existing untracked inputs."""
+    """Warnings for test files missing even in the brief's named commits and branches, and existing untracked inputs."""
     if not (top := git_text(cwd, "rev-parse", "--show-toplevel")): return []
     tracked = set(git_text(top, "ls-files").splitlines())
     requested = {pair[0] for x in requested_files(text, include_paths=False) if (pair := _rel_in(cwd, top, x))}
     shas = [x for x in dict.fromkeys(re.findall(r"(?<![\w/])[0-9a-f]{7,40}(?!\w)", text or "")) if git_text(top, "cat-file", "-t", x) == "commit"]
+    shas.extend(tip for branch in _brief.named_branches(text)
+                if (tip := git_text(top, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")))
     out = []
     for tok in sorted(_brief._file_tokens(text)):
         if not (pair := _rel_in(cwd, top, tok)) or pair[0] in requested: continue

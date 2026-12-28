@@ -499,7 +499,7 @@ class _Groom:
             except OSError:
                 return
             history.append(history.status_file(self.root), _stamp(self.now), p.stem, "-", "dropped", why)
-            if p.stem.startswith(("rb-", "rbb-")) and kind in ("landed", "superseded-by"):
+            if p.stem.startswith(("rb-", "rbb-")) and kind in ("landed", "superseded-by", "carried-by"):
                 tips = {br: _branch_tip(cwd, br) or _branch_tip(cwd, "refs/swarm-rebased/" + _succ_tid(br)) or (target if kind == "landed" else "") for br in brs}
                 record_dropped_rb(self.root, lp.repo_key(cwd), tips)
             reasons = reasons or {}

@@ -89,6 +89,14 @@ class Brief:
 FORBIDDEN = re.compile(r"(?i)(?:\b(?<!reference only \()(?:never|do not|don'?t)\s+(?:hand-)?(?:touch|write|change|edit|modify|open|install)\b\s*:?|\bno\s+search(?:ing)?\s+(?:across|under)\b|\b(?:change|touch|write|edit|modify)\s+no\b)"
                        r"(?:(?!\.(?:\s|$)|[;]|\b(?:but|then|instead|only)\b|[,:]\s*(?:just\s+)?(?:add|change|check|count|create|edit|fix|inspect|modify|patch|read|run|write)\b).)*")
 
+_BRANCH = re.compile(r"(?:(?<=\.\.)|(?<![A-Za-z0-9_./-]))(?:refs/heads/)?(lane/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*)")
+
+
+def named_branches(text):
+    """Local lane names in prose, ranges or fully qualified branch refs."""
+    return list(dict.fromkeys(_BRANCH.findall(text or "")))
+
+
 def allowed_text(text):
     """Brief text without what it forbids: a file named only there is neither needed nor written by the job."""
     return FORBIDDEN.sub(" ", text or "")
@@ -353,6 +361,38 @@ def deliverable_warning(text: str) -> str:
     if DELIVERABLE_RE.search(text or ""): return ""
     return "warning: brief does not say what to leave behind; name the commit/branch change or the report file the job must write (a run that leaves neither gives nothing usable)"
 
+HOST_PATH = re.compile(r"(?:~|\$\{?HOME\}?|/(?:home|Users|root|srv|mnt|media)/)[^\s'\"`<>|;,\[\]()]+")
+PRIVATE_HEADER = re.compile(r"(?m)^privacy:[ \t]*private[ \t]*$")
+
+def outside_host_paths(text: str, cwd: str = "") -> list[str]:
+    """Absolute or ~ paths the text names outside `cwd`: host data a box job cannot see."""
+    try: here = pathlib.Path(cwd).expanduser().resolve() if cwd else None
+    except (OSError, RuntimeError): here = None
+    out: list[str] = []
+    for raw in HOST_PATH.findall(allowed_text(text or "")):
+        raw = raw.rstrip(".,:;?!'\"`)]}>")
+        if not raw or any(c in raw for c in "*?[]"): continue
+        try: p = pathlib.Path(os.path.expanduser(os.path.expandvars(raw))).resolve()
+        except (OSError, RuntimeError): continue
+        if here and (p == here or here in p.parents): continue
+        if str(p) not in out: out.append(str(p))
+    return out
+
+def host_data_warning(text: str) -> str:
+    """Warn (never refuse) when a sandbox brief names host data outside its cwd: the box sees only the cwd and files it ships."""
+    headers, _ = parse_headers(text)
+    if (headers.get("where") or "").strip() not in ("sandbox", "sandbox-or-local"): return ""
+    paths = outside_host_paths(text, headers.get("cwd", ""))
+    if not paths: return ""
+    return f"warning: sandbox brief names host data outside its cwd: {', '.join(paths[:3])}; the box sees only cwd and the files it ships, so that data is missing and the result unknown"
+
+def private_host_warning(text: str) -> str:
+    """Warn (never refuse) when where: host + privacy: private runs as a jailed job user whose session records are not measured."""
+    headers, _ = parse_headers(text)
+    if (headers.get("where") or "").strip() != "host" or not PRIVATE_HEADER.search(text or ""): return ""
+    cwd = (headers.get("cwd") or "").strip() or "cwd"
+    return f"warning: where: host with privacy: private runs as a jailed job user with no session records under {cwd} (measured n=0), so the run ends ok with nothing to prove it read the private data; use a normal private lane or expect the result to be unverifiable"
+
 def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     """Why this brief would not run as written ([] when it is fine).
 
@@ -403,6 +443,17 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     if len(b) < 20 or b.startswith("-") or re.fullmatch(r"(--?\w+\s*)+", b):
         err.append(f"task text {b[:30]!r} is not a task (flag-like or empty)")
     return err
+
+def is_checkout(cwd: str) -> bool:
+    """True when cwd is inside a git work tree; a missing cwd or unreadable git is not called out here."""
+    p = os.path.expanduser(str(cwd or "").strip())
+    if not p or not os.path.isdir(p): return True
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", p, "rev-parse", "--is-inside-work-tree"],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+    return r.returncode == 0 and r.stdout.strip() == "true"
 
 def _bad_branch(br: str) -> bool:
     if br.startswith("-") or br == "HEAD":

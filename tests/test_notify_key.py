@@ -37,12 +37,12 @@ n = int((st / "calls").read_text()) + 1 if (st / "calls").exists() else 1
 log(f"send key={key} text={text}")
 mode = (st / "mode").read_text().strip() if (st / "mode").exists() else "ok"
 if mode == "refuse_once" and n == 1: sys.exit(2)
-if mode == "timeout_once" and n == 1: time.sleep(2); sys.exit(0)
+if mode == "timeout_once" and n == 1: time.sleep(8); sys.exit(0)
 if mode == "always_refuse": sys.exit(2)
 if mode == "hang_after_paste_once" and n == 1:
     with open(st / "pasted_keys", "a") as f: f.write(f"{key}\n")
     with open(st / "pastes", "a") as f: f.write(f"{key or '-'} {text}\n")
-    time.sleep(2); sys.exit(1)
+    time.sleep(8); sys.exit(1)
 if key and (st / "pasted_keys").exists() and key in (st / "pasted_keys").read_text().split():
     sys.exit(1)
 if key:
@@ -83,7 +83,7 @@ def _run(tmp_path, monkeypatch, mode="ok", nokey=False, name="crss", passes=1, t
 
 
 def test_a_wake_killed_after_the_paste_then_retried_pastes_once(tmp_path, monkeypatch):
-    r = _run(tmp_path, monkeypatch, mode="hang_after_paste_once", passes=5, timeout=0.2)
+    r = _run(tmp_path, monkeypatch, mode="hang_after_paste_once", passes=5, timeout=2.0)   # long enough to start and paste on a loaded box
     assert len(r["pastes"]) == 1, r
     assert len(r["posts"]) == 1 and r["posts"][0][0] == r["wakes"][0], r
 
@@ -95,7 +95,7 @@ def test_a_refused_wake_is_retried_with_the_same_key_and_pastes_once(tmp_path, m
 
 
 def test_a_timeout_before_the_paste_is_retried_and_pastes_once(tmp_path, monkeypatch):
-    r = _run(tmp_path, monkeypatch, mode="timeout_once", passes=2, timeout=0.2)
+    r = _run(tmp_path, monkeypatch, mode="timeout_once", passes=2, timeout=2.0)
     assert len(r["pastes"]) == 1 and len(r["wakes"]) == 2 and len(set(r["wakes"])) == 1, r
     assert r["done"]["alice"]["wake"] is True, r
 

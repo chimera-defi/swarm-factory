@@ -423,7 +423,7 @@ def nudge_main(ctx):
         if reason: print(f"nudge: {owner} digest only ({reason})")
         else:
             msg = ("READY swarm branches for your repos, a land verdict each: " + ", ".join(waiting) + f". Full digest: swarm/DIGEST/{owner}.md. The merge train lands them (auto repos merge --no-ff on local main; product repos owner-PR on lane/<id>-train). Never hand-edit landed" + ".txt; "
-                   "a deliberate close goes through swarm drop ID --why dup-of:<id>|landed:<sha>|superseded-by:<id>|operator:<reason>|void:<reason>|rejected:<reason>, recorded in dropped.tsv.")
+                   "a deliberate close goes through swarm drop ID --why dup-of:<id>|landed:<sha>|superseded-by:<id>|carried-by:<id>|operator:<reason>|void:<reason>|rejected:<reason>, recorded in dropped.tsv.")
             key = batch.safe_key("nudge", owner, ",".join(f"{b}={sig.get(b, '')}" for b in sorted(waiting)))
             n = int(st.get("wake_tries") or 0)
             ok = False

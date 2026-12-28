@@ -294,6 +294,13 @@ def artifact_warning(text):
     if not m: return ""
     return f"warning: brief links {m.group(0)}: a swarm job has no Claude sign-in and cannot open it; save the page's text or a screenshot to a file and name that path"
 
+def cwd_repo_warning(tid, h, text):
+    """Warn (never refuse) when a build brief's cwd is not a git checkout and it names no output: file."""
+    cwd = (h.get("cwd") or "").strip()
+    if not cwd or h.get("output") or _telemetry.brief_type(tid, text) != "build" or _brief.is_checkout(cwd): return ""
+    return (f"warning: build brief cwd {cwd} is not a git checkout, so its work has no branch to land on; "
+            "point cwd: at the repo checkout (repo: NAME) or add output: PATH for the file it writes")
+
 def queued_twin(h, body, tid):
     """Id of a queued or taken brief that asks for the same work (reviews.job_key), else None."""
     from swarm.core import reviews
@@ -1088,7 +1095,9 @@ def cmd_lint(a):
     if err:
         sys.exit("lint-brief failed:\n  " + "\n  ".join(err))
     print(f"ok {f.name}")
-    for w in filter(None, [pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), ask_warning(f.stem, h, text), *overlap_warnings(text, f.stem)]): print(w)
+    warnings = [cwd_repo_warning(f.stem, h, text), pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), _brief.host_data_warning(text),
+                _brief.private_host_warning(text), ask_warning(f.stem, h, text), *overlap_warnings(text, f.stem)]
+    for w in filter(None, warnings): print(w)
 
 def ask_warning(tid, h, text):
     """campaign's missing-ask warning; silent when no table of asks (site.asks_file) is set, as there is no ask to name."""
@@ -1185,8 +1194,9 @@ def cmd_add(a):
         print(f"rv {tid}: no diff against its base in {h['cwd']}; nothing to review, not queued"); return
     if twin := queued_twin(h, body, tid): errs.append(f"same cwd, headers and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
-    for w in (pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), ask_warning(tid, h, text)):
-        if w: print(w)
+    warnings = (cwd_repo_warning(tid, h, text), pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text),
+                _brief.host_data_warning(text), _brief.private_host_warning(text), ask_warning(tid, h, text))
+    for w in filter(None, warnings): print(w)
     if tid.startswith(("rv", "rv2")) and _reviews._RETRY_ROUND.search(tid):
         sibs = _reviews.running_review_siblings(tid, cwd0 or "", ROOT)
         if sibs:
@@ -1217,6 +1227,7 @@ def cmd_cancel(a):
 
 def cmd_drop(a):
     tid = _id(a); why = re.sub(r"\bmoved-to:", "superseded-by:", re.sub(r"\s+", " ", a.why).strip())
+    why = re.sub(r"^carried by\s+([\w./-]+)", r"carried-by:\1", why)
     if re.fullmatch(r"[\w.-]+", tid) is None or not why: sys.exit("drop: need a valid ID and --why TEXT")
     extra = [b.strip() for b in (getattr(a, "branch", None) or [])]
     if any(not b or re.search(r"\s", b) for b in extra): sys.exit("drop: --branch takes a branch name with no spaces")

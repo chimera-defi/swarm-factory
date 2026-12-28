@@ -229,7 +229,7 @@ def ended():
         for c in rows[0]:
             if len(c) < 4: continue
             kind, to = _history.parse_why(" ".join(c[4:5])) if c[3] == "dropped" else ("", "")
-            if kind in ("dup-of", "superseded-by"): moved_to(c[2], to, _run.sr.row_stamp(c)[0] or 0)
+            if kind in ("dup-of", "superseded-by", "carried-by"): moved_to(c[2], to, _run.sr.row_stamp(c)[0] or 0)
             elif _run.sr.report_outcome(c) in ("ok", "fail") or c[3] in ("dropped", "stuck", "bad brief") or (c[3] == "skipped" and not " ".join(c[4:]).startswith("superseded")): last[_run.base(c[2])] = c
         for c in rows[1] + rows[2]:
             if len(c) > 2 and (when := _run.sr.ts_epoch(c[2])): moved_to(c[1], c[0], when)

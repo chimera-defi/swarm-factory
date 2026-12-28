@@ -650,7 +650,7 @@ def news_display(root=".", n=10):
 
 
 REJECT_REASONS = ("wrong", "incomplete", "tests-fail", "off-brief", "bloat", "bad-brief")
-WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})(?:@[\w.-]+)?|(superseded-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(operator)\b(?:[ \t]*:[ \t]*(.*))?|(void)\b[ \t]*:?[ \t]*(.*)|(rejected):(" + "|".join(REJECT_REASONS) + r")\b)")
+WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})(?:@[\w.-]+)?|(superseded-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(carried-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(operator)\b(?:[ \t]*:[ \t]*(.*))?|(void)\b[ \t]*:?[ \t]*(.*)|(rejected):(.+))")
 
 
 def _git(repo, *args, timeout=15):
@@ -675,9 +675,10 @@ def parse_why(text):
     if m.group(1): return "dup-of", m.group(2)
     if m.group(3): return "landed", m.group(4).lower()
     if m.group(5): return "superseded-by", m.group(6)
-    if m.group(9): return "void", (m.group(10) or "").strip()
-    if m.group(11): return "rejected", m.group(12)
-    return "operator", (m.group(8) or "").strip()
+    if m.group(7): return "carried-by", m.group(8)
+    if m.group(11): return "void", (m.group(12) or "").strip()
+    if m.group(13): return "rejected", (m.group(14) or "").strip()
+    return "operator", (m.group(10) or "").strip()
 
 
 def repo_of(cwd):
@@ -723,11 +724,12 @@ def lacks(cwd, sha, branch):
 def validate_why(text, cwd="", own=(), repos=(), equivalent=None):
     kind, target = parse_why(text)
     if not kind:
-        return False, "--why must carry dup-of:<id>, landed:<sha>, superseded-by:<id>, operator: <reason>, void: <reason> or rejected:<" + "|".join(REJECT_REASONS) + ">", "", ""
+        return False, "--why must carry dup-of:<id>, landed:<sha>, superseded-by:<id>, carried-by:<id>, operator: <reason>, void: <reason> or rejected:<reason>", "", ""
     if kind == "operator" and not target:
         return False, "operator needs a reason: --why 'operator: <what was said>'", kind, target
     if kind == "void" and not target:
         return False, "void needs a reason: --why 'void: <why this brief is void>'", kind, target
+    if kind == "rejected" and not target.strip(): return False, "rejected needs a reason: --why 'rejected: <why this work was rejected>'", kind, target
     if kind == "landed":
         full, where = verify_landed_sha(cwd or ".", target, repos, equivalent)
         if not full:
@@ -761,7 +763,7 @@ def ahead_note(counts):
 
 def successor_id(text):
     kind, target = parse_why(text)
-    return target if kind in ("dup-of", "superseded-by") else ""
+    return target if kind in ("dup-of", "superseded-by", "carried-by") else ""
 
 
 def rejected_branches(root):

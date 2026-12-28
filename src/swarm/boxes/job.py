@@ -4,14 +4,13 @@ from __future__ import annotations
 import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 from swarm.core.config import git_process as _git
-from swarm.core import secrets, settings
+from swarm.core import brief, secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
 from .agent37 import repo_key
 from .shared import stage_shared_inputs, _project_top, _restore_shared_cmd
 
 
-_BRANCH = re.compile(r"(?:(?<=\.\.)|(?<![A-Za-z0-9_./-]))lane/[A-Za-z0-9_-]+(?:[./][A-Za-z0-9_-]+)*")
 EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache'"
 SNAP_CACHE, SNAP_LOCKS = None, pathlib.Path("/var/tmp")
 def snap_cache():
@@ -163,7 +162,7 @@ def _bundles(tree, snap, branches):
 
 def named_branches(text):
     """lane/<name> branches a brief names, unique, in order."""
-    return list(dict.fromkeys(_BRANCH.findall(text or "")))
+    return brief.named_branches(text)
 
 
 _REV = re.compile(r"commits\s+([\w./-]+)\.\.([\w./-]+)")
@@ -322,6 +321,16 @@ def promote_refs(repo, jid, moves, job_branch, busy=lambda b: False):
     return done, left
 
 
+def _branch_bundle(tree, snap, branches):
+    """Archive snapshots have no .git. Carry named local branches separately."""
+    names = dict.fromkeys(b.removeprefix("refs/heads/") for b in branches)
+    refs = [f"refs/heads/{b}" for b in names if _has(tree, f"refs/heads/{b}")]
+    if not refs: return None
+    path = pathlib.Path(snap) / "branches.bundle"
+    _git(tree, "-c", "pack.threads=2", "bundle", "create", "-q", str(path), *refs, check=True)
+    return path, refs
+
+
 def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=None, load_stop=None, other_running=None):
     b = backend
     keep = ["deps/apt.txt", "requirements.txt", "package.json", "package-lock.json", "pyproject.toml", "uv.lock", ".python-version"]
@@ -359,9 +368,10 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
             subprocess.run(["git", "-C", tree_path, "archive", "--format=tar.gz", "-o", str(tar), "HEAD", *(["--", *have] if have else [])], capture_output=True, check=True)
         else:
             tar = _git(tree_path, "archive", "--format=tar.gz", "HEAD", *(["--", *have] if have else []), check=True).stdout
+        bb = _branch_bundle(tree_path, snap.name, branches) if branches and not history else None
     finally:
         if slot: slot.close()
-    return dict(snap=snap, tar=tar, bundles=bs, history=history, head=head, have=have, big=big, kind=kind, cap=cap)
+    return dict(snap=snap, tar=tar, bundles=bs, history=history, head=head, have=have, big=big, kind=kind, cap=cap, branches_bundle=bb)
 
 
 def _safe_diff(tid, only, ref="HEAD", tree=False, base_ref=None):
@@ -380,6 +390,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     s = snapshot or prepare(tree_path, b, paths, extra_paths, branches, history)
     snap, tar, history, head, have, big, cap, bs = (s[k] for k in ("snap", "tar", "history", "head", "have", "big", "cap", "bundles"))
     delta = bs["delta"] if bs else None
+    bb = s.get("branches_bundle")
     cache = None if bs and bs.get("review") else getattr(b, "CACHE", None) if history else None
     base = ""
     if cache:
@@ -393,6 +404,9 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
             if base != head:
                 tar = pathlib.Path(snap.name) / "since.bundle"
                 _git(tree_path, "bundle", "create", "-q", str(tar), "HEAD", f"^{base}", check=True)
+    if bb and cap is not None:
+        cap -= bb[0].stat().st_size
+        if cap <= 0: raise RuntimeError(f"branch bundle over {s['cap']} bytes")
     for lim in (1_000_000, 200_000, 50_000) if cap is not None else ():
         if len(tar) <= cap: break
         ls = _git(tree_path, "ls-tree", "-r", "-l", "-z", "HEAD", *(["--", *have] if have else []), check=True).stdout.decode(errors="replace")
@@ -404,9 +418,15 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     with snap:
         if tar is not None and not put(did, f"{TMP}/{tid}.tgz", tar): raise RuntimeError("upload size mismatch")
         if delta is not None and not put(did, f"{TMP}/{tid}.delta", delta): raise RuntimeError("upload size mismatch")
+        if bb is not None and not put(did, f"{TMP}/{tid}.branches", bb[0] if cap is None else bb[0].read_bytes()): raise RuntimeError("branch bundle upload size mismatch")
     beat(did); step("upload")
     branch = _git(tree_path, "symbolic-ref", "-q", "--short", "HEAD", text=True).stdout.strip() or "swarm"
-    setup = f"git checkout -qf -B {shlex.quote(branch)} refs/swarm/head" if history else "git init -q && git add -A -f && git -c user.email=s@s -c user.name=s commit -qm base"
+    if history:
+        setup = f"git checkout -qf -B {shlex.quote(branch)} refs/swarm/head"
+    else:
+        # Keep the synthetic archive commit off the incoming main/master branch.
+        init = "git init -q -b swarm-snapshot" if bb else "git init -q"
+        setup = init + " && git add -A -f && git -c user.email=s@s -c user.name=s commit -qm base"
     unpack = f"tar xf {TMP}/{tid}.tgz --no-same-owner -C {w} && rm {TMP}/{tid}.tgz && cd {w}"
     if base:
         fetch = f"git fetch -q {TMP}/{tid}.tgz HEAD:refs/swarm/head && rm {TMP}/{tid}.tgz" if tar is not None else "git fetch -q . refs/heads/cache:refs/swarm/head"
@@ -424,6 +444,9 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
         if bs["at_main"]: unpack += " && " + " && ".join(f"git update-ref {shlex.quote(str(r))} {shlex.quote(str(s))}" for r, s in bs["at_main"].items())
     clear = f"rm -rf {shlex.quote(cache)}; " if cache and not base else ""
     qc, qh = shlex.quote(cache), shlex.quote(str(head))
+    if bb:
+        refs = " ".join(shlex.quote(f"{r}:{r}") for r in bb[1])
+        setup += f" && git fetch -q {TMP}/{tid}.branches {refs} && rm {TMP}/{tid}.branches"
     keep_repo = f" && {{ rm -rf {qc} && mkdir -p {shlex.quote(cache.rsplit('/', 1)[0])} && cp -al .git {qc} && git -C {qc} config core.bare true && git -C {qc} update-ref refs/heads/cache {qh} && git -C {qc} for-each-ref --format='delete %(refname)' | grep -vx 'delete refs/heads/cache' | git -C {qc} update-ref --stdin || rm -rf {qc}; }}" if cache and (big or base) else ""
     mf = getattr(b, "manifest_boot", None)
     boots = [mf(w), *(b.BOOTS[k] for k in getattr(b, "kinds", lambda c: [])(cmd))] if mf else []

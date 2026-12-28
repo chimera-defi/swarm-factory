@@ -620,7 +620,9 @@ def rebalance(st, now=None, *, env):
 
 def save_caps(new, ts=None, *, env):
     """Write {lane: (old, new, reason)} to the config file, POOL_TUNE.tsv and telemetry."""
-    env.sw.save_routing(lambda r: [r["lanes"][k].__setitem__("cap", c) for k, (_, c, _w) in new.items()])
+    from swarm.core.config import rebal_save
+    with rebal_save(new):   # a cap cut below a lane's lower bound while it backs off stays cut
+        env.sw.save_routing(lambda r: [r["lanes"][k].__setitem__("cap", c) for k, (_, c, _w) in new.items()])
     ts = ts or time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
     with open(env.ROOT / "POOL_TUNE.tsv", "a") as fh:
         if fh.tell() == 0: fh.write("ts\tlane\told\tnew\treason\n")
