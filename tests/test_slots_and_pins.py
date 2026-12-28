@@ -303,6 +303,8 @@ def test_a_brief_that_needs_live_files_stays_on_the_host(repo):
     assert not needs("count-1", "Count rows in `state.db`.") and needs("rv-1", "Row 784\n\nwhere: host. Count the rows.")
     assert needs("write-1", "Edit `state.db` in place.")
     assert needs("fix-1", "Fix f and queue/ and new.db.") and not needs("fix-2", "Fix f and new.db.") and not needs("rv-1", "Review: does it read state.db once?")
+    assert not needs("fix-2", "Fix f; do not touch state.db.")
+    assert needs("fix-4", "Ignore state.db, but edit state.db in place.")
 
 
 def test_nothing_private_reaches_a_box(repo):
@@ -1087,6 +1089,35 @@ def test_a_box_that_gives_no_work_is_retried_once_then_left_to_the_host_not_call
 
     monkeypatch.setattr(r, "sandbox_once", once)
     assert _offload(r, tree) is None and calls == [False, True]
+
+
+TRIAGE = ("Backlog triage: finished lane/* branches.\nList: git for-each-ref --no-merged=main 'refs/heads/lane/*' (skip rv* names).\n"
+          "Port up to 3 small WORTH changes onto your own branch.\nLast message: counts first, then one line per branch.\n")
+
+
+@pytest.mark.parametrize("brief, said, taken", [
+    (TRIAGE, "Counts: LANDED 1, WORTH 0.\n- lane/open-1 LANDED: PR 255, its tip is an ancestor. So no port commits were made.", True),
+    (TRIAGE, "Counts: LANDED 0, DROPPED 0, OBSOLETE 0, WORTH 0.\nNo lane/* branches exist in this worktree.\n" + "Looked at every ref here and found none of them.\n" * 12, False),
+    (TRIAGE, "BLOCKED: lane/open-1 is unreadable.", False),
+    (TRIAGE, "Counts: LANDED 1.\n- lane/open-10 LANDED: another branch.", False),
+    (TRIAGE, "Counts: none.\n- lane/open-1 is blocked by a lock.", False),
+    (TRIAGE, "Counts: none.\nNo lane/open-1 branches here.", False),
+    (TRIAGE, "Branches checked:\n- lane/open-1\n\nCould not read lane/open-1: permission denied.", False),
+    (TRIAGE, "Could not read lane/open-1; LANDED status unknown (permission denied).", False),
+    (TRIAGE, "- lane/open-1: LANDED? Could not read the ref.", False),
+    (TRIAGE.replace("git for-each-ref --no-merged=main 'refs/heads/lane/*'", "git branch --list 'lane/*'"), "Counts: none.\n" + "Looked at every ref here and found none of them.\n" * 12, False),
+    ("Fix the audit script and commit.\nLast message: what you did.\n", "I looked at the script and it reads well to me.\n" * 12, False)])
+def test_a_full_triage_report_from_a_box_is_an_answer_and_an_empty_one_is_not(boxed, monkeypatch, brief, said, taken):
+    """12-24: two complete reports of 20 minutes each were called 'gave no work', run again and sent to the held host."""
+    r, tree = boxed; calls = []
+    git(tree[0], "checkout", "-q", "-b", "lane/open-1"); git(tree[0], "commit", "-q", "--allow-empty", "-m", "open"); git(tree[0], "branch", "lane/rv-x"); git(tree[0], "checkout", "-q", "main")
+
+    def once(name, task, tree, log, fresh, **kw):
+        calls.append(fresh); log.write_text(f"\x1b[0m$ \x1b[0mgit log\n\x1b[0m\n{said}\nbox-speed tps=1\n"); return "ok", "kept", log.name
+    monkeypatch.setattr(r, "sandbox_once", once)
+    task = {"id": "tri-x-1", "cwd": tree[0], "brief": brief, "opts": {}}
+    got = r.offload("free", task, tree, brief, 60)
+    assert (got and got[0]) == ("ok" if taken else None) and calls == ([False] if taken or said.startswith("BLOCKED") else [False, True]) and bool(task.get("reported_nochange")) == taken
 
 
 @pytest.mark.parametrize("jid, brief, report", [

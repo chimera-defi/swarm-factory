@@ -57,6 +57,13 @@ def test_md_only_blocked_final_is_all(tmp_path):
     assert out[0] == "all", out
 
 
+def test_pathless_no_host_data_mid_report_blocks_and_keeps_code(tmp_path):
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    out = gates.blocked_report("Done.\nNO HOST DATA\n", tree, "HEAD")
+    assert out[0] == "part" and "NO HOST DATA" in out[1], out
+
+
 def test_clean_run_is_not_blocked(tmp_path):
     gates = _wired("code.py\n")
     tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")

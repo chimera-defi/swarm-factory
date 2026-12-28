@@ -957,7 +957,6 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
             con.create_aggregate("median", 1, _Median); migrate(con, T=_T)
         else:
             con = _T["connect"](path=path)
-        rep_trace = _fill_trace(con, now, days=400)
         n_before, before = _nulls(con)
         changes = con.total_changes
         rep = dict(dry_run=dry, **_backfill(con, lanes, now, str(ocdb or _T["OCDB"])))

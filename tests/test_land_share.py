@@ -198,6 +198,21 @@ def test_year_rollover_advances_from_december_host_phase_to_january_host(tmp_pat
     assert L.owners(root, table, {str(repo): "main"}, now, add) == [made[0]] and made[0].startswith("landhost-")
 
 
+def test_host_brief_names_live_hook_files_not_the_settings_file(tmp_path, monkeypatch):
+    import json
+    from swarm.core import brief as B
+    repo, root, now, made, add, table = _auto_root(tmp_path, monkeypatch)
+    hook = repo / "scripts" / "pre-commit.sh"
+    hook.parent.mkdir()
+    hook.write_text("")
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": f"python3 -I {hook}"}]}]}}))
+    monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", str(settings))
+    text = L.brief(table[0], "main")
+    assert "scripts/pre-commit.sh" in text and "settings.json" not in text and "~/.claude" not in text
+    assert B.unreadable_host_error("privacy: private\n" + text) == "", text
+
+
 def test_cycle_orders_legacy_8_digit_and_new_12_digit_stamps_by_time(tmp_path):
     import datetime as dt
     root = tmp_path / "swarm"

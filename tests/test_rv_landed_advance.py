@@ -14,7 +14,7 @@ def test_rv_branch_that_kept_committing_after_its_job_landed_is_still_listed(swa
     from swarm.addons import unlanded
     monkeypatch.setattr(T, "ROOT", root)
     now = dt.datetime.now(dt.timezone.utc)
-    old = now.timestamp() - 2 * 3600
+    old = int(now.timestamp()) - 2 * 3600   # whole seconds: git misparses a fractional @epoch and dates the commit in the future
 
     git(repo, "checkout", "-q", "-b", "lane/rv-adv-swarm", "main")
     (pathlib.Path(repo) / "one.py").write_text("one")

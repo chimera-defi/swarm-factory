@@ -481,3 +481,19 @@ def test_a_second_ingest_over_old_rows_reads_no_sources(tmp_path, monkeypatch):
     monkeypatch.setattr(telemetry_ingest, "_collect_sources", counting)
     T.ingest(end + dt.timedelta(hours=40), LANES, db=root / "none.db")
     assert not calls, "old rows with NULL figures must not re-read sources on a later pass"
+
+
+def test_backfill_counts_trace_fill_writes_and_reports_them(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    assert T.ingest(NOW, LANES, db=root / "oc.db") == 5
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        con.execute("UPDATE jobs SET caller=NULL, repo='', brief_id='' WHERE job='b1'")
+        con.commit()
+    finally:
+        con.close()
+    rep = T.backfill(dry=False, root=root, db=root / "telemetry.db", ocdb=root / "oc.db", lanes=LANES, now=NOW)
+    assert rep["trace_filled"] > 0
+    assert rep["rows_changed"] >= rep["trace_filled"]

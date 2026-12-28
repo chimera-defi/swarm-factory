@@ -680,6 +680,19 @@ LAND_BOX_NOTE = ("\nThis run is on a remote box whose git copy is thrown away wh
                  "Prepare a branch only: commit your work on this job's own branch and never merge into main/master or report a merge as landed.\n")
 def box_land_note(tid):
     return LAND_BOX_NOTE if _run.base(tid).startswith("landprep-") or kind_prefix(tid, "land") else ""
+_REPORT_KIND = re.compile(r"(?i)^(?!\W*(?:fix|build|add|implement|write|change|make)\b).*\b(?:triage|scan|audit|review|survey)\b")
+_ANSWER_ASK = re.compile(r"(?i)\b(?:last|final) message\b")
+def full_report(brief, final, repo):
+    """True when a triage brief that lists branches by pattern and wants its answer in the last message got one: "<branch>: LANDED|DROPPED|OBSOLETE|WORTH" for a third of the ones this host has. Anything else gets the retry."""
+    head = next((l for l in (brief or "").splitlines() if l.strip()), "")
+    if not _REPORT_KIND.match(head) or not _ANSWER_ASK.search(brief): return False
+    if re.search(r"(?im)^[\W_]*(?:BLOCKED|NO HOST DATA)\b", final or ""): return False
+    refs = [b for b in _run.listed_refs(brief, repo) if not re.match(r"(?:rv|res-)", b.rsplit("/", 1)[-1])]
+    def judged(b):   # the last part of a name alone only when it is no plain word
+        short = b.rsplit("/", 1)[-1]; name = "|".join(map(re.escape, [b, short] if "-" in short else [b]))
+        return bool(re.search(rf"(?m)^[\W\d_]*(?:{name})[ \t*_`|:()\u2013\u2014-]+(?:LANDED|DROPPED|OBSOLETE|WORTH)\b(?!\s*\?)", final or ""))
+    named = sum(map(judged, refs))
+    return named > 0 and 3 * named >= len(refs)
 def box_block_reason(lane):
     """Why this lane may not run on a box, or "": names the CLI/login or key that would have to be on the box."""
     L = pools.R["lanes"].get(lane, {}); model = pools.LANES[lane][0]
@@ -912,6 +925,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         final = _run.land_ready.final_message(box_text) if not changed else ""
         verdict = _run.land_ready.review_outcome(final)[0] if re.match(r"(?i)^\W*VERDICT\b", final) else None
         answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text, _run.base_all(task["id"]), task.get("brief", "")) or _run.routing.verdict_answer(task.get("brief", ""), final) or _run.routing.output_answer(task.get("brief", ""), final) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
+        answered = answered or (not changed and full_report(task.get("brief", ""), final, tree[1]))
         if answered: task["reported_nochange"] = True; task.update({"review_verdict": verdict} if verdict else {})
         if not changed and _run.noop_task(task) and not _run.base(task["id"]).startswith(tuple(settings.get("site.noop_ok_prefixes"))) and not answered:
             return failed("offload gave no work, fresh box retry", "offload gave no work, needs host", r[0], n=2)

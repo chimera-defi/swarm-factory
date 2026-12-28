@@ -122,7 +122,8 @@ def blocked_report(text, tree, head, box=False):
     if opening or (verdict and report_only):
         return ("all" if report_only else "part"), " ".join((opening or verdict).split())
     for line in lines[1:]:
-        if BLOCKED_LINE.match(line) and MISSING.search(line) and re.search(r"(?<![\w.~/])/\w[\w./+-]+", line):
+        if not (BLOCKED_LINE.match(line) and MISSING.search(line)): continue
+        if re.search(r"(?<![\w.~/])/\w[\w./+-]+", line) or re.search(r"(?i)\bNO HOST DATA\b", line):
             return "part", " ".join(line.split())
     if box:
         why = _host_data_missing(lines, tree)

@@ -495,6 +495,7 @@ def sweep_due(max_age_s, now=None):
 _SU = "S=$(command -v sudo || true); export DEBIAN_FRONTEND=noninteractive; "
 _APT = "$S apt-get update -qq && $S apt-get install -y -qq"
 UV = "(command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh) >> $L 2>&1; "
+UV_CACHE_DIR = "$HOME/.cache/uv"
 BOOTS = {
     "node": _SU + f"command -v npm >/dev/null || ({_APT} nodejs npm) >/dev/null 2>&1; command -v ffmpeg >/dev/null || ({_APT} ffmpeg) >/dev/null 2>&1; (npx -y playwright install --with-deps chromium) >/dev/null 2>&1",
     "tests": _SU + f"command -v tmux >/dev/null || ({_APT} tmux jq shellcheck) >/dev/null 2>&1",
@@ -508,7 +509,7 @@ def kinds(cmd):
 
 def manifest_boot(w):
     """Shell run in the uploaded repo dir w: install what the repo's manifests name, log it to /tmp/manifes."""
-    return (_SU + f"cd {w}; L=/tmp/manifest.log; : > $L; N=0; export PATH=$HOME/.local/bin:$PATH; " f"if [ -f deps/apt.txt ]; then N=1; echo 'apt:' $(grep -v '^#' deps/apt.txt | tr '\\n' ' ') >> $L; ({_APT} $(grep -v '^#' deps/apt.txt)) >> $L 2>&1; fi; "
+    return (_SU + f"cd {w}; L=/tmp/manifest.log; : > $L; N=0; export PATH=$HOME/.local/bin:$PATH UV_CACHE_DIR={UV_CACHE_DIR}; " f"if [ -f deps/apt.txt ]; then N=1; echo 'apt:' $(grep -v '^#' deps/apt.txt | tr '\\n' ' ') >> $L; ({_APT} $(grep -v '^#' deps/apt.txt)) >> $L 2>&1; fi; "
         f"if [ -f package.json ]; then N=1; echo npm: >> $L; command -v npm >/dev/null || ({_APT} nodejs npm) >> $L 2>&1; if [ -f package-lock.json ]; then npm ci; else npm install || npm install --legacy-peer-deps; fi >> $L 2>&1; fi; " f"if [ -f pyproject.toml ]; then N=1; echo uv-sync: >> $L; {UV}if [ -f uv.lock ]; then uv sync --frozen; else uv sync; fi >> $L 2>&1; fi; "
         f"if [ -f requirements.txt ]; then N=1; echo pip: >> $L; {UV}uv venv -q >> $L 2>&1; uv pip install -q -r requirements.txt >> $L 2>&1; fi; "
         f"if [ -f .python-version ] && [ ! -x .venv/bin/python ]; then N=1; echo uv-venv: >> $L; {UV}uv venv -q --system-site-packages >> $L 2>&1; fi; "

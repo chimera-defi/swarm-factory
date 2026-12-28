@@ -185,6 +185,12 @@ def test_opencode_watchdog_kills_a_live_but_idle_child(monkeypatch, tmp_path):
     assert dt < 15, f"waited {dt:.1f}s instead of killing the idle-child stall"
 
 
+def test_manifest_boot_uses_the_job_uv_cache():
+    boot = agent37.manifest_boot(".")
+    assert f"UV_CACHE_DIR={agent37.UV_CACHE_DIR}" in boot
+    assert agent37.UV_CACHE_DIR == "$HOME/.cache/uv"
+
+
 def test_pin_only_boot_keeps_the_interpreters_site_packages(tmp_path):
     (tmp_path / ".python-version").write_text(sys._base_executable)
     boot = agent37.manifest_boot(".").replace("/tmp/manifest.log", "manifest.log")

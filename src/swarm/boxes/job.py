@@ -7,7 +7,7 @@ from swarm.core.config import git_process as _git
 from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
-from .agent37 import repo_key
+from .agent37 import UV_CACHE_DIR, repo_key
 from .shared import stage_shared_inputs, _project_top, _restore_shared_cmd
 
 
@@ -317,6 +317,16 @@ def promote_refs(repo, jid, moves, job_branch, busy=lambda b: False):
     return done, left
 
 
+def _cache_env(cache):
+    """Shell exports keeping python, pytest, ruff, mypy and npm caches in one per-repo box cache dir."""
+    if not cache: return ""
+    q = lambda name: shlex.quote(f"{cache}/{name}")
+    d = " ".join(q(n) for n in ("pycache", "pytest", "ruff", "mypy", "npm"))
+    return (f"mkdir -p {d}; export PYTHONPYCACHEPREFIX={q('pycache')} "
+            f"RUFF_CACHE_DIR={q('ruff')} MYPY_CACHE_DIR={q('mypy')} npm_config_cache={q('npm')} "
+            f"PYTEST_ADDOPTS=\"${{PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }}-o cache_dir={cache}/pytest\"; ")
+
+
 def _branch_bundle(tree, snap, branches):
     """Archive snapshots have no .git. Carry named local branches separately."""
     names = dict.fromkeys(b.removeprefix("refs/heads/") for b in branches)
@@ -394,6 +404,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     delta = bs["delta"] if bs else None
     bb = s.get("branches_bundle")
     cache = None if bs and bs.get("review") else getattr(b, "CACHE", None) if history else None
+    cache_env = f"{cache}/env/{repo_key(tree_path)}" if cache else ""
     base = ""
     if cache:
         cache = f"{cache}/{repo_key(tree_path)}"
@@ -454,7 +465,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     boots = [mf(w), *(b.BOOTS[k] for k in getattr(b, "kinds", lambda c: [])(cmd))] if mf else []
     _t0 = time.time()
     rc, said = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > {TMP}/{tid}.base && S=ok; }} 2>{TMP}/{tid}.err; [ $S = ok ] || U=$(tail -c 300 {TMP}/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
-        "if [ $S = ok ] && [ $U != none ]; then " + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > {TMP}/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 {TMP}/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
+        "if [ $S = ok ] && [ $U != none ]; then " + _cache_env(cache_env) + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > {TMP}/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 {TMP}/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
     got = said.strip().split("|")
     if got[0] != "ok":
         tail = ' '.join(said.split())[-200:]; none = f"no <<<>>> marker in box reply (rc={rc}, " + (f"box said: {tail})" if tail else "empty output)") if len(got) < 2 else f"box reported {got[0]!r} with no error text (rc={rc})" + (f": {tail}" if tail else ""); raise RuntimeError(f"snapshot setup failed in sandbox: {' '.join(' '.join(got[1:2]).split()) or none}")
@@ -467,7 +478,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     except Exception: before, boot = None, ""
     b.last_boot = time.time() - _t0
     beat(did); step("boot")
-    return dict(tid=tid, w=w, branch=branch, head=head, history=bool(history), before=before, installed=installed, base=boot or head)
+    return dict(tid=tid, w=w, branch=branch, head=head, history=bool(history), before=before, installed=installed, base=boot or head, cache_env=cache_env)
 
 
 def _collect_transcript(b, did, tid, w):
@@ -495,7 +506,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     beat = getattr(b, "touch", None) or (lambda did: None)
     drs, get = b.drs, b.get
     tid, w, branch, head, history, before, installed = (st[k] for k in ("tid", "w", "branch", "head", "history", "before", "installed"))
-    box_env = f"export PATH={w}/.venv/bin:$HOME/.local/bin:$PATH UV_CACHE_DIR=$HOME/.cache/uv-swarm UV_LINK_MODE=copy; "
+    box_env = f"export PATH={w}/.venv/bin:$HOME/.local/bin:$PATH UV_CACHE_DIR={UV_CACHE_DIR}; unset UV_LINK_MODE; " + _cache_env(st.get("cache_env", ""))
     if routing_cfg is not None: route = f"{TMP}/{tid}.routing"; box_env += f"export SWARM_ROUTING={route}; "
     tail = f"$( {{ cat {TMP}/{tid}.log; cat {TMP}/{tid}.res; }} 2>/dev/null | tail -c 20000 | base64 -w0)"
     reset = ""

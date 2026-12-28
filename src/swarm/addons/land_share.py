@@ -261,6 +261,13 @@ def brief_prep(r, main):
             f"For each branch: `git checkout -q BRANCH`, then `git rebase {main}`. If a conflict stops it, resolve it keeping both sides' intent, `git add` the files and `git rebase --continue`; a conflict you cannot resolve means `git rebase --abort` and listing the branch as conflicted. Do not rewrite commit messages or trailers.\n"
             "After each rebase run the tests for what changed (the repo's test command from AGENTS.md or CLAUDE.md, else the touched test files), on a box via `boxrun . 'CMD'` from this host, directly when this job is already on a box. A branch whose tests fail stays rebased and is listed as failed.\n"
             "Final message, one line per branch: branch, rebased or conflicted, full tested HEAD SHA, tests pass or fail with the command. Nothing else.\n")
+def _hook_paths(repo):
+    """Live hook file paths relative to the checkout, safety guard ones only: behaviour files may land like any file."""
+    files = land_branch._hook_files(repo)
+    listed = settings.get("landing.behaviour_files")
+    return sorted(f for f in files if not land_branch._behaviour_hook_file(f, listed))
+
+
 def brief(r, main, prep=None):
     swarm = config.role("swarm")
     if not swarm: return ""
@@ -274,10 +281,12 @@ def brief(r, main, prep=None):
     box = " ".join(map(str, remote)).replace("{dir}", "DIR").replace("{cmd}", "'CMD'") + ", ssh box first; " if remote else ""
     hands_off = f"Do not push or open PRs on a repo whose remote URL holds {' or '.join(map(str, barred))}. " if barred else ""
     trigger = "; the merge train has tested owner-PR work ready now" if any(u.get("tested") for u in r["wait"]) else f" and nothing has landed for {STALL_H}h or more"
+    hooks = ", ".join(_hook_paths(r["repo"])) or "none"
     return (f"cwd: {r['repo']}\n"
             f"lane: {settings.get('landing.lane')}\npri: {land_priority(len(r['wait']))}\nwhere: host\nhost_why: merging into this repo's local main, gh push/PR host tools, branch archive refs and the worktree/checkout cleanup all live on this host\nreview: none\nby: {swarm}\n"
             f"You own landing for this repo now; follow its AGENTS.md / CLAUDE.md. {len(r['wait'])} finished branches wait{trigger}. Oldest first:\n{listing}\n{pr_rule}{leak_rule}\n"
             "Branches that change a live hook file are already held off this list for their owner: do not add one back by combining.\n"
+            f"Live hook files: {hooks}. Leave changes to safety guard hook files unmerged and report ‘live hook file: owner lands’.\n"
             f"For each branch: check it is still wanted and not already on {main}. Already there: `swarm drop <job> --why landed:<sha>`. Replaced by\nanother branch: `swarm drop <job> --why superseded-by:<job>`. Branches that touch the same files: combine them on one branch first.\n"
             f"Review: a branch needs a review by a model other than the one in its\n"
             f"commit trailer (`swarm status rv-<job>` shows one already done). Without one, queue an rv brief with `swarm add` and leave that branch;\nif you are a Claude model, never review it yourself. {hands_off}Do not merge a branch under held/,\n"

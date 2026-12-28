@@ -97,6 +97,26 @@ def test_prepare_makes_a_bundle_snapshot(tmp_path, monkeypatch):
         s["snap"].cleanup()
 
 
+def test_box_run_uses_one_uv_cache_and_keeps_per_repo_caches(tmp_path):
+    _, wt = _repo_with_worktree(tmp_path)
+    cache = tmp_path / "cache"
+    backend = FakeBox(); backend.CACHE = str(cache)
+    keys = ["UV_CACHE_DIR", "UV_LINK_MODE", "PYTHONPYCACHEPREFIX", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR", "npm_config_cache", "PYTEST_ADDOPTS"]
+    probe = f"python3 -c 'import os,json; print(json.dumps({{k: os.environ.get(k) for k in {json.dumps(keys)}}}))'"
+    rc, log, _, _ = job.run_job("box", "bc", str(wt), probe, "", 60, backend=backend)
+    assert rc == 0, log
+    env = json.loads(next(l for l in reversed(log.splitlines()) if l.startswith("{")))
+    assert env["UV_CACHE_DIR"] == os.path.join(os.path.expanduser("~"), ".cache", "uv")
+    assert env["UV_LINK_MODE"] is None
+    repo = f"{cache}/env/{job.repo_key(wt)}"
+    assert env["PYTHONPYCACHEPREFIX"] == f"{repo}/pycache"
+    assert env["RUFF_CACHE_DIR"] == f"{repo}/ruff"
+    assert env["MYPY_CACHE_DIR"] == f"{repo}/mypy"
+    assert env["npm_config_cache"] == f"{repo}/npm"
+    assert f"-o cache_dir={repo}/pytest" in env["PYTEST_ADDOPTS"]
+    assert all((pathlib.Path(repo) / n).is_dir() for n in ("pycache", "pytest", "ruff", "mypy", "npm"))
+
+
 def test_run_job_returns_a_patch(tmp_path):
     _, wt = _repo_with_worktree(tmp_path)
     rc, log, patch, files = job.run_job("box", "bj", str(wt), "echo hi; echo two >> a.txt", "", 60, backend=FakeBox())
