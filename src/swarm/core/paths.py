@@ -1,7 +1,7 @@
 """Where the swarm's code is (CODE) and where its state is (ROOT): queue, history and logs live in ROOT.
 The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory. Installed as a wheel, CODE is the
 package folder and ROOT is swarm-factory in the user's state folder. SWARM_ROOT overrides all of them."""
-import json, os, pathlib, re, sys, threading
+import json, os, pathlib, re, subprocess, sys, threading
 
 _PKG = pathlib.Path(__file__).resolve().parents[1]
 WHEEL = _PKG.parent.name != "src"   # a checkout, a release and a box copy all hold src/swarm
@@ -50,6 +50,45 @@ def only_installed(what):
     if installed() or os.environ.get("SWARM_COPY_ACTS") == "1":
         return
     raise SystemExit(f"{what}: {CODE} is a copy, not the installed swarm of {ROOT}: nothing done")
+
+
+def _local_origin(url, cwd):
+    url = (url or "").strip()
+    if url.startswith("file://"): return url[7:] or None
+    if "://" in url: return None
+    p = os.path.expanduser(url)
+    if not os.path.isabs(p): p = os.path.join(cwd, p)
+    return os.path.realpath(p) if os.path.isdir(p) else None
+
+
+def _origin_basename(url):
+    return re.split(r"[/:]", (url or "").rstrip("/"))[-1].removesuffix(".git")
+
+
+def git_repo(cwd, *, timeout=2):
+    """Repository name of a job's cwd: remote origin basename (a local-path origin resolves to that checkout's own origin), else the main checkout folder from --git-common-dir; '' outside a repository or on any git failure. Never raises."""
+    c = os.path.expanduser(str(cwd or "").strip())
+    if not c or not os.path.isdir(c): return ""
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
+    def run(path, *args):
+        try:
+            r = subprocess.run(["git", "--no-optional-locks", "-C", str(path), *args], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError, ValueError): return ""
+    url = run(c, "config", "--get", "remote.origin.url")
+    seen = set()
+    while url:
+        local = _local_origin(url, c)
+        if local is None:
+            return _origin_basename(url)
+        if local in seen or len(seen) >= 2: break
+        seen.add(local); url = run(local, "config", "--get", "remote.origin.url")
+        if not url: return os.path.basename(local.rstrip("/")).removesuffix(".git")
+    common = run(c, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common: return ""
+    base = os.path.basename(common.rstrip("/"))
+    return os.path.basename(os.path.dirname(common.rstrip("/"))) if base == ".git" else base.removesuffix(".git")
 
 
 def job_config_home():

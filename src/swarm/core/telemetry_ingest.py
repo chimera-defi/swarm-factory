@@ -2,12 +2,14 @@
 import collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
 import time as _time
 
+from swarm.core import brief as _brief
 from swarm.core import config as _config
 from swarm.core import history as _history
 from swarm.core import settings as _settings
 from swarm.core import telemetry_parse as _tp
 from swarm.core import telemetry_views as _tv
 from swarm.core import tools as _tools
+from swarm.core.paths import CHAIN
 from swarm.core.telemetry_schema import _Median, migrate
 
 _T = None   # telemetry.py's globals, set once when it loads
@@ -184,9 +186,17 @@ def status_events(now, hours=72, unknown=None, dated_only=False):
         if ep <= nowts + 60 and (nowts - ep) / 3600 <= hours:
             cells += [""] * (6 - len(cells))
             yield (dt.datetime.fromtimestamp(ep, dt.timezone.utc), *cells[1:6])
+_RV_NODIFF = re.compile(r"-nodiff(?=(?:-cont|-retry|-rq\d*|-again\d*|-r\d+)*$)")
+
+
 def _rv_base(job):
-    """The reviewed job id inside an rv-/rv2-/rv3- review, or None."""
-    return m[1] if (m := re.match(r"rv\d*-(.+)$", job or "")) else None
+    """The reviewed job id inside an rv-/rv2-/rv3- review, or None; -nodiff is the review's modifier, not part of the target."""
+    return _RV_NODIFF.sub("", m[1], count=1) if (m := re.match(r"rv\d*-(.+)$", job or "")) else None
+
+
+def _review_job(job):
+    """True for single-target and batch review jobs; rvb-* batches can span asks and never take one text mention's ask."""
+    return bool(_rv_base(job) or (job or "").startswith("rvb-"))
 def _known_submitter(con, brief):
     """A job's recorded submitter: its own row first, then its -cont/-retry base, ignoring rv's placeholder."""
     try:
@@ -377,6 +387,9 @@ def outcome(job, lane, e, det, t, st, seen):
         try: text = f.read_text(errors="replace"); q = dt.datetime.fromtimestamp(f.stat().st_mtime, dt.timezone.utc)
         except OSError: pass
     base = _tp._base(job)
+    if not text:
+        text = _T["brief_text_at"](root, job)   # parked/merged copies carry no queue time here; q above is only the exact running brief's mtime
+        if not text and base != job: text = _T["brief_text_at"](root, base)
     logp = root / "out" / f"{job}.{lane}.log"
     lg = _tp.oc2_plain(_T["routing"].tail_bytes(logp, 6000)) if e in ("ok", "noop", "no_work") else ""
     ltext = _ruling_log(root, job, lane, base, lg)   # a residue job's rulings or an already-done answer may sit only in the log
@@ -397,12 +410,13 @@ def outcome(job, lane, e, det, t, st, seen):
     elif not ok: fail_cause = cause(e, det, seen, tail)
     elif not success: fail_cause = miss_cause(kind, btype, det or "", log_text or lg)
     else: fail_cause = None
-    return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text))
+    aid = None if _review_job(job) else ask_id_of(job, text) or None
+    return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text), ask_id=aid)
 
 def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
     cols = dict(id=sid, job=job, lane=lane, provider=(L.get("model") or "").split("/")[0], model=model, kind=o["kind"], repo=pathlib.Path(o["cwd"]).name if o["cwd"] else "",
                 brief_type=o["btype"], queued=_tp.iso(o["q"]) if o["q"] else None, started=_tp.iso(st), ended=_tp.iso(t), dur_s=int(dur[:-1]) if dur.endswith("s") and dur[:-1].isdigit() else (t - st).total_seconds(),
-                wait_s=o["wait"], ok=o["ok"], fail_cause=o["fail_cause"], success=o["success"], landed=0, caller=o.get("caller"), **more)
+                wait_s=o["wait"], ok=o["ok"], fail_cause=o["fail_cause"], success=o["success"], landed=0, caller=o.get("caller"), ask_id=o.get("ask_id"), **more)
     return con.execute(f"INSERT OR IGNORE INTO jobs ({', '.join(cols)}) VALUES ({','.join('?' * len(cols))})", tuple(cols.values())).rowcount
 def _campaign_of(text):
     """The brief header's own campaign: id (campaign_from: filled ids are skipped)."""
@@ -415,9 +429,16 @@ _ASK_MENTION = re.compile(r"\bASKS?[ _#:-]*(?:row[ ]*)?#?(\d+[a-z]?)\b")
 
 def _ask_id_of(tid, text):
     """Ask id a brief names when its header carries none: a bf-<row> job id, else the first ASKS/ASK id in the text."""
-    if m := re.match(r"(?i)^bf-(\d+[a-z]?)(?:-|$)", tid or ""): return m.group(1)
+    if m := re.match(r"(?i)^bf-(\d+[a-z]?)(?:-|$)", tid or ""): return m.group(1).lower()
     m = _ASK_MENTION.search(text or "")
-    return m.group(1) if m else ""
+    return m.group(1).lower() if m else ""
+
+
+def ask_id_of(tid, text):
+    """Canonical numeric ASKS id of a brief: its campaign header first (when that header is an ask), then a bf-<row> job id or an ASKS mention."""
+    headers, _body = _brief.parse_headers(text or "")
+    if aid := _brief.ask_id(headers.get("campaign") or ""): return aid
+    return _brief.ask_id(_ask_id_of(tid, text))
 
 
 def _fill_trace(con, now=None, days=7):
@@ -431,10 +452,10 @@ def _fill_trace(con, now=None, days=7):
     fails = {}
     for job, sub, repo in con.execute("SELECT job, submitter, repo FROM failures"):
         fails.setdefault(job, (sub, repo))
-    rows = con.execute("SELECT id, job, lane, brief_id, caller, repo FROM jobs WHERE ended>=? AND (caller IS NULL OR caller='' OR repo IS NULL OR repo='' OR brief_id IS NULL OR brief_id='')", (cut,)).fetchall()
+    rows = con.execute("SELECT id, job, lane, brief_id, caller, repo, ask_id FROM jobs WHERE ended>=? AND (caller IS NULL OR caller='' OR repo IS NULL OR repo='' OR brief_id IS NULL OR brief_id='' OR ask_id IS NULL)", (cut,)).fetchall()
     n = 0
     camp_cache = {}
-    for rid, job, lane, brief, caller, repo in rows:
+    for rid, job, lane, brief, caller, repo, ask in rows:
         text = btext_at(root, job) or (btext_at(root, _tp._base(job)) if _tp._base(job) != job else "")
         base = _tp._base(job)
         sets, vals = [], []
@@ -451,6 +472,9 @@ def _fill_trace(con, now=None, days=7):
             if r2 and r2 not in ("", "-", "unknown"): sets.append("repo=?"); vals.append(r2)
         if not brief:
             sets.append("brief_id=?"); vals.append(base or job)
+        if ask is None and not _review_job(job):
+            aid = ask_id_of(job, text) or (ask_id_of(base, text) if base != job else "")
+            if aid: sets.append("ask_id=?"); vals.append(aid)
         if sets:
             cur = con.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id=?", (*vals, rid))
             n += cur.rowcount
@@ -466,6 +490,16 @@ def _fill_trace(con, now=None, days=7):
             camp_cache[job] = camp_cache[base] = c or ""
         if c:
             cur = con.execute("UPDATE jobs SET prov=json_set(coalesce(prov,'{}'),'$.campaign',?) WHERE id=? AND json_extract(coalesce(prov,'{}'),'$.campaign') IS NULL", (c, rid))
+            n += cur.rowcount
+    # reviews carry no campaign header of their own: inherit the reviewed job's ask (rvb-* batches can span asks and stay null)
+    for rid, job in con.execute("SELECT id, job FROM jobs WHERE ended>=? AND ask_id IS NULL AND job LIKE 'rv%'", (cut,)).fetchall():
+        target = _rv_base(job)
+        if not target: continue
+        target_base = CHAIN.sub("", target)
+        row = con.execute("""SELECT ask_id FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>'' AND (job IN (?,?) OR brief_id IN (?,?))
+            ORDER BY ended DESC, rowid DESC LIMIT 1""", (target, target_base, target, target_base)).fetchone()
+        if row:
+            cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row[0], rid))
             n += cur.rowcount
     # outcome from landing records: landed tasks keep their merge sha
     cur = con.execute("""UPDATE task SET landed_sha=coalesce(landed_sha,
@@ -729,7 +763,7 @@ def rollup_day(since_day=None, con=None, db=None):
         return n
     finally:
         if own: con.close()
-BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "git_repo", "session_ids", "attempt_no", "brief_id")
+BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "git_repo", "session_ids", "attempt_no", "brief_id", "ask_id")
 
 def _nulls(con):
     have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}

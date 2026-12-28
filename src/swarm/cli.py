@@ -1644,6 +1644,20 @@ def _usage_report():
     print("\nnever used in 30 days")
     print(" ".join(never) if never else "-")
 
+def cmd_regress(a):
+    """Regression alarms: each metric now/baseline/verdict against its 7-day baseline; read-only, sends nothing."""
+    import swarm.addons.regress as reg
+    import datetime as dt
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    comp = reg.compare(ROOT, now)
+    if getattr(a, "json", False):
+        print(json.dumps({k: {kk: vv for kk, vv in r.items()} for k, r in comp.items()}, default=str))
+        return
+    for m in reg.METRICS:
+        r = comp[m["name"]]
+        verdict = "missing" if r["missing"] else ("flagged" if r["flagged"] else "ok")
+        print(f"{m['name']:16} now {r['now']} baseline24h {r['base_24h']} baseline1h {r['base_last_hour']} verdict {verdict}")
+
 def cmd_stats(a):
     """The article numbers as one JSON object, read-only, for the MCP server: settings_summary rows (provider/lane, model and each lever)
     plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--lane L] [--lever X].
@@ -1800,6 +1814,12 @@ def cmd_landed_verify(a):
 def _asks_file():
     """The table of asks that campaign ids name: site.asks_file, else ASKS.md in site.ledger; a file that is not there reads as empty."""
     return _settings.path("site.asks_file") or pathlib.Path(_config.site("ledger") or ROOT / "ledger").expanduser() / "ASKS.md"
+
+def cmd_trace(a):
+    """One ASKS row's jobs, reviews, commit tips, landing, token/cost totals and wait/run times from telemetry."""
+    try: views.trace_view(_telemetry, a.id, root=ROOT, as_json=getattr(a, "json", False))
+    except ValueError as e: _fail(str(e))
+
 
 def cmd_campaign(a):
     """Campaign view: report, landing plan (--plan) or reconcile (--reconcile) for briefs with campaign: ID (or an ASKS row id)."""

@@ -77,6 +77,7 @@ SITE_NEUTRAL = {
     "first_repos": [], "first_jobs": [],   # tier 0: words on a brief's first line, job id prefixes
     "usual_places": [], "project_prefixes": [],
     "box_host": "", "box_key": "",   # ssh target and key of the CPU box the load alarm reads; empty host skips it
+    "regress_to": "",   # session the regression alarms message; empty prints only
 }
 
 

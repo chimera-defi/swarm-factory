@@ -137,6 +137,15 @@ def body_write_files(body):
     return files
 
 
+_ASK_ID = re.compile(r"(?i)^(?:asks?|bf)?[-_ #]*(\d+[a-z]?)$")
+
+
+def ask_id(value):
+    """Canonical ASKS row id in a user or brief value ('1084', 'ASKS 1084', 'asks-1084', 'bf-1084'); '' when it names no numeric ask."""
+    m = _ASK_ID.fullmatch((str(value) if value is not None else "").strip())
+    return m[1].lower() if m else ""
+
+
 def parse_headers(text: str) -> tuple[dict[str, str], str]:
     """(headers, body): leading known `key: value` lines, then free text.
 

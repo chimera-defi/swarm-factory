@@ -2,6 +2,7 @@
 import datetime as dt, os, pathlib, sqlite3
 
 from swarm.core.config import NOOP_EXPECTED_KINDS
+from swarm.core.paths import CHAIN
 from swarm.core.telemetry_views import success_sql
 
 SCHEMA = """
@@ -450,7 +451,31 @@ def _m30(con, T=None):
     """Add jobs.git_repo: repository name of a job's cwd recorded at start; NULL on old rows."""
     _add_cols(con, "jobs", dict(git_repo="TEXT"))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30]
+
+def _m31(con, T=None):
+    """Add and backfill jobs.ask_id, the canonical ASKS row a job belongs to; indexed for swarm trace."""
+    _add_cols(con, "jobs", dict(ask_id="TEXT"))
+    con.execute("CREATE INDEX IF NOT EXISTS jobs_ask ON jobs(ask_id)")
+    if not T or "ask_id_of" not in T: return
+    root, text_at = T["ROOT"], T["brief_text_at"]
+    for rid, job in con.execute("SELECT id, job FROM jobs WHERE ask_id IS NULL AND job NOT LIKE 'rv%'").fetchall():
+        base = T["_base"](job)
+        text = text_at(root, job) or (text_at(root, base) if base != job else "")
+        aid = T["ask_id_of"](job, text) or (T["ask_id_of"](base, text) if base != job else "")
+        if aid: con.execute("UPDATE jobs SET ask_id=? WHERE id=?", (aid, rid))
+    cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+    brief_sql = " OR brief_id IN (?,?)" if "brief_id" in cols else ""
+    order = "ended DESC, rowid DESC" if "ended" in cols else "rowid DESC"
+    for rid, job in con.execute("SELECT id, job FROM jobs WHERE ask_id IS NULL AND job LIKE 'rv%'").fetchall():
+        target = T["_rv_base"](job)
+        if not target: continue
+        target_base = CHAIN.sub("", target)
+        args = (target, target_base, target, target_base) if brief_sql else (target, target_base)
+        row = con.execute(f"""SELECT ask_id FROM jobs WHERE ask_id IS NOT NULL AND ask_id<>'' AND (job IN (?,?){brief_sql})
+            ORDER BY {order} LIMIT 1""", args).fetchone()
+        if row: con.execute("UPDATE jobs SET ask_id=? WHERE id=?", (row[0], rid))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31]
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

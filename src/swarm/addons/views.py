@@ -13,6 +13,8 @@ import sys
 import time
 
 from swarm.core import brief as _brief, history as _history, prompt as _prompt
+from swarm.core.landing import review as _review
+from swarm.core.paths import CHAIN
 from swarm.addons.stats_calc import MATURE_AFTER_S, _bootstrap_diff, _bootstrap_mean, _bootstrap_share, _share
 
 
@@ -113,6 +115,192 @@ def sql_view(telemetry, cmd, sql, args=(), as_json=False):
     cols, rows = query_or_exit(telemetry, cmd, sql, args)
     if as_json: print(json.dumps([dict(zip(cols, r)) for r in rows]))
     else: _print_rows(cols, rows)
+
+
+_RV_NODIFF = re.compile(r"-nodiff(?=(?:-cont|-retry|-rq\d*|-again\d*|-r\d+)*$)")
+
+_TRACE_COLS = ("id", "job", "lane", "brief_id", "attempt_no", "kind", "brief_type", "repo", "git_repo", "queued", "started", "ended", "wait_s", "dur_s",
+               "ok", "success", "fail_cause", "tokens_in", "tokens_out", "tokens_est", "cost_usd", "cost_source", "tool_calls", "base_sha", "head_sha", "landed", "caller", "ask_id")
+
+
+def _table_rows(con, sql, args=()):
+    cur = con.execute(sql, args)
+    return [dict(zip((d[0] for d in cur.description), r)) for r in cur.fetchall()]
+
+
+def _table_cols(con, table):
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+
+
+def _rows_existing(con, table, cols, where="", args=(), key=(), order=()):
+    """Rows over the columns an old/partial migrated db really has; missing columns read as None."""
+    have = _table_cols(con, table)
+    pick = [c for c in cols if c in have]
+    if not pick or any(k not in have for k in key): return []
+    sql = f"SELECT {', '.join(pick)} FROM {table}" + (f" WHERE {where}" if where else "")
+    if order: sql += " ORDER BY " + (", ".join(c for c in order if c in have) or "rowid")
+    rows = _table_rows(con, sql, args)
+    for r in rows:
+        for c in cols: r.setdefault(c, None)
+    return rows
+
+
+def _tail(path, limit=200_000):
+    try:
+        with pathlib.Path(path).open("rb") as fh:
+            fh.seek(0, os.SEEK_END); size = fh.tell(); fh.seek(max(0, size - limit))
+            return fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _trace_verdict(root, job, lane):
+    if not root: return None
+    out = pathlib.Path(root) / "out"
+    if lane:
+        path = out / f"{job}.{lane}.log"
+        return _review.review_outcome(_tail(path))[0] if path.exists() else None
+    paths = sorted(out.glob(f"{job}.*.log"))[:1]
+    return _review.review_outcome(_tail(paths[0]))[0] if paths and paths[0].exists() else None
+
+
+def trace_data(con, ask, root=None):
+    """One ask's telemetry rows, commit tips and landing rows. The join surface for bus work is explicit: jobs.ask_id plus jobs.job."""
+    aid = _brief.ask_id(ask)
+    if not aid: raise ValueError(f"trace: {ask!r} is not an ASKS id")
+    have = _table_cols(con, "jobs")
+    pick = [c for c in _TRACE_COLS if c in have]
+    if "ask_id" not in have: raise ValueError("trace: jobs.ask_id is missing; telemetry is not migrated")
+    timing = [c for c in ("queued", "started", "ended") if c in have]
+    order = [f"coalesce({', '.join(timing)}, '')"] if timing else []
+    order += [c for c in ("started", "ended", "job", "id") if c in have]
+    jobs = _table_rows(con, f"SELECT {', '.join(pick)} FROM jobs WHERE ask_id=? ORDER BY {', '.join(order) or 'rowid'}", (aid,))
+    for r in jobs:
+        for c in _TRACE_COLS: r.setdefault(c, None)
+    for r in jobs:
+        r["repo_name"] = r.get("git_repo") or r.get("repo") or ""
+        r["task"] = CHAIN.sub("", r.get("job") or "")
+        m = re.match(r"rv\d*-(.+)$", r.get("job") or "")
+        r["review_of"] = CHAIN.sub("", _RV_NODIFF.sub("", m[1], count=1)) if m else None
+        r["review"] = bool(r["review_of"] or r.get("kind") == "rv" or r.get("brief_type") == "review" or (r.get("job") or "").startswith("rvb-"))
+        r["verdict"] = _trace_verdict(root, r.get("job"), r.get("lane")) if r["review"] else None
+    briefs = sorted({r.get("brief_id") or CHAIN.sub("", r.get("job") or "") for r in jobs if not r["review"]} - {""})
+    lands, tasks = [], {}
+    if briefs:
+        qs = ",".join("?" * len(briefs))
+        land_cols = ("brief_id", "repo", "branch", "merge_sha", "job_row_id", "basis", "ts", "proof_ts", "outcome")
+        lands = _rows_existing(con, "lands", land_cols, f"brief_id IN ({qs})", briefs, key=("brief_id",), order=("ts", "brief_id"))
+        task_cols = ("id", "state", "step", "branch", "source_sha", "landed_sha", "created", "changed")
+        tasks = {r["id"]: r for r in _rows_existing(con, "task", task_cols, f"id IN ({qs})", briefs, key=("id",))}
+    by_brief = {b: [] for b in briefs}
+    for r in jobs:
+        if not r["review"]: by_brief.setdefault(r.get("brief_id") or r["task"], []).append(r)
+    land_rows = []
+    for b in briefs:
+        land = next((l for l in reversed(lands) if l.get("brief_id") == b), None)
+        task = tasks.get(b) or {}
+        rows = by_brief.get(b, [])
+        state, sha, ts, branch = "not landed", None, None, None
+        if land:
+            state = f"not landed ({land['outcome']})" if land.get("outcome") else "landed"; sha, ts, branch = land.get("merge_sha"), land.get("ts"), land.get("branch")
+        elif task.get("state") == "landed":
+            state, sha, ts, branch = "landed", task.get("landed_sha"), task.get("changed"), task.get("branch")
+        elif any(r.get("landed") for r in rows):
+            state = "landed (merge sha not recorded)"
+        repo_name = next((r["repo_name"] for r in rows if r.get("repo_name")), "")
+        land_rows.append({"brief_id": b, "state": state, "merge_sha": sha, "ts": ts, "branch": branch, "repo": repo_name})
+    commits, seen = [], set()
+    for r in jobs:
+        head, base = r.get("head_sha"), r.get("base_sha")
+        if head and head != base and head not in seen:
+            seen.add(head); commits.append({"job": r.get("job"), "brief_id": r.get("brief_id") or r.get("task"), "repo": r.get("repo_name"), "base_sha": base, "head_sha": head})
+    tok_known = [r for r in jobs if r.get("tokens_in") is not None or r.get("tokens_out") is not None]
+    cost_known = [r for r in jobs if r.get("cost_usd") is not None]
+    calls_known = [r for r in jobs if r.get("tool_calls") is not None]
+    queue_known = [r for r in jobs if r.get("wait_s") is not None]
+    run_known = [r for r in jobs if r.get("dur_s") is not None]
+    totals = {
+        "attempts": len(jobs), "briefs": len(briefs),
+        "tokens": sum((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0) for r in tok_known), "tokens_unknown": len(jobs) - len(tok_known),
+        "tokens_est": sum(r.get("tokens_est") or 0 for r in jobs) or None,
+        "cost_usd": sum(r.get("cost_usd") or 0.0 for r in cost_known), "cost_unknown": len(jobs) - len(cost_known),
+        "tool_calls": sum(r.get("tool_calls") or 0 for r in calls_known), "tool_calls_unknown": len(jobs) - len(calls_known),
+        "queue_s": sum(r.get("wait_s") or 0 for r in queue_known), "queue_unknown": len(jobs) - len(queue_known),
+        "run_s": sum(r.get("dur_s") or 0 for r in run_known), "run_unknown": len(jobs) - len(run_known),
+        "landed": sum(1 for l in land_rows if str(l.get("state")).startswith("landed")),
+    }
+    return {"ask_id": aid, "jobs": jobs, "briefs": briefs, "commits": commits, "landing": land_rows, "lands": lands,
+            "totals": totals, "repos": sorted({r["repo_name"] for r in jobs if r.get("repo_name")}),
+            "join": {"ask_id": "jobs.ask_id", "job": "jobs.job"}}
+
+
+def _seconds(x):
+    return "-" if x is None else f"{int(round(float(x)))}s"
+
+
+def _money(x):
+    if x is None: return "?"
+    text = f"{float(x):.6f}".rstrip("0").rstrip(".")
+    return "$" + (text if text not in ("", "-0") else "0")
+
+
+def _short(sha):
+    return (sha or "-")[:10]
+
+
+def render_trace(data, job_limit=10):
+    """Compact text form of trace_data; capped so even a large campaign stays within twenty lines."""
+    jobs, totals = data["jobs"], data["totals"]
+    if not jobs: return f"ask {data['ask_id']}: no jobs recorded"
+    kinds = collections.Counter((r.get("brief_type") or r.get("kind") or "job") for r in jobs)
+    type_text = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
+    repos = ", ".join(data["repos"]) or "unknown"
+    lines = [f"ask {data['ask_id']}: {totals['attempts']} attempts, {totals['briefs']} briefs ({type_text}); repo {repos}; landed {totals['landed']}/{totals['briefs']}"]
+    tok = str(totals["tokens"]) if totals["attempts"] != totals["tokens_unknown"] else "unknown"
+    if totals["tokens_unknown"]: tok += f" ({totals['tokens_unknown']} unknown)"
+    cost = _money(totals["cost_usd"]) if totals["attempts"] != totals["cost_unknown"] else "unknown"
+    if totals["cost_unknown"]: cost += f" ({totals['cost_unknown']} unknown)"
+    calls = str(totals["tool_calls"]) if totals["attempts"] != totals["tool_calls_unknown"] else "unknown"
+    def stage(key, unknown_key):
+        text = "unknown" if totals["attempts"] == totals[unknown_key] else _seconds(totals[key])
+        return text + (f" ({totals[unknown_key]} unknown)" if totals[unknown_key] else "")
+    bits = [f"tokens={tok}", f"cost={cost}", f"tool_calls={calls}", f"queue_sum={stage('queue_s', 'queue_unknown')}", f"run_sum={stage('run_s', 'run_unknown')}"]
+    if totals.get("tokens_est") is not None: bits.insert(2, f"tokens_est={totals['tokens_est']}")
+    lines.append("totals: " + " ".join(bits))
+    lines.append("jobs:")
+    multi_repo = len(data["repos"]) > 1
+    for r in jobs[:job_limit]:
+        result = "unknown" if r.get("ok") is None else "ok" if r.get("ok") else "fail:" + (r.get("fail_cause") or "failed")
+        if r.get("ok") and r.get("success") == 0: result += "/no-success"
+        tokens = "?" if r.get("tokens_in") is None and r.get("tokens_out") is None else str((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0))
+        typ = (r.get("brief_type") or r.get("kind") or ("review" if r["review"] else "job")) + (f"#{r['attempt_no']}" if r.get("attempt_no") else "")
+        parts = [f"job={r['job']}", f"lane={r.get('lane') or '-'}", f"type={typ}", f"result={result}",
+                 f"wait={_seconds(r.get('wait_s'))}", f"run={_seconds(r.get('dur_s'))}", f"tokens={tokens}", f"cost={_money(r.get('cost_usd'))}",
+                 f"calls={r.get('tool_calls') if r.get('tool_calls') is not None else '?'}", f"head={_short(r.get('head_sha'))}"]
+        if r.get("verdict"): parts.append(f"verdict={r['verdict']}")
+        if multi_repo: parts.append(f"repo={r.get('repo_name') or '-'}")
+        lines.append("  " + " ".join(parts))
+    if len(jobs) > job_limit: lines.append(f"  ... {len(jobs) - job_limit} more attempts (use --json for all rows)")
+    commit_bits = [f"{_short(c['head_sha'])}({c['job']}{('@' + c['repo']) if len(data['repos']) > 1 and c.get('repo') else ''})" for c in data["commits"]]
+    more = f" +{len(commit_bits) - 6} more" if len(commit_bits) > 6 else ""
+    lines.append("commits: " + ((", ".join(commit_bits[:6]) + more) if commit_bits else "none recorded"))
+    land_bits = []
+    for l in data["landing"]:
+        if str(l["state"]).startswith("landed"):
+            land_bits.append(f"{l['brief_id']} {l['state']} {_short(l.get('merge_sha'))}" + (f" at {l['ts']}" if l.get("ts") else ""))
+        else:
+            land_bits.append(f"{l['brief_id']} {l['state']}")
+    more = f" +{len(land_bits) - 6} more" if len(land_bits) > 6 else ""
+    lines.append("landing: " + ((", ".join(land_bits[:6]) + more) if land_bits else "none recorded"))
+    return "\n".join(lines)
+
+
+def trace_view(telemetry, ask, root=None, as_json=False):
+    con = telemetry.connect()
+    try: data = trace_data(con, ask, root=root)
+    finally: con.close()
+    if as_json: print(json.dumps(data, indent=2, sort_keys=True))
+    else: print(render_trace(data))
 
 
 def study_view(telemetry, days):

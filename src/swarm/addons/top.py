@@ -24,7 +24,7 @@ from swarm.core.landing import archive
 from swarm.core.quota import _kind_from_label as _qkind
 from swarm.core.tools import of as _tool_of
 
-from . import pulse, research
+from . import pulse, regress, research
 from .reports import PULSE, UTC
 
 OLD_READING_S = 6 * 3600
@@ -122,6 +122,7 @@ def collect(root=None, cfg=None, now=None, extra_stops=()):
              landing=landing, backfill=_backfill(root, cfg, ostate, now), evals=evals)
     d["stops"] = stops(d, routed=routed, stalled=snap["stalled"], done=done, unit=unit, service=service_state(unit), halted=(root / "STOP").exists(), drain=(root / "DRAIN").exists(),
                        undeployed=release.behind(root), unrecorded=unrecorded, idle=slots["idle"], stuck=_stuck(root), extra=extra_stops)
+    d["regressions"] = _try(lambda: regress.flagged_lines(root, now.timestamp(), only_flagged=True), [])
     d["running_jobs"] = running_jobs(root, cfg, lanes_cfg, now)
     return d
 
@@ -325,6 +326,9 @@ def render(d, color=False, width=100, clock=None):
     line(f"SWARM {clock or d['at']}", "1"); line(headline(d))
     title("STOPS")
     for s in d["stops"] or ["none"]: line("  " + s, "31" if d["stops"] else "32")
+    if d.get("regressions"):
+        title("REGRESSIONS")
+        for s in d["regressions"]: line("  " + s, "31")
     title("RUNNING")
     _rows = d.get("running_jobs") or []
     for r in _rows[:RUNNING_MAX]:

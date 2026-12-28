@@ -653,7 +653,7 @@ def _claim(lane, provider):
         return task
 def _launch(lane, task):
     _run.reviews.record_reviewed(task)
-    try: from swarm.core.queue import git_repo as _git_repo; task["git_repo"] = _git_repo(task.get("cwd") or "")
+    try: task["git_repo"] = _paths.git_repo(task.get("cwd") or "")
     except Exception: task["git_repo"] = ""
     start = time.time(); note(lane, task["id"], "start"); _execute.SETTLED.discard(task["id"]); task.pop("_stopped", None); _run._task_open(lane, task); task["t_start"] = start
     try: (ROOT / "live").mkdir(exist_ok=True); (ROOT / "live" / f"{task['id']}.start").write_text(f"{start}\n")

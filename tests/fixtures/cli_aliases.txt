@@ -41,6 +41,7 @@ cmd	queue	cmd_queue
 cmd	queue-unmerge	cmd_queue_unmerge
 cmd	quota-pulse	cmd_quota_pulse
 cmd	reap	cmd_reap
+cmd	regress	cmd_regress
 cmd	research	cmd_research
 cmd	restart	cmd_restart
 cmd	resume	cmd_flag
@@ -59,6 +60,7 @@ cmd	tick	cmd_tick
 cmd	tidy	cmd_tidy
 cmd	tokens	cmd_tokens
 cmd	top	cmd_top
+cmd	trace	cmd_trace
 cmd	train	cmd_train
 cmd	tune	cmd_tune
 cmd	ui	cmd_ui

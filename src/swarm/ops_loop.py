@@ -271,13 +271,18 @@ def duties():
     """The duties of one tick, in order: persist finished jobs before grooming, landing or tidy can exhaust the pass."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
-    return [d for d in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, pulse_snapshot, lane_bench, digest, failures_digest, lane_silent)
+    return [d for d in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, pulse_snapshot, lane_bench, digest, failures_digest, lane_silent)
             if d.__name__ not in off]
 
 def config_check(st):
     """Report when routing.load fell back to its newest good backup."""
     try: routing.load(strict=True)
     except SystemExit as e: flag(st, f"{e}; the swarm runs on the newest good backup")
+
+def regress(st):
+    """Regression alarms: hourly rows, compare against the 7-day baseline, alert the owner. ALERT ONLY."""
+    from swarm.addons import regress as _reg
+    return _reg.run(root=ROOT, dry=DRY)
 
 def main():
     with open(ROOT / ".ops_loop.lock", "w") as lock:

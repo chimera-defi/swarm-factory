@@ -2,7 +2,7 @@
 import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
 from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
-from swarm.core.paths import CHAIN
+from swarm.core.paths import CHAIN, git_repo  # noqa: F401 (worker/tests import the helper through either module)
 from swarm.core.landing import proof as _proof, state as _landing_state
 
 _GATED = r"\b(credentials?|api keys?|sign[- ]?in|log ?in)\b"
@@ -113,45 +113,6 @@ def repo_name(cwd, *, env=None):
         top = ((git(c, "rev-parse", "--show-toplevel") if git else _proof._run(c, "rev-parse", "--show-toplevel")[1]) or "").strip()
         if top: return os.path.basename(top.rstrip("/")).removesuffix(".git")
     return os.path.basename(key or os.path.realpath(c.rstrip("/") or c)).removesuffix(".git")
-
-
-def _local_origin(url, cwd):
-    url = (url or "").strip()
-    if url.startswith("file://"): return url[7:] or None
-    if "://" in url: return None
-    p = os.path.expanduser(url)
-    if not os.path.isabs(p): p = os.path.join(cwd, p)
-    return os.path.realpath(p) if os.path.isdir(p) else None
-
-
-def _origin_basename(url):
-    return re.split(r"[/:]", (url or "").rstrip("/"))[-1].removesuffix(".git")
-
-
-def git_repo(cwd, *, timeout=2):
-    """Repository name of a job's cwd: remote origin basename (a local-path origin resolves to that checkout's own origin), else the main checkout folder from --git-common-dir; '' outside a repository or on any git failure. Never raises."""
-    c = os.path.expanduser(str(cwd or "").strip())
-    if not c or not os.path.isdir(c): return ""
-    env = {"PATH": os.environ.get("PATH", ""), "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0"}
-    def run(path, *args):
-        try:
-            r = subprocess.run(["git", "--no-optional-locks", "-C", str(path), *args], capture_output=True, text=True,
-                               timeout=timeout, stdin=subprocess.DEVNULL, env=env)
-            return r.stdout.strip() if r.returncode == 0 else ""
-        except (OSError, subprocess.SubprocessError, ValueError): return ""
-    url = run(c, "config", "--get", "remote.origin.url")
-    seen = set()
-    while url:
-        local = _local_origin(url, c)
-        if local is None:
-            return _origin_basename(url)
-        if local in seen or len(seen) >= 2: break
-        seen.add(local); url = run(local, "config", "--get", "remote.origin.url")
-        if not url: return os.path.basename(local.rstrip("/")).removesuffix(".git")
-    common = run(c, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common: return ""
-    base = os.path.basename(common.rstrip("/"))
-    return os.path.basename(os.path.dirname(common.rstrip("/"))) if base == ".git" else base.removesuffix(".git")
 
 
 def bounded(rid, title, check, line, *, env):

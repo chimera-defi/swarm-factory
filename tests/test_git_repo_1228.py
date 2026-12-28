@@ -83,7 +83,7 @@ def test_old_jobs_rows_get_a_nullable_git_repo_column(tmp_path, monkeypatch):
     con.commit(); con.close()
     con = T.connect()
     try:
-        assert con.execute("PRAGMA user_version").fetchone() == (30,)
+        assert con.execute("PRAGMA user_version").fetchone() == (len(T.MIGRATIONS),)
         assert con.execute("SELECT job, repo, git_repo FROM jobs WHERE id='old-1'").fetchone() == ("old-1", "wt", None)
     finally:
         con.close()

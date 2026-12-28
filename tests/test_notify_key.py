@@ -62,7 +62,7 @@ def _fake(tmp_path, monkeypatch, name="crss", mode="ok", nokey=False):
     return p
 
 
-def _run(tmp_path, monkeypatch, mode="ok", nokey=False, name="crss", passes=1, timeout=0.2):
+def _run(tmp_path, monkeypatch, mode="ok", nokey=False, name="crss", passes=1, timeout=5.0):
     crss = _fake(tmp_path, monkeypatch, name=name, mode=mode, nokey=nokey)
     posts, wakes = [], []
     cp = notify.subprocess.CompletedProcess
@@ -83,7 +83,7 @@ def _run(tmp_path, monkeypatch, mode="ok", nokey=False, name="crss", passes=1, t
 
 
 def test_a_wake_killed_after_the_paste_then_retried_pastes_once(tmp_path, monkeypatch):
-    r = _run(tmp_path, monkeypatch, mode="hang_after_paste_once", passes=5)
+    r = _run(tmp_path, monkeypatch, mode="hang_after_paste_once", passes=5, timeout=0.2)
     assert len(r["pastes"]) == 1, r
     assert len(r["posts"]) == 1 and r["posts"][0][0] == r["wakes"][0], r
 
@@ -95,7 +95,7 @@ def test_a_refused_wake_is_retried_with_the_same_key_and_pastes_once(tmp_path, m
 
 
 def test_a_timeout_before_the_paste_is_retried_and_pastes_once(tmp_path, monkeypatch):
-    r = _run(tmp_path, monkeypatch, mode="timeout_once", passes=2)
+    r = _run(tmp_path, monkeypatch, mode="timeout_once", passes=2, timeout=0.2)
     assert len(r["pastes"]) == 1 and len(r["wakes"]) == 2 and len(set(r["wakes"])) == 1, r
     assert r["done"]["alice"]["wake"] is True, r
 
@@ -113,7 +113,7 @@ def test_two_results_of_one_job_use_two_keys_and_paste_twice(tmp_path, monkeypat
     def send(text, key, targets, done, now):
         keys.append(key)
         return notify.deliver(text, key, targets, done, now, post=lambda *a, **k: True,
-                              wake=lambda s, m, key=None, **k: notify.crss_send(str(crss), notify.run_notice, s, m, timeout=0.2, key=key))
+                              wake=lambda s, m, key=None, **k: notify.crss_send(str(crss), notify.run_notice, s, m, timeout=5.0, key=key))
     tgt = {"who": "alice", "bus_to": None, "live_s": "alice-1221"}
     for ended in (100, 200):
         held = {}

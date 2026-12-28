@@ -56,6 +56,7 @@ _SITE = {
     "weekly_limit": "File with a weekly token limit. Empty: none.",
     "box_host": "SSH target of the job server the load alarm reads. Empty: skipped.",
     "box_key": "SSH key file for it.",
+    "regress_to": "Session that gets the regression alarms. Empty: they are printed only.",
 }
 
 # The same for config.TUNING_DEFAULTS.

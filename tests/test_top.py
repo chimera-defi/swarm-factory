@@ -226,3 +226,28 @@ def test_meter_bar_reset_out_and_sparkline(tmp_path):
         con.execute("INSERT INTO jobs VALUES (?, 1)", ((base + dt.timedelta(days=i)).strftime("%Y-%m-%dT%H:%MZ"),))
     spark = top._sparkline(con, now)
     assert len(spark) == 14 and spark[-1] == "█"
+
+
+def test_regressions_block_follows_stops_and_reads_stored_rows_only(tmp_path, monkeypatch):
+    for d in ("queue", "taken", "done", "live"):
+        (tmp_path / d).mkdir()
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setitem(top.PULSE, "ROOT", tmp_path)
+    monkeypatch.setattr(top, "service_state", lambda unit: "active")
+    monkeypatch.setattr(cli._telemetry, "ROOT", tmp_path)
+    cli._telemetry.connect().close()
+    from swarm.addons import regress
+    now = dt.datetime.now(dt.timezone.utc).timestamp()
+    base = int(now // 3600) * 3600
+    rows = [(base - h * 3600, "land6h_pct", 20.0 if (3 <= h <= 13 or h == 24) else 80.0) for h in range(1, 193)]
+    regress.write_rows(tmp_path, rows)
+    boom = lambda *a, **k: (_ for _ in ()).throw(AssertionError("top measured live"))
+    monkeypatch.setattr(regress, "measure", boom)
+    monkeypatch.setattr(regress, "work_gb", boom)
+    d = top.collect(root=tmp_path)
+    assert any("land6h_pct" in l for l in d["regressions"])
+    titles = [l.split()[0] for l in top.render(d, width=100).splitlines() if l[:1].isupper()]
+    assert titles[:3] == ["SWARM", "STOPS", "REGRESSIONS"]
+    d["regressions"] = []
+    titles = [l.split()[0] for l in top.render(d, width=100).splitlines() if l[:1].isupper()]
+    assert "REGRESSIONS" not in titles

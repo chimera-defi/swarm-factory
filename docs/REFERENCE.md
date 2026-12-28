@@ -53,6 +53,7 @@ The command table below covers the common ones. The full registry, with aliases 
 | `fails [--cause C] [--limit N]` | Recent failures with cause and detail. |
 | `stats [--window 24h\|7d\|all]` | Settings and their results, as JSON. |
 | `sql 'SELECT ...'` | Read-only query on the telemetry database. |
+| `trace ASK [--json]` | One ASKS row's jobs, reviews, commit tips, landing state, total tokens/cost/tool calls and queue/run times. `ASK` may be `1084`, `ASKS 1084` or `bf-1084`. |
 | `research new QID QUESTION --objective TEXT` | Add one research question and its objective to the research ledger (options `--question`, `--metric`, `--direction max\|min`, `--baseline`). Other actions: `status`, `init`, `relay`, `arms`, `referee`, `score`, `backoff`, `artifacts`. |
 
 ### You want to ...
@@ -299,6 +300,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `site.weekly_limit` | `""` | File with a weekly token limit. Empty: none. |
 | `site.box_host` | `""` | SSH target of the job server the load alarm reads. Empty: skipped. |
 | `site.box_key` | `""` | SSH key file for it. |
+| `site.regress_to` | `""` | Session that gets the regression alarms. Empty: they are printed only. |
 | `ops.addons` | `[]` | Optional housekeeping groups the tick runs: operator (host upkeep, digest, ledgers) and feedback (briefs from user feedback). |
 | `ops.duties_off` | `[]` | Names of single tick duties to skip. |
 | `ops.brief_tail` | `"Keep the change small and run its check end to end."` | Text added to every brief the tick writes itself. |

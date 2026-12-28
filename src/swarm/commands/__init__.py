@@ -7,9 +7,9 @@ from swarm.core import config as _config
 
 ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fill", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
 
-READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top"}
+READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top", "trace", "regress"}
 
-READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "sql", "stats", "study", "tokens", "top"}   # unlanded asks for it only without fresh cached rows
+READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "sql", "stats", "study", "tokens", "top", "trace"}   # unlanded asks for it only without fresh cached rows
 
 # Commands that work one provider's account: not listed, and one line instead of a run, until that provider is configured.
 NEEDS = {"hamster-feed": ("tool", "hamster"), "fw-meter": ("gateway", "fireworks"), "flyrouter-guard": ("gateway", "flyrouter"), "a37-watch": ("sandbox", "agent37")}
@@ -83,6 +83,7 @@ _SPECS = [
     ("bench", "daily per-lane bench and charts from the telemetry views (lane_day): swarm bench [--days 7] [--lane L] [--json] [--out DIR]", "cmd_bench",
      (("--days", INT(7)), "--lane", "--json!", ("--out", {"help": "write LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md into DIR (the ops tick does this daily)"}))),
     ("campaign", "campaign view: swarm campaign ID [--plan | --reconcile] (briefs with campaign: ID, or an ASKS row id)", "cmd_campaign", ("id", "--plan!", "--reconcile!")),
+    ("trace", "one ASKS row's telemetry trace: jobs, reviews, commit tips, landing, tokens, cost and stage times: swarm trace ASK [--json]", "cmd_trace", ("id", "--json!")),
     ("research", "persistent research track: swarm research status|init|new|relay|arms|referee|score|backoff|artifacts ...", "cmd_research",
      (("action", {"choices": ("status", "init", "new", "relay", "arms", "referee", "score", "round", "backoff", "artifacts")}), "args*",
       "--question", "--objective", "--metric", "--direction", ("--baseline", {"type": float}), "--repo", "--lane",
@@ -123,4 +124,5 @@ _SPECS = [
     ("fw-meter", "timer duty: read the Fireworks plan meter", "cmd_fw_meter", ("--root",)),
     ("flyrouter-guard", "timer duty: on any FlyRouter charge turn that lane off and tell the operator", "cmd_flyrouter_guard", ()),
     ("a37-watch", "timer duty: log Agent37 balance, boxes and job counts, then run the care checks", "cmd_a37_watch", ()),
+    ("regress", "regression alarms: each metric now/baseline/verdict against its 7-day baseline; --json machine-readable", "cmd_regress", ("--json!",)),
 ]

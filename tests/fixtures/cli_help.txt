@@ -1,12 +1,12 @@
 usage: swarm [-h]
-             {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+             {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,trace,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search,regress}
              ...
 
 The swarm command: `swarm status` is the hourly read; `swarm add` validates
 and queues a brief. Settings live in the routing config.
 
 positional arguments:
-  {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search}
+  {run,status,costbench,pulse,now,top,quota-pulse,digest,tokens,ui,meter,add,spawn,lint-brief,cancel,drop,reap,land,nudge,train,tune,ops,fill,land-ready,sync-public,drain,resume,caps,model,restart,config,doctor,sql,telemetry,ab,stats,fails,bench,campaign,trace,research,drops,landed-verify,study,feedback,news,notify,tidy,groom,queue-unmerge,deploy,tick,wait,peek,send,queue,unlanded,unlanded-rv,ls,show,edit,bump,ask,search,regress}
     run                 the queue runner in the foreground (what the service
                         unit starts)
     status              the hourly read: queue, lanes vs caps, ok/fail 2 h,
@@ -94,6 +94,9 @@ positional arguments:
     campaign            campaign view: swarm campaign ID [--plan |
                         --reconcile] (briefs with campaign: ID, or an ASKS row
                         id)
+    trace               one ASKS row's telemetry trace: jobs, reviews, commit
+                        tips, landing, tokens, cost and stage times: swarm
+                        trace ASK [--json]
     research            persistent research track: swarm research status|init|
                         new|relay|arms|referee|score|backoff|artifacts ...
     drops               dropped.tsv audit: counts then LOST rows (--all adds
@@ -147,6 +150,8 @@ positional arguments:
                         PROMPT_FILE
     search              web search through the API in search.url: swarm search
                         QUERY...
+    regress             regression alarms: each metric now/baseline/verdict
+                        against its 7-day baseline; --json machine-readable
 
 options:
   -h, --help            show this help message and exit

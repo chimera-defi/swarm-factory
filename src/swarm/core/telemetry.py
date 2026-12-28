@@ -583,7 +583,7 @@ def report_name(text):
     return m.group(1) if m else None
 
 def brief_text_at(root, job):
-    return landing_state.brief_text(root or ROOT, job, dirs=("done", "taken", "queue", "queue-parked"))
+    return landing_state.brief_text(root or ROOT, job, dirs=("done", "taken", "queue", "queue-merged", "queue-parked"))
 
 # ---- Claude Code session usage from ~/.claude/projects/*/*.jsonl (Claude lanes and interactive sessions)
 FIX_CLASS = {"brief": "educate-agent", "swarm": "fix-swarm", "provider": "provider-ask", "host": "fix-swarm", "lane": "fix-swarm"}
