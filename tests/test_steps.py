@@ -1,5 +1,6 @@
 """What the numbers mean: every maintenance step is timed, no change can be the right answer, and a job taken at once has a wait of 0, not a blank."""
 import datetime as dt
+import re
 
 import pytest
 
@@ -19,7 +20,7 @@ def test_guarded_steps_are_timed_even_when_they_fail(tmp_path, monkeypatch):
     assert {(w, s, n) for w, s, n in T.query("SELECT win, step, n FROM v_step WHERE win='24h'")[1]} == {("24h", "fine", 1), ("24h", "broken", 1)}
 
 
-def test_a_duty_over_sixty_seconds_logs_its_wall_time(tmp_path, monkeypatch):
+def test_a_duty_over_sixty_seconds_logs_its_wall_and_cpu(tmp_path, monkeypatch):
     from swarm import ops_loop
     monkeypatch.setattr(ops_loop, "ROOT", tmp_path); monkeypatch.setattr(T, "ROOT", tmp_path)
     monkeypatch.setattr(ops_loop, "_guard", lambda st, duty, day=None: duty(st))
@@ -30,7 +31,21 @@ def test_a_duty_over_sixty_seconds_logs_its_wall_time(tmp_path, monkeypatch):
     ops_loop.guard_duty({}, slow)
     ops_loop.guard_duty({}, fast)
     lines = (tmp_path / "OPS_LOOP.log").read_text().splitlines()
-    assert len(lines) == 1 and lines[0].endswith("\tslow\ttook 61.0s"), lines
+    assert len(lines) == 1 and re.search(r"\tslow\ttook 61\.0s cpu \d+\.\ds$", lines[0]), lines
+
+
+def test_a_duty_over_thirty_cpu_seconds_logs_even_when_fast(tmp_path, monkeypatch):
+    from swarm import ops_loop
+    monkeypatch.setattr(ops_loop, "ROOT", tmp_path); monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(ops_loop, "_guard", lambda st, duty, day=None: duty(st))
+    monkeypatch.setattr(ops_loop.time, "monotonic", lambda: 0.5)   # wall 0.0 s: far under 60
+    def fake_times():
+        fake_times.n = getattr(fake_times, "n", 0) + 1
+        return (0.0, 0.0, 30.5, 0.0) if fake_times.n % 2 == 0 else (0.0, 0.0, 0.0, 0.0)
+    monkeypatch.setattr(ops_loop.os, "times", fake_times)
+    ops_loop.guard_duty({}, lambda st: "")
+    lines = (tmp_path / "OPS_LOOP.log").read_text().splitlines()
+    assert len(lines) == 1 and re.search(r"cpu 30\.5s$", lines[0]), lines
 
 
 def test_a_job_taken_at_once_waited_zero():

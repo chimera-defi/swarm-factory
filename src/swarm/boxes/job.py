@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
+from swarm.core.config import git_process as _git
 from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
@@ -48,10 +49,6 @@ while alive(pid):
     time.sleep(1)
 print("box-resources mem_kb=%d cpu_s=%.2f t0=%d" % (peak, cpu, t0))
 """
-
-
-def _git(d, *a, **k):
-    return subprocess.run(["git", "-C", str(d), *a], capture_output=True, **k)
 
 
 def _has(tree, ref):

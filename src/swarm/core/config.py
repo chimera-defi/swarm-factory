@@ -480,6 +480,12 @@ def lane_held(holds, lane, L=None, now=None):
     return hold_until(holds, lane, L) > (time.time() if now is None else now)
 
 
+def git_process(repo, *args, config=(), **kwargs):
+    """Run git with captured output. Callers choose decoding, timeouts and failure handling."""
+    cmd = ["git", *(x for c in config for x in ("-c", c)), "-C", str(repo), *args]
+    return subprocess.run(cmd, capture_output=True, **kwargs)
+
+
 def git_writes(args):
     """True when this git argv mutates refs or worktrees: the subcommand after git and its options, branch flags included."""
     toks = [str(x) for x in args]
@@ -740,7 +746,7 @@ def _tier_entries(L):
 
 def _git_rc(repo, *a, timeout=600):
     """(returncode, stdout+stderr stripped) of one git command; (124, message) when it cannot run."""
-    try: r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=timeout)
+    try: r = git_process(repo, *a, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired): return 124, "git unavailable or timed out"
     return r.returncode, (r.stdout + r.stderr).strip()
 

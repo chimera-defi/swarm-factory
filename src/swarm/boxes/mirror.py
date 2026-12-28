@@ -1,6 +1,7 @@
 """The box's same-path mirror (box/mirror_sync.py writes it, box/samepaths.sh links it into each job's private home):
 whether one host path reads the same on the box. Nothing is assumed: no manifest read from the box means nothing is mirrored."""
 import contextlib, fcntl, hashlib, json, os, pathlib, re, shlex, subprocess, sys, time
+from swarm.core.config import git_process
 from swarm.core import pools, settings
 
 HOOK, CONF = "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
@@ -35,7 +36,8 @@ def manifest(ssh):
 
 
 def _git(repo, *a, data=None):
-    try: return subprocess.run(["git", "-C", str(repo), *a], input=data, capture_output=True, text=True, timeout=60)
+    """Return a failed process on timeout so callers can inspect its status."""
+    try: return git_process(repo, *a, input=data, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired): return subprocess.CompletedProcess(a, 1, "", "")
 
 

@@ -255,3 +255,14 @@ def test_add_reports_every_problem_at_once(swarm_stack, tmp_path, capsys):
     for want in ("cwd is not a directory", "lane 'nosuch' unknown", "--priority must be an integer", "--by 'has space'"):
         assert want in msg, msg
     assert not (st.root / "queue" / "multi.md").exists()
+
+
+def test_bad_by_cannot_queue_split_parts(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack, {"free": lane(brief_max=500)})
+    f = tmp_path / "badby.md"
+    f.write_text(_brief(mkrepo(tmp_path / "repo"), "".join(f"Part {i} has its own unique line of enough length to overflow the lane limit.\n" for i in range(20))))
+    args = _ns(f, "badby")
+    args.by = "invalid name"
+    with pytest.raises(SystemExit, match="--by"):
+        sw.cmd_add(args)
+    assert not list((st.root / "queue").glob("badby*"))

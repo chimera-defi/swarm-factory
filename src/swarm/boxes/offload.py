@@ -181,6 +181,9 @@ def offload_why(lane, task=None, tree=None):
     if limit < 0: limit = (os.cpu_count() or 1) * float(settings.get("tick.offload_load_frac", pools.R))
     if os.getloadavg()[0] > limit: return "load"
     if len(HOST) >= min(settings.get("tick.offload_jobs", pools.R), _run.host_jobs_max()): return "host jobs"
+    if (task and pools.box_limited(lane, "ssh") and "agent37" in provider_names()
+            and not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only"))
+            and agent37_open() and A37_SLOTS.free()): return "ssh box limited"
     return (heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "")) if task else ""
 class SshBusy(Exception): """A job sent to the box only for its free slot found it taken or unreachable: it stays on the host."""
 def ssh_first(lane, task, tree):

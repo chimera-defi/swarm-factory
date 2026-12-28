@@ -654,8 +654,9 @@ WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})(?:@[\
 
 
 def _git(repo, *args, timeout=15):
+    """Keep stdout even on failure and use status 1 when git cannot run."""
     try:
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=timeout)
+        r = _config.git_process(repo, *args, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip()
     except (OSError, subprocess.TimeoutExpired): return 1, ""
 

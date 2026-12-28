@@ -9,6 +9,7 @@ import re
 import subprocess
 import threading
 from swarm.core import brief as _brief
+from swarm.core.config import git_process
 
 __all__ = [
     "archive_branch",
@@ -137,14 +138,13 @@ def report_only_or_empty(repo, branch, main, report_file=None, requested=()):
 
 def run_git(repo_dir, *args, input=None, env=None, timeout=None, text=True, errors=None, config=(), stdin=None):
     """Run git in repo_dir (config: -c entries; input/stdin; text=False keeps bytes); None when it cannot run."""
-    cmd = ["git", *(x for c in config for x in ("-c", c)), "-C", str(repo_dir), *args]
-    kw = {"capture_output": True, "text": text, "check": False}
+    kw = {"text": text, "check": False}
     if errors is not None: kw["errors"] = errors
     if timeout is not None: kw["timeout"] = timeout
     if env is not None: kw["env"] = env
     if input is not None: kw["input"] = input
     elif stdin is not None: kw["stdin"] = stdin
-    try: return subprocess.run(cmd, **kw)
+    try: return git_process(repo_dir, *args, config=config, **kw)
     except (OSError, ValueError, subprocess.TimeoutExpired): return None
 
 

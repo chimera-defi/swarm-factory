@@ -171,12 +171,16 @@ def test_a_private_or_denied_pin_drops_only_when_agent37_is_configured_and_the_l
     assert "host path" in need("path-1", f"Write {home}/out.tsv", {"privacy": "private"}, "work")
     assert need("out-1", "Fix f.", {"privacy": "private", "output": str(home / "out.tsv")}, "work") == "writes a host path"
     assert need("out-2", "Fix f.", {"privacy": "private", "output": "out.tsv"}, "work") == ""
+    assert need("out-2", "Fix f.", {"privacy": "private", "output": str(home / "out.tsv")}, "work") == "writes a host path"
     (repo / "state.db").write_text("x"); (repo / ".git/info/exclude").write_text("state.db\n")
     assert need("live-1", "Count rows in state.db", {"privacy": "private"}, "work") == "", "a read-only live file is copied; the private pin drops for a private-capable lane"
     assert need("live-2", "Edit state.db in place", {"privacy": "private"}, "work") == "brief names a live file"
     monkeypatch.setattr(r.sandbox_a37, "key", lambda: None)
     assert need("nokey-1", "Fix f.", {"privacy": "private"}, "work") == "private brief"
     assert need("nokey-2", "Fix f.", {}, "work") == "repo denied on box"
+    monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda p: True)
+    monkeypatch.setattr(r.sandbox_a37, "key", lambda: "k")
+    assert need("body-marker", "Fix f.\nprivacy: private\n", {}, "work") == "private brief"
 
 
 def test_an_unpinned_private_where_host_brief_takes_the_ssh_box_and_falls_back_to_host_without_a_box(swarm_stack, tmp_path, monkeypatch):

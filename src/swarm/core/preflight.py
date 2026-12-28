@@ -105,8 +105,9 @@ def repair_used(brief_text):
 
 
 def _git(wt, args, timeout):
+    """Preserve whitespace for diff checks and report timeouts as status 124."""
     try:
-        done = subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True, timeout=timeout)
+        done = _config.git_process(wt, *args, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return 124, ""
     return done.returncode, done.stdout
@@ -114,7 +115,9 @@ def _git(wt, args, timeout):
 
 def _changed(wt, base_sha, timeout):
     """({path: status} for the diff from base_sha to the worktree plus untracked files, commit count)."""
-    rc, out = _git(wt, ["diff", "--name-status", "--no-renames", "-z", str(base_sha)], timeout)
+    deadline = time.monotonic() + max(0.05, timeout)
+    def rem(): return max(0.05, deadline - time.monotonic())
+    rc, out = _git(wt, ["diff", "--name-status", "--no-renames", "-z", str(base_sha)], rem())
     changes = {}
     if rc == 0:
         tokens = out.split("\0")
@@ -122,12 +125,12 @@ def _changed(wt, base_sha, timeout):
             status, path = tokens[i].strip(), tokens[i + 1]
             if status and path:
                 changes[path] = status[:1]
-    rc_u, out_u = _git(wt, ["ls-files", "--others", "--exclude-standard", "-z"], timeout)
+    rc_u, out_u = _git(wt, ["ls-files", "--others", "--exclude-standard", "-z"], rem())
     if rc_u == 0:
         for path in out_u.split("\0"):
             if path and path not in changes:
                 changes[path] = "A"
-    rc_c, out_c = _git(wt, ["rev-list", "--count", f"{base_sha}..HEAD"], timeout)
+    rc_c, out_c = _git(wt, ["rev-list", "--count", f"{base_sha}..HEAD"], rem())
     try:
         commits = int(out_c.strip()) if rc_c == 0 else 0
     except ValueError:

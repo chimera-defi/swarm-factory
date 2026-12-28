@@ -3,6 +3,7 @@ and `swarm deploy --back` undoes one. State stays in ROOT. The release a process
 A release also carries a routing.snapshot.json of the live routing config, so `--back` can put it back only while nobody edited it since."""
 import contextlib, fcntl, hashlib, io, os, pathlib, shutil, subprocess, sys, tarfile, time
 
+from swarm.core.config import git_process
 from swarm.core.paths import CODE, ROOT
 
 KEEP = 5
@@ -18,7 +19,8 @@ def _smoke(dst):
 
 
 def _git(root, *a, **k):
-    return subprocess.run(["git", "-C", str(root), *a], capture_output=True, check=True, **k).stdout
+    """Return stdout and raise on a failed release command."""
+    return git_process(root, *a, check=True, **k).stdout
 
 
 def current(root=ROOT):

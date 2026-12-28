@@ -616,6 +616,9 @@ def known_job(tid):
 
 def session_of(tid):
     """The crss session name a brief runs under (`session: NAME`), else None."""
+    try:
+        if actual := (ROOT / "out" / f"{tid}.sessionname").read_text().strip(): return actual
+    except OSError: pass
     p = next((ROOT / d / f"{tid}.md" for d in ("taken", "queue", "done", "queue-parked") if (ROOT / d / f"{tid}.md").exists()), None)
     try: return p and header(p.read_text(errors="replace"))[0].get("session") or None
     except OSError: return None
@@ -1120,7 +1123,7 @@ def cmd_add(a):
         for ln, n in dict.fromkeys(hits): print(f"private {a.file or tid}:{ln} {n} (value withheld)")
         if removed := sorted(k for k, v in load().get("lanes", {}).items() if v.get("privacy") != "any"):
             print(f"private marking removes public-only lanes: {', '.join(removed)}")
-    if stop: notes = []
+    if stop or errs: notes = []
     else: text, notes = brief_fix(text, tid)
     for n in notes:
         print("fixed: " + n)

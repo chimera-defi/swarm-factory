@@ -118,6 +118,8 @@ def private_values(cfg, env_text=""):
     out, home = {}, os.path.expanduser("~")
     plain = PLAIN_WORDS | {str(v).lower() for v in settings.get("export.public", cfg)}
     plain |= {os.path.basename(str(v).rstrip("/")).lower() for v in (cfg.get("repos") or {}).get("public") or []}
+    remote = str(settings.get("export.remote", cfg) or "")   # the public copy's repo name is public by definition
+    if remote: plain.add(re.sub(r"\.git$", "", re.split(r"[/:]", remote.rstrip("/"))[-1]).lower())
     plain |= {str(n).lower() for n in cfg.get("lanes") or {}}   # a lane is named after a public product
     plain |= {str(n).lower() for n in cfg.get("kinds") or {}}   # the kinds of work: build, review, scan
     plain |= {word for key in settings.SETTINGS for word in key.split(".")} | set(config.SITE_NEUTRAL)   # the names of the settings themselves
@@ -302,7 +304,8 @@ def check(out, env_text="", strict=False):
 
 
 def _git(repo, *args):
-    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    """Read archive bytes and turn nonzero exits into export refusals."""
+    r = config.git_process(repo, *args)
     if r.returncode: raise Refused("git " + args[0] + ": " + r.stderr.decode("utf-8", "replace").strip()[-300:])
     return r.stdout
 

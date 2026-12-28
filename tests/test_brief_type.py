@@ -1,12 +1,14 @@
+import pytest
+
 from swarm.core.telemetry import brief_type
 
 
-def test_fix_brief_mentioning_review_is_build():
-    assert brief_type("fix-1", "Fix the parser. The review found a regression in edge cases.") == "build"
-
-
-def test_fix_brief_mentioning_read_only_is_build():
-    assert brief_type("fix-2", "Fix X. The DB is opened read-only.") == "build"
+@pytest.mark.parametrize("job,text", [
+    ("fix-1", "Fix the parser. The review found a regression in edge cases."),
+    ("fix-2", "Fix X. The DB is opened read-only."),
+], ids=["mentions-review", "mentions-read-only"])
+def test_fix_brief_mentioning_review_or_read_only_is_build(job, text):
+    assert brief_type(job, text) == "build"
 
 
 def test_rv_id_is_review():

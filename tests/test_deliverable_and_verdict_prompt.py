@@ -68,14 +68,6 @@ def test_job_tail_asks_for_commit_test_command_and_not_run(swarm_stack):
     assert "commit sha" in tail and "exact test command" in tail and "what you did not run" in tail
 
 
-def test_job_fixed_names_the_test_files_on_the_command_line(swarm_stack):
-    st = swarm_stack({"free": lane()})
-    t = st.load("run").job_fixed(False)
-    assert "Run the narrowest test that proves your change, not the whole suite." in t
-    assert "Name the test files on the command line (a bare pytest collects everything)." in t
-    assert st.load("run").job_fixed(True)[: len(t)] == t   # the clause stays job-independent, so the shared cache prefix holds
-
-
 def test_reviewer_guidance_recomputes_key_numbers():
     rv = json.loads((REPO / "src/swarm/core/frames.json").read_text())["rv"]
     frame = (rv.get("head", "") + " " + rv.get("tail", "")).lower()

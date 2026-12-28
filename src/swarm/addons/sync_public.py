@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 from swarm.addons import export_guard
+from swarm.core.config import git_process
 from swarm.core import notify, paths as _paths, settings
 
 HERE = _paths.CODE
@@ -28,7 +29,8 @@ class MirrorError(Exception):
 
 
 def git(cwd, *args, env=None):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=env)
+    """Use the mirror environment and propagate launch errors."""
+    return git_process(cwd, *args, text=True, env=env)
 
 
 def _tail(text, limit=300):

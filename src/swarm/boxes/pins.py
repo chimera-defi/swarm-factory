@@ -1,7 +1,7 @@
 """Which briefs may run off this host: what a brief names that only this host holds, the files and done reports a box may be sent, and why a pin stays. The runner module arrives through configure()."""
 import functools, glob, os, pathlib, re, time
 from swarm.core import settings
-from swarm.core.brief import allowed_text, without_retry_note
+from swarm.core.brief import allowed_text, parse_headers, without_retry_note
 from . import mirror
 _run = None
 def configure(run_module=None):
@@ -82,7 +82,7 @@ def _need_reason(r):
 def host_need(tid, cwd, body, opts, lane=None):
     body = without_retry_note(body or "")
     a37 = bool(getattr(_run, "sandbox_a37", None) and _run.sandbox_a37.key())
-    key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), lane, a37), time.time()
+    key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), opts.get("output"), lane, a37), time.time()
     if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
     if len(_needs) > 2000: _needs.clear()
     hw = re.search(r"(?im)^host_why:\s*(.*)$", body or "")
@@ -104,7 +104,7 @@ def host_need(tid, cwd, body, opts, lane=None):
             try: can_box = not bb(lane)
             except Exception: can_box = True
         if lane and mirror.lane_may(lane) and can_box and (a37 or not has_tree or _run.sandbox_ssh.allowed(cwd)):
-            if why == "private brief": why = ""
+            if why == "private brief" and (_run.brief_private(body, opts, tid) or parse_headers(body)[0].get("privacy") == "private"): why = ""
             elif why == "repo denied on box" and a37: why = ""
     _needs[key] = (why, now); return why
 
@@ -338,7 +338,7 @@ def _paths(task, tree, home):
     for _o, p, _r in named_mentions(allowed_text(pin_text(body))):
         try: s = p.stat(); named.append((str(p), s.st_mtime_ns, s.st_size))
         except OSError: named.append((str(p), 0, 0))
-    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
+    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("output"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
     if key in _HB: return _HB[key]
     val = _paths_uncached(task, tree, home)
     if val[:2] == (False, True) and (not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) or _run.brief_private(body, task.get("opts"), task.get("id", ""))):

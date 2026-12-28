@@ -1,6 +1,8 @@
 """Reviewer-fix branches with a land verdict land their own code commits (lane/rv* backlog rule)."""
 import time
 
+import pytest
+
 from conftest import git, mkrepo, point_root
 from fixtures_land import add_worktree, land_cfg, make_branch, ready, res_briefs
 
@@ -31,23 +33,13 @@ def test_a_land_verdict_rv_branch_with_fixes_beyond_the_reviewed_branch_lands(sw
     assert (repo / "fix.txt").read_text() == "fix\n"
 
 
-def test_a_fix_verdict_rv_branch_never_lands(swarm_stack, tmp_path):
+@pytest.mark.parametrize("verdict", ["fix", "drop"])
+def test_a_fix_or_drop_verdict_rv_branch_never_lands(verdict, swarm_stack, tmp_path):
     root = swarm_stack({}).root
     from swarm.core.landing import train as merge_train
     point_root(root, merge_train)
     repo = mkrepo(tmp_path / "repo")
-    _orphan_rv(root, repo, "aa", "fix.txt", verdict="fix")
-    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests="true"), now=time.time())
-    assert "lane/rv-aa-swarm: merged" not in out, out
-    assert not (repo / "fix.txt").exists()
-
-
-def test_a_drop_verdict_rv_branch_never_lands(swarm_stack, tmp_path):
-    root = swarm_stack({}).root
-    from swarm.core.landing import train as merge_train
-    point_root(root, merge_train)
-    repo = mkrepo(tmp_path / "repo")
-    _orphan_rv(root, repo, "aa", "fix.txt", verdict="drop")
+    _orphan_rv(root, repo, "aa", "fix.txt", verdict=verdict)
     out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests="true"), now=time.time())
     assert "lane/rv-aa-swarm: merged" not in out, out
     assert not (repo / "fix.txt").exists()
@@ -103,3 +95,23 @@ def test_rv_land_candidates_skip_a_fix_already_ported_to_main(swarm_stack, tmp_p
     git(repo, "add", "fix.txt")
     git(repo, "commit", "-qC", "lane/rv-aa-swarm")
     assert _candidates(root, repo) == []
+
+
+def test_each_land_verdict_rv_branch_lands_its_own_fixes(swarm_stack, tmp_path):
+    """A sibling reviewer branch's commits are its own: they are not taken onto or allowed to block another."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    _orphan_rv(root, repo, "aa", "fix.txt", edit="fix1\n")
+    git(repo, "checkout", "-q", "-b", "lane/rv2-aa-swarm", "lane/aa-swarm")
+    (repo / "fix2.txt").write_text("fix2\n")
+    git(repo, "add", "fix2.txt")
+    git(repo, "commit", "-qm", "reviewer fix2 aa")
+    git(repo, "checkout", "-q", "main")
+    (root / "out" / "rv2-aa.lane-rv2-aa-swarm.log").write_text("VERDICT: land\n")
+    out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests="true"), now=time.time())
+    assert "lane/rv-aa-swarm: merged" in out, out
+    assert "lane/rv2-aa-swarm: merged" in out, out
+    assert (repo / "fix.txt").read_text() == "fix1\n"
+    assert (repo / "fix2.txt").read_text() == "fix2\n"

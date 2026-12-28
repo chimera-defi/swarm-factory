@@ -77,3 +77,12 @@ def test_prose_quoting_the_free_limit_does_not_limit_ssh(swarm_stack, tmp_path, 
     task = {"id": "prose-1", "cwd": str(wt), "brief": "x\n", "opts": {"run": "true"}, "model_eff": "f/m"}
     state, _, _ = offload.sandbox_once("free", task, (str(repo), str(wt), "lane/job-swarm", "HEAD"), st.root / "out" / "prose-1.log", False, timeout=60, branches=())
     assert state != "requeued" and not pools.box_limited("free", "ssh"), "prose is not a provider limit"
+    line = ('timestamp=x level=ERROR run=own message="stream error" providerID=f modelID=m '
+            'error.error="AI_APICallError: Free usage limit reached."')
+    monkeypatch.setattr(offload.job, "run_job", lambda *a, **k: (1, line, "", b""))
+    tree = (str(repo), str(wt), "lane/job-swarm", "HEAD")
+    state, _, _ = offload.sandbox_once("free", task, tree, st.root / "out" / "limit.log", False, timeout=60, branches=())
+    assert pools.box_limited("free", "ssh")
+    assert state == "requeued"
+    monkeypatch.setattr(offload.os, "getloadavg", lambda: (0, 0, 0))
+    assert offload.offload_why("free", task, tree) == "ssh box limited"

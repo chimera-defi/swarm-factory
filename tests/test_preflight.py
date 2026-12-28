@@ -299,3 +299,13 @@ def test_preflight_stats_counts_both_arms_with_reviews_and_retries(tmp_path, mon
     assert on["fresh_tokens_per_landed_job"] == 190, on
     assert on["failures"] == {"syntax": 2} and on["repairs_worked"] == 1
     assert control["jobs"] == 1 and control["landed"] == 1 and control["fresh_tokens_per_landed_job"] == 200
+
+
+def test_changed_git_calls_share_one_budget(tmp_path, monkeypatch):
+    from swarm.core import preflight
+    seen = []
+    ticks = iter((0, 1, 2, 3))
+    monkeypatch.setattr(preflight.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(preflight, "_git", lambda wt, args, timeout: (seen.append(timeout) or 0, ""))
+    preflight._changed(tmp_path, "HEAD", 5)
+    assert seen == [4, 3, 2]

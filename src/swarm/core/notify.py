@@ -67,7 +67,9 @@ def _has_key(crss, run_notice):
     return supported
 
 def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, key=None):
-    """True when `crss send` exits 0; exit 1/2, no session command, a missing one or a timeout is False."""
+    """An UNVERIFIED paste was sent already. Retrying it can duplicate the message."""
+    def delivered(r):
+        return r.returncode == 0 or (r.returncode == 1 and (r.stdout or "").startswith("UNVERIFIED"))
     if not crss: return False
     env = {"env": {**os.environ, "CRSS_NO_BUS_MIRROR": "1"}} if no_bus_mirror else {}
     argv = [crss, "send", session, msg]
@@ -80,10 +82,10 @@ def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, ke
             _KEY_CACHE[crss] = False   # another program: one cached check, then send as before
             argv = [crss, "send", session, msg]
         else:
-            return r.returncode == 0
+            return delivered(r)
     try: r = run_notice(argv, strict=True, capture_output=True, text=True, timeout=timeout, **env)
     except (OSError, subprocess.TimeoutExpired): return False
-    return r.returncode == 0
+    return delivered(r)
 
 def sent(target, rec):
     """True when every channel target needs is already marked in rec."""
@@ -553,7 +555,7 @@ def pending_bases():
     return out
 
 def send_crss(session, msg, no_bus_mirror=False, key=None):
-    return crss_send(CRSS, run_notice, session, msg, timeout=CALL_TIMEOUT_S, no_bus_mirror=no_bus_mirror, key=key)
+    return crss_send(CRSS, run_notice, session, msg, timeout=20, no_bus_mirror=no_bus_mirror, key=key)
 
 def live_match(name, live):
     if not name or not live: return None

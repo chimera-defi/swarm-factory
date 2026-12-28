@@ -232,7 +232,7 @@ class Pass:
             if v.get("state") == "main-moved": return (-1, 0, br)   # main moved at its last merge: closest to landing, before new work
             tried = v.get("tried", 0) or 0
             requeue = v.get("state") in ("resolving", "rv-conflict") and v.get("res_id")
-            if v.get("state") == "waiting-resolver": return (2, v.get("since") or 0, br)   # a waiting conflict takes the free slot oldest first
+            if v.get("state") == "waiting-resolver": return (-1, 1, v.get("since") or 0, br)   # a waiting conflict takes the free slot oldest first, ahead of new work
             if requeue or tried:
                 return (3 if requeue else 1, tried, _conflict_count(repo, base_ref, br, _fork(repo, br, base_ref) if is_pr else None), br)
             age = git(repo, "log", "-1", "--format=%ct", br) or "0"
@@ -278,6 +278,8 @@ class Pass:
             conflicts = run.conflicts
             if self.is_auto(repo):
                 run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts)
+            # Stack probing skips known conflicts. Keep them ahead of newly discovered ones.
+            conflicts.update(x[0] for x in run.approved if self.st["branches"].get(x[0], {}).get("state") == "waiting-resolver")
             # stack order, so each merge gives a tree already tested; the stack's conflicts next: they need no test slot, so a full stack cannot starve a resolver
             run.approved.sort(key=lambda x: run.passed.index(x[0]) if x[0] in run.passed else len(run.passed) + (x[0] not in conflicts))
             fits = lambda: run.approved and (run.count < self.per_tick or run.approved[0][0] in conflicts)
@@ -385,7 +387,7 @@ class Pass:
     def skip_unchanged(self, b):
         """Nothing to do when the branch, main and reviews are as last time, or a park or stale-base answer still holds."""
         st, repo, branch, brst, main = self.st, b.repo, b.branch, b.brst, b.main
-        b.reviews = _review_branches(repo, self.root, b.job_tid) if b.approved and not (b.rv_resolve and b.from_resolver) else []
+        b.reviews = _review_branches(repo, self.root, b.job_tid) if b.approved and not (b.rv_resolve and b.from_resolver) and not branch.startswith(("lane/rv-", "lane/rv2-")) else []
         b.rvkey = brst.get("rv", "") if b.rv_resolve and b.from_resolver else ",".join(sha for _, sha in b.reviews)
         b.sha_main = git(repo, "rev-parse", main)
         b.cand_sha = git(repo, "rev-parse", b.candidate)
@@ -551,7 +553,7 @@ class Pass:
                      note="train branch holds none of the lane branch's commits")
             b.run.count -= 1
             return True
-        refs, asked, brief = _review_refs(repo, self.root, b.job_tid), requested_files(_brief_text(self.root, b.tid)), _brief_text(self.root, b.tid)
+        refs, asked, brief = ([] if branch.startswith(("lane/rv-", "lane/rv2-")) else _review_refs(repo, self.root, b.job_tid)), requested_files(_brief_text(self.root, b.tid)), _brief_text(self.root, b.tid)
         has_code = lambda tip: any(not REPORT_FILE.search(f) for f in git(repo, "diff", "--no-renames", "--name-only", f"{candidate}...{tip}").splitlines())
         if _report_only_branch(repo, train, main, asked, brief) and not any(has_code(tip) for _br, tip, *_ in refs): return self.report_only(b)
         b.src = git(repo, "rev-parse", candidate)

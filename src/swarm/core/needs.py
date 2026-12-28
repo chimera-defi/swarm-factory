@@ -127,6 +127,10 @@ def install(lanes, everything=False, dry=False):
         if not (everything or row["role"] == "needed" or row["name"] in wanted) or found(row)[0]: continue
         cmd = row["install"]
         if not cmd: print(f"{row['name']}: no public install command, install it by hand"); continue
+        if row["name"] == "systemd-session" and os.geteuid() == 0 and os.environ.get("SUDO_USER", "root") not in ("", "root"):
+            cmd = ('uid=$(id -u -- "$SUDO_USER") && loginctl enable-linger "$SUDO_USER" && '
+                   'runuser -u "$SUDO_USER" -- env XDG_RUNTIME_DIR="/run/user/$uid" '
+                   'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" systemctl --user start basic.target')
         if os.geteuid() != 0 and cmd.startswith(("apt-get ", "loginctl ")): cmd = "sudo " + cmd
         print(f"install {row['name']}: {cmd}", flush=True)
         if not dry and subprocess.run(["bash", "-c", cmd]).returncode: print(f"{row['name']}: install failed"); failed += 1

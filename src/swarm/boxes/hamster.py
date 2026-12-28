@@ -208,6 +208,7 @@ def field(obj, keys):
 
 
 def _git(cwd, *args):
+    """Return status 124 and a diagnostic when the sandbox git command cannot run."""
     r = _landing_state.run_git(cwd, *args, timeout=GIT_TIMEOUT)
     return r if r is not None else subprocess.CompletedProcess(["git", "-C", str(cwd), *args], 124, "", "git timed out")
 

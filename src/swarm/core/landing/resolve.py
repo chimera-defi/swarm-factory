@@ -19,6 +19,7 @@ def _run(repo, *a, timeout=900):
     return landing_state.run_rc(repo, *a, timeout=timeout, config=_CFG)
 
 def _git(repo, *a):
+    """Use the train identity and keep combined output on success."""
     rc, out = _run(repo, *a)
     return out if rc == 0 else ""
 

@@ -112,10 +112,34 @@ def test_failed_release_is_retried_by_the_next_readiness_check(box, monkeypatch)
     n, failed = ssh.release_leftovers(live)
     assert n == 0 and failed == ["job7.abc123.jx"]
     pend = live / "ssh_release_pending"
-    assert pend.exists() and pend.read_text().split() == ["job7", "abc123"], pend.read_text()
+    assert pend.exists() and pend.read_text().split()[:2] == ["job7", "abc123"], pend.read_text()
     before = len(jobctl.read_text().splitlines())
     monkeypatch.delenv("FAKE_RELEASE_FAIL")
     ssh.down()
     assert pend.read_text() == "", "pending release not retried"
     assert len(jobctl.read_text().splitlines()) > before
     assert jobctl.read_text().splitlines()[-1].endswith("release job7 abc123")
+
+
+def test_pending_release_expiry_and_concurrent_append(box, monkeypatch):
+    ssh, tmp, *_ = box
+    path = tmp / "live" / "ssh_release_pending"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("expired old 1\nlegacy valid\n")
+    calls = []
+    def release(action, user, token, timeout):
+        calls.append((user, token))
+        ssh.record_pending("new", "token")
+    monkeypatch.setattr(ssh, "_jobctl", release)
+    assert ssh._retry_pending() == 1
+    assert calls == [("legacy", "valid")]
+    assert path.read_text().split()[:2] == ["new", "token"]
+
+
+def test_restart_timeout_hides_host(box, monkeypatch, caplog):
+    ssh, *_ = box
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(["ssh", "box.test"], 60)
+    monkeypatch.setattr(ssh.subprocess, "run", timeout)
+    ssh._restart_logind("box.test")
+    assert "box.test" not in caplog.text

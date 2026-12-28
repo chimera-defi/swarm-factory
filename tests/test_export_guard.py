@@ -19,6 +19,12 @@ def test_a_lane_cost_label_is_an_ordinary_word(label):
     assert not found(cfg, f"a job here is {label}, billed as free")
 
 
+def test_the_public_remote_repo_name_is_plain_but_another_deps_repo_is_not():
+    cfg = {"export": {"remote": "git@example.test:org/public-repo.git"}, "ops": {"deps_refresh": ["public-repo", "private-repo"]}}
+    assert not found(cfg, "x = 'public-repo'")
+    assert found(cfg, "x = 'private-repo'") == {"private value (ops.deps_refresh)"}
+
+
 def test_the_example_project_of_the_docs_is_plain():
     cfg = {"landing": {"auto": ["~/workspace/project"]}}
     assert not found(cfg, '"auto": ["~/workspace/project"], cd ~/workspace/project, tmp / "home/workspace/project"')

@@ -150,6 +150,9 @@ def test_mergiraf_attributes_are_not_written_when_the_program_is_missing(tmp_pat
     assert branch_mod._prep_repo(repo) is False
     att = repo / ".git" / "info" / "attributes"
     assert not att.exists() or "merge=mergiraf" not in att.read_text()
+    att.write_text("* merge=mergiraf\n*.csv text\n")
+    assert branch_mod._prep_repo(repo) is False
+    assert att.read_text() == "*.csv text\n"
 
 
 def test_a_run_with_no_token_record_has_unknown_cost():
@@ -196,3 +199,15 @@ def test_report_commands_without_telemetry_say_so_in_one_line(tmp_path):
         r = _run(tmp_path, cfg, bins, *args)
         out = (r.stdout + r.stderr).strip().splitlines()
         assert r.returncode != 0 and len(out) == 1 and "no telemetry" in out[0] and "Traceback" not in out[0], (args, out)
+
+
+def test_sudo_install_starts_the_invoking_users_session(monkeypatch, capsys):
+    monkeypatch.setattr(needs.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("SUDO_USER", "operator")
+    monkeypatch.setattr(needs, "rows", lambda: [needs._row(*next(r for r in needs.PROGRAMS if r[0] == "systemd-session"))])
+    monkeypatch.setattr(needs, "found", lambda row: (False, ""))
+    assert needs.install({}, dry=True) == 0
+    command = capsys.readouterr().out
+    assert 'loginctl enable-linger "$SUDO_USER"' in command
+    assert 'runuser -u "$SUDO_USER"' in command
+    assert "XDG_RUNTIME_DIR=" in command and "systemctl --user" in command

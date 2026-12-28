@@ -5,12 +5,15 @@ import re
 import sqlite3
 import subprocess
 
+from swarm.core.config import git_process
+
 UTC = dt.timezone.utc
 TEST_PATH = re.compile(r"(^|/)tests?/|(^|/)test_[^/]*$")
 
 
 def _git(root, *args):
-    try: r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=60)
+    """Keep trailing whitespace and distinguish failure from empty output."""
+    try: r = git_process(root, *args, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired): return None
     return r.stdout if r.returncode == 0 else None
 

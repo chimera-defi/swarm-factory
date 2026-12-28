@@ -177,6 +177,8 @@ def run_session(lane, task, tree, brief, limit, name):
     try: bf.parent.mkdir(exist_ok=True); bf.write_text(brief); log.write_text("")
     except OSError as e: return f"fail session setup {e}", "-", log.name
     rc, owned, state = None, False, None; started = time.time(); t_start = task.get("t_start") or started
+    record = OUT / f"{tid}.sessionname"
+    record.unlink(missing_ok=True)
     taken = _crss_has(opts.get("session") or name, 30, False)
     if taken and not _crss_own(name, task.get("cwd", "")):
         base = f"{name}-{task['id']}"; name = base; i = 2; taken = False
@@ -189,6 +191,9 @@ def run_session(lane, task, tree, brief, limit, name):
                 log.write_text((r.stdout + r.stderr)[-4000:]); rc = r.returncode; taken = "already exists" in (r.stdout + r.stderr)
             else:
                 owned = True
+                if name != opts.get("session"):
+                    try: record.write_text(name + "\n")
+                    except OSError: pass
                 if keeps_session(task): task["kept"] = True
                 SESSIONS[tid] = (lane, task, tree, name)
                 w = _crss("wait", name, "--timeout", str(max(1, int(limit))))

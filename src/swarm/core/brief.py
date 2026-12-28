@@ -448,8 +448,9 @@ def repair(text: str) -> tuple[str, list[str]]:
     return render(Brief(headers=headers, body=body)), notes
 
 def _git_text(repo, *args):
+    """Missing checkout hints are harmless, so any read failure yields empty text."""
     try:
-        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+        r = _config.git_process(repo, *args, text=True, stdin=subprocess.DEVNULL, timeout=20)
     except (OSError, Exception):
         return ""
     return r.stdout.strip() if r.returncode == 0 else ""

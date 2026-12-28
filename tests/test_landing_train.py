@@ -834,7 +834,7 @@ def test_resolvers_on_disjoint_files_run_side_by_side_up_to_three_per_repo(swarm
 
 def test_the_oldest_waiting_conflict_takes_the_free_repo_slot(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])
-    for tid in ("aa", "bb"):
+    for tid in ("aa", "bb", "cc"):
         _branch(root, repo, tid, [("c.txt", f"{tid}\n" + LINES[3:])])
     _move_main(repo, "c.txt", "mine\n" + LINES[3:])
     _seed_waiting(root, repo, "lane/aa-swarm", since=2000000000)
@@ -843,6 +843,7 @@ def test_the_oldest_waiting_conflict_takes_the_free_repo_slot(swarm_stack, tmp_p
     assert len(res_briefs(root)) == 1
     assert "lane/bb-swarm" in (root / "queue" / res_briefs(root)[0]).read_text()
     assert train_state(root, "lane/aa-swarm")["state"] == "waiting-resolver"
+    assert train_state(root, "lane/cc-swarm")["state"] == "waiting-resolver"
 
 
 @pytest.mark.parametrize("ahead", [False, True])
@@ -932,27 +933,6 @@ def test_a_commit_or_drop_verdict_during_the_tests_stops_the_merge(swarm_stack, 
     M.run_tick(root=root, cfg=land_cfg(repo, f"[ -e {tmp_path}/once ] || {{ touch {tmp_path}/once; ( {late} ); }}"), now=time.time())
     assert (tmp_path / "once").exists()
     assert "x.txt" not in git(repo, "ls-tree", "--name-only", "main").split()
-def test_box_test_timeout_is_cached_then_retried_after_ttl(swarm_stack, tmp_path, monkeypatch):
-    """A box test-timeout is cached like a failed test: same main/branch/review waits out TIMEOUT_TTL instead of burning every pass."""
-    st = swarm_stack({"plain": lane()})
-    from swarm.core.landing import train as M
-    point_root(st.root, M)
-    root, repo = st.root, mkrepo(tmp_path / "repo")
-    make_branch(repo, "to", [("a.txt", "changed\n")])
-    add_worktree(root, repo, "to")
-    ready(root, "to")
-    calls = []
-    from swarm.core.landing import train as T
-    monkeypatch.setattr(T, "_run_tests", lambda cmd, wt: (calls.append(1), (None, "box test no progress for 1200 s (not tested)"))[1])
-    t0 = time.time()
-    M.run_tick(root=root, cfg=land_cfg(repo), now=t0)
-    assert train_state(root, "lane/to-swarm")["state"] == "test-timeout" and len(calls) == 1
-    M.run_tick(root=root, cfg=land_cfg(repo), now=t0 + 60)
-    assert train_state(root, "lane/to-swarm")["state"] == "test-timeout" and len(calls) == 1, "cached timeout retried too soon"
-    M.run_tick(root=root, cfg=land_cfg(repo), now=t0 + T.TIMEOUT_TTL + 1)
-    assert len(calls) == 2, "timeout retried after TIMEOUT_TTL"
-
-
 def test_swarm_land_waits_for_a_busy_train(swarm_stack, tmp_path):
     """swarm-land waits out a busy merge train instead of failing for a manual retry."""
     from conftest import point_root

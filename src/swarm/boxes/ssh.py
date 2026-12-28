@@ -90,26 +90,27 @@ def _restart_logind(h):
     with _restart_lock:
         due = _restart_next.get(h, 0.0)
         if time.monotonic() < due:
-            log.warning("ssh box %s: logind restart skipped, %d s left of the 10-minute hold", h, int(due - time.monotonic()))
+            log.warning("ssh box %s: logind restart skipped, %d s left of the 10-minute hold", _placeless(h, h), int(due - time.monotonic()))
             return
         _restart_next[h] = time.monotonic() + RESTART_EVERY_S
     try:
         r = subprocess.run([*_ssh_base(), "sudo", "-n", "systemctl", "restart", "systemd-logind"], capture_output=True, timeout=60)
         if r.returncode == 0:
-            log.warning("ssh box %s: slow login, logind restarted", h)
+            log.warning("ssh box %s: slow login, logind restarted", _placeless(h, h))
         else:
-            log.warning("ssh box %s: slow login, logind restart refused (exit %d)", h, r.returncode)
+            log.warning("ssh box %s: slow login, logind restart refused (exit %d)", _placeless(h, h), r.returncode)
     except Exception as e:
-        log.warning("ssh box %s: slow login, logind restart failed: %s", h, _clean_msg(str(e)))
+        why = type(e).__name__ if isinstance(e, subprocess.TimeoutExpired) else _clean_msg(str(e))
+        log.warning("ssh box %s: slow login, logind restart failed: %s", _placeless(h, h), why)
 
 
 def _slow_login(h, ok, took):
     """A login slower than LOGIN_SLOW_S: evidence first, restart only then, one log line each time."""
     if took <= LOGIN_SLOW_S: return
     if not ok and took >= LOGIN_MAX_S:
-        log.warning("ssh box %s: no login within %d s, nothing restarted", h, int(LOGIN_MAX_S)); return
+        log.warning("ssh box %s: no login within %d s, nothing restarted", _placeless(h, h), int(LOGIN_MAX_S)); return
     if not _logind_cause():
-        log.warning("ssh box %s: slow login (%.0f s) but logind answers, nothing restarted", h, took); return
+        log.warning("ssh box %s: slow login (%.0f s) but logind answers, nothing restarted", _placeless(h, h), took); return
     _restart_logind(h)
 
 
@@ -134,7 +135,7 @@ def reachable():
     _probe.update(host=h, at=time.time(), ok=ok, error=_placeless(err, h))
     if host() == h:
         if no_login:
-            log.warning("ssh box %s: no login at all within %d s, cannot restart anything", h, int(LOGIN_MAX_S))
+            log.warning("ssh box %s: no login at all within %d s, cannot restart anything", _placeless(h, h), int(LOGIN_MAX_S))
         else:
             _slow_login(h, ok, took)
         _retry_pending()
@@ -278,7 +279,7 @@ def _read_pending(p):
 def _write_pending(p, rows):
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text("".join(f"{u} {t}\n" for u, t in rows))
+    tmp.write_text("".join(" ".join(row) + "\n" for row in rows))
     os.replace(tmp, p)
 
 
@@ -299,25 +300,33 @@ def record_pending(user, token):
     if p is None: return
     p.parent.mkdir(parents=True, exist_ok=True)
     with _edit_pending(p) as rows:
-        if [user, token] in rows: return
-        rows.append([user, token])
+        if any(row[:2] == [user, token] for row in rows): return
+        rows.append([user, token, str(time.time())])
 
 
 def _retry_pending():
-    """Every failed release is retried with its own user and token until it succeeds; persisted, so a restart keeps it."""
+    """Every failed release is retried with its own user and token until success or lease expiry."""
     p = _pending_path()
     if p is None or not p.exists(): return 0
     before = dict(_probe)
-    rows = _read_pending(p)
+    now = time.time()
+    window = int(cfg("lease_s") or 10800)
+    with _edit_pending(p) as pending:
+        for row in pending:
+            if len(row) == 2: row.append(str(now))
+        rows = list(pending)
     ok, done = set(), 0
-    for user, token in rows:
+    for user, token, at in rows:
+        if now - float(at) > window:
+            ok.add((user, token))
+            continue
         try:
             _jobctl("release", user, token, timeout=60); done += 1; ok.add((user, token))
         except Exception:
             pass
     try:
         with _edit_pending(p) as now:
-            now[:] = [r for r in now if tuple(r) not in ok]
+            now[:] = [r for r in now if tuple(r[:2]) not in ok]
     finally:
         _probe.clear(); _probe.update(before)
     return done

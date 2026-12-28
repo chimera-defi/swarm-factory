@@ -197,11 +197,12 @@ def train_tested(branch, repo, st=None):
 ADVERSARIAL_QUESTION = "What input does the new check now let through that the old one stopped?"
 _DOC_DIR = re.compile(r"(?i)(?:^|/)(?:docs?|documentation|man|guides?)(?:/|$)")
 _PROTECTED_DOC = re.compile(
-    r"(?i)(?:^|/)(?:agents\.md|claude\.md|frames\.json|routing\.json|config(?:\.[^/]*)?)(?:/|$)"
-    r"|(?:^|/)(?:rules|prompts|\.claude|\.opencode|skills)(?:/|$)")
+    r"(?i)(?:^|/)(?:agents|claude|frames|routing|config)(?:\.[^/]*)?(?:/|$)"
+    r"|(?:^|/)(?:rules|prompts?|skills|\.claude|\.opencode)(?:\.[^/]*)?(?:/|$)")
 
 
 def _git_read(repo, *args):
+    """Honours the injectable _run hook and --no-optional-locks; not the plain landing.state.run_git."""
     if _run is not None: return _run.git(str(repo), *args) or ""
     try:
         r = subprocess.run(["git", "--no-optional-locks", "-C", str(repo), *args], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -231,10 +232,16 @@ def _prose(f):
     return lf.endswith(".md") or (lf.endswith(".txt") and bool(_DOC_DIR.search(f)))
 
 
+_CODE_SMELL = re.compile(r"(?m)^\s{0,6}(?:import\s+\w|from\s+[\w.]+\s+import|def\s+\w+\s*\(|class\s+\w|function\s*\w*\s*\(|=>|->|lambda\s|SELECT\s|INSERT\s|<\?php|#!)")
+
+
 def docs_only_diff(repo, base, ref):
     """True when base...ref changes only prose .md or docs-directory .txt files and no agent instruction, rule, prompt or config file."""
     files = [f for f in _git_read(repo, "diff", "--no-renames", "--name-only", f"{base}...{ref}").splitlines() if f]
-    return bool(files) and all(_prose(f) and not _PROTECTED_DOC.search(f) for f in files)
+    if not files or not all(_prose(f) and not _PROTECTED_DOC.search(f) for f in files): return False
+    added = "\n".join(ln[1:] for ln in _git_read(repo, "diff", "--no-renames", "-U0", f"{base}...{ref}").splitlines()
+                      if ln.startswith("+") and not ln.startswith("+++"))
+    return not _CODE_SMELL.search(added)
 
 
 def changed_lines(repo, base, ref):
@@ -256,8 +263,9 @@ def _shrink_arm(tid):
 
 
 def docs_review_skip(repo, base, ref, tid):
-    """True when base...ref is prose docs only, never sensitive, and shrinking applies to tid."""
-    return _shrink_arm(tid) and docs_only_diff(repo, base, ref) and not sensitive_diff(repo, base, ref)
+    """True when base...ref is prose docs only, never sensitive, and the 974 arm skips its review."""
+    return (_shrink_arm(tid) and docs_only_diff(repo, base, ref) and not sensitive_diff(repo, base, ref)
+            and (changed_lines(repo, base, ref) or 0) > 0)
 
 
 def tiny_review(repo, base, ref, tid):

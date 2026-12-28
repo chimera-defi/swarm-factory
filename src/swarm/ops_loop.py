@@ -199,16 +199,18 @@ _flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, _o
 
 _guard = guard_duty
 SLOW_DUTY_S = 60
+CPU_DUTY_S = 30
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     wall, cpu = time.monotonic(), sum(os.times()[:4])
     try: return _guard(st, duty, day)
     finally:
         took = time.monotonic() - wall
+        cpu_s = sum(os.times()[:4]) - cpu
         if not DRY:
-            tele().log_step(duty.__name__, took, sum(os.times()[:4]) - cpu)
-            if took > SLOW_DUTY_S:
-                try: log_line(duty.__name__, f"took {took:.1f}s")
+            tele().log_step(duty.__name__, took, cpu_s)
+            if took > SLOW_DUTY_S or cpu_s > CPU_DUTY_S:
+                try: log_line(duty.__name__, f"took {took:.1f}s cpu {cpu_s:.1f}s")
                 except OSError: pass
 
 _queued = []

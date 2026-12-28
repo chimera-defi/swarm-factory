@@ -98,7 +98,8 @@ def search_hint(L):
     if not L.get("search") or not tools.of(L).checkout: return ""
     return f"\nWeb search (use it when a fact is not in the repo): {_run.tool('swarm')} search QUERY. Put no code or private names in the query."
 def _git(path, *a, env=None, inp=None):
-    return subprocess.run(["git", "-C", str(path), *a], capture_output=True, text=True, input=inp, env=env)
+    """Pass commit input and environment through and let launch errors propagate."""
+    return _config.git_process(path, *a, text=True, input=inp, env=env)
 
 # One canonical model trailer per swarm commit. A commit that already carries one canonical trailer keeps it,
 # so a -cont job does not re-attribute an earlier lane's work.

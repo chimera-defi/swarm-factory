@@ -70,13 +70,16 @@ def _prep_repo(repo):
     # mergiraf's conflict fallback calls `git merge-file --diff-algorithm=histogram` (needs git >= 2.44); without it rerere replay fails
     r = subprocess.run(["git", "merge-file", "--diff-algorithm=histogram", os.devnull, os.devnull, os.devnull], capture_output=True, text=True)
     exe = _mergiraf_exe()
-    if not exe or "unknown option" in r.stdout + r.stderr: return False   # no driver: the attribute would name a missing program
+    ready = bool(exe) and "unknown option" not in r.stdout + r.stderr
     gd = pathlib.Path(git(repo, "rev-parse", "--git-common-dir") or ".git"); gd = gd if gd.is_absolute() else pathlib.Path(repo) / gd
     att = gd / "info" / "attributes"; t = att.read_text() if att.exists() else ""
-    keep = [l for l in t.splitlines() if l != "* merge=mergiraf"]   # the old catch-all line this train wrote
-    want = keep + [x for x in (f"{g} merge=mergiraf" for g in MERGIRAF_GLOBS) if x not in keep]
+    keep = [l for l in t.splitlines() if l != "* merge=mergiraf"]   # the old catch-all line this train wrote; drop it even when mergiraf is missing
+    want = keep + ([x for x in (f"{g} merge=mergiraf" for g in MERGIRAF_GLOBS) if x not in keep] if ready else [])
     if want != t.splitlines():
-        att.parent.mkdir(parents=True, exist_ok=True); att.write_text("\n".join(want) + "\n")
+        if want:
+            att.parent.mkdir(parents=True, exist_ok=True); att.write_text("\n".join(want) + "\n")
+        elif att.exists(): att.unlink()
+    if not ready: return False
     _g(repo, "config", "merge.mergiraf.name", "mergiraf")
     _g(repo, "config", "merge.mergiraf.driver", f"{exe} merge --git %O %A %B -s %S -x %X -y %Y -p %P")
     return True

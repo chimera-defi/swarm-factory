@@ -36,9 +36,11 @@ def test_docs_only_skips_review_but_protected_docs_and_sensitive_docs_do_not(swa
     br, base = _case(run, root, repo, NON_HOLDOUT, [("docs/guide.md", "how to use it\n")])
     assert not list((root / "queue").glob("*.md")), "docs-only prose needs no review"
     assert not run.reviewable_diff(str(repo), base, br, NON_HOLDOUT)
-    for name in ("AGENTS.md", "CLAUDE.md", "rules/r.md", "prompts/p.md", "frames.json", "config/x.md"):
+    for name in ("AGENTS.md", "CLAUDE.md", "rules/r.md", "prompts/p.md", "prompt.md", "rules.md", "frames.json", "config/x.md"):
         _case(run, root, repo, NON_HOLDOUT, [(name, "rule text\n")])
         assert (root / "queue" / f"rv-{NON_HOLDOUT}.md").exists(), name
+    _case(run, root, repo, NON_HOLDOUT, [("docs/code.md", "def example(): pass\n")])
+    assert (root / "queue" / f"rv-{NON_HOLDOUT}.md").exists()
     _case(run, root, repo, NON_HOLDOUT, [("docs/n.md", "export the PRIVACY_MARKERS list\n")])
     assert (root / "queue" / f"rv-{NON_HOLDOUT}.md").exists(), "sensitive docs keep their review"
 
