@@ -451,7 +451,7 @@ def _systemd_unit_paths():
     paths = []
     def add(raw):
         raw = raw.strip()
-        while raw[:1] in "-@+!:":
+        while raw and raw[0] in "-@+!:":
             raw = raw[1:]
         if not raw: return
         raw = raw.replace("%h", home)

@@ -597,7 +597,7 @@ unowned = _config.unowned
 
 def sweep_repos(R):
     repos = R.get("repos") or {}
-    names = [*(repos.get("public") or []), *(repos.get("private") or []),
+    names = [*(repos.get("public") or []), *(repos.get("safe") or []), *(repos.get("private") or []),
              *(os.path.basename(str(p).rstrip("/")) for p in (repos.get("extra_private") or []))]
     return [n for n in dict.fromkeys(names) if n not in unowned(R)]
 

@@ -7,7 +7,7 @@ from swarm.core.paths import ROOT, only_installed
 CONF = load()
 R = CONF["repos"]
 DOCS_LANE = (CONF["kinds"].get("docs") or ["any"])[0]
-W, PUBLIC, PRIVATE, EXTRA = os.path.expanduser(R.get("workspace") or ""), R.get("public") or [], R.get("private") or [], R.get("extra_private") or []
+W, PUBLIC, SAFE, PRIVATE, EXTRA = os.path.expanduser(R.get("workspace") or ""), R.get("public") or [], R.get("safe") or [], R.get("private") or [], R.get("extra_private") or []
 UNOWNED = set(R.get("unowned") or [])
 KIND = {
     "hunt": "Bug hunt: take the single file with the most changes in the last day (git log --since=1.day --name-only; none changed: stop and report none). Find one real bug in it, reproduce it, fix it, commit. Report only what you reproduced. ONE module only, under 20 minutes. Run only the test file your diff touches, never the whole suite. Commit each fix at once.",
@@ -175,7 +175,7 @@ def main(round=None, kinds=None):
     if unknown := sorted((ONLY or set()) - set(KIND) - {""}): raise SystemExit(f"fill.py: unknown kind {', '.join(unknown)} (kinds: {', '.join(KIND)})")
     OWNED = owned()
     REFUSED.clear(); WHY.clear()
-    n = sum(add(f"{k}-{r}", os.path.join(W, r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in PUBLIC for k in KIND if k not in skip_kinds())
+    n = sum(add(f"{k}-{r}", os.path.join(W, r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in [*PUBLIC, *SAFE] for k in KIND if k not in skip_kinds())
     for r, cwd in [*((r, os.path.join(W, r)) for r in PRIVATE), *((os.path.basename(p), p) for p in EXTRA)]:
         n += sum(add(f"{k}-{r}", cwd, "any", KIND[k]) for k in ("hunt", "gaps", "audit", "slim", "sec", "perf", "edge"))
     if n:

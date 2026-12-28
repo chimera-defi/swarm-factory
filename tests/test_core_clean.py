@@ -160,7 +160,7 @@ def test_tidy_keeps_worktrees_named_by_systemd_user_units(env, monkeypatch, tmp_
     ef = wt(root, repo, "ef", merged=True)
     gone = wt(root, repo, "gone", merged=True)
     (ud / "svc.service").write_text(f"[Service]\nWorkingDirectory=%h/../swarm/work/wd\nEnvironmentFile=-%h/../swarm/work/ef/env\n")
-    (ud / "svc.service.d" / "drop.conf").write_text(f"[Service]\nExecStartPre=-/usr/bin/true {ex}\nExecStart=/bin/sh %h/../swarm/work/ex/run.sh\n")
+    (ud / "svc.service.d" / "drop.conf").write_text(f"[Service]\nExecStartPre=-/usr/bin/true {ex}\nExecStart=/bin/sh %h/../swarm/work/ex/run.sh -\n")
     monkeypatch.setenv("HOME", str(home))
     clean.tidy({}, dry=False, conf=CONF, env=e)
     for w in (wd, ex, ef):
