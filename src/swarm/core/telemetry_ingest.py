@@ -1,5 +1,5 @@
 """Reading finished jobs into rows: STATUS events, opencode sessions and box logs, plus the token-usage study. telemetry.py's own names are read through `_T`; parsers, views and schema SQL are imported directly."""
-import collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
+import bisect, collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
 import time as _time
 
 from swarm.core import brief as _brief
@@ -540,16 +540,17 @@ def fill_review_links(con, cut=None):
         base = CHAIN.sub("", tgt)
         links.setdefault(base, []).append(job)
         order.setdefault(job, ended or "")
-    n = 0
-    for base, ids in links.items():
-        ids = sorted(set(ids), key=lambda j: (order.get(j) or "", j))
-        want = ",".join(ids)
-        cur = con.execute("UPDATE jobs SET review_job_id=? WHERE review_job_id IS NULL AND job=?", (want, base))
-        n += cur.rowcount
-        cur = con.execute("UPDATE jobs SET review_job_id=? WHERE review_job_id IS NULL AND job LIKE ?", (want, base + "-%"))
-        n += cur.rowcount
+    want = {}
+    for rank, (base, ids) in enumerate(links.items()):
+        want[base] = (rank, ",".join(sorted(set(ids), key=lambda j: (order.get(j) or "", j))))
+    ups = []   # one pass over the rows: an UPDATE per base scanned the whole table each time
+    for rid, job in con.execute("SELECT id, job FROM jobs WHERE review_job_id IS NULL AND job IS NOT NULL").fetchall():
+        parts = job.split("-")
+        hits = [want[p] for i in range(1, len(parts) + 1) if (p := "-".join(parts[:i])) in want]
+        if hits: ups.append((min(hits)[1], rid))
+    con.executemany("UPDATE jobs SET review_job_id=? WHERE id=?", ups)
     con.commit()
-    return n
+    return len(ups)
 
 
 def backfill_stamps(con, cut):
@@ -576,19 +577,31 @@ def fill_live(con, root):
         if gdir and not os.path.isabs(gdir): gdir = str(pathlib.Path(root) / gdir)
     except Exception:
         gdir = ""
+    if not gdir: return 0
+    todo = [(brief, sha) for brief, repo, sha in con.execute("SELECT brief_id, repo, merge_sha FROM lands WHERE outcome IS NULL AND coalesce(merge_sha,'')<>'' AND live_ts IS NULL").fetchall()
+            if repo and os.path.realpath(repo) == os.path.realpath(gdir)]
+    if not todo: return 0
+    # one read of the commit graph and one batch resolve: a git call per landed row and deploy never finishes
+    names = sorted({name for _ts, name in deploys} | {sha for _b, sha in todo})
+    try:
+        graph = subprocess.run(["git", "-C", str(root), "rev-list", "--parents", "--all"], capture_output=True, text=True, timeout=120).stdout
+        found = subprocess.run(["git", "-C", str(root), "cat-file", "--batch-check=%(objectname)"], input="".join(x + "^{commit}\n" for x in names),
+                               capture_output=True, text=True, timeout=120).stdout.splitlines()
+    except Exception:
+        return 0
+    full = {x: out for x, out in zip(names, found) if " " not in out}
+    parents = {c: p for c, *p in (line.split() for line in graph.splitlines())}
+    first = {}   # commit: time of the first deploy whose release holds it
+    for ts, name in deploys:
+        stack = [full.get(name)]
+        while stack:
+            c = stack.pop()
+            if c in parents and c not in first:
+                first[c] = ts; stack.extend(parents[c])
     n = 0
-    for brief, repo, sha in con.execute("SELECT brief_id, repo, merge_sha FROM lands WHERE outcome IS NULL AND coalesce(merge_sha,'')<>'' AND live_ts IS NULL").fetchall():
-        if not gdir or not repo or os.path.realpath(repo) != os.path.realpath(gdir): continue
-        for ts, name in deploys:
-            try:
-                full = subprocess.run(["git", "-C", str(root), "rev-parse", name + "^{commit}"], capture_output=True, text=True, timeout=60).stdout.strip()
-                rc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", sha, full], capture_output=True, timeout=60).returncode
-            except Exception:
-                continue
-            if rc == 0:
-                cur = con.execute("UPDATE lands SET live_ts=? WHERE brief_id=? AND live_ts IS NULL", (ts, brief))
-                n += cur.rowcount
-                break
+    for brief, sha in todo:
+        ts = first.get(full.get(sha))
+        if ts: n += con.execute("UPDATE lands SET live_ts=? WHERE brief_id=? AND live_ts IS NULL", (ts, brief)).rowcount
     con.commit()
     return n
 
@@ -606,92 +619,80 @@ def _git_log_pairs(cwd, rev_range):
     return out
 
 
-def _revert_of(cwd, main, merge, cache):
-    """The revert commit that took merge out, via proof.reverted(); None when it still stands or git cannot answer."""
-    key = (cwd, main)
-    if key not in cache:
-        from swarm.core.landing import proof as _proof
-        pairs = _git_log_pairs(cwd, f"refs/heads/{main}") if main else []
-        cache[key] = (pairs, [_proof._REVERTS.findall(msg) for _sha, msg in pairs])
-    pairs, revs = cache[key]
-    out, prev = set(), set()
-    for (sha, _msg), r in zip(pairs, revs):   # one pass: reverted(pairs[:i+1]) per i rebuilt the prefix each time
-        if sha == merge: break
-        if sha not in out: out.update(r)
-        if merge in out - prev: return sha
-        prev = set(out)
-    return None
-
-
-def _land_ask(con, brief, job_row_id):
-    for q, a in (("SELECT ask_id FROM jobs WHERE id=? AND ask_id IS NOT NULL AND ask_id<>''", (job_row_id or "",)),
-                 ("SELECT ask_id FROM jobs WHERE brief_id=? AND ask_id IS NOT NULL AND ask_id<>'' ORDER BY ended DESC, rowid DESC LIMIT 1", (brief,))):
-        row = con.execute(q, a).fetchone()
-        if row: return row[0]
-    return None
+def _reverters(repo, root, cache):
+    """{reverted commit: revert commit} on repo's default branch, read once per repo; {} when git cannot answer."""
+    from swarm.core.landing import proof as _proof, restack as _rebase
+    cwd = repo if repo and pathlib.Path(repo).exists() else str(root)
+    if cwd not in cache:
+        try:
+            main = _rebase.default_branch(cwd) or ""
+            cache[cwd] = _proof.reverters(_git_log_pairs(cwd, f"refs/heads/{main}")) if main else {}
+        except Exception:
+            cache[cwd] = {}
+    return cache[cwd]
 
 
 def fill_after_lands(con, root=None):
-    """NULL-only fill of lands after-landing outcomes: reverted_sha (proof.reverted over the repo main log), repaired_brief/repaired_ts (a later landed row naming the same ask or brief within 7 days) and asked_again_ts (a later job on the same ask or brief)."""
-    from bisect import bisect_right
-    from swarm.core.landing import restack as _rebase
+    """NULL-only fill of lands after-landing outcomes: reverted_sha (proof.reverters over the repo main log), repaired_brief/repaired_ts (a later landed row naming the same ask or brief within 7 days) and asked_again_ts (a later job on the same ask or brief)."""
     root = pathlib.Path(root or _T["ROOT"])
     cols = ("brief_id", "repo", "merge_sha", "job_row_id", "ts", "outcome", "reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts")
     have = {r[1] for r in con.execute("PRAGMA table_info(lands)")}
     if not {"reverted_sha", "repaired_brief", "asked_again_ts"} <= have: return 0
-    lands = con.execute(f"SELECT {', '.join(c for c in cols if c in have)} FROM lands WHERE outcome IS NULL ORDER BY ts, brief_id").fetchall()
-    lands = [dict(zip((c for c in cols if c in have), r)) for r in lands]
-    jobs = con.execute("SELECT job, brief_id, ask_id, coalesce(started, queued, ended) ts FROM jobs WHERE coalesce(started, queued, ended) IS NOT NULL").fetchall()
+    cols = [c for c in cols if c in have]
+    lands = [dict(zip(cols, r)) for r in con.execute(f"SELECT {', '.join(cols)} FROM lands WHERE outcome IS NULL ORDER BY ts, brief_id").fetchall()]
+    # every lookup is built once: this runs on each ingest over thousands of landed rows, so no scan or query per pair
+    ask_by_row, ask_by_brief, job_names = {}, {}, collections.defaultdict(list)
     by_ask, by_brief = collections.defaultdict(list), collections.defaultdict(list)
-    land_info = {l["brief_id"]: _land_ask(con, l["brief_id"], l.get("job_row_id")) for l in lands}
-    for job, brief, aid, ts in jobs:
-        by_ask[aid].append((job, brief, ts))
-        by_brief[brief].append((job, brief, ts))
-    git_cache, branch_cache, n = {}, {}, 0
-    eps = []
-    for i, x in enumerate(lands):
-        try: eps.append((_epoch(x["ts"]), i) if x.get("ts") else None)
-        except Exception: eps.append(None)
-    order = [i for e, i in sorted((p for p in eps if p), key=lambda p: (p[0], p[1]))]
-    es = [eps[i][0] for i in order]
-    askA = [land_info.get(lands[i]["brief_id"]) for i in order]
-    jobsA = [by_brief.get(lands[i]["brief_id"], []) for i in order]
-    briefA = [lands[i]["brief_id"] or "" for i in order]
+    for rid, job, brief, aid, ts in con.execute("SELECT id, job, brief_id, ask_id, coalesce(started, queued, ended) FROM jobs ORDER BY ended DESC, rowid DESC").fetchall():
+        if aid:
+            ask_by_row[rid] = aid
+            ask_by_brief.setdefault(brief, aid)
+        if ts:
+            job_names[brief].append(job or "")
+            by_brief[brief].append(ts)
+            if aid: by_ask[aid].append(ts)
+    for times in (*by_ask.values(), *by_brief.values()): times.sort()
+    asks = [ask_by_row.get(l.get("job_row_id")) or ask_by_brief.get(l["brief_id"]) for l in lands]
+    stamps = [l.get("ts") or "" for l in lands]
+    same_ask = collections.defaultdict(list)
+    for i, aid in enumerate(asks):
+        if aid: same_ask[aid].append(i)
+    offsets, parts, size = [], [], 0   # every landed row's brief and job names in ts order, searched with str.find
     for l in lands:
-        aid, brief, ts, repo, merge = land_info[l["brief_id"]], l["brief_id"], l.get("ts"), l.get("repo") or "", l.get("merge_sha") or ""
+        part = "\n".join([l["brief_id"] or "", *job_names.get(l["brief_id"], [])]) + "\0"
+        offsets.append(size); parts.append(part); size += len(part)
+    offsets.append(size)
+    hay, git_cache, n = "".join(parts), {}, 0
+    for i, l in enumerate(lands):
+        aid, brief, ts, merge = asks[i], l["brief_id"], l.get("ts"), l.get("merge_sha") or ""
         vals = {}
         if not l.get("reverted_sha") and merge:
-            cwd = repo if repo and pathlib.Path(repo).exists() else str(root)
-            if cwd not in branch_cache:
-                try: branch_cache[cwd] = _rebase.default_branch(cwd) or ""
-                except Exception: branch_cache[cwd] = ""
-            main = branch_cache[cwd]
-            try:
-                rev = _revert_of(str(cwd), main, merge, git_cache)
-                if rev: vals["reverted_sha"] = rev
-            except Exception: pass
-        if not l.get("repaired_brief") and ts:
-            t0 = _epoch(ts)
-            lo = bisect_right(es, t0)
-            hi = bisect_right(es, t0 + dt.timedelta(days=7))
-            for k in range(lo, hi):
-                x = lands[order[k]]
-                if x["brief_id"] == brief: continue
-                try: t1 = eps[order[k]][0]
-                except Exception: continue
-                if t1 <= t0: continue
-                if brief in briefA[k] or (aid and askA[k] == aid) or any(
-                        brief in (job or "") for job, _b, _ts in jobsA[k]):
-                    vals["repaired_brief"], vals["repaired_ts"] = x["brief_id"], x["ts"]
-                    break
+            rev = _reverters(l.get("repo") or "", root, git_cache).get(merge)
+            if rev: vals["reverted_sha"] = rev
+        if not l.get("repaired_brief") and ts and brief:
+            try: limit = _tp.iso(_epoch(ts) + dt.timedelta(days=7))
+            except ValueError: limit = ""
+            lo, hi = bisect.bisect_right(stamps, ts), bisect.bisect_right(stamps, limit)
+            hit = None
+            at = hay.find(brief, offsets[lo], offsets[max(lo, hi)])
+            while at >= 0:
+                j = bisect.bisect_right(offsets, at) - 1
+                if lands[j]["brief_id"] != brief: hit = j; break
+                at = hay.find(brief, offsets[j + 1], offsets[hi])
+            peers = same_ask.get(aid, [])
+            for j in peers[bisect.bisect_left(peers, lo):]:
+                if j >= hi or (hit is not None and j >= hit): break
+                if lands[j]["brief_id"] != brief: hit = j; break
+            if hit is not None: vals["repaired_brief"], vals["repaired_ts"] = lands[hit]["brief_id"], lands[hit]["ts"]
         if not l.get("asked_again_ts") and ts:
-            t0 = _epoch(ts)
-            cand = [x[2] for x in (by_ask.get(aid, []) if aid else []) + by_brief.get(brief, []) if x[2] and _epoch(x[2]) > t0]
-            if cand: vals["asked_again_ts"] = min(cand)
+            later = []
+            for times in (by_ask.get(aid, []), by_brief.get(brief, [])):
+                k = bisect.bisect_right(times, ts)
+                if k < len(times): later.append(times[k])
+            if later: vals["asked_again_ts"] = min(later)
         if vals:
             sets = ", ".join(f"{k}=?" for k in vals)
-            cur = con.execute(f"UPDATE lands SET {sets} WHERE brief_id=?", (*vals.values(), brief))
-            n += cur.rowcount
+            n += con.execute(f"UPDATE lands SET {sets} WHERE brief_id=?", (*vals.values(), brief)).rowcount
     con.commit()
     return n
 

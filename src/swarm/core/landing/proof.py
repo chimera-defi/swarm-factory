@@ -114,9 +114,15 @@ _REVERTS = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\b")
 
 def reverted(newest_first):
     """The commits a later revert took back out, from (sha, message) pairs; a revert that was itself reverted takes nothing out."""
-    out = set()
+    return set(reverters(newest_first))
+
+
+def reverters(newest_first):
+    """{commit taken back out: the revert that did it}, in one pass over the same pairs as reverted()."""
+    out = {}
     for sha, msg in newest_first:
-        if sha not in out: out.update(_REVERTS.findall(msg))
+        if sha not in out:
+            for gone in _REVERTS.findall(msg): out.setdefault(gone, sha)
     return out
 
 
