@@ -795,12 +795,13 @@ def pool_yield_targets(lane, now=None):
     if lk == "flat":
         flat_peers = [k for k in peers if _run.routing.is_flat_plan(R["lanes"][k], k)]
         if flat_peers:
-            if cheaper := {k for k in flat_peers if 0 < plan_usd(k) < plan_usd(lane)}: return cheaper   # finish the smallest plans first
             mine, free_mine = quota_ratio(lane, now), eff_cap(lane) - active.get(lane, 0)
             flat_targets = set()
             for k in flat_peers:
                 rk, free_k = quota_ratio(k, now), eff_cap(k) - active.get(k, 0)
                 if rk < mine - 1e-9 or (abs(rk - mine) <= 1e-9 and free_k > free_mine): flat_targets.add(k)
+            if not flat_targets and mine <= 0 and (cheaper := {k for k in flat_peers if 0 < plan_usd(k) < plan_usd(lane) and quota_ratio(k, now) <= mine + 1e-9}):
+                return cheaper   # no reading to pace by: finish the smallest plans first among peers not ahead
             if mine > 1.0 + 1e-9 and flat_targets and over_quota_target(lane, now):   # over its quota target: yield to an able lower-share sibling even below job-fair
                 return flat_targets
     if lane in ready and counts.get(lane, 0) < fair.get(lane, 0): return set()   # starvation guard: below fair share, never yield to a lane ahead

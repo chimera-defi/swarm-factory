@@ -394,6 +394,18 @@ def private_host_warning(text: str) -> str:
     cwd = (headers.get("cwd") or "").strip() or "cwd"
     return f"warning: where: host with privacy: private runs as a jailed job user with no session records under {cwd} (measured n=0), so the run ends ok with nothing to prove it read the private data; use a normal private lane or expect the result to be unverifiable"
 
+def unreadable_host_paths(text: str) -> list[str]:
+    """Host paths named outside cwd by a where: host + privacy: private brief: the jailed job user cannot read them."""
+    headers, _ = parse_headers(text)
+    if (headers.get("where") or "").strip() != "host" or not PRIVATE_HEADER.search(text or ""): return []
+    return outside_host_paths(text, headers.get("cwd", ""))
+
+def unreadable_host_error(text: str) -> str:
+    """Why a where: host + privacy: private brief cannot run: it names host paths its jailed job user cannot read."""
+    paths = unreadable_host_paths(text)
+    if not paths: return ""
+    return f"unreadable host path for where: host with privacy: private (jailed job user sees only its cwd): {', '.join(paths[:3])}; move the data under cwd or use a normal private lane"
+
 def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     """Why this brief would not run as written ([] when it is fine).
 
@@ -418,6 +430,7 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
         err.append(f"by {headers['by']!r} must match [A-Za-z0-9_.:-]+")
     if headers.get("where") not in (None, "host", "sandbox", "sandbox-or-local"):
         err.append("where must be host, sandbox or sandbox-or-local")
+    if why := unreadable_host_error(text): err.append(why)
     try: where_lanes = settings.get("brief.where_without_run_lanes", _config.load())
     except (Exception, SystemExit): where_lanes = settings.SETTINGS["brief.where_without_run_lanes"][0]
     if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") not in where_lanes:

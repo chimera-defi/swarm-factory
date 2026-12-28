@@ -526,7 +526,32 @@ def _fill_trace(con, now=None, days=7):
         if fc:
             cur = con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NULL", (fc, rid))
             n += cur.rowcount
+    n += fill_drop_reasons(con, root)
     con.commit()
+    return n
+
+
+def fill_drop_reasons(con, root=None):
+    """Store the latest dropped.tsv disposition on every matching job's drop_reason (the branch's own record wins); a 'landed' drop is not waste and stays NULL."""
+    try:
+        lines = (pathlib.Path(root or _T["ROOT"]) / "dropped.tsv").read_text(errors="replace").splitlines()
+    except OSError:
+        return 0
+    last = {}
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        c = line.split("\t")
+        br, why = c[0].strip(), (c[1].strip() if len(c) > 1 else "")
+        job = re.sub(r"^[^/]+/", "", br)
+        job = re.sub(r"-(?:swarm|train|rs)$", "", job)
+        if job and job != "-":
+            last[job] = why
+    n = 0
+    for job, why in last.items():
+        val = None if why.lower().startswith("landed") else (why or None)
+        cur = con.execute("UPDATE jobs SET drop_reason=? WHERE drop_reason IS NOT ? AND (job=? OR brief_id=?)", (val, val, job, job))
+        n += cur.rowcount
     return n
 
 

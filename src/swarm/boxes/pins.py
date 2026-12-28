@@ -151,16 +151,39 @@ _READ_AFTER = re.compile(r"(?i)^\s*(?:to|for)\s+(?:a\s+)?(?:read|reading|read[- 
 _NOT_RO = re.compile(r"(?i)(?:\b(?:not|never|no)\s+(?:a\s+)?|\bnon-|n['’]t\s+)$")
 def _says_read_only(text):
     return any(not _NOT_RO.search(text[:m.start()]) for m in _READ_ONLY.finditer(text or ""))
-def _writes(line, m):
+def _clause(line, pos):
+    left = max(line.rfind(x, 0, pos) for x in ".;\n!?") + 1
+    right = min((x for x in (line.find(c, pos) for c in ".;\n!?") if x >= 0), default=len(line))
+    return left, right
+def _write_noun_or_command(line, m):
+    """A word WRITE_MENTION knows as prose or a command name, not as an edit of a file: 'swarm add ETA', 'rejected on add', 'the save path'."""
+    word, before, after = m.group(0).lower(), line[:m.start()].rstrip(), line[m.end():].lstrip()
+    if word.startswith(("add", "drop")) and (re.search(r"(?i)(?:\bswarm|\bgit)\s*$", before) or re.search(r"(?i)\b(?:at|on|during|before|after)\s*$", before)): return True
+    return bool(word.startswith("sav") and re.match(r"(?i)path\b", after))
+def _write_reaches(line, m, raw):
+    """The write word's object is this file: the file after it in the same clause, or an earlier file named by 'it'/'in place'."""
+    spans = list(re.finditer(re.escape(raw), line))
+    if not spans: return True
+    _left, right = _clause(line, m.start())
+    for s in spans:
+        if m.end() <= s.start() < right and s.start() - m.end() <= 120: return True
+        if s.end() <= m.start():
+            between = line[s.end():m.start()]
+            if re.search(r"(?i)(?:\b(?:is|are|was|were|be|been|being|gets?|must|should|needs?)\s+)+\s*$", between): return True
+            after = line[m.end():right]
+            if re.match(r"(?i)\s*(?:[\w-]+\s+){0,3}?(?:to\s+)?(?:it|there)\b", after) or re.search(r"(?i)\bin place\b", after): return True
+    return False
+def _writes(line, m, raw):
     if _negated(line, m.start()): return False
     clause = re.split(r"[.;\n!?]", line[:m.start()])[-1][-32:]
     after = re.split(r"[.;\n!?]", line[m.end():])[0][:40]
     if _says_read_only(clause) or _READ_AFTER.match(after) or re.match(r"(?i)^\s*(?:is|are)\s+read[- ]?only\b", after): return False
-    return True
+    if m.group(0).lower().startswith("touch"): return True
+    return not _write_noun_or_command(line, m) and _write_reaches(line, m, raw)
 def reads_only(text, raw, p):
-    """Every line that names the file only reads it: a real write word on any such line means a copy would lose the work."""
+    """Every line that names the file only reads it: a write word whose object is that file on any such line means a copy would lose the work."""
     lines = [l for l in (text or "").splitlines() if raw in l or any(q == p for _, q, _ in named_mentions(l))]
-    return bool(lines) and not any(_writes(l, m) for l in lines for m in WRITE_MENTION.finditer(l))
+    return bool(lines) and not any(_writes(l, m, raw) for l in lines for m in WRITE_MENTION.finditer(l))
 def box_denied(p):
     """The box deny list against this file's path and, inside a git repo, its common dir and origin url."""
     try: return _run.sandbox_ssh.denied(p)

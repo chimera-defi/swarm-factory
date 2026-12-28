@@ -53,6 +53,10 @@ def names(rid, ids, rids):
     return rid in rids or any(rx.search(i) or own.search(i) for i in ids)
 
 
+FAMILY = re.compile(r"^(?:refill|rv2?|rvb?|rbb?|rb|resb?|res|land)-", re.I)
+NO_WORK = ("no-change", "commits=0")
+
+
 def brief_rid(bid, text):
     m = re.search(r"(?im)^campaign:[ \t]*asks[ \t]+([0-9A-Za-z]+)", text)
     return m[1] if m else _queue.ask_rid_of(bid, text)
@@ -66,12 +70,15 @@ def passed_job(r):
 
 
 def jobs(env):
-    """(live ids, their ask rows, passed ids, their ask rows)."""
+    """(live ids, their ask rows, passed ids, their ask rows, every passed id)."""
+    rows = env.sw.status_rows(14 * 24)
     live = {f.stem: f for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
-    passed = {r[2] for r in env.sw.status_rows(14 * 24) if len(r) > 3 and passed_job(r)}
+    passed = {r[2] for r in rows if len(r) > 3 and passed_job(r) and not FAMILY.match(r[2])
+              and not any(w in " ".join(r[4:]) for w in NO_WORK)}
     live_rids = {brief_rid(i, env.read(f)) for i, f in live.items()}
     done_rids = {brief_rid(i, env.read(env.ROOT / "done" / f"{i}.md")) for i in passed}
-    return set(live), live_rids - {None}, passed, done_rids - {None}
+    full = {r[2] for r in rows if len(r) > 3 and r[3] in ("ok", "noop", "no_work")}
+    return set(live), live_rids - {None}, passed, done_rids - {None}, full
 
 
 def reports():
@@ -130,7 +137,7 @@ def probe_nochange(env, rid):
 
 def rows(env, st, now, busy, stamp):
     """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> ({session: [row]}, ids, skips)."""
-    live, live_rids, passed, done_rids = busy
+    live, live_rids, passed, done_rids, _ = busy
     sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
     book, woke, ids, skips = st.setdefault("rows", {}), {}, [], {}
     cap = int(_config.burn("row_cap", ROW_CAP))
@@ -160,7 +167,7 @@ def rows(env, st, now, busy, stamp):
 
 def leftovers(env, st, now, busy):
     """Jobs that ended requeued, bounced or stopped with no successor go back on the queue, up to LEFT_CAP."""
-    live, _, passed, _ = busy
+    live, _, _, _, passed = busy
     done = {env.base(i) for i in passed} | {env.base(i) for i in live}
     book, pick = st.setdefault("left", {}), {}
     for r in env.drop_rows():

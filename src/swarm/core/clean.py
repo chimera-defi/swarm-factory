@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -443,6 +444,82 @@ def _tidy_pressure(conf, env=None):
     return free_pct, work_gb, bool(history.disk_hold(env.root, conf)) or work_gb > float(conf["work_max_gb"])
 
 
+def _systemd_unit_paths():
+    """Paths named by user systemd units (with drop-ins), %h expanded, read once per pass."""
+    home = os.path.expanduser("~")
+    base = os.path.join(home, ".config", "systemd", "user")
+    paths = []
+    def add(raw):
+        raw = raw.strip()
+        while raw[:1] in "-@+!:":
+            raw = raw[1:]
+        if not raw: return
+        raw = raw.replace("%h", home)
+        if raw.startswith("~/"): raw = home + raw[1:]
+        if not raw.startswith("/"): return
+        p = os.path.normpath(raw)
+        paths.append(p)
+        rp = os.path.realpath(p)
+        if rp != p: paths.append(rp)
+    seen_dirs = set()
+    stack = [base]
+    while stack:
+        d = stack.pop()
+        rd = os.path.realpath(d)
+        if rd in seen_dirs: continue
+        seen_dirs.add(rd)
+        try: entries = sorted(os.scandir(d), key=lambda e: e.name)
+        except OSError: continue
+        for e in entries:
+            if e.is_dir(follow_symlinks=True):
+                stack.append(e.path)
+            elif e.is_file(follow_symlinks=False) or (e.is_symlink() and not e.is_dir()):
+                try:
+                    text = pathlib.Path(e.path).read_text(errors="replace")
+                except OSError:
+                    continue
+                lines = text.splitlines()
+                joined, hold = [], ""
+                for line in lines:
+                    if hold:
+                        line = hold + line; hold = ""
+                    if line.endswith("\\") and not line.endswith("\\\\"):
+                        hold = line[:-1]; continue
+                    joined.append(line)
+                if hold: joined.append(hold)
+                for line in joined:
+                    s = line.strip()
+                    if not s or s.startswith(("#", ";")) or "=" not in s: continue
+                    key, _, val = s.partition("=")
+                    key, val = key.strip(), val.strip()
+                    if not val: continue
+                    if key == "WorkingDirectory":
+                        try: toks = shlex.split(val)
+                        except ValueError: toks = val.split()
+                        add(toks[0].strip("\"'") if toks else "")
+                    elif key == "EnvironmentFile":
+                        try: toks = shlex.split(val)
+                        except ValueError: toks = val.split()
+                        for t in toks: add(t)
+                    elif key in ("ExecStart", "ExecStartPre"):
+                        try: toks = shlex.split(val)
+                        except ValueError: toks = val.split()
+                        for t in toks: add(t)
+    return tuple(paths)
+
+
+def _unit_protects(paths, p):
+    """True when a unit names a path at or under p."""
+    rp = os.path.realpath(str(p))
+    np = os.path.normpath(str(p))
+    for u in paths:
+        for base in {np, rp}:
+            b = base.rstrip("/") or "/"
+            if u == b or u.startswith(b + "/" if b != "/" else "/"):
+                return True
+    return False
+
+
 class _TidyRun:
     """Accumulators and shared removal actions for one tidy sweep."""
 
@@ -451,6 +528,10 @@ class _TidyRun:
         self.rows, self.kept, self.kept_bytes = [], {}, {}
         self.removed, self.freed, self.wt_removed = 0, 0, 0
         self.repos, self.deferred = set(), []
+        self.unit_paths = _systemd_unit_paths()
+
+    def protected(self, p):
+        return _unit_protects(self.unit_paths, p)
 
     def keep(self, reason, p="", size=None):
         """Record a kept path and its reason."""
@@ -467,6 +548,7 @@ class _TidyRun:
         """Pin and remove one worktree, or record why it was kept."""
         env = self.env
         d = pathlib.Path(d)
+        if self.protected(d): self.keep("systemd unit", d, size); return False
         if size is None: size = env.du(d)
         if self.dry: self.wt_removed += 1; self.gone(d, why, size); return True
         tips = env.reflog_tips(repo, d)
@@ -574,6 +656,7 @@ def _tidy_sweep_worktrees(run, ctx, wts):
     seen_paths = set()
     for d in wts:
         seen_paths.add(os.path.realpath(d))
+        if run.protected(d): run.keep("systemd unit", d, None); continue
         info = tidy_wt(d, ctx.cache, env)
         if not info:
             if tidy_leftover_dir(d, env) and not tidy_busy(d, ctx.c, env):
@@ -624,6 +707,7 @@ def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
             if not rp or not (tmp or ref.startswith("refs/heads/")): continue
             if rp in seen_paths or rp == os.path.realpath(repo) or not os.path.isdir(rp) or os.path.islink(wtp): continue
             seen_paths.add(rp)
+            if run.protected(rp): run.keep("systemd unit", rp, None); continue
             info = tidy_wt(rp, ctx.cache, env)
             if not info or info["dirty"] or info["busy"]: continue
             if not info["merged"] and not (tmp and now - max(int(env.gq(rp, "log", "-1", "--format=%ct") or 0), env.newest(rp)) > 86400): continue
@@ -970,6 +1054,7 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
     taken = list((r0 / "taken").glob("*.md")) if (r0 / "taken").is_dir() else []
     c = {**c0, "stems": [p.stem for p in taken], "texts": [env.read(p) for p in taken]}
     porcelain, removed = env.gq(repo, "worktree", "list", "--porcelain") or "", []
+    unit_paths = _systemd_unit_paths()
     for block in (b for b in porcelain.split("\n\n") if b.strip()):
         lines = block.splitlines()
         wtp = next((l[9:].strip() for l in lines if l.startswith("worktree ")), ""); ref = next((l[7:].strip() for l in lines if l.startswith("branch ")), "")
@@ -978,6 +1063,7 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
         if br not in branches: continue
         rp = os.path.realpath(wtp)
         if rp == os.path.realpath(repo) or not os.path.isdir(rp) or os.path.islink(wtp) or rp in {os.path.realpath(x) for x in c["cwds"]}: continue
+        if _unit_protects(unit_paths, rp): continue
         info = tidy_wt(pathlib.Path(rp), env=env)
         if not info or info["branch"] != br or info["dirty"] or info["busy"] or tidy_busy(pathlib.Path(rp), c, env): continue
         size = env.du(rp)

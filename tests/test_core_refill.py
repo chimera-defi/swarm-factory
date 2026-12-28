@@ -96,6 +96,26 @@ def test_run_adds_nothing_to_a_held_queue(tmp_path):
     assert refill.run(env=env, now=NOW).startswith("held, not empty") and added == []
 
 
+def test_a_passed_check_review_or_no_work_job_does_not_poison_an_open_row(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    rows = [(str(i), f"words {i}", "", cells(str(i))) for i in range(6, 11)]
+    env.open_rows = lambda: iter(rows)
+    (env.ROOT / "done" / "rv-7-x.md").write_text("cwd: /l\nlane: any\ncampaign: asks 7\n")
+    env.sw.status_rows = lambda h: [
+        ["t", "x", "refill-6-12261226", "ok", ""],
+        ["t", "x", "rv-7-x", "ok", "review ok"],
+        ["t", "x", "asks8-noop", "noop", ""],
+        ["t", "x", "asks9-ok", "ok", "commits=0 sha="],
+        ["t", "x", "asks10-work", "ok", "commits=1 sha=a"],
+    ]
+    line = refill.run(env=env, now=NOW)
+    ids = [b for b, _ in added if b.startswith("refill-") and b.split("-")[1].isdigit()]
+    queued = sorted(i.split("-")[1] for i in ids)
+    assert queued == list("6789"), line
+    assert "1 passed job" in line and "refill-10-" not in " ".join(ids), line
+
+
 def test_a_row_naming_unowned_code_anywhere_is_skipped(tmp_path):
     added = []
     env = env_for(tmp_path, added)

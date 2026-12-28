@@ -168,7 +168,8 @@ def test_ops_ingests_before_stalled_landing(tmp_path, monkeypatch):
     monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)   # setattr would write it through to the module it came from
     with pytest.raises(TimeoutError, match="landing stalled"):
         ops_loop.main()
-    assert seen.count(ops_loop.telemetry_tick) == 1
+    tick = next(d for d in ops_loop.duties() if d.__name__ == "telemetry_tick")
+    assert seen.count(tick) == 1
 
 
 def test_hamster_token_estimate_and_measured_reply_never_mixed():

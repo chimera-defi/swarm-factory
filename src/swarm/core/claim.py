@@ -42,7 +42,7 @@ def diff_limit(tool):
     """Longest diff a tool without a checkout is sent, in bytes: its own number, or the name of a runner limit."""
     return tool.diff_max if isinstance(tool.diff_max, int) else getattr(_run, tool.diff_max or "SUBQ_MAX")
 
-def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False):
+def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
     """(mine, the diff a tool without a checkout would get): whether lane's family may claim this brief, owned here for both the scan and the waiting answer."""
     M = pools.R["lanes"].get(lane, {}); tool, diff = tools.of(M), None
     same_pool = want != "free" and want in pools.R["lanes"] and _run.pooled(lane) and pools.R["lanes"][want].get("pool") == M.get("pool")
@@ -53,7 +53,7 @@ def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only
         mine = (want == lane and tool.builds) or (free_pool and (tool.builds or tool.any_review)) or diff is not None or delivery_brief(lane, tid, want, cwd, body, opts, rv)
     else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or free_pool or (rv and tool.any_review))
     if settings.lane(M, "reserve") and want != lane: mine = tier == 0 and not rv and (long_wait or age > 1800)
-    if mine and want != lane and delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age): mine = False
+    if prefer_delivery and mine and want != lane and delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age): mine = False
     if pinned_only: mine = mine and want == lane
     return mine, diff
 
@@ -458,6 +458,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
                 opts = _brief.options(headers)
                 if priv_hit: opts["privacy"] = "private"
+                if (why := _run.brief_reason.unreadable_host_error(text)): park(f, why); continue
                 if (mp := opts.get("model")) and not _pin_family_may_take(mp, f.stem, cwd, body, opts):
                     old = f.stat()
                     fixed = re.sub(r"(?m)^model: .*$\n?", "", text, count=1)
@@ -609,13 +610,13 @@ def queue_brief(f, text, hold_running=True):
     return True
 
 def _box_first(lane, tid, want, cwd, body, opts, rv, tier, age):
-    """A lane whose tool only takes the overflow leaves lane:any work to a box-capable lane that can start it now; after 600 s waiting it takes the job."""
-    if want != "any" or age >= 600 or not tools.of(pools.R["lanes"].get(lane, {})).box_overflow: return ""
+    """A lane whose tool only takes the overflow leaves lane:any work to a lane that can use a box; it takes the job itself when no such lane may take this brief."""
+    if want != "any" or not tools.of(pools.R["lanes"].get(lane, {})).box_overflow: return ""
     if opts.get("session") or opts.get("where") == "host" or _run.BOX_FAILS.get(tid, 0) >= 2 or not repo_path(cwd, "--show-toplevel"): return ""
-    if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}) or not _run.box_slot_free(): return ""
+    if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}) or not _run.boxes_configured(): return ""
     for q in pools.LANES:
-        if q == lane or tools.of(pools.R["lanes"].get(q, {})).box_overflow or _run.box_block_reason(q): continue
-        if not lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=False): return "box first"
+        if q == lane or pools.LANES[q][3] <= 0 or tools.of(pools.R["lanes"].get(q, {})).box_overflow or _run.box_block_reason(q): continue
+        if not lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=False, potential=True, box_nested=True): return "box first"
     return ""
 
 
@@ -646,7 +647,7 @@ def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     return next((q for q in pools.LANES if q != lane and _delivery_ready(q, tid, want, cwd, body, opts, rv, tier, age)), "")
 
 
-def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False):
+def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False, potential=False, box_nested=False):
     if k not in pools.LANES: return "unknown lane"
     M = pools.R["lanes"].get(k, {}); Lk = pools.LANES[k]; tool = tools.of(M); now = time.time()
     if (opts or {}).get("model") and not _model_family_ok(k, opts.get("model")): return "model family"
@@ -656,39 +657,41 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     pinned_only = bool(M.get("pinned_only"))
     if pinned_only and want != k: return "pinned_only lane"
     if want == "any" and not settings.lane(M, "any"): return "any off"
-    if M.get("boxes_only") and not _run.box_candidate(k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "no box"
+    if M.get("boxes_only") and not potential and not _run.box_candidate(k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "no box"
     if Lk[2] and (pw := public_start_reason(tid, cwd, body, opts)): return pw
-    if now < _run.cooling.get(tid, 0): return "cooling"
-    if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
-    why = repo_block_reason(cwd, rv, *repo_slot(cwd, rv, opts, tid), opts, body, tid + ".md")
-    if why: return why
-    if pools.paid_halted(k): return "paid halt"
-    if pools.used_up(M, k): return "quota used up"
-    if pools.active.get(k, 0) >= pools.eff_cap(k): return "at cap"
-    if sum(pools.active.values()) >= _run.TOTAL: return "fleet full"
-    if pools.over_go(k, tid, want, cwd, body, opts, rv, tier, age): return "over twice Go"
-    if pools.hold_active(k, now): return "gateway held"
-    if check_host and _run.host_hold(k) and tool.checkout and not _run.box_candidate(
-            k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "host load"
+    if not potential:
+        if now < _run.cooling.get(tid, 0): return "cooling"
+        if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
+        why = repo_block_reason(cwd, rv, *repo_slot(cwd, rv, opts, tid), opts, body, tid + ".md")
+        if why: return why
+        if pools.paid_halted(k): return "paid halt"
+        if pools.used_up(M, k): return "quota used up"
+        if pools.active.get(k, 0) >= pools.eff_cap(k): return "at cap"
+        if sum(pools.active.values()) >= _run.TOTAL: return "fleet full"
+        if pools.over_go(k, tid, want, cwd, body, opts, rv, tier, age): return "over twice Go"
+        if pools.hold_active(k, now): return "gateway held"
+        if check_host and _run.host_hold(k) and tool.checkout and not _run.box_candidate(
+                k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "host load"
     sbxbrief = bool(opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run"))
     go_lane_k = pools.go_plan_lane(k)
-    if tool.plan_stop and not _run.devin_ok(k) and not (sbxbrief and _run.box_available()): return "plan used up"
-    if go_lane_k and not pools.go_ok(): return "go gate"
-    if _run.plan_used(k) >= 98: return "plan meter"
+    if not potential:
+        if tool.plan_stop and not _run.devin_ok(k) and not (sbxbrief and _run.box_available()): return "plan used up"
+        if go_lane_k and not pools.go_ok(): return "go gate"
+        if _run.plan_used(k) >= 98: return "plan meter"
     if not tool.builds and rv and _run.skip_reason(tid, cwd, body, fresh=False, commit=opts.get("commit", "")): return "skipped"   # a build is not worth the git calls
-    if why := _box_first(k, tid, want, cwd, body, opts, rv, tier, age): return why
+    if not box_nested and (why := _box_first(k, tid, want, cwd, body, opts, rv, tier, age)): return why
     if _api_review_retry(M, tid, want): return "needs a lane with a checkout"
-    if want == "any" and (q := delivery_first(k, tid, want, cwd, body, opts, rv, tier, age)): return f"left to {q}"
-    mine = lane_brief_mine(k, want, tid, cwd, body, opts, rv, tier, age, pinned_only, _run.stuck_s() > 30)[0]
+    if not potential and want == "any" and (q := delivery_first(k, tid, want, cwd, body, opts, rv, tier, age)): return f"left to {q}"
+    mine = lane_brief_mine(k, want, tid, cwd, body, opts, rv, tier, age, pinned_only, _run.stuck_s() > 30, prefer_delivery=not potential)[0]
     if wrong_type(M, tid, body, opts, want == k): return {"rv": "review-only lane", "build": "lane takes no reviews"}.get(M["only"], "kind")
     own_false = bool(Lk[0]) and not (settings.lane(M, "reserve") and want != k) and not (pinned_only and want != k)
     if not box_may_take(want, k, sbxbrief): own_false = False
     if not mine and not own_false: return "not pinned to lane"
-    if want in ("any", "free") and age < 120 and _run.routing.is_free_lane(M, k):
+    if not potential and want in ("any", "free") and age < 120 and _run.routing.is_free_lane(M, k):
         for q in pools.pool_yield_targets(k):
             if not _run.lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=check_host):
                 return f"share to {q}"
-    if not as_pool_member and left_to_pool(M, tid, want, cwd, body, opts, rv, tier, age): return f"left to pool {settings.lane(M, 'defer_to')}"
+    if not potential and not as_pool_member and left_to_pool(M, tid, want, cwd, body, opts, rv, tier, age): return f"left to pool {settings.lane(M, 'defer_to')}"
     return ""
 
 def small_edit_brief(tool, cwd, body, opts):
@@ -762,7 +765,7 @@ def subq_diff_over(cwd, body, most=None):
     return len(d) if d and len(d) > (most or _run.SUBQ_MAX) else 0
 
 def box_branches(text, repo=None, extra=(), strict=True):
-    named = list(dict.fromkeys([*_run.sandbox.named_branches(text or ""), *extra]))
+    named = list(dict.fromkeys([*_brief.named_branches(text or ""), *extra]))
     revs = _run.sandbox.review_revs(text or "")
     if repo and revs:
         for r in list(revs):

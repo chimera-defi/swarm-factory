@@ -508,6 +508,25 @@ def test_starved_yield_keeps_brief_when_peer_cannot_start(swarm_stack, monkeypat
     (T / "queue" / "b4.md").unlink(missing_ok=True)
 
 
+def test_flat_plans_yield_by_common_quota_rate_not_plan_price(swarm_stack, monkeypatch):
+    lanes = {
+        "dear": {**lane(model="dear/m", gateway="dear", cap=2), "pool": "dsflash", "plan_usd": 80, "reset": "daily", "budget_jobs": 1000},
+        "cheap": {**lane(model="cheap/m", gateway="cheap", cap=2), "pool": "dsflash", "plan_usd": 10, "reset": "daily", "budget_jobs": 1000},
+    }
+    st = swarm_stack(lanes)
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    ratios = {"dear": 0.2, "cheap": 0.8}
+    monkeypatch.setattr(r.pools, "quota_ratio", lambda lane, now=None: ratios[lane])
+    monkeypatch.setattr(r.pools, "over_quota_target", lambda lane, now=None: ratios[lane] > 1.0)
+    monkeypatch.setattr(r.pools, "window_used", lambda lane: ratios[lane])
+    now = time.time()
+    assert r.pool_yield_targets("cheap", now) == {"dear"}, "the lane burning ahead yields to the lower-share plan even though it costs more"
+    assert "cheap" not in r.pool_yield_targets("dear", now), "a lower-share plan never yields to a cheaper plan that is already ahead"
+    ratios["dear"] = 0.0
+    assert "cheap" not in r.pool_yield_targets("dear", now), "even a zero-share plan never yields to a cheaper plan that is already ahead"
+
+
 def test_mutual_yield_targets_never_hold_a_shared_brief_for_each_other(swarm_stack, monkeypatch, tmp_path):
     lanes = {
         "a": {**lane(model="a/m", gateway="a", cap=4), "pool": "dsflash", "reset": "daily", "budget_jobs": 1000},

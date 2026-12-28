@@ -150,6 +150,25 @@ def test_merged_clean_worktree_removed_and_pinned(env):
     assert "worktrees removed" in line
 
 
+def test_tidy_keeps_worktrees_named_by_systemd_user_units(env, monkeypatch, tmp_path):
+    root, repo, e = env
+    home = tmp_path / "home"
+    ud = home / ".config" / "systemd" / "user"
+    (ud / "svc.service.d").mkdir(parents=True)
+    wd = wt(root, repo, "wd", merged=True)
+    ex = wt(root, repo, "ex", merged=True)
+    ef = wt(root, repo, "ef", merged=True)
+    gone = wt(root, repo, "gone", merged=True)
+    (ud / "svc.service").write_text(f"[Service]\nWorkingDirectory=%h/../swarm/work/wd\nEnvironmentFile=-%h/../swarm/work/ef/env\n")
+    (ud / "svc.service.d" / "drop.conf").write_text(f"[Service]\nExecStartPre=-/usr/bin/true {ex}\nExecStart=/bin/sh %h/../swarm/work/ex/run.sh\n")
+    monkeypatch.setenv("HOME", str(home))
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    for w in (wd, ex, ef):
+        assert w.exists() and str(w) in git(repo, "worktree", "list")
+    assert not gone.exists()
+    assert not (root / "out" / "tidy-dry.tsv").exists() or "wd" not in (root / "out" / "tidy-dry.tsv").read_text()
+
+
 def test_finished_lanes_on_base_skip_grace_period(env):
     root, repo, e = env
     now = time.time()

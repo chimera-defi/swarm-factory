@@ -22,6 +22,7 @@ for p in (str(ROOT), str(ROOT / "src")):
         sys.path.insert(0, p)
 
 from swarm.boxes import devin, job
+from swarm.core import brief
 
 
 def _git(repo, *args):
@@ -80,8 +81,8 @@ def test_devin_put_and_get_roundtrip(tmp_path):
 # --- job: brief helpers, snapshots, run_job and returned branches ------------
 
 def test_named_branches_and_review_revs():
-    assert job.named_branches("Review lane/target-swarm and lane/other-swarm, lane/target-swarm.") == ["lane/target-swarm", "lane/other-swarm"]
-    assert job.named_branches("git diff main...lane/a-1; git log main..lane/b.2..HEAD") == ["lane/a-1", "lane/b.2"]
+    assert brief.named_branches("Review lane/target-swarm and lane/other-swarm, lane/target-swarm.") == ["lane/target-swarm", "lane/other-swarm"]
+    assert brief.named_branches("git diff main...lane/a-1; git log main..lane/b.2..HEAD") == ["lane/a-1", "lane/b.2"]
     assert job.review_revs("commits BASE..TIP") == ["BASE", "TIP"]
     assert job.review_revs("commits a..b; commits b..c") == ["a", "b", "c"]
 

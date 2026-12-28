@@ -173,16 +173,24 @@ def cached_probe(key, read, ttl):
     return None
 
 
+_signin_read = {}   # the last answer read per target; it stands while an expired one is re-read
+
+
 def signed_in(tool):
-    """Cache both answers per SSH target. Status output never reaches the runner."""
+    """Cache both answers per SSH target. Status output never reaches the runner.
+    Only a read "not signed in" blocks: a target never read yet does not send a job to the host."""
     if not tools.of(tool).box_login or not host(): return False
     key = (*_ssh_base(), "sudo", "-n", JOBCTL, "signed-in", tool)
     def read():
         try:
-            return subprocess.run(key, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL, timeout=12).returncode == 0
-        except (OSError, subprocess.TimeoutExpired): return False
-    return bool(cached_probe(key, read, PROBE_S))
+            ok = subprocess.run(key, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=12).returncode == 0
+        except (OSError, subprocess.TimeoutExpired): ok = False
+        _signin_read[key] = ok
+        return ok
+    last = _signin_read.get(key)   # taken before the probe starts, so this call never races its own read
+    ok = cached_probe(key, read, PROBE_S)
+    return (last if ok is None else ok) is not False
 
 
 def allowed(tree_path):

@@ -27,7 +27,7 @@ from swarm.core import task as _task
 from swarm.core.flat import forward as _forward
 from swarm.core.telemetry_views import (RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
     success_sql, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
-    coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows)
+    coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows, waste_day, WASTE_CAUSES)
 
 OCDB = routing.site_path("opencode_db")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")

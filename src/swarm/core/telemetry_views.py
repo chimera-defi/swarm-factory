@@ -118,6 +118,20 @@ def results_split(con, since, until=None, lane=None):
     def shape(c): return {k: c.get(k, 0) for k in RESULTS} | {"n": sum(c.values())}
     return {"total": shape(total), "by_provider": {p: shape(c) for p, c in sorted(by_provider.items())}}
 
+WASTE_CAUSES = ("duplicate", "dropped", "failed", "person", "unknown")
+
+def waste_day(con, now=None, days=1):
+    """{day: {cause: {jobs, tokens, hours}}} for jobs that did not land, split by cause (v_waste_day); absent days/causes stay out."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if not isinstance(now, dt.datetime): now = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+    start = (now.astimezone(dt.timezone.utc).date() - dt.timedelta(days=max(1, days) - 1)).isoformat()
+    out = {}
+    try: rows = con.execute("SELECT day, cause, jobs, tokens, hours FROM v_waste_day WHERE day>=? ORDER BY day", (start,)).fetchall()
+    except sqlite3.Error: return out
+    for day, cause, jobs, tokens, hours in rows:
+        out.setdefault(day, {})[cause] = dict(jobs=jobs or 0, tokens=tokens or 0, hours=hours or 0.0)
+    return out
+
 def lane_rows(con, now, hours=24):
     """Per-lane fails/tokens table for one window: jobs, ok, FAILED by cause, tokens, ktokens per ok/landed job and token-class shares."""
     cut = iso((now if isinstance(now, dt.datetime) else dt.datetime.fromtimestamp(now, dt.timezone.utc)) - dt.timedelta(hours=hours))

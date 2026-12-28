@@ -693,6 +693,7 @@ def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tm
                       "boxer": lane(model="f/m", gateway="g", cap=1, privacy="any")})
     run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
     monkeypatch.setattr(run, "box_slot_free", lambda: True)
+    monkeypatch.setattr(run, "boxes_configured", lambda: True)
     repo = mkrepo(tmp_path / "repo-boxfirst")
     _put(root / "queue", "bf", repo, "Fix a.txt and commit.", age=60)
     assert run.lane_refuses_brief("dev", "bf", "any", str(repo), "Fix a.txt and commit.", {}, False, 1, 60) == "box first"

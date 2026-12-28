@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
 
 from swarm.core.config import git_process as _git
-from swarm.core import brief, secrets, settings
+from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
 from .agent37 import repo_key
@@ -158,11 +158,6 @@ def _bundles(tree, snap, branches):
     finally:
         for r in tmp: _git(tree, "update-ref", "-d", r)
     return dict(base=base, delta=delta, main_ref=main_ref, main_sha=main, base_refs=list(old), delta_refs=[r for r in delta_refs if r != "HEAD"], head_in_delta="HEAD" in delta_refs, depth=depth, at_main={**{r: tips[r] for r in at_main if r != "HEAD"}, **merged}, review=bool(tmp or merged))   # review: an old tip needs full history
-
-
-def named_branches(text):
-    """lane/<name> branches a brief names, unique, in order."""
-    return brief.named_branches(text)
 
 
 _REV = re.compile(r"commits\s+([\w./-]+)\.\.([\w./-]+)")

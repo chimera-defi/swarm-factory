@@ -483,6 +483,20 @@ def test_a_forbidden_file_is_neither_needed_nor_written(repo):
     assert claim.write_files({}, "Write it under /srv/x/.local/share/trial/blood-1") == set()
 
 
+def test_a_write_word_that_does_not_target_the_live_file_does_not_pin(repo):
+    repo_dir, run = repo
+    (repo_dir / "FEEDBACK.tsv").write_text("x\n")
+    need = lambda body: run.host_file_brief({"id": "fx-livewrite", "cwd": str(repo_dir), "brief": body})
+    for body in ("FEEDBACK.tsv row 888e15: swarm add ETA jumped from 18 to 70 min; give a range.",
+                 "A brief rejected on add names the reason from FEEDBACK.tsv; show it in status.",
+                 "FEEDBACK.tsv row b64142: the review passed it. Add one short line to the review prompt.",
+                 "FEEDBACK.tsv row b64142: the review passed it. Add one short line to the review prompt: confirm it tests what is claimed.",
+                 "FEEDBACK.tsv row af6fa0: it stays in the ready count. Check what swarm drop already does first."):
+        assert not need(body), body
+    for body in ("Append the ids to FEEDBACK.tsv.", "Edit FEEDBACK.tsv in place.", "FEEDBACK.tsv must be updated.", "Read FEEDBACK.tsv; then write the ids to it."):
+        assert need(body), body
+
+
 def test_a_path_named_only_in_a_prohibition_does_not_pin(repo):
     repo_dir, run = repo
     home = repo_dir.parent
@@ -1247,9 +1261,10 @@ def test_box_block_reason_names_the_cli_or_key_that_blocks_the_box(swarm_stack):
     assert r.box_block_reason("ok") == ""
 
 
-def test_devin_leaves_any_work_to_a_box_capable_lane_until_overflow(swarm_stack, tmp_path, monkeypatch):
+def test_devin_leaves_any_work_to_a_box_capable_lane(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1), "boxer": lane(model="f/m", gateway="g", cap=1)})
     r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "key", lambda: "k")
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
@@ -1263,16 +1278,29 @@ def test_devin_leaves_any_work_to_a_box_capable_lane_until_overflow(swarm_stack,
     ask = ("dev", "fix-boxfirst", "any", str(repo), body, {}, False, 1, 60)
     assert r.lane_refuses_brief(*ask) == "box first"
     assert r.take("dev") is None and r.refuse_why.get("dev") == "box first"
-    assert r.lane_refuses_brief(*ask[:-1], 600) == "", "overflow after 600 s"
+    assert r.lane_refuses_brief(*ask[:-1], 600) == "box first", "a box-capable lane is still placement, not a timed host fallback"
     assert r.lane_refuses_brief("dev", "fix-host", "any", str(repo), body, {"where": "host"}, False, 1, 60) == "", "a host-only brief is not deferred"
     r.active["boxer"] = 1
-    assert r.lane_refuses_brief(*ask) == "", "no free capable cap: devin is overflow"
+    assert r.lane_refuses_brief(*ask) == "box first", "a busy capable lane is still placement"
     r.active["boxer"] = 0
     slot[0] = False
-    assert r.lane_refuses_brief(*ask) == ""
-    assert r.take("dev")["id"] == "fix-boxfirst"
+    assert r.lane_refuses_brief(*ask) == "box first", "a full box is a wait, not a host fallback"
+    assert r.take("dev") is None
     r.running.clear()
     assert r.lane_refuses_brief("dev", "pin-dev", "dev", str(repo), body, {}, False, 1, 60) == "", "lane: devin pins are unchanged"
+
+
+def test_devin_takes_any_work_when_no_box_capable_lane_exists(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1)})
+    r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "key", lambda: "k")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    repo = mkrepo(tmp_path / "repo")
+    body = "Fix a.txt and commit.\n"
+    f = st.root / "queue" / "fix-no-boxer.md"
+    f.write_text(f"cwd: {repo}\nlane: any\n{body}")
+    os.utime(f, (time.time() - 60,) * 2)
+    assert r.take("dev")["id"] == "fix-no-boxer"
 
 
 def test_an_api_lane_does_not_take_a_verdictless_review_retry(swarm_stack, tmp_path, monkeypatch):

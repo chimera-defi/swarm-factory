@@ -386,10 +386,11 @@ def write_pulse(now=None, st=None, *, env):
 def daily_digest_text(now, cost, d, body, loops="", *, env):
     """The dated operator-facing digest. Cost is a data section here, never a separate message."""
     cost = cost or "cost unavailable"
+    waste = env.waste_line(now) if hasattr(env, "waste_line") else ""
     return (f"# Swarm daily digest {now:%Y-%m-%d}\n"
             f"Answer: {env.pulse_summary(d)}. Cost is below; zero model tokens.\n\n"
             f"Generated {d['now']} from {env.digest_sources}.\n\n"
-            f"## Cost\n{cost}\n\n## Land rate\n{env.land_rate_line()}\n\n"
+            f"## Cost\n{cost}\n\n## Waste\n{waste or 'waste unavailable'}\n\n## Land rate\n{env.land_rate_line()}\n\n"
             + (f"## Loops\n{loops}\n\n" if loops else "")
             + f"## Swarm pulse\n```text\n{body}\n```\n")
 
@@ -766,6 +767,25 @@ def cost_line(day, *, env):
     paid = sorted(l for l in lanes if env.is_paid(l, lanes[l], spent))
     total = sum(spent.get(l, 0) for l in paid)
     return f"cost {day}: paid ${total:.2f}/${limit:g} ({','.join(paid) or 'none'}), estimated ${est:.2f}, all ${sum(spent.values()):.2f}"
+
+def waste_line(now=None, *, env):
+    """One daily line: tokens and hours that led to nothing (jobs not landed), split by duplicate, dropped, failed, person; unknown apart."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    try:
+        if not env.telemetry_file(env.ROOT).exists(): return ""
+        con = env.tele().connect(ro=True)
+        try: days = env.tele().waste_day(con, now=now, days=1)
+        finally: con.close()
+    except Exception:
+        return ""
+    day = now.astimezone(datetime.timezone.utc).date().isoformat()
+    got = days.get(day) or {}
+    tok, hrs = sum(v["tokens"] for v in got.values()), sum(v["hours"] for v in got.values())
+    parts = [f"{c} {got.get(c, {}).get('tokens', 0)}/{got.get(c, {}).get('hours', 0):.2f}h" for c in ("duplicate", "dropped", "failed", "person")]
+    unk = got.get("unknown", {})
+    return (f"waste {day}: {tok} tokens / {hrs:.2f} h led to nothing (" + ", ".join(parts)
+            + f"; unknown {unk.get('tokens', 0)}/{unk.get('hours', 0):.2f}h)")
+
 
 def balance_usd(root, gateway, now=None, max_age_s=24 * 3600, *, env):
     """Latest balance_usd for a gateway from provider_costs.tsv (ts, provider, metric, value, source), at most max_age_s old; None when no feed."""

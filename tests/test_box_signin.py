@@ -95,9 +95,10 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
         return subprocess.CompletedProcess(argv, int(argv[-1] != "codex"))
     monkeypatch.setattr(ssh, "host", lambda: "fake")
     monkeypatch.setattr(ssh, "_logins", {})
+    monkeypatch.setattr(ssh, "_signin_read", {})
     monkeypatch.setattr(subprocess, "run", probe)
     import time
-    assert not ssh.signed_in("codex") and not ssh.signed_in("devin")
+    assert ssh.signed_in("codex") and ssh.signed_in("devin")
     for _ in range(100):
         if all(until != float("inf") for until, _ in ssh._logins.values()): break
         time.sleep(0.01)
@@ -105,6 +106,27 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
         assert ssh.signed_in("codex") and not ssh.signed_in("devin")
         assert not ssh.signed_in("grok")
     assert sorted(calls) == ["codex", "devin"]
+
+
+def test_unread_or_expired_sign_in_does_not_pin_to_host(swarm_stack, monkeypatch):
+    r = swarm_stack({"cli": lane(tool="codex", model="full", light_model="light", trailer_by_model={"full": "Full"})}).load("run")
+    ssh = r.sandbox_ssh
+    import time
+    def wait():
+        for _ in range(100):
+            if all(until != float("inf") for until, _ in ssh._logins.values()): break
+            time.sleep(0.01)
+    monkeypatch.setattr(ssh, "host", lambda: "fake")
+    monkeypatch.setattr(ssh, "_logins", {})
+    monkeypatch.setattr(ssh, "_signin_read", {})
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 1))
+    assert r.box_block_reason("cli") == ""
+    wait()
+    assert r.box_block_reason("cli") == "lane cannot run on box: codex CLI needs sign-in"
+    for k, (_, v) in list(ssh._logins.items()): ssh._logins[k] = (0, v)
+    assert r.box_block_reason("cli") == "lane cannot run on box: codex CLI needs sign-in"   # stays blocked while re-read
+    wait()
+    assert r.box_block_reason("cli") == "lane cannot run on box: codex CLI needs sign-in"
 
 
 @pytest.mark.parametrize("tool", ["codex", "devin", "claude"])
