@@ -633,7 +633,9 @@ def slot_cap(lane):
     still climbing back after a cut and a lane whose provider pushed back since its last success borrow nothing."""
     own = eff_cap(lane) if _run.pooled(lane) else cap[lane]
     hi = R.get("bounds", {}).get(lane, [0, 0])[1]
-    if not own or active[lane] < own or own >= hi or cap[lane] < LANES[lane][3] or R["lanes"].get(lane, {}).get("billing") == "payg" or R["lanes"].get(lane, {}).get("boxes_only"): return own
+    if not own or active[lane] < own or own >= hi or cap[lane] < LANES[lane][3] or R["lanes"].get(lane, {}).get("billing") == "payg": return own
+    L = R["lanes"][lane]
+    if L.get("boxes_only") and not (_run.routing.is_free_lane(L, lane) and _run.box_guards(lane)): return own
     if {lane, LANES[lane][1], LANES[lane][1] + "-outage"} & backoff.keys(): return own
     now = time.time()
     kept = sum(max(0, (eff_cap(k) if _run.pooled(k) else cap[k]) - active[k]) for k in LANES if k != lane and wants_slot(k, now))

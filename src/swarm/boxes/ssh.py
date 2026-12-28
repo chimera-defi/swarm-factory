@@ -2,7 +2,7 @@
 runs there over ssh with a private /tmp, and the user is wiped on release.
 Config: the sandbox.ssh block of the routing config (host, admin, port, key, slots, lease_s); off while host is unset.
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
-import base64, contextlib, fcntl, logging, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
+import base64, contextlib, fcntl, logging, math, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 from swarm.boxes import agent37 as sandbox_a37
 from swarm.core import settings, tools
 
@@ -13,6 +13,7 @@ _probe = {"host": None, "at": 0.0, "ok": False}
 PROBE_S = 30
 log = logging.getLogger(__name__)
 LOGIN_SLOW_S, LOGIN_MAX_S = 20.0, 150.0
+LOAD_READ_S, LOAD_REFRESH_S = 5.0, 20.0
 RESTART_EVERY_S = 600.0
 _restart_next = {}                            # host -> monotonic clock of the next allowed restart
 _restart_lock = threading.Lock()
@@ -70,6 +71,14 @@ def down():
     """Why the configured box is not usable, from the last probe; "" when it answers or none is set."""
     if host(): _retry_pending()
     if not host() or reachable(): return ""
+    return cached_down()
+
+
+def cached_down():
+    """Placement diagnostics must never trigger the administrative probe."""
+    if not host(): return ""
+    if _probe["host"] != host() or time.time() - _probe["at"] >= PROBE_S or _probe["ok"]:
+        return "" if load_reading() else "ssh load unavailable"
     why = _probe.get("error", "")
     return ("ssh box not ready: " if why == "jobctl missing" else "ssh box unreachable: ") + why
 
@@ -143,24 +152,37 @@ def reachable():
 
 
 def available():
-    if host(): _retry_pending()
-    return bool(host()) and reachable()
+    """Placement never runs a reachability probe or retries leases inline."""
+    row = load_reading()
+    return bool(row and row["load"] + row["inflight"] + 1 <= row["cores"])
+
+
+def cached_probe(key, read, ttl):
+    """Start one background read on a miss. Never serve a stale permission."""
+    def refresh():
+        value = None
+        try: value = read()
+        finally:
+            with _login_lock: _logins[key] = time.monotonic() + ttl, value
+
+    with _login_lock:
+        until, value = _logins.get(key, (0, None))
+        if time.monotonic() < until: return value
+        _logins[key] = float("inf"), None
+        threading.Thread(target=refresh, daemon=True).start()
+    return None
 
 
 def signed_in(tool):
     """Cache both answers per SSH target. Status output never reaches the runner."""
     if not tools.of(tool).box_login or not host(): return False
     key = (*_ssh_base(), "sudo", "-n", JOBCTL, "signed-in", tool)
-    with _login_lock:
-        until, ok = _logins.get(key, (0, False))
-        if time.monotonic() < until: return ok
+    def read():
         try:
-            ok = subprocess.run(key, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=12).returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            ok = False
-        _logins[key] = time.monotonic() + PROBE_S, ok
-        return ok
+            return subprocess.run(key, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=12).returncode == 0
+        except (OSError, subprocess.TimeoutExpired): return False
+    return bool(cached_probe(key, read, PROBE_S))
 
 
 def allowed(tree_path):
@@ -203,6 +225,59 @@ SSH_SLOTS = _Slots()
 
 def slot_free():
     return SSH_SLOTS.free()
+
+
+_load_lock = threading.RLock()
+_load = {}
+
+
+def _read_load(target):
+    """Verify jobctl and read both numbers on the same connection."""
+    try:
+        r = subprocess.run([*target, f"test -x {JOBCTL} && cat /proc/loadavg && nproc"],
+                           capture_output=True, text=True, timeout=LOAD_READ_S)
+        avg, count = r.stdout.strip().splitlines()
+        load, cores = float(avg.split()[0]), int(count)
+        if not r.returncode and math.isfinite(load) and load >= 0 and cores > 0:
+            return load, cores
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired): pass
+    return None
+
+
+def _load_refresh(target):
+    result = _read_load(target)
+    with _load_lock:
+        if _load.get("target") != target: return
+        _load.update(at=time.monotonic(), result=result)
+
+
+def _load_loop(target):
+    while _load.get("thread") is threading.current_thread() and host() and tuple(_ssh_base()) == target:
+        start = time.monotonic()
+        _load_refresh(target)
+        time.sleep(max(0, LOAD_REFRESH_S - (time.monotonic() - start)))
+
+
+def load_reading():
+    """Start a poller on first use or target change. Cold and failed reads close admission."""
+    if not host(): return None
+    target = tuple(_ssh_base())
+    with _load_lock:
+        if _load.get("target") != target or not _load["thread"].is_alive():
+            thread = threading.Thread(target=_load_loop, args=(target,), daemon=True)
+            _load.update(target=target, thread=thread, result=None)
+            thread.start()
+        if not _load["result"] or time.monotonic() - _load["at"] > LOAD_REFRESH_S + LOAD_READ_S:
+            return None
+        load, cores = _load["result"]
+        return dict(load=load, cores=cores, inflight=SSH_SLOTS.held)
+
+
+def reserve_start():
+    """Atomically recheck headroom and take a slot, even after racing ready() calls."""
+    # Preparation can outlast several samples. Keep one unit per lease until release.
+    with _load_lock, SSH_SLOTS.cv:
+        return available() and take_slot()
 
 
 def take_slot():

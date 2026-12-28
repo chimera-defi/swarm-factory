@@ -2,8 +2,8 @@
 the provider concurrency clamp, and lending idle slots from lanes with no eligible work to healthy lanes with work.
 Pay-as-you-go, parked, held, spent and off lanes never receive extra slots. `allocate()` reads no file and no clock;
 it returns `(new_caps, moves_with_reasons, unplaceable_slots)`."""
-import collections, contextlib, fcntl, json, re, sys, time
-from dataclasses import dataclass
+import calendar, collections, contextlib, fcntl, json, math, re, sqlite3, sys, time
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from swarm.core import settings
@@ -12,6 +12,7 @@ from swarm.core.rules import _u, _val
 SRC = Path(__file__).resolve().parents[2]   # the folder that holds the swarm package
 SPIKE_N, SPIKE_S = 4, 20 * 60
 SPIKE = re.compile(r"fail rc=\d|stuck|stalled|refused")   # quota and rate limits already hold the lane; "nothing to change" is the brief, not the lane
+CAP_STEP, CAP_MAX, CAP_FLOOR = 1.25, 2.0, 0.5
 
 
 @dataclass(frozen=True)
@@ -351,11 +352,159 @@ def spiking(names, *, env):
     return hit if len(hit) < 3 else {}
 
 
+def cap_mult_up(mult):
+    """One clean finish or land step: x1.25, capped at 2x the lane's base."""
+    return min(CAP_MAX, float(mult) * CAP_STEP)
+
+
+def cap_mult_down(mult):
+    """A 429 or quota error halves the multiplier, with a floor below 1 so a small base can go under one slot."""
+    return max(CAP_FLOOR, float(mult) / 2)
+
+
+def cap_from_mult(base, mult, hi=None):
+    """Whole slots for a base cap times the lane's cap_mult; 0 is allowed (no minimum of one slot)."""
+    cap = max(0, math.floor(float(base) * float(mult) + 1e-9))
+    return min(cap, hi) if hi is not None else cap
+
+
+def _cap_entry(st, lane, cap):
+    """Per-lane cap_mult state (tune_state.json): multiplier, base share, last applied cap, growth cooldown and seen events."""
+    entries = st.setdefault("cap_mult", {})
+    e = entries.get(lane)
+    if not isinstance(e, dict):
+        e = entries[lane] = {}
+    e.setdefault("mult", 1.0)
+    e.setdefault("base", float(cap))
+    e.setdefault("last_up", 0.0)
+    e.setdefault("pending", 0)
+    for k in ("seen_fin", "seen_land", "seen_err"):
+        if not isinstance(e.get(k), list): e[k] = []
+    if "applied" not in e:
+        e["applied"] = cap
+    elif _as_int(e.get("applied"), cap) != cap:   # operator or another owner changed the cap: start again from it
+        e.update(mult=1.0, base=float(cap), applied=cap, last_up=0.0, pending=0)
+        e.pop("lent", None)
+    return e
+
+
+def _iso_ts(ts):
+    """Epoch seconds from an ISO UTC stamp, or None."""
+    if not ts: return None
+    text = str(ts).strip().replace("T", " ").rstrip("Z")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try: return calendar.timegm(time.strptime(text[:len("2026-01-01 00:00:00")], fmt))
+        except (ValueError, OverflowError): pass
+    try: return float(ts)
+    except (TypeError, ValueError): return None
+
+
+def cap_events(st, R, now, cfg, *, env):
+    """Apply new clean finishes, merge-train lands and 429/quota errors to each lane's cap_mult.
+
+    A clean finish (an ok job row or STATUS ok row) or a merge-train lands row steps x1.25 with a cooldown
+    (rebalance.reversal_s); a land whose job was already counted as a clean finish is ignored. A 429/quota
+    failure halves the multiplier at once and clears pending growth. Events are deduped by job/brief id.
+    """
+    entries = {n: _cap_entry(st, n, _as_int(v.get("cap", 0), 0)) for n, v in R["lanes"].items()}
+    since_ep = now - max(3600.0, float(cfg.get("landed_hours") or 24) * 3600)
+    since = _iso(since_ep)
+    ev = {n: [] for n in entries}
+    seen = {n: {"fin": set(entries[n]["seen_fin"]), "land": set(entries[n]["seen_land"]), "err": set(entries[n]["seen_err"])} for n in entries}
+
+    def add(lane, kind, key, ts=None):
+        if lane not in entries: return
+        s = seen[lane][kind]
+        if key in s: return
+        s.add(key)
+        ev[lane].append(((_iso_ts(ts) or now) if ts else now, kind, key))
+
+    db = env.telemetry_file(env.ROOT)
+    if db.exists():
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
+                tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                finish_ids = set()
+                if "jobs" in tables:
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+                    q = "SELECT id, lane, " + ("ended" if "ended" in cols else "''") + " FROM jobs WHERE ok=1"
+                    if "ended" in cols: q += " AND ended>=?"; rows = con.execute(q, (since,)).fetchall()
+                    else: rows = con.execute(q).fetchall()
+                    for jid, lane, ts in rows:
+                        finish_ids.add(str(jid)); add(lane, "fin", str(jid), ts)
+                if "lands" in tables:
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(lands)")}
+                    ts_col = "proof_ts" if "proof_ts" in cols else "ts" if "ts" in cols else ""
+                    out = " AND coalesce(outcome,'')=''" if "outcome" in cols else ""
+                    sel_ts = ts_col or "''"
+                    q = f"SELECT brief_id, job_row_id, {sel_ts} FROM lands WHERE 1=1{out}"
+                    if ts_col:
+                        q += f" AND ({ts_col}>=? OR ts>=?)" if ts_col == "proof_ts" and "ts" in cols else f" AND {ts_col}>=?"
+                    args = (since, since) if ts_col == "proof_ts" and "ts" in cols else (since,) if ts_col else ()
+                    for bid, jid, ts in con.execute(q, args).fetchall():
+                        if not (bid or jid): continue
+                        if jid is not None and str(jid) in finish_ids: continue   # land of a finish already counted this pass
+                        lane = None
+                        if jid is not None and "jobs" in tables:
+                            r = con.execute("SELECT lane FROM jobs WHERE id=?", (str(jid),)).fetchone()
+                            lane = r[0] if r else None
+                        if lane is None and jid is not None:
+                            lane = next((n for n in entries if str(jid) in seen[n]["fin"]), None)
+                        if lane is None and bid is not None:
+                            lane = next((n for n in entries if str(bid) in seen[n]["fin"]), None)
+                        if lane is None: continue
+                        key = str(bid or jid)
+                        if key in seen[lane]["land"]: continue
+                        if jid is not None and str(jid) in seen[lane]["fin"]: continue
+                        if bid is not None and str(bid) in seen[lane]["fin"]: continue
+                        seen[lane]["land"].add(key)
+                        ev[lane].append(((_iso_ts(ts) or now) if ts else now, "land", key))
+                if "failures" in tables:
+                    cols = {r[1] for r in con.execute("PRAGMA table_info(failures)")}
+                    keyc = "job" if "job" in cols else "rowid"
+                    tsc = "ts" if "ts" in cols else "''"
+                    q = f"SELECT {keyc}, lane, {tsc} FROM failures WHERE cause IN ('rate_limit_429','rate_limit','quota')"
+                    if tsc != "''": q += " AND ts>=?"
+                    q += " AND (blame IS NULL OR blame='' OR blame='provider')" if "blame" in cols else ""
+                    rows = con.execute(q, (since,)).fetchall() if tsc != "''" else con.execute(q).fetchall()
+                    for key, lane, ts in rows:
+                        add(lane, "err", str(key), ts)
+        except sqlite3.Error:
+            pass
+    # STATUS rows cover an installation before telemetry has ingested the job; same job id dedupes both.
+    if hasattr(env, "sw"):
+        try:
+            for r in env.sw.status_rows(max(1.0, float(cfg.get("landed_hours") or 24))):
+                if len(r) > 3 and r[1] in entries and r[2] not in ("", "-"):
+                    if r[3] == "ok": add(r[1], "fin", str(r[2]))
+        except Exception:
+            pass
+    for lane, events in ev.items():
+        e = entries[lane]
+        cooldown = float(cfg.get("reversal_s") or 0)
+        for ts, kind, _key in sorted(events, key=lambda x: (x[0], 0 if x[1] == "err" else 1)):
+            if kind in ("fin", "land"):
+                e["pending"] = int(e.get("pending") or 0) + 1
+                while e["pending"] > 0 and ts - float(e.get("last_up") or 0) >= cooldown:
+                    e["mult"] = cap_mult_up(e["mult"]); e["pending"] -= 1; e["last_up"] = ts
+            else:
+                e["mult"] = cap_mult_down(e["mult"]); e["pending"] = 0; e["last_up"] = ts
+        for k, store in (("fin", "seen_fin"), ("land", "seen_land"), ("err", "seen_err")):
+            e[store] = sorted(seen[lane][k])[-300:]
+    for lane, e in entries.items():   # queued growth from a burst waits its cooldown
+        cooldown = float(cfg.get("reversal_s") or 0)
+        while int(e.get("pending") or 0) > 0 and now - float(e.get("last_up") or 0) >= cooldown:
+            e["mult"] = cap_mult_up(e["mult"]); e["pending"] = int(e["pending"]) - 1; e["last_up"] = now
+        if e["base"] > 0 and cap_from_mult(e["base"], e["mult"]) <= 0 and now - float(e.get("last_up") or 0) >= cooldown:
+            e["mult"] = 1.0 / e["base"]; e["last_up"] = now   # zeroed by 429s and quiet: one job tests it back, as a zeroed lane does
+    return entries
+
+
 def lane_facts(st, R, cfg, now, waiting, stuck, *, env):
-    """What allocator.allocate needs to know about each lane it may move: not a paid, fallback, boosted or out-of-bounds one."""
+    """What allocator.allocate needs to know about each lane it may move: not a fallback, boosted or out-of-bounds one; a paid lane only when it is off (out of quota/held) so its slots can move to lanes with room."""
     L, B = R["lanes"], R.get("bounds", {})
     runmod, jload = env.swarm_run, env.jload
-    names = [n for n, v in L.items() if B.get(n, [0, 0])[1] and not (v.get("fallback") or env.is_paid(n, v) or runmod.boost_of(v, now))]
+    names = [n for n, v in L.items() if B.get(n, [0, 0])[1] and not (v.get("fallback") or runmod.boost_of(v, now))]
     holds, view = jload(env.ROOT / "pauses.json", {}).get("holds", {}), jload(env.ROOT / "live/idle_lanes.json", {})
     behind, rows1, rows2 = jload(env.ROOT / "LAND_DEGRADED.json", {}), list(env.sw.status_rows(1)), list(env.sw.status_rows(2))
     zeroed, never_park = set(st.get("zeroed", ())), settings.get("tick.never_park", R)
@@ -378,6 +527,7 @@ def lane_facts(st, R, cfg, now, waiting, stuck, *, env):
                else "set to 0 outside the rebalancer" if not cap and n not in zeroed and n not in never_park   # `swarm caps` or a config edit: stays off
                else "held by its provider" if env.routing.lane_held(holds, n, v, now) and not runmod.live_ok(n)
                else "quota used up" if runmod.used_up(v, n) else why if why.startswith(("held", "paid stop")) else "")
+        if env.is_paid(n, v) and not off: continue   # a healthy payg lane keeps its share; an out-of-quota one lends its slots below
         # why it must not grow: success counts the whole lane below half, and below 80% only what telemetry blames on the provider
         stay = ("one job tests it first" if tried else "behind on landing" if n in behind else f"{ok}/{done} success 2h" if done >= MIN_JOBS and ok * 2 < done
                 else "" if off else rate_cut(*cap_rate(rows1, n, env=env), _waits(rows1, n, env), *cap_rate(rows2, n, env=env)) or slowed(n, env=env) or "")
@@ -395,6 +545,16 @@ def conf(R):
     return {k: settings.get(f"rebalance.{k}", R) for k in ("live", "ceiling", "band", "moves", "reversal_s", "stale_s", "landed_hours", "idle_s")}
 
 
+def _off_now(n, v, st, now, *, env):
+    """Whether a lane excluded from lane_facts is still off because of a park, provider hold, spent quota or idle view."""
+    if n in st.get("provider_park", {}): return True
+    holds = env.jload(env.ROOT / "pauses.json", {}).get("holds", {})
+    if env.routing.lane_held(holds, n, v, now) and not env.swarm_run.live_ok(n): return True
+    if env.swarm_run.used_up(v, n): return True
+    why = env.jload(env.ROOT / "live/idle_lanes.json", {}).get(n, {}).get("why", "")
+    return why.startswith(("held", "paid stop"))
+
+
 def rebalance(st, now=None, *, env):
     """The only code that moves shares; until config rebalance.live is true it only logs to REBALANCE.tsv what it would do beside what is."""
     now = _now(now); R = env.sw.load(); cfg = conf(R)
@@ -406,12 +566,31 @@ def rebalance(st, now=None, *, env):
     except OSError: stuck = False   # one was taken meanwhile
     facts = lane_facts(st, R, cfg, now, bool(briefs), stuck, env=env)
     if not facts or not (R.get("schedule") or {}).get("total"): return ""
+    entries, restored = {}, {}
+    if cfg["live"] and not env.DRY:
+        entries = cap_events(st, R, now, cfg, env=env)
+        for n, e in entries.items():
+            if n not in facts:
+                v = R["lanes"].get(n)
+                if v and e.get("lent") and not _as_int(v.get("cap"), 0) and env.is_paid(n, v) and not _off_now(n, v, st, now, env=env):
+                    back = max(1, _as_int(round(float(e.get("base") or 0)), 0))
+                    v["cap"] = back
+                    restored[n] = (0, back, "paid lane back after quota/hold")
+                continue
+            x = facts[n]
+            desired = 0 if x.off else cap_from_mult(e.get("base", x.cap), e.get("mult", 1.0), x.hi)
+            off = x.off or ("cap_mult at 0" if desired <= 0 and e.get("base", 0) > 0 else "")
+            lo = min(x.lo, desired) if float(e.get("mult", 1.0)) < 1 else x.lo
+            e["desired"] = desired
+            facts[n] = replace(x, cap=desired, lo=lo, off=off)
     total = cap_total(R, facts)
     private = any("\nprivacy: private" in t or not env.swarm_run.public_brief(t.split("\n", 1)[0].removeprefix("cwd:").strip(), t) for t in briefs)
-    orig = {n: x.cap for n, x in facts.items()}
+    orig = {n: _as_int(R["lanes"][n].get("cap", 0), 0) for n in facts}
     caps, why, unplaced = allocate(facts, total, cfg["band"], cfg["moves"], private, max_cap=cfg["ceiling"])
     new = {n: (c, why.get(n, "")) for n, c in caps.items() if c != orig.get(n)}
-    moves = _moves_line({n: (facts[n].cap, c, w) for n, (c, w) in new.items()})
+    changes = {**new, **{n: (c, w) for n, (_o, c, w) in restored.items()}}
+    old_cap = {**orig, **{n: o for n, (o, _c, _w) in restored.items()}}
+    moves = _moves_line({n: (old_cap[n], c, w) for n, (c, w) in changes.items()})
     held = "; ".join([f"{n} cannot grow: {x.stay or 'no fresh quota reading'}" for n, x in facts.items() if not x.off and (x.stay or x.ahead is None)]
                      + [f"{unplaced} slots unplaced: every lane that can work is at its upper bound"] * (unplaced > 0))
     if env.DRY: return ""
@@ -419,12 +598,24 @@ def rebalance(st, now=None, *, env):
     st["rebalance"] = [moves, held]
     if cfg["live"]:   # a lane it closed itself comes back by itself; any other 0 stays
         st["zeroed"] = sorted({n for n in st.get("zeroed", ()) if n in facts and not caps[n]} | {n for n, (c, _) in new.items() if not c})
-        if new: env.save_caps({n: (facts[n].cap, c, w) for n, (c, w) in new.items()})
-    if said: return moves if new and cfg["live"] else ""
+        if changes: env.save_caps({n: (old_cap[n], c, w) for n, (c, w) in changes.items()})
+        for n, e in entries.items():
+            if n in restored:
+                e.update(mult=1.0, base=float(restored[n][1]), applied=restored[n][1], last_up=0.0, pending=0)
+                e.pop("lent", None)
+            elif n in caps and n in facts:
+                e["applied"] = caps[n]
+                if caps[n] != e.pop("desired", caps[n]) and caps[n] > 0:   # the allocator moved this share beyond cap_mult
+                    e["base"] = caps[n] / (e.get("mult", 1.0) or 1.0)
+                elif caps[n] == 0 and "cap_mult at 0" not in facts[n].off and facts[n].off not in ("held by its provider", "quota used up"):
+                    e["base"] = 0.0
+                if caps[n] == 0 and env.is_paid(n, R["lanes"][n]) and e.get("base", 0) > 0:
+                    e["lent"] = True
+    if said: return moves if changes and cfg["live"] else ""
     with open(env.ROOT / "REBALANCE.tsv", "a") as fh:
         if fh.tell() == 0: fh.write("ts\tlive\ttotal\tcaps now\tmoves\tnotes\n")
         fh.write("\t".join([_iso(now), str(cfg["live"]), str(total), " ".join(f"{n}={x.cap}" for n, x in facts.items()), moves, held]) + "\n")
-    return moves if new and cfg["live"] else ""
+    return moves if changes and cfg["live"] else ""
 
 
 def save_caps(new, ts=None, *, env):
@@ -438,7 +629,7 @@ def save_caps(new, ts=None, *, env):
     except Exception: pass   # the TSV stays the record if the telemetry store is unavailable
 
 
-TUNE_KEYS = ("pool_tune", "knob", "pool_base", "provider_park", "provider_park_after", "routing")
+TUNE_KEYS = ("pool_tune", "knob", "pool_base", "provider_park", "provider_park_after", "routing", "cap_mult")
 
 
 def lift_holds(st, now=None, *, env):

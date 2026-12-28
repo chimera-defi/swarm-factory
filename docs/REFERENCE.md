@@ -335,7 +335,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `tick.host_floor` | `3` | Jobs that can only run here may still start under high load while fewer than this many run here. |
 | `tick.devin_floor` | `3` | Jobs of the devin tool that may still start here under high load. |
 | `tick.devin_stop_pct` | `90` | Daily use of a Devin plan, in percent, that stops new paid jobs. |
-| `schedule.host_reserve` | `4` | Most slots on this machine kept for briefs that say where: host. |
+| `schedule.host_reserve` | `4` | Maximum host slots for host pins and fleet slots for queued host-only or SSH-denied briefs. |
 | `schedule.host_jobs` | `-1` | Jobs at a time on this machine. Negative: half the cores. |
 | `schedule.host_cpu_pct` | `0` | CPU ceiling of all jobs here together, in percent of one core. 0: half the cores. |
 | `schedule.load_stop` | `-1` | Load that stops new starts here. Negative: the number of cores. |

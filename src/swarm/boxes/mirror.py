@@ -7,7 +7,6 @@ from swarm.core import pools, settings
 HOOK, CONF = "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
 JOBCTL = "/usr/local/sbin/jobctl"
 TTL_S = 120
-_seen = {"at": 0.0, "host": None, "m": {}}
 
 
 def root():
@@ -25,14 +24,18 @@ def manifest(ssh):
     """{"repos": {rel: {"head", "refs"}}, "files": {rel: sha256}} from a box that answers, has the home hook, keeps the mirror closed
     to other users and has the jobctl that grants it per lease; else {}."""
     if not root() or not ssh.available(): return {}
-    if _seen["host"] == ssh.host() and time.time() - _seen["at"] < TTL_S: return _seen["m"]
+    if hasattr(ssh, "cached_probe"):
+        return ssh.cached_probe(("mirror", *ssh._ssh_base(), root()), lambda: _read_manifest(ssh), TTL_S) or {}
+    return _read_manifest(ssh)
+
+
+def _read_manifest(ssh):
     try:
         r = ssh._ssh(None, [f"test -x {HOOK} && grep -q '# samepaths$' {CONF} && grep -q mirror-grant {JOBCTL} && case $(stat -c %a {shlex.quote(root())}) in *0) cat {shlex.quote(root())}/MANIFEST.json ;; *) false ;; esac"], "mirror manifest", timeout=20)
         m = json.loads(r.stdout) if r.returncode == 0 else {}
     except (RuntimeError, ValueError):
         m = {}
-    _seen.update(at=time.time(), host=ssh.host(), m=m if isinstance(m, dict) else {})
-    return _seen["m"]
+    return m if isinstance(m, dict) else {}
 
 
 def _git(repo, *a, data=None):

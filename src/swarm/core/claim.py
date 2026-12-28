@@ -359,6 +359,26 @@ def _queue_files():
         except (OSError, ValueError) as e: park(f, str(e)[:200])
     return files
 
+def _reserved_briefs(files):
+    """Inside the start lock, protect the last fleet slots only while demand exists."""
+    left = _run.TOTAL - sum(pools.active.values())
+    if left > int(settings.get("schedule.host_reserve", pools.R)): return None
+    protected = set()
+    for f in files:
+        try:
+            if time.time() - f.stat().st_mtime < 5: continue
+            _, headers, body = _run._read_brief_entry(f)
+        except (OSError, ValueError): continue
+        cwd = headers.get("cwd")
+        if not cwd: continue
+        opts = _brief.options(headers)
+        if f.stem in _run.unpinned: opts.pop("where", None)
+        if _run.host_only(f.stem, opts, cwd, body) or (
+                repo_path(cwd, "--show-toplevel") and not _run.sandbox_ssh.allowed(cwd)):
+            protected.add(f)
+    return protected if left > 0 and len(protected) >= left else None
+
+
 def take(lane, sbx_only=False, box=False, floor=False):
     """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane. floor: under a load hold, only a brief that no box can run."""
     drain = draining()
@@ -382,6 +402,8 @@ def take(lane, sbx_only=False, box=False, floor=False):
         return peer_share[q]
     with pools.lock:
         files = _queue_files()
+        protected = _reserved_briefs(files)
+        if protected is not None: files = [f for f in files if f in protected]
         tiers = {f: _run.tier_of(f) for f in files}   # one pass: w0 only changes GENERIC (sweep) ids, re-tiered below
         if any(t == 0 for t in tiers.values()):
             for f, t in tiers.items():
@@ -452,7 +474,9 @@ def take(lane, sbx_only=False, box=False, floor=False):
                     cwd, body = rv_retarget(f.name, cwd, body, opts)
                     if found and not os.path.isdir(cwd): park(f, found[0][2]); continue
                     assert os.path.isdir(cwd), f"{_run.brief_reason.CWD_NOT_DIR}: {cwd}"
-                    if box and _run.host_only(f.stem, opts, cwd, body): refused(f, "host_only"); continue
+                    if (box or L.get("boxes_only") and not sbx_only) and not _run.box_candidate(
+                            lane, dict(id=f.stem, cwd=cwd, opts=opts, brief=body)):
+                        refused(f, "no box"); continue
                     if floor and not _run.host_only(f.stem, opts, cwd, body): refused(f, "host load"); continue
                     if sbx_only and not (opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run")):
                         # Delivery builds also run remotely, without a host start gap.
@@ -628,8 +652,7 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     pinned_only = bool(M.get("pinned_only"))
     if pinned_only and want != k: return "pinned_only lane"
     if want == "any" and not settings.lane(M, "any"): return "any off"
-    if M.get("boxes_only") and (not _run.box_available() or not _run.box_slot_free(k) or _run.box_block_reason(k)
-                                or _run.host_only(tid, opts, cwd, body)): return "no box"
+    if M.get("boxes_only") and not _run.box_candidate(k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "no box"
     if Lk[2] and (pw := public_start_reason(tid, cwd, body, opts)): return pw
     if now < _run.cooling.get(tid, 0): return "cooling"
     if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
@@ -641,7 +664,8 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if sum(pools.active.values()) >= _run.TOTAL: return "fleet full"
     if pools.over_go(k, tid, want, cwd, body, opts, rv, tier, age): return "over twice Go"
     if pools.hold_active(k, now): return "gateway held"
-    if check_host and _run.host_hold(k) and tool.checkout: return "host load"
+    if check_host and _run.host_hold(k) and tool.checkout and not _run.box_candidate(
+            k, dict(id=tid, cwd=cwd, opts=opts, brief=body)): return "host load"
     sbxbrief = bool(opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run"))
     go_lane_k = pools.go_plan_lane(k)
     if tool.plan_stop and not _run.devin_ok(k) and not (sbxbrief and _run.box_available()): return "plan used up"

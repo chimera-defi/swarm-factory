@@ -24,6 +24,8 @@ def test_sandbox_ssh():
     from swarm.core import config as _config
     saved_ssh = (_config.PATH, copy.deepcopy(sandbox_ssh._probe))
     saved_run = {k: copy.deepcopy(getattr(run, k)) for k in ("ROOT", "OUT", "R", "LANES", "STOPPING")}
+    saved_load = sandbox_ssh.load_reading
+    sandbox_ssh.load_reading = lambda: dict(load=0, inflight=0, cores=12) if sandbox_ssh.reachable() else None
     saved_live = sandbox_ssh._LIVE
     T = None
     try:
@@ -330,6 +332,7 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
         for k, v in saved_run.items(): setattr(run, k, v)
         _config.PATH = saved_ssh[0]
         sandbox_ssh._probe.clear(); sandbox_ssh._probe.update(saved_ssh[1])
+        sandbox_ssh.load_reading = saved_load
         sandbox_ssh._LIVE = saved_live
         for k, v in saved_env.items():
             if v is None: os.environ.pop(k, None)

@@ -1,5 +1,6 @@
 """Wave 3: slot allocator (core.allocator)."""
 import json
+import os
 import pathlib
 import re
 
@@ -56,6 +57,13 @@ def test_allocate_lends_public_only_lane_slots_to_private_work():
     c2, _m2, _u2 = A.allocate(running, 8, eligible_counts={"public": 0, "private": 6})
     assert c2["public"] == 2, "a running job is never stopped to lend its slot"
     assert sum(c2.values()) == 8
+
+
+def test_out_of_quota_payg_lane_lends_its_slots_to_lanes_with_room():
+    lanes = {"paid": A.Lane(cap=2, payg=True, off="quota used up"), "commandcode": A.Lane(cap=3), "free": A.Lane(cap=1)}
+    caps, moves, unplaced = A.allocate(lanes, 6)
+    assert caps["paid"] == 0 and caps["commandcode"] + caps["free"] == 6 and unplaced == 0, caps
+    assert moves["paid"] == "quota used up"
 
 
 def test_allocate_never_gives_slots_to_payg_parked_held_or_spent_lanes():
@@ -292,3 +300,111 @@ def test_parked_lane_restores_to_one_when_rebalance_is_live_and_rebalance_grows_
     assert "0->1" in out and R["lanes"]["a"]["cap"] == 1, (out, R)
     A.rebalance(st, now=now, env=env)
     assert R["lanes"]["a"]["cap"] > 1, R
+
+
+def test_cap_mult_grows_x1_25_per_clean_finish_and_halves_on_429(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m"}, "b": {"cap": 4, "model": "b/m", "plan_usd": 100}},
+         "bounds": {"a": [1, 8], "b": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R, rows1=[("", "a", "q1", "quota")])
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    for i in range(3):
+        jid = f"clean-{i}"
+        con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)", (jid, jid, "a", iso(now - (3 - i) * 3600), 1, "build", 0))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st = {}
+    A.rebalance(st, now=now, env=env)
+    assert 6 <= R["lanes"]["a"]["cap"] <= 8, R["lanes"]
+    assert R["lanes"]["a"]["cap"] == 7, "x1.25 compounding from base 4 with three clean finishes gives 7"
+    before = R["lanes"]["a"]["cap"]
+    con = sqlite3.connect(db)
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider"))
+    con.commit(); con.close()
+    A.rebalance(st, now=now + 1, env=env)
+    assert R["lanes"]["a"]["cap"] == before // 2 == 3, ("a 429 halves the raised cap", R["lanes"])
+    assert A.cap_from_mult(1, A.cap_mult_down(1.0)) == 0, "the floor can go below one slot for a small base"
+
+
+def test_cap_mult_land_of_an_already_counted_finish_does_not_step_again(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m"}}, "bounds": {"a": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT)")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)", ("j1", "j1", "a", iso(now - 3600), 1, "build", 1))
+    con.execute("INSERT INTO lands VALUES (?,?,?,?)", ("brief-j1", "j1", iso(now - 1200), None))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    st = {}
+    entries = A.cap_events(st, R, now, A.conf(R), env=env)
+    assert entries["a"]["mult"] == A.CAP_STEP, "one finish plus its land row step once, not twice"
+
+
+def test_a_paid_lane_out_of_quota_lends_its_slots_to_lanes_with_room(tmp_path):
+    R = {"schedule": {"total": 6}, "rebalance": {"live": True},
+         "lanes": {"paid": {"cap": 2, "billing": "payg"}, "room": {"cap": 2}},
+         "bounds": {"paid": [0, 2], "room": [1, 6]}}
+    env, _saved = _rebal_env(tmp_path, R, paid=("paid",))
+    env.swarm_run.used_up = lambda v, n: n == "paid"
+    A.rebalance({}, now=time.time(), env=env)
+    assert R["lanes"]["paid"]["cap"] == 0 and R["lanes"]["room"]["cap"] == 6, R["lanes"]
+
+
+def test_cap_mult_zeroed_small_base_lane_gets_one_job_back_after_cooldown(tmp_path):
+    now = float(int(time.time()) // 60 * 60)
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 1, "model": "a/m"}, "b": {"cap": 7, "model": "b/m"}},
+         "bounds": {"a": [0, 8], "b": [1, 7]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider"))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st, idle = {}, env.ROOT / "live/idle_lanes.json"
+    def tick(t):   # the runner-alive guard reads the file's age against the simulated clock
+        os.utime(idle, (t, t)); A.rebalance(st, now=t, env=env)
+    tick(now)
+    assert R["lanes"]["a"]["cap"] == 0, "one 429 halves a base-1 lane to 0"
+    tick(now + 60)
+    assert R["lanes"]["a"]["cap"] == 0, "still in cooldown: no job yet"
+    tick(now + 3600)
+    assert R["lanes"]["a"]["cap"] == 1, ("a zeroed lane must come back for one job after the cooldown", R["lanes"]["a"])
+
+
+def test_a_paid_lane_gets_its_share_back_when_quota_returns(tmp_path):
+    R = {"schedule": {"total": 6}, "rebalance": {"live": True},
+         "lanes": {"paid": {"cap": 2, "billing": "payg"}, "room": {"cap": 2}},
+         "bounds": {"paid": [0, 2], "room": [1, 6]}}
+    env, _saved = _rebal_env(tmp_path, R, paid=("paid",))
+    spent = {"up": True}
+    env.swarm_run.used_up = lambda v, n: spent["up"] and n == "paid"
+    st = {}
+    A.rebalance(st, now=time.time(), env=env)
+    assert R["lanes"]["paid"]["cap"] == 0 and R["lanes"]["room"]["cap"] == 6, R["lanes"]
+    spent["up"] = False
+    A.rebalance(st, now=time.time() + 1, env=env)
+    assert R["lanes"]["paid"]["cap"] == 2 and R["lanes"]["room"]["cap"] == 4, ("a lent-out paid lane rejoins at its share", R["lanes"])
+
+

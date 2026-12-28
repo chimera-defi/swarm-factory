@@ -129,10 +129,12 @@ def a37_only(task, tree):
     bp, opts = getattr(_run, "brief_private", None), task.get("opts") or {}
     private = bp(task.get("brief", ""), opts, task.get("id", "")) if bp else opts.get("privacy") == "private"
     ssh = getattr(_run, "sandbox_ssh", None)
+    cwd = task.get("cwd") or (tree and tree[1])
+    if cwd and hasattr(_run, "public_brief") and not _run.public_brief(cwd, task.get("brief", ""), opts, task.get("id", "")): return True
     return bool(private or (tree and tree[1] and ssh and not ssh.allowed(tree[1])))
 def ssh_down():
     """The unreachable-box reason for a status line, else ""."""
-    down = getattr(getattr(_run, "sandbox_ssh", None), "down", None)
+    down = getattr(getattr(_run, "sandbox_ssh", None), "cached_down", None)
     return down() if down else ""
 def agent37_open():
     return time.time() >= pools.paused.get("agent37", 0) and agent37.available()
@@ -163,7 +165,8 @@ def ssh_open():
     return _run.sandbox_ssh.available()
 def box_available():
     """Some box provider can take a job now."""
-    return ssh_open() or agent37_open() or bool(_own_providers())
+    names = provider_names()
+    return ("ssh" in names and ssh_open()) or ("agent37" in names and agent37_open()) or bool(_own_providers())
 def other_box_open(lane, task, tree, limited):
     """True when the other box kind can take this lane now: the job goes there instead of holding the lane."""
     if limited == "ssh": return agent37.available() and not pools.box_limited(lane, "agent37")   # a full pool is only a wait, not a reason to hold the lane
@@ -174,11 +177,14 @@ def box_free_limit(lane, task, tree, box, line):
     pools.limit_box(lane, box, pools.free_reset(line) - time.time())
     return not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only")) and other_box_open(lane, task, tree, box)
 def box_slot_free(lane=None):
-    ssh_ok = ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
-    return (ssh_ok and _run.sandbox_ssh.slot_free()) or (agent37_open() and not (lane and pools.box_limited(lane, "agent37")) and A37_SLOTS.free()) or any(p.slot_free() for p in _own_providers())
+    names = provider_names()
+    ssh_ok = "ssh" in names and ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
+    return ((ssh_ok and _run.sandbox_ssh.slot_free()) or
+            ("agent37" in names and agent37_open() and A37_SLOTS.free()) or
+            any(p.slot_free() for p in _own_providers()))
 def offload_why(lane, task=None, tree=None):
-    if pools.R["lanes"].get(lane, {}).get("via_gateway") or not box_available(): return ""
-    if task and a37_only(task, tree) and not (agent37_open() or _own_providers(private=True) or ssh_first(lane, task, tree)): return ""   # no private-capable box: run on host, never starve waiting for one
+    if box_block_reason(lane) or not box_available(): return ""
+    if task and task.get("cwd") and not box_candidate(lane, task, tree): return ""
     if task and (host_file_brief(task, tree) or (not mirror.lane_may(lane) and same_path_brief(task, tree))): return ""
     if _run.draining() == "restart":
         if task and same_path_brief(task, tree): return ""
@@ -193,12 +199,13 @@ def offload_why(lane, task=None, tree=None):
     if (task and pools.box_limited(lane, "ssh") and "agent37" in provider_names()
             and not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only"))
             and agent37_open() and A37_SLOTS.free()): return "ssh box limited"
-    return (heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "")) if task else ""
+    if not task: return ""
+    return heavy(lane, task, tree) or ("ssh slot free" if ssh_first(lane, task, tree) else "box slot free")
 class SshBusy(Exception): """A job sent to the box only for its free slot found it taken or unreachable: it stays on the host."""
 def ssh_first(lane, task, tree):
     """The flat-cost SSH box has a free slot and this lane may run there."""
     ssh = _run.sandbox_ssh
-    if lane not in pools.LANES or box_block_reason(lane) or pools.box_limited(lane, "ssh") or not (ssh.available() and ssh.slot_free()): return False
+    if "ssh" not in provider_names() or lane not in pools.LANES or box_block_reason(lane) or pools.box_limited(lane, "ssh") or not (ssh.available() and ssh.slot_free()): return False
     path = (tree[1] if tree and len(tree) > 1 else "") or (task or {}).get("cwd") or ""
     if not path: return False
     ok = bool(ssh.allowed(path))
@@ -209,10 +216,30 @@ def box_private_ok(lane, task):
     """A private brief may run on the SSH box only when its lane may read private code (the box is our own server)."""
     return mirror.lane_may(lane) or not _run.brief_private(task.get("brief", ""), task.get("opts") or {}, task.get("id", ""))
 def box_guards(lane):
-    L = pools.R["lanes"].get(lane, {})
-    if tools.of(L).box_login:
-        return not box_block_reason(lane) and ssh_open() and _run.sandbox_ssh.slot_free()
-    return bool(not ("key" in L and not _run.offload_key(lane)) and pools.LANES[lane][0] and box_available() and box_slot_free(lane))
+    if box_block_reason(lane): return False
+    if tools.of(pools.R["lanes"][lane]).box_login:
+        return "ssh" in provider_names() and ssh_open() and _run.sandbox_ssh.slot_free() and not pools.box_limited(lane, "ssh")
+    return box_available() and box_slot_free(lane)
+
+
+def box_candidate(lane, task, tree=None):
+    """Can a configured provider take this specific brief before we move it out of queue?"""
+    cwd, tid, opts = task["cwd"], task["id"], task.get("opts") or {}
+    body = task.get("brief", "")
+    if box_block_reason(lane) or _run.host_only(tid, opts, cwd, body): return False
+    if pools.LANES[lane][2] and _run.public_start_reason(tid, cwd, body, opts): return False
+    if not tree and (top := _run.repo_path(cwd, "--show-toplevel")): tree = (top, top, None, None)
+    if host_file_brief(task, tree): return False
+    same = same_path_brief(task, tree)
+    if same and not mirror.lane_may(lane): return False
+    names = provider_names()
+    if "ssh" in names and ssh_first(lane, task, tree): return True
+    if not tree or same or task.get("ssh_only") or opts.get("ssh_only") or tools.of(pools.R["lanes"][lane]).box_login:
+        return False
+    if "agent37" in names and agent37_open() and A37_SLOTS.free(): return True
+    return any(p.slot_free() for p in _own_providers(private=a37_only(task, tree)))
+
+
 def to_any(f):
     f.write_text(re.sub(r"(?m)^lane:.*$", "lane: any", _run._read_brief_cached(f)[0], count=1))
     _run._invalidate_brief_cache(f)
@@ -446,7 +473,7 @@ def _provider_order(job, only, restart):
         elif not p.ready(job): why.append(f"{n}: not ready" + (f" ({agent37.HALT[0] or 'no key or low balance'})" if n == "agent37" else f" ({down})" if n == "ssh" and (down := ssh_down()) else ""))
         else: order.append(p)
     if not order: raise RuntimeError("no sandbox provider: " + "; ".join(why))
-    return order
+    return sorted(order, key=lambda p: p.name != "ssh")  # only ready providers, flat cost first
 class BoxRun:
     """One job on its way to a box: what a provider's open(job) reads, and what it leaves for the end of the run."""
     def __init__(self, lane, task, tree, fresh, login, attach):
@@ -514,7 +541,8 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         p, backend = prov.name, prov.backend
         box.on_start = box.after = None
         if got: got.clear()
-        if not prov.take(): continue
+        adopting = att and p == "ssh"
+        if not (backend.take_slot() if adopting else prov.take()): continue
         try:
             setup0 = time.time(); record()
             if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
@@ -541,7 +569,8 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             if started[0] or i == len(order) - 1: raise
             _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1].name}", _scrub_box_error(task, e)[:120])
         finally:
-            prov.give()
+            if adopting: backend.release_slot()
+            else: prov.give()
     if not ran: raise (SshBusy if ssh_only else RuntimeError)("no sandbox provider: no free slot")
     try:
         env_keys = _secrets.env_secret_values(o.get("env"))

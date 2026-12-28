@@ -510,7 +510,7 @@ def run(lane, task):
     if not name and (done := _run.offload(lane, task, tree, brief, limit)): return done
     task.pop("box_refs", None); task.pop("box_moves", None)
     api_tool = not tools.of(cfg).checkout
-    if (name or not api_tool) and (task.get("box_only") or not _run.host_slot(lane, tid, opts.get("where") == "host", bool(task.get("host_floor")))):
+    if cfg.get("boxes_only") or (name or not api_tool) and (task.get("box_only") or not _run.host_slot(lane, tid, opts.get("where") == "host", bool(task.get("host_floor")))):
         if tree and git(path, "status", "--porcelain"):
             try: _execute.commit_all(path, task, "WIP: box run failed")
             except _execute.CommitError as e: return "fail commit", str(e)[:160], "-"

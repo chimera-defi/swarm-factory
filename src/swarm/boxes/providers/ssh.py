@@ -10,11 +10,12 @@ SURVIVES_RESTART = True   # open() records the lease, so the next runner takes t
 
 def available(): return backend.available()
 def slot_free(): return backend.slot_free()
-def take(): return backend.take_slot()
+def take(): return backend.reserve_start()
 def give(): backend.release_slot()
 
 
-def ready(job): return job.host.ssh_may(job.lane, job.task, job.tree)
+def ready(job):
+    return job.host.ssh_may(job.lane, job.task, job.tree)
 def delete(did): return backend.delete(did)
 
 

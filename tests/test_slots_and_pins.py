@@ -790,6 +790,8 @@ def test_oom_gate_reserves_every_active_host_job(swarm_stack, monkeypatch):
 def test_take_box_skip_hostfile_and_non_git_cwd(swarm_stack, monkeypatch, tmp_path):
     st = swarm_stack({"free": lane(cap=3)})
     r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(r, "host_hold", lambda lane: False)
     home = tmp_path / "home"; home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -1248,6 +1250,8 @@ def test_box_block_reason_names_the_cli_or_key_that_blocks_the_box(swarm_stack):
 def test_devin_leaves_any_work_to_a_box_capable_lane_until_overflow(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1), "boxer": lane(model="f/m", gateway="g", cap=1)})
     r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
     slot = [True]
     monkeypatch.setattr(r, "box_slot_free", lambda: slot[0])

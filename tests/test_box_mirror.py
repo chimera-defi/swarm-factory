@@ -23,7 +23,6 @@ def box(manifest):
 
 @pytest.fixture(autouse=True)
 def fresh(monkeypatch, tmp_path):
-    monkeypatch.setattr(mirror, "_seen", {"at": 0.0, "host": None, "m": {}})
     configure(monkeypatch, tmp_path)
 
 
@@ -97,6 +96,7 @@ def test_a_public_lane_never_leaves_the_host_for_a_mirrored_path(monkeypatch):
     monkeypatch.setattr(offload.pools, "R", {"lanes": {"pub": {"boxes_only": True}, "any": {"boxes_only": True}}, "tick": {}})
     monkeypatch.setattr(mirror.pools, "LANES", {"any": (None, "g", False, 1), "pub": (None, "g", True, 1)})
     monkeypatch.setattr(offload, "box_available", lambda: True)
+    monkeypatch.setattr(offload, "box_block_reason", lambda lane: "")
     monkeypatch.setattr(offload, "host_file_brief", lambda *a: False)
     monkeypatch.setattr(offload, "same_path_brief", lambda *a: True)
     monkeypatch.setattr(offload, "_run", types.SimpleNamespace(draining=lambda: ""))

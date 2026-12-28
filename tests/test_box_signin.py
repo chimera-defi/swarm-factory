@@ -96,10 +96,15 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
     monkeypatch.setattr(ssh, "host", lambda: "fake")
     monkeypatch.setattr(ssh, "_logins", {})
     monkeypatch.setattr(subprocess, "run", probe)
+    import time
+    assert not ssh.signed_in("codex") and not ssh.signed_in("devin")
+    for _ in range(100):
+        if all(until != float("inf") for until, _ in ssh._logins.values()): break
+        time.sleep(0.01)
     for _ in range(2):
         assert ssh.signed_in("codex") and not ssh.signed_in("devin")
         assert not ssh.signed_in("grok")
-    assert calls == ["codex", "devin"]
+    assert sorted(calls) == ["codex", "devin"]
 
 
 @pytest.mark.parametrize("tool", ["codex", "devin", "claude"])

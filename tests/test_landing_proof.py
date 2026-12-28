@@ -108,6 +108,26 @@ def test_git_proof_evidence_kinds(tmp_path, monkeypatch):
     assert P.landed_proof(repo, "lane/work-swarm", "nope", status) == (False, "no-main")
 
 
+def test_an_octopus_later_parent_is_not_a_second_parent(tmp_path):
+    repo = mkrepo(tmp_path)
+    git(repo, "checkout", "-qb", "lane/second-swarm")
+    (repo / "s").write_text("s\n"); git(repo, "add", "s"); git(repo, "commit", "-qm", "second")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "checkout", "-qb", "lane/third-swarm")
+    (repo / "t").write_text("t\n"); git(repo, "add", "t"); git(repo, "commit", "-qm", "third")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n"); git(repo, "add", "m"); git(repo, "commit", "-qm", "main moves")
+    git(repo, "merge", "-q", "-m", "octopus", "lane/second-swarm", "lane/third-swarm")
+    main = git(repo, "rev-parse", "main")
+    parents = git(repo, "rev-list", "-1", "--parents", "main").split()
+    assert len(parents) == 4   # merge, first parent, second parent, one later parent
+    second, later = parents[2], parents[3]
+    assert second in P._merge_second_parents(str(repo), main)
+    assert later not in P._merge_second_parents(str(repo), main)
+    assert P._merge_parent_map(str(repo), main)[second]
+    assert P._merge_parent_map(str(repo), main)[later]
+
+
 def test_status_commits_is_the_evidence_for_a_fast_forward(tmp_path):
     repo = mkrepo(tmp_path)
     git(repo, "checkout", "-qb", "lane/status-swarm")

@@ -28,6 +28,7 @@ def test_the_reason_keeps_sshs_last_line_without_the_address(monkeypatch):
 def test_a_heavy_brief_is_not_held_for_a_box_that_does_not_answer(monkeypatch):
     offload = _setup(monkeypatch)
     ssh = _dead(monkeypatch, "ssh: connect to host box.example.org port 22: Connection refused\n")
+    assert not ssh.reachable()  # seed diagnostic cache before scheduling
     offload._run.sandbox_ssh = ssh
     monkeypatch.setattr(ssh, "allowed", lambda p: True)
     monkeypatch.setattr(offload.agent37, "available", lambda: False)

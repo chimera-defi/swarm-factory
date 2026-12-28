@@ -39,12 +39,29 @@ def _rev(repo, ref):
 
 
 @functools.lru_cache(maxsize=128)
+def _merge_parent_maps(repo, main_sha):
+    """({second parent: newest merge}, {any later parent: newest merge}) for one immutable main; None when git cannot answer."""
+    rc, out = _run(repo, "rev-list", "--merges", "--parents", main_sha)
+    if rc != 0: return None
+    second, later = {}, {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            second.setdefault(parts[2], parts[0])
+            for tip in parts[2:]: later.setdefault(tip, parts[0])
+    return second, later
+
+
+def _merge_parent_map(repo, main_sha):
+    got = _merge_parent_maps(repo, main_sha)
+    return None if got is None else got[1]
+
+
+@functools.lru_cache(maxsize=128)
 def _merge_second_parents(repo, main_sha):
     """Second-parent tips of merge commits reachable from one immutable main commit."""
-    rc, out = _run(repo, "log", "--merges", "--format=%H %P", main_sha)
-    if rc != 0:
-        return frozenset()
-    return frozenset(parts[2] for line in out.splitlines() if len(parts := line.split()) >= 3)
+    got = _merge_parent_maps(repo, main_sha)
+    return frozenset() if got is None else frozenset(got[0])
 
 
 def revs(repo, names):
@@ -75,9 +92,15 @@ def same_tree(repo, main, tip):
 
 
 @functools.lru_cache(maxsize=512)
+def _commits_on_result(repo, main_sha):
+    rc, out = _run(repo, "rev-list", main_sha)
+    return frozenset(out.split()) if rc == 0 else None
+
+
+@functools.lru_cache(maxsize=512)
 def _commits_on(repo, main_sha):
     """Every commit in one immutable main commit's history: one git call for all archived lanes of a repo."""
-    return frozenset(_run(repo, "rev-list", main_sha)[1].split())
+    return _commits_on_result(repo, main_sha) or frozenset()
 
 
 @functools.lru_cache(maxsize=256)
@@ -268,6 +291,7 @@ class RefPass:
     """Refs read once per repo (one for-each-ref each) for the life of one landing pass only."""
     def __init__(self):
         self._refs, self._arch, self._arch_rows = {}, {}, {}
+        self.neg_pending, self.repo_keys = {}, {}
 
     def _load(self, repo):
         repo = str(repo)
@@ -347,11 +371,15 @@ def ref_pass():
     if view is not None:
         yield view
         return
-    token = _PASS_REFS.set(RefPass())
+    view = RefPass()
+    token = _PASS_REFS.set(view)
     try:
-        yield _PASS_REFS.get()
+        yield view
     finally:
-        _PASS_REFS.reset(token)
+        try:
+            _neg_flush(view)
+        finally:
+            _PASS_REFS.reset(token)
 
 
 def lane_tips(repo):
@@ -376,8 +404,14 @@ def lane_ref(repo, branch):
 
 def repo_key(repo):
     """One name for a repo however it was reached (checkout, worktree, subdirectory)."""
+    view, name = _PASS_REFS.get(), str(repo)
+    if view is not None and name in view.repo_keys: return view.repo_keys[name]
     rc, out = _run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    return os.path.realpath(out) if rc == 0 and out else os.path.realpath(str(repo))
+    got = os.path.realpath(out) if rc == 0 and out else os.path.realpath(name)
+    if view is not None:
+        view.repo_keys[name] = got
+        view.repo_keys.setdefault(got, got)
+    return got
 
 
 def snapshot(repo, main):
@@ -454,28 +488,94 @@ def _on(repo, sha, main):
 
 
 _NEG_FILE = "not_landed_proofs.json"
+_NEG_KEEP = 4096
 
 
 def _neg_key(repo, branch, tip, main_sha):
     return "\t".join((repo_key(repo), str(branch), str(tip), str(main_sha)))
 
 
+def _neg_branch(key):
+    parts = key.split("\t")
+    return tuple(parts[:2]) if len(parts) == 4 else None
+
+
+class _NegCache(dict):
+    """Negative keys plus their branch index, so replacing a moved tip or main does not scan the whole cache."""
+    def __init__(self, rows):
+        super().__init__(rows or {})
+        latest = {}
+        for key in self:
+            if (branch := _neg_branch(key)) is not None: latest[branch] = key   # file order is oldest first
+        for key in list(self):
+            if (branch := _neg_branch(key)) is not None and latest.get(branch) != key: super().pop(key, None)
+        self.branches = latest
+
+
+@functools.lru_cache(maxsize=16)
+def _neg_at(path, mtime_ns, size):
+    got = landing_state.json_read(pathlib.Path(path), {})
+    return _NegCache(got if isinstance(got, dict) else {})
+
+
 def _neg_read(root):
-    got = landing_state.json_read(pathlib.Path(root) / _NEG_FILE, {})
-    return got if isinstance(got, dict) else {}
+    """The negative-proof map for one immutable file version; entries are added in memory and flushed once per pass."""
+    path = pathlib.Path(root) / _NEG_FILE
+    try:
+        st = path.stat(); stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (-1, 0)
+    return _neg_at(str(path), *stamp)
+
+
+def _neg_drop(got, key):
+    got.pop(key, None)
+    if (branch := _neg_branch(key)) is not None and got.branches.get(branch) == key:
+        got.branches.pop(branch, None)
+
+
+def _neg_put(got, key):
+    """Add key, dropping older negative proofs of the same branch: a moved main or tip never needs them again."""
+    if (branch := _neg_branch(key)) is not None and (old := got.branches.get(branch)) != key:
+        if old: _neg_drop(got, old)
+    _neg_drop(got, key)
+    got[key] = True
+    if branch is not None: got.branches[branch] = key
+    while len(got) > _NEG_KEEP:
+        _neg_drop(got, next(iter(got)))
+
+
+def _neg_write(path, keys):
+    """Replay one pass's additions onto the current file and write it once; concurrent additions are unioned, never subtracted."""
+    if not keys: return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                got = landing_state.json_read(path, {})
+                got = _NegCache(got if isinstance(got, dict) else {})
+                for key in keys: _neg_put(got, key)
+                landing_state.json_write(path, got)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError: pass
+
+
+def _neg_flush(view):
+    for path, keys in getattr(view, "neg_pending", {}).items():
+        _neg_write(pathlib.Path(path), keys)
 
 
 def _neg_add(root, key):
     path = pathlib.Path(root) / _NEG_FILE
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        got = _neg_read(root)
-        if key in got: return
-        got[key] = True
-        if len(got) > 4096:
-            for old in list(got)[:len(got) - 4096]: got.pop(old, None)
-        landing_state.json_write(path, got)
-    except OSError: pass
+    got = _neg_read(root)
+    if key in got: return
+    _neg_put(got, key)
+    if (view := _PASS_REFS.get()) is not None:
+        view.neg_pending.setdefault(str(path), []).append(key)
+    else:
+        _neg_write(path, [key])
 
 
 def landed_trio(root, repo, branch, tip, main):
@@ -485,23 +585,20 @@ def landed_trio(root, repo, branch, tip, main):
     persisted under (repo, branch, tip, main sha) so later passes with the same tip and main run no git proof; a positive
     or an incomplete git answer is never stored."""
     branch, tip = str(branch or ""), str(tip or "")
+    repo = repo_key(repo)   # one object store answers for every worktree, so the immutable-main caches below are shared
     msha = _rev(repo, main) if tip else ""
     key = _neg_key(repo, branch, tip, msha) if msha and tip else ""
     got, how = landing(root, repo, branch, tip, main)
     if key and not got and key in _neg_read(root): return branch, tip, "", ""
     complete = True
     if not got and tip and msha:
-        rc, out = _run(repo, "rev-list", "--merges", "--parents", msha)
-        if rc != 0: complete = False
-        else:
-            for line in out.splitlines():
-                parts = line.split()
-                if len(parts) >= 3 and tip in parts[2:]:
-                    got, how = parts[0], "merge-parent"; break
+        merges = _merge_parent_map(str(repo), msha)
+        if merges is None: complete = False
+        elif tip in merges: got, how = merges[tip], "merge-parent"
         if complete and not got:
-            rc, _ = _run(repo, "merge-base", "--is-ancestor", tip, msha)
-            if rc == 0: got, how = tip, "on-main"
-            elif rc != 1: complete = False
+            have = _commits_on_result(str(repo), msha)
+            if have is None: complete = False
+            elif tip in have: got, how = tip, "on-main"
         if complete and not got:
             c, ok = _copied_result(str(repo), tip, msha)
             if not ok: complete = False
