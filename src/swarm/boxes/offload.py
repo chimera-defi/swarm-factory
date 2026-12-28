@@ -736,7 +736,10 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if not (tree and _run.git(tree[1], "rev-parse", "HEAD")):
             if not tree and not host_file_brief(task) and not _run.sandbox_ssh.denied(task.get("cwd") or ""):
                 tree = _scratch_tree(task); scan_tree = True
-            else: return host("other: no git tree")
+            else:
+                r = host_pin(task) if not tree else None
+                kind = (r or {}).get("kind") if r else None
+                return host(kind if kind and kind != "no git tree" else "other: no git tree")
         if heavy_host_hold(lane, task, tree):
             down = ssh_down()   # another provider answers but is full: still say the server does not
             _run.note(lane, task["id"], "held", "heavy brief waits for a box; a host run hits the job cap and reads as oom" + (f"; {down}" if down else "")); return "held", "-", "-"
@@ -833,8 +836,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
                 try:
                     gopts = gt.get("opts") or {}
                     glimit = int(gopts["timeout"]) if str(gopts.get("timeout", "")).isdigit() else L.get("time_limit_s", limit)
-                    framed, frame_name = _run.frames.wrap(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts, cwd=gt.get("cwd"))
-                    gt["frame_name"] = frame_name
+                    framed, frame_name, prompt_version = _run.frames.wrap_version(gt["id"], gt["brief"], _run.telemetry.brief_type(gt["id"], gt["brief"]), lane, L, gopts, cwd=gt.get("cwd"))
+                    gt["frame_name"] = frame_name; gt["prompt_version"] = prompt_version
                     gbrief = _run.job_prompt(framed, gt["cwd"], gt["tree"], glimit, pools.LANES[lane][2], gt["brief"], output=gopts.get("output") or "")
                     gbrief = "\n".join(l for l in gbrief.splitlines() if "swarm search QUERY" not in l)
                     greports = done_reports_named(gbrief, read_only_job(gt["id"]), cwd=gt.get("cwd"))

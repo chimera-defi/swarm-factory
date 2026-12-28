@@ -129,3 +129,23 @@ def test_weekly_line_shows_this_week_when_the_previous_week_has_no_data(tmp_path
         assert "idle slot-min ?->1080.0" in line and "timeout ?->1" in line
     finally:
         con.close()
+
+
+def test_lane_obs_starting_mid_previous_window_prints_question_for_depth_and_idle(tmp_path):
+    con = _db(tmp_path)
+    try:
+        con.executemany("INSERT INTO jobs VALUES (?,?,?,?,?)", [
+            ("seed", "j0", "x", "2026-12-10T00:00Z", 1), ("a", "j1", "x", "2026-12-24T10:00Z", 1),
+        ])
+        obs = []
+        t = dt.datetime(2026, 12, 15, 0, 0, tzinfo=dt.timezone.utc)
+        while t <= dt.datetime(2026, 12, 26, 6, 0, tzinfo=dt.timezone.utc):
+            obs.append((t.strftime("%Y-%m-%dT%H:%MZ"), "x", 1, 4, 2, 2)); t += dt.timedelta(hours=12)
+        con.executemany("INSERT INTO lane_obs VALUES (?,?,?,?,?,?)", obs)
+        w = weekly_trend(con, NOW)
+        assert w["prev"]["depth"] is None and w["prev"]["idle"] is None
+        assert w["week"]["depth"] == 2 and w["week"]["idle"] is not None
+        line = weekly_line(w)
+        assert "queue depth ?->2.0" in line and "idle slot-min ?->" in line
+    finally:
+        con.close()

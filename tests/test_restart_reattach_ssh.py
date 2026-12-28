@@ -126,7 +126,7 @@ def rig(swarm_stack, fake_bin, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, sandbox={"provider": ["ssh"], "ssh": {"host": "box.test", "slots": 2}})
     r = Rig(st, fake_bin, tmp_path, monkeypatch)
     yield r
-    r.go.touch(); r.run.pools.STOPPING[0] = False
+    (r.root / "STOP").touch(); r.go.touch(); r.run.pools.STOPPING[0] = False
     for t in threading.enumerate():
         if t is not threading.current_thread() and not t.daemon and t.is_alive(): t.join(15)
 

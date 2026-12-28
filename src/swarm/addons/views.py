@@ -120,7 +120,8 @@ def sql_view(telemetry, cmd, sql, args=(), as_json=False):
 _RV_NODIFF = re.compile(r"-nodiff(?=(?:-cont|-retry|-rq\d*|-again\d*|-r\d+)*$)")
 
 _TRACE_COLS = ("id", "job", "lane", "brief_id", "attempt_no", "kind", "brief_type", "repo", "git_repo", "queued", "started", "ended", "wait_s", "dur_s",
-               "ok", "success", "fail_cause", "tokens_in", "tokens_out", "tokens_est", "cost_usd", "cost_source", "tool_calls", "base_sha", "head_sha", "landed", "caller", "ask_id")
+               "ok", "success", "fail_cause", "tokens_in", "tokens_out", "tokens_est", "cost_usd", "cost_source", "tool_calls", "base_sha", "head_sha", "landed", "caller", "ask_id", "tok_cache_read",
+               "routing_version", "prompt_version", "first_edit_ts", "tests_started", "tests_ended", "review_job_id")
 
 
 def _table_rows(con, sql, args=()):
@@ -164,6 +165,34 @@ def _trace_verdict(root, job, lane):
     return _review.review_outcome(_tail(paths[0]))[0] if paths and paths[0].exists() else None
 
 
+def _landed_by_git(root, brief, rows):
+    """The existing landing proof code, reused for a branch merged by hand: any attempt whose branch proof holds, or whose head_sha already sits on its repo's main, landed."""
+    try:
+        from swarm.core.landing import proof as _proof, state as _lstate
+        from swarm.core.landing.restack import _g as _gg, git as _rg, default_branch as _dbr
+        repo = None
+        for r in rows:
+            job = r.get("job") or ""
+            m = re.match(r"cwd:\s*(\S+)", _lstate.brief_text(root, job) or "")
+            cand = pathlib.Path(m.group(1)) if m else root / "work" / job
+            if cand.is_dir(): repo = cand; break
+        if repo is None: repo = root
+        main = _dbr(repo) or "main"
+        tip = _rg(repo, "rev-parse", main) or ""
+        for r in rows:
+            job, head = r.get("job") or "", r.get("head_sha") or ""
+            if r.get("review") or not head: continue
+            branch = f"lane/{job}-swarm"
+            try:
+                if _proof.landed_proof(str(repo), branch, main)[0]: return tip or head
+            except Exception: pass
+            try:
+                if _gg(repo, "merge-base", "--is-ancestor", head, main)[0] == 0: return tip or head
+            except Exception: pass
+    except Exception: pass
+    return None
+
+
 def trace_data(con, ask, root=None):
     """One ask's telemetry rows, commit tips and landing rows. The join surface for bus work is explicit: jobs.ask_id plus jobs.job."""
     aid = _brief.ask_id(ask)
@@ -184,11 +213,19 @@ def trace_data(con, ask, root=None):
         r["review_of"] = CHAIN.sub("", _RV_NODIFF.sub("", m[1], count=1)) if m else None
         r["review"] = bool(r["review_of"] or r.get("kind") == "rv" or r.get("brief_type") == "review" or (r.get("job") or "").startswith("rvb-"))
         r["verdict"] = _trace_verdict(root, r.get("job"), r.get("lane")) if r["review"] else None
+    for r in jobs:
+        ids = [i for i in (r.get("review_job_id") or "").split(",") if i]
+        revs = [x for x in jobs if x.get("job") in ids]
+        starts = [x["started"] for x in revs if x.get("started")]
+        ends = [x["ended"] for x in revs if x.get("ended")]
+        r["review_started"] = min(starts) if starts else None
+        r["review_ended"] = max(ends) if ends else None
     briefs = sorted({r.get("brief_id") or CHAIN.sub("", r.get("job") or "") for r in jobs if not r["review"]} - {""})
     lands, tasks = [], {}
     if briefs:
         qs = ",".join("?" * len(briefs))
-        land_cols = ("brief_id", "repo", "branch", "merge_sha", "job_row_id", "basis", "ts", "proof_ts", "outcome")
+        land_cols = ("brief_id", "repo", "branch", "merge_sha", "job_row_id", "basis", "ts", "proof_ts", "outcome", "live_ts",
+                     "reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts")
         lands = _rows_existing(con, "lands", land_cols, f"brief_id IN ({qs})", briefs, key=("brief_id",), order=("ts", "brief_id"))
         task_cols = ("id", "state", "step", "branch", "source_sha", "landed_sha", "created", "changed")
         tasks = {r["id"]: r for r in _rows_existing(con, "task", task_cols, f"id IN ({qs})", briefs, key=("id",))}
@@ -207,14 +244,28 @@ def trace_data(con, ask, root=None):
             state, sha, ts, branch = "landed", task.get("landed_sha"), task.get("changed"), task.get("branch")
         elif any(r.get("landed") for r in rows):
             state = "landed (merge sha not recorded)"
+        elif land is None and task.get("state") != "landed" and (got := _landed_by_git(root, b, rows)):
+            state, sha, ts, branch = "landed", got, None, None
         repo_name = next((r["repo_name"] for r in rows if r.get("repo_name")), "")
-        land_rows.append({"brief_id": b, "state": state, "merge_sha": sha, "ts": ts, "branch": branch, "repo": repo_name})
+        live = next((l.get("live_ts") for l in reversed(lands) if l.get("brief_id") == b and l.get("live_ts")), None)
+        row = {"brief_id": b, "state": state, "merge_sha": sha, "ts": ts, "branch": branch, "repo": repo_name}
+        if live: row["live_ts"] = live
+        for key in ("reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts"):
+            if land and land.get(key): row[key] = land[key]
+        if state.startswith("landed"):
+            jrow = next((x for x in jobs if land and x.get("id") == land.get("job_row_id")), None) or next((x for x in rows if x.get("brief_id") == b), None)
+            if jrow:
+                if jrow.get("cost_usd") is not None: row["cost_usd"] = jrow["cost_usd"]
+                if jrow.get("tokens_in") is not None or jrow.get("tokens_out") is not None:
+                    row["tokens"] = (jrow.get("tokens_in") or 0) + (jrow.get("tokens_out") or 0)
+        land_rows.append(row)
     commits, seen = [], set()
     for r in jobs:
         head, base = r.get("head_sha"), r.get("base_sha")
         if head and head != base and head not in seen:
             seen.add(head); commits.append({"job": r.get("job"), "brief_id": r.get("brief_id") or r.get("task"), "repo": r.get("repo_name"), "base_sha": base, "head_sha": head})
     tok_known = [r for r in jobs if r.get("tokens_in") is not None or r.get("tokens_out") is not None]
+    cache_known = [r for r in jobs if r.get("tok_cache_read") is not None]
     cost_known = [r for r in jobs if r.get("cost_usd") is not None]
     calls_known = [r for r in jobs if r.get("tool_calls") is not None]
     queue_known = [r for r in jobs if r.get("wait_s") is not None]
@@ -222,6 +273,7 @@ def trace_data(con, ask, root=None):
     totals = {
         "attempts": len(jobs), "briefs": len(briefs),
         "tokens": sum((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0) for r in tok_known), "tokens_unknown": len(jobs) - len(tok_known),
+        "cache_tokens": sum(r.get("tok_cache_read") or 0 for r in cache_known), "cache_unknown": len(jobs) - len(cache_known),
         "tokens_est": sum(r.get("tokens_est") or 0 for r in jobs) or None,
         "cost_usd": sum(r.get("cost_usd") or 0.0 for r in cost_known), "cost_unknown": len(jobs) - len(cost_known),
         "tool_calls": sum(r.get("tool_calls") or 0 for r in calls_known), "tool_calls_unknown": len(jobs) - len(calls_known),
@@ -258,14 +310,16 @@ def render_trace(data, job_limit=10):
     lines = [f"ask {data['ask_id']}: {totals['attempts']} attempts, {totals['briefs']} briefs ({type_text}); repo {repos}; landed {totals['landed']}/{totals['briefs']}"]
     tok = str(totals["tokens"]) if totals["attempts"] != totals["tokens_unknown"] else "unknown"
     if totals["tokens_unknown"]: tok += f" ({totals['tokens_unknown']} unknown)"
+    cache = str(totals["cache_tokens"]) if totals["attempts"] != totals["cache_unknown"] else "unknown"
+    if totals["cache_unknown"]: cache += f" ({totals['cache_unknown']} unknown)"
     cost = _money(totals["cost_usd"]) if totals["attempts"] != totals["cost_unknown"] else "unknown"
     if totals["cost_unknown"]: cost += f" ({totals['cost_unknown']} unknown)"
     calls = str(totals["tool_calls"]) if totals["attempts"] != totals["tool_calls_unknown"] else "unknown"
     def stage(key, unknown_key):
         text = "unknown" if totals["attempts"] == totals[unknown_key] else _seconds(totals[key])
         return text + (f" ({totals[unknown_key]} unknown)" if totals[unknown_key] else "")
-    bits = [f"tokens={tok}", f"cost={cost}", f"tool_calls={calls}", f"queue_sum={stage('queue_s', 'queue_unknown')}", f"run_sum={stage('run_s', 'run_unknown')}"]
-    if totals.get("tokens_est") is not None: bits.insert(2, f"tokens_est={totals['tokens_est']}")
+    bits = [f"tokens={tok}", f"cache={cache}", f"cost={cost}", f"tool_calls={calls}", f"queue_sum={stage('queue_s', 'queue_unknown')}", f"run_sum={stage('run_s', 'run_unknown')}"]
+    if totals.get("tokens_est") is not None: bits.insert(3, f"tokens_est={totals['tokens_est']}")
     lines.append("totals: " + " ".join(bits))
     lines.append("jobs:")
     multi_repo = len(data["repos"]) > 1
@@ -273,12 +327,18 @@ def render_trace(data, job_limit=10):
         result = "unknown" if r.get("ok") is None else "ok" if r.get("ok") else "fail:" + (r.get("fail_cause") or "failed")
         if r.get("ok") and r.get("success") == 0: result += "/no-success"
         tokens = "?" if r.get("tokens_in") is None and r.get("tokens_out") is None else str((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0))
+        cache = "?" if r.get("tok_cache_read") is None else str(r.get("tok_cache_read"))
         typ = (r.get("brief_type") or r.get("kind") or ("review" if r["review"] else "job")) + (f"#{r['attempt_no']}" if r.get("attempt_no") else "")
         parts = [f"job={r['job']}", f"lane={r.get('lane') or '-'}", f"type={typ}", f"result={result}",
-                 f"wait={_seconds(r.get('wait_s'))}", f"run={_seconds(r.get('dur_s'))}", f"tokens={tokens}", f"cost={_money(r.get('cost_usd'))}",
+                 f"wait={_seconds(r.get('wait_s'))}", f"run={_seconds(r.get('dur_s'))}", f"tokens={tokens}", f"cache={cache}", f"cost={_money(r.get('cost_usd'))}",
                  f"calls={r.get('tool_calls') if r.get('tool_calls') is not None else '?'}", f"head={_short(r.get('head_sha'))}"]
         if r.get("verdict"): parts.append(f"verdict={r['verdict']}")
         if multi_repo: parts.append(f"repo={r.get('repo_name') or '-'}")
+        if r.get("first_edit_ts"): parts.append("edit=" + str(r["first_edit_ts"])[11:16])
+        if r.get("tests_started") or r.get("tests_ended"):
+            parts.append("tests=" + str(r.get("tests_started") or "?")[11:16] + "-" + str(r.get("tests_ended") or "?")[11:16])
+        if r.get("review_started") or r.get("review_ended"):
+            parts.append("review=" + str(r.get("review_started") or "?")[11:16] + "-" + str(r.get("review_ended") or "?")[11:16])
         lines.append("  " + " ".join(parts))
     if len(jobs) > job_limit: lines.append(f"  ... {len(jobs) - job_limit} more attempts (use --json for all rows)")
     commit_bits = [f"{_short(c['head_sha'])}({c['job']}{('@' + c['repo']) if len(data['repos']) > 1 and c.get('repo') else ''})" for c in data["commits"]]
@@ -287,11 +347,35 @@ def render_trace(data, job_limit=10):
     land_bits = []
     for l in data["landing"]:
         if str(l["state"]).startswith("landed"):
-            land_bits.append(f"{l['brief_id']} {l['state']} {_short(l.get('merge_sha'))}" + (f" at {l['ts']}" if l.get("ts") else ""))
+            bit = f"{l['brief_id']} {l['state']} {_short(l.get('merge_sha'))}" + (f" at {l['ts']}" if l.get("ts") else "") + (f" live={str(l.get('live_ts'))[11:16]}" if l.get("live_ts") else "")
+            if not l.get("reverted_sha") and ("cost_usd" in l or "tokens" in l):
+                bit += f" cost={_money(l.get('cost_usd'))} tokens={l.get('tokens') if l.get('tokens') is not None else '?'}"
+            if l.get("reverted_sha"): bit += f" reverted={_short(l['reverted_sha'])}"
+            if l.get("repaired_brief"): bit += f" repaired={l['repaired_brief']}" + (f"@{str(l['repaired_ts'])[5:16]}" if l.get("repaired_ts") else "")
+            if l.get("asked_again_ts"): bit += f" asked_again={str(l['asked_again_ts'])[5:16]}"
+            land_bits.append(bit)
         else:
             land_bits.append(f"{l['brief_id']} {l['state']}")
     more = f" +{len(land_bits) - 6} more" if len(land_bits) > 6 else ""
     lines.append("landing: " + ((", ".join(land_bits[:6]) + more) if land_bits else "none recorded"))
+    def _mn(key):
+        got = [r[key] for r in jobs if r.get(key)]
+        return min(got) if got else "-"
+    def _mx(key):
+        got = [r[key] for r in jobs if r.get(key)]
+        return max(got) if got else "-"
+    tests_a = _mn("tests_started"); tests_b = _mx("tests_ended")
+    rev_a = _mn("review_started"); rev_b = _mx("review_ended")
+    landed = [l.get("ts") for l in data["landing"] if str(l.get("state") or "").startswith("landed") and l.get("ts")]
+    live = [l.get("live_ts") for l in data["landing"] if str(l.get("state") or "").startswith("landed") and l.get("live_ts")]
+    def _hm(x):
+        return str(x)[11:16] if x and str(x) != "-" else "-"
+    def _span(a, b):
+        return _hm(a) + "-" + _hm(b) if (a != "-" or b != "-") else "-"
+    lines.append("stages: queued=" + _hm(_mn("queued")) + " started=" + _hm(_mn("started")) + " edit=" + _hm(_mn("first_edit_ts"))
+                 + " tests=" + _span(tests_a, tests_b)
+                 + " review=" + _span(rev_a, rev_b)
+                 + " landed=" + _hm(min(landed) if landed else None) + " live=" + _hm(max(live) if live else None))
     return "\n".join(lines)
 
 
@@ -641,7 +725,7 @@ def fails_view(telemetry, root, submitter, cause, limit, as_json=False):
     """Recent failures with cause, blame, detail and brief_head."""
     old = telemetry.ROOT; telemetry.ROOT = root
     try:
-        cols, rows = query_or_exit(telemetry, "fails", "SELECT ts, lane, job, submitter, cause, blame, detail, brief_head FROM failures WHERE (? IS NULL OR submitter=?) AND (? IS NULL OR cause=?) ORDER BY ts DESC, job LIMIT ?", (submitter, submitter, cause, cause, limit))
+        cols, rows = query_or_exit(telemetry, "fails", "SELECT ts, lane, job, submitter, cause, blame, detail, brief_head FROM failures WHERE (? IS NULL OR submitter=?) AND (? IS NULL OR cause=?) AND (? IS NOT NULL OR NOT (cause='restart_stopped' OR (cause='stopped_requeued' AND blame='restart'))) ORDER BY ts DESC, job LIMIT ?", (submitter, submitter, cause, cause, cause, limit))
     finally: telemetry.ROOT = old
     cell = lambda v: re.sub(r"\s+", " ", "" if v is None else str(v)).strip()
     if as_json: print(json.dumps([dict(zip(cols, map(cell, r))) for r in rows]))

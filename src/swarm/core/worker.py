@@ -32,6 +32,7 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
                "boost": int(bool(b) and model == b.get("model")), "variant": variant,
                "speed": opts.get("speed") or None, "model_pin": pin if pin == model else None,
                "frame": task.get("frame_name"), "templates": task.get("template_arms") or {},
+               "prompt_version": task.get("prompt_version") or None, "routing_version": _config.version() or None,
                "surge": int(str(task.get("id", "")).startswith("surge-")),
                "codemode": int(bool(task.get("codemode"))), "spotlight": int(bool(task.get("spotlight"))),
                "cap": pools.eff_cap(lane), "running": pools.active.get(lane, 0),
@@ -56,6 +57,11 @@ def _patch_settings(tid, lane, **fields):
     p = OUT / f"{tid}.{lane}.json"; rec = json.loads(p.read_text()); rec.update(fields); _write_json(p, rec)
 def note_shas(tid, lane, base, head):
     try: _patch_settings(tid, lane, base_sha=base, head_sha=head)
+    except Exception: pass
+def _stamp_tests(lane, task):
+    """Copy the gate's tests stamps from the task into the job's settings record (ingest fills jobs from it)."""
+    if not task.get("tests_started") and not task.get("tests_ended"): return
+    try: _patch_settings(task["id"], lane, tests_started=task.get("tests_started"), tests_ended=task.get("tests_ended"))
     except Exception: pass
 def note_resources(tid, lane, mem_kb, cpu_s, cwd):
     if not mem_kb and not cpu_s: return
@@ -413,6 +419,8 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
         start = time.time(); deadline, hard = start + limit, start + _run.HARD_LIMIT
         last_progress, snap, rc = None, _execute.activity(tpath) if tpath else None, None
         last_sz, last_grow, last_cost_sz, cost_cap = -1, start, -1, False
+        fe_head0 = task.get("_fe_head0") or (snap.split("\n", 1)[0] if snap else None)
+        if snap: task.setdefault("_fe_head0", fe_head0)
         seg_start = len(log.read_text(errors="replace")) if (attempt or tier_i) and log.exists() else 0
         with open(log, "a" if (attempt or tier_i) else "w") as fh:
             p = job_popen(cmd, cwd=cwd, env=env, stdout=fh, start_new_session=not unit and kind.checkout); rs = ResSampler(p.pid); rs.start(); track((p, lane, task, tree))
@@ -423,7 +431,13 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                     try: rc = p.wait(timeout=min(_run.POLL, remaining)); break
                     except subprocess.TimeoutExpired: pass
                 now = time.time()
-                if tpath and (cur := _execute.activity(tpath)) != snap: snap, last_progress = cur, now
+                if tpath and (cur := _execute.activity(tpath)) != snap:
+                    snap, last_progress = cur, now
+                    if not task.get("_fe_done") and (cur.split("\n", 1)[0] != fe_head0 or any(l.strip() for l in cur.split("\n")[1:])):
+                        task["_fe_done"] = True
+                        task["first_edit_ts"] = _tp.iso(dt.datetime.fromtimestamp(now, dt.timezone.utc))
+                        try: _patch_settings(task["id"], lane, first_edit_ts=task["first_edit_ts"])
+                        except Exception: pass
                 try: lsz = log.stat().st_size
                 except OSError: lsz = 0
                 if lsz != last_sz: last_sz, last_grow = lsz, now
@@ -497,8 +511,8 @@ def run(lane, task):
         if slot == "job_tail": continue   # wraps the closing rules, below
         brief, arm = _run.frames.template(tid, slot, brief, lane, kind)
         if arm: arms[slot] = arm
-    framed, frame_name = _run.frames.wrap(tid, brief, kind, lane, cfg, opts, cwd=cwd)
-    task["frame_name"] = frame_name
+    framed, frame_name, prompt_version = _run.frames.wrap_version(tid, brief, kind, lane, cfg, opts, cwd=cwd)
+    task["frame_name"] = frame_name; task["prompt_version"] = prompt_version
     limit = int(opts["timeout"]) if str(opts.get("timeout", "")).isdigit() else cfg["time_limit_s"]
     fixed_tail = job_fixed(pools.LANES[lane][2])
     fixed_tail, arm = _run.frames.template(tid, "job_tail", fixed_tail, lane, kind)
@@ -613,7 +627,7 @@ def _ready(lane, provider):
         if go_lane: pools.go_ok()
         time.sleep(30); return False
     now = time.time()
-    gate = ("plan meter" if go_lane and not pools.go_ok() or _run.plan_used(lane) >= 98
+    gate = ("plan meter" if go_lane and not pools.go_ok() or (_run.plan_used(lane) or 0) >= 98
             else "plan stop" if tools.of(_lane_conf(lane)).plan_stop and not _run.devin_ok(lane) and not _run.box_available() else "")
     if gate: pools.gated[lane] = (gate, now + 45)
     if gate or now < pools.lane_stops.get(lane, 0) or pools.hold_active(lane, now): time.sleep(30); return False
@@ -736,6 +750,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     if task.get("kept"):
         why = _run.accept(lane, task, state)
         if why: _drop_reviews(tid)
+        _stamp_tests(lane, task)
         _execute.close_job(lane, task, state, got, log, start=start, duration=True, row_state=why or state, task_state=why or state, receipt_result=why or state)
         release(move_to=done_dir); return
     if state == "fail rc=-15":   # outside SIGTERM is a stop, not a failure: WIP-commit, then requeue or continue exactly like on_term
@@ -768,6 +783,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     if marker := _run.stray_marker(task, log): note(lane, tid, "warning shared-checkout-commit", marker)
     why, _res = _execute.close_job(lane, task, "reviewed" if review else state, review or got, log, start=start, duration=True,
                                    gate=lambda: _run.accept(lane, task, state) if state == "ok" else None, settle=state == "ok" and not tid.startswith("split-"), receipt_detail=review or got, task_detail=review or got, clean_empty=got)
+    _stamp_tests(lane, task)
     release(); cont_f = queue / f"{tid}-cont.md"; target = None
     if why is not None:
         _drop_reviews(tid)

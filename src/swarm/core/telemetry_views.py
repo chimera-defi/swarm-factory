@@ -137,7 +137,7 @@ def lane_rows(con, now, hours=24):
         for lane, cause, n in con.execute("SELECT lane, coalesce(fail_cause,'other'), count(*) FROM jobs WHERE ok=0 AND ended>=? GROUP BY lane, coalesce(fail_cause,'other')", (cut,)).fetchall():
             causes.setdefault(lane, []).append(f"{cause}:{n}")
     except sqlite3.Error: pass
-    try: stopped = dict(con.execute("SELECT lane, count(*) FROM failures WHERE cause='stopped_requeued' AND blame='restart' AND ts>=? GROUP BY lane", (cut,)).fetchall())
+    try: stopped = dict(con.execute("SELECT lane, count(*) FROM failures WHERE cause IN ('stopped_requeued','restart_stopped') AND blame='restart' AND ts>=? GROUP BY lane", (cut,)).fetchall())
     except sqlite3.Error: stopped = {}
     def ktok(tok, n): return (tok / n / 1000.0) if n else None
     out = {}

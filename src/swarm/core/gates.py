@@ -4,7 +4,7 @@ accept() asks here whether an ok job met its output/check contract, and the runn
 really changed nothing; the runner reaches it through configure(). Landed and review checks come from core.reviews."""
 from __future__ import annotations
 
-import os, pathlib, re, shutil, subprocess, tempfile
+import os, pathlib, re, shutil, subprocess, tempfile, time
 
 from swarm.core import config as _config, history as _history, settings
 from swarm.core.brief import without_retry_note
@@ -13,6 +13,9 @@ from swarm.core import telemetry_parse as _tp
 
 _run = None   # the runner module, set by configure: this module may not import it
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
+
+def _stamp_iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
 def configure(run_module=None):
@@ -321,7 +324,8 @@ def output_gate(task, state):
     elif named_report_file(task):
         if not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where): return "fail missing_output"
     if (cmd := o.get("check")):
-        env = check_env(); rc, text = run_check(cmd, where, env)
+        env = check_env(); t0 = time.time(); rc, text = run_check(cmd, where, env)
+        task["tests_started"] = _stamp_iso(t0); task["tests_ended"] = _stamp_iso(time.time())
         if rc != 0:
             task["check_tail"] = text.strip()[-160:]
             if rc is not None and tree and check_fails_on_base(tree, cmd, env, rc, text):

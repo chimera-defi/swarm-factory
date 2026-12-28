@@ -511,13 +511,18 @@ def _with_requirements(out, brief, kind, cwd=None):
     return out if not note or note in out else out.rstrip("\n") + "\n" + note + "\n"
 
 
-def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
-    """(framed brief, frame lever name or None) at prompt-build time. Never rewrites the brief file."""
+def frame_version(name, entry):
+    """Provenance version of a frame text: its arm name plus the sha256 of its effective head/tail."""
+    return f"{name}:{text_sha(entry)}" if name and isinstance(entry, dict) else None
+
+
+def wrap_version(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
+    """(framed brief, frame lever name or None, prompt/frame version or None) at prompt-build time. Never rewrites the brief file."""
     c = conf()
     over = (opts or {}).get("frame")
     if not c.get("enabled", True) or over == "none":
-        return _with_requirements(brief, brief, kind, cwd), None
-    out, name = brief, None
+        return _with_requirements(brief, brief, kind, cwd), None, None
+    out, name, used = brief, None, None
     fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
     if fr:
         k = KIND_OF.get(kind, kind)
@@ -530,7 +535,7 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
             frame = _pick_next(task_id, frame, lane, kind, brief, opts)
             fname = _versioned(frame.get("name") or fname, frame.get("version"))
             if not already(brief, frame) and ab_on(task_id, c.get("ab")):
-                out, name = apply(brief, frame), fname
+                out, name, used = apply(brief, frame), fname, frame
     out = _with_requirements(out, brief, kind, cwd)
     if deepseek(L):
         out = _deepseek_line(c, out)
@@ -538,4 +543,10 @@ def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
         pack = context_pack(brief, cwd)
         if pack and pack not in out:
             out = out.rstrip("\n") + "\n\n" + pack + "\n"   # after the brief, so the cached prefix stays stable
+    return out, name, frame_version(name, used)
+
+
+def wrap(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
+    """(framed brief, frame lever name or None) at prompt-build time. Never rewrites the brief file."""
+    out, name, _version = wrap_version(task_id, brief, kind, lane, L, opts, cwd)
     return out, name

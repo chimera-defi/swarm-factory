@@ -494,7 +494,13 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if e == "fail shared-checkout": return "shared_checkout", "swarm"   # before the text rules: the log's prose would blame a provider
     if e == "fail priv-report-in-diff": return "priv_report_in_diff", "swarm"
     if e == "stopped" and d.startswith("cancelled"): return "cancelled", "self"   # someone stopped it on purpose
-    if e == "stopped": return ("provider_retry", "provider") if d.startswith("provider-retry") else ("stopped_requeued", "restart")
+    if e == "stopped":
+        if d.startswith("provider-retry"): return "provider_retry", "provider"
+        # a zero-retention or model-not-found stop is a by-design route to the next lane, not a restart cut
+        if d.startswith(("cmd_zdr_no_providers", "model not found")): return "provider_retry", "provider"
+        # the graceful service-stop receipts (restart/deploy drain: WIP saved, requeue or -cont) are by design, not failures
+        if d.split(" saved")[0].strip() in ("requeued", "cont queued", "parked cont cap"): return "restart_stopped", "restart"
+        return "stopped_requeued", "restart"
     if re.search(causes.KEY_IN_DIFF.pattern, f"{e} {d}"): return "key_in_diff", "swarm"
     if e in ("oom", "fail rc=-9", "fail rc=137") or re.search(r"out of memory|cannot allocate memory|memoryerror", both): return "oom", "host"
     if e == "fail rc=-15": return "killed_sigterm", "self" if sigterm_self else "host"

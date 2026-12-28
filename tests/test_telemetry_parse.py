@@ -37,7 +37,18 @@ def test_parse_classify_and_kept_causes_difference():
 
 def test_a_cancel_is_not_a_restart():
     assert P.classify("stopped", "cancelled: stop", "", "j") == ("cancelled", "self")
-    assert P.classify("stopped", "requeued", "", "j") == ("stopped_requeued", "restart")
+    assert P.classify("stopped", "some other stop", "", "j") == ("stopped_requeued", "restart")
+
+
+def test_a_service_stop_receipt_is_a_by_design_restart_not_a_failure():
+    """ASKS 916: the graceful restart/deploy drain receipts (WIP saved, requeue or -cont) are by design, not failures."""
+    assert P.classify("stopped", "requeued saved: none age=1001s", "", "j") == ("restart_stopped", "restart")
+    assert P.classify("stopped", "cont queued saved: commits=2", "", "j") == ("restart_stopped", "restart")
+    assert P.classify("stopped", "parked cont cap saved: none", "", "j") == ("restart_stopped", "restart")
+    assert P.classify("stopped", "provider-retry 1/2", "", "j") == ("provider_retry", "provider")
+    assert P.classify("stopped", "cmd_zdr_no_providers -> godeepseek", "", "j") == ("provider_retry", "provider")
+    assert P.classify("stopped", "model not found -> vercel", "", "j") == ("provider_retry", "provider")
+    assert P.classify("stopped", "session kept", "", "j") == ("stopped_requeued", "restart")
 
 
 def test_a_bare_timeout_is_a_provider_stall_not_a_swarm_bug():

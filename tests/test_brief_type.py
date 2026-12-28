@@ -73,3 +73,13 @@ def test_refill_brief_is_scan_whatever_the_quoted_ask_says():
 def test_rv_and_plan_briefs_keep_codex_kinds():
     assert brief_type("rv-abc", "Review the diff.\n") == "review"
     assert brief_type("plan-x", "Design the schema, propose options.\n") == "plan"
+
+
+@pytest.mark.parametrize("text", [
+    "Second design pass on the map view. Edit map.js and commit.",
+    "Second design pass ... Edit map.js and commit.",
+], ids=["sentence", "ellipsis"])
+def test_design_pass_edit_file_commit_is_build_not_ok_noop(text):
+    from swarm.core.telemetry_ingest import success_of
+    assert brief_type("bf-map", text) == "build"
+    assert success_of("work", "build", True, "no-change", text, "", report=False, expected=False) is False

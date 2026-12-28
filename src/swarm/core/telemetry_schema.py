@@ -264,6 +264,7 @@ def _exec(con, script):
     for s in _stmts(script): con.execute(s)
 
 def _add_cols(con, table, cols):
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is None: return set()
     have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
     for c, typ in cols.items():
         if c not in have: con.execute(f"ALTER TABLE {table} ADD COLUMN {c} {typ}")
@@ -497,7 +498,21 @@ def _m32(con, T=None):
                         (used, remaining, spend, hit[0]))
             con.execute("DELETE FROM meter WHERE rowid=?", (rid,))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32]
+def _m33(con, T=None):
+    """Add jobs.routing_version (sha256 of the live routing config at job start) and jobs.prompt_version (frame name and sha256 of its text; NULL on old rows)."""
+    _add_cols(con, "jobs", dict(routing_version="TEXT", prompt_version="TEXT"))
+
+def _m34(con, T=None):
+    """Stage stamps (ASKS trace slices): first edit, tests start/end and the build->review link on jobs; the deploy/live time on lands. NULL = no evidence."""
+    _add_cols(con, "jobs", dict(first_edit_ts="TEXT", tests_started="TEXT", tests_ended="TEXT", review_job_id="TEXT"))
+    _add_cols(con, "lands", dict(live_ts="TEXT"))
+
+def _m35(con, T=None):
+    """After-landing outcomes (ASKS trace slice b) on lands: reverting commit sha, later landed repair brief and time, first later job re-asking the same ask. NULL = no evidence."""
+    _add_cols(con, "lands", dict(reverted_sha="TEXT", repaired_brief="TEXT", repaired_ts="TEXT", asked_again_ts="TEXT"))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35]
+
 
 def _init_task_schema(con):
     """Best-effort: add the unified task tables in the same db (never touches existing tables/rows; failures are swallowed)."""

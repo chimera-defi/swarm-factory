@@ -3,6 +3,7 @@ The config is plain JSON data. Validation returns human-readable error strings i
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -396,6 +397,12 @@ def _read(path):
 def active_path():
     """The active routing file path (SWARM_ROUTING/CRSS_HOME when default, else PATH)."""
     return _env_path() if PATH == _INIT_PATH else pathlib.Path(PATH)
+
+
+def version(path=None):
+    """sha256 hex of the routing config bytes at read time; None when the file cannot be read."""
+    try: return hashlib.sha256(pathlib.Path(path or active_path()).read_bytes()).hexdigest()
+    except OSError: return None
 
 
 def load(path=None, strict=None):

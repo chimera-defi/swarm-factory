@@ -542,6 +542,8 @@ RESOLVER_ID_PREFIXES = ("res-", "resb-", "rb-", "rbb-")
 _CHANGE_RE = re.compile(r"(?:^|[.!?]\s+)(?:please\s+)?(?:implement|fix|add|build)\b", re.I)
 _FIRST_REVIEW_RE = re.compile(r"^(?:\d+[.)]\s*)?(?:please\s+|kindly\s+)?(?:re-)?review\b|^audit\b", re.I)
 _CODE_EXT_RE = re.compile(r"\.(?:py|js|ts|tsx|jsx|go|rs|c|h|cc|cpp|hpp|sh|bash|zsh|rb|java|kt|swift|cs|php|pl|lua|sql|html|css|scss|vue|svelte|ex|exs|erl|hs|ml)\b", re.I)
+_EDIT_ASK_RE = re.compile(r"\b(?:edit|change|update|modify|patch|rewrite)\b", re.I)
+_COMMIT_ASK_RE = re.compile(r"\bcommit(?:ted)?\b", re.I)
 
 def _paths_code(headers):
     for line in (headers or "").splitlines():
@@ -564,6 +566,7 @@ def brief_type(job, text):
     if _FIRST_REVIEW_RE.search(first): return "review"
     if _CHANGE_RE.search(first) or _paths_code(headers): return "build"
     low = body.lower()
+    if _EDIT_ASK_RE.search(low) and (_CODE_EXT_RE.search(body) or _COMMIT_ASK_RE.search(low)): return "build"
     if re.search(r"\b(scan|survey|summari[sz]e|inventory|read-only|list every|catalog)\b", low): return "scan"
     if re.search(r"\b(plan|design|propose|outline|spec)\b", low) and not re.search(r"\b(implement|fix|add|build)\b", low): return "plan"
     return "review" if re.search(r"\breview\b", low) else "build"

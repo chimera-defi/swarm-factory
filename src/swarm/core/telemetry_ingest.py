@@ -48,7 +48,7 @@ def _noop_ok(job, text="", ltext="", expect_noop=True):
     base, R = _tp._base(job or ""), _T["routing"]
     return (expect_noop and R.noop_expected(base)) or R.report_only(job or "", text) or R.verdict_answer(text, ltext) or bool(_T["report_name"](text)) or R.rulings_done(base, text, ltext) or R.no_change_answer(ltext, base, text) or R.allow_nochange_answered(text, ltext)
 
-_SETTINGS_COLS = ("base_sha", "head_sha", "git_repo", "mem_peak_kb", "cpu_s", "group_id", "setup_s")
+_SETTINGS_COLS = ("base_sha", "head_sha", "git_repo", "mem_peak_kb", "cpu_s", "group_id", "setup_s", "routing_version", "prompt_version", "first_edit_ts", "tests_started", "tests_ended")
 _CAUSE_RULES = (
     (r"^fail.priv-report-in-diff", "priv_report_in_diff"),
     (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
@@ -151,7 +151,7 @@ def _terminals(ev):
     for (t, lane, job, e, det, dur), nxt in zip(ev, reversed(nxts)):
         k = (lane, job)
         if e == "start": start[k] = t; seen[k] = []; continue
-        if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e == "quota"):
+        if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e == "quota" or e == "stopped"):
             seen.setdefault(k, []).append(e); continue
         st = start.pop(k, None)
         yield job, lane, st is not None, st or t, t, e, det, dur, seen.get(k, []), nxt
@@ -407,6 +407,7 @@ def outcome(job, lane, e, det, t, st, seen):
     success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, (accepted or _noop_ok(base, text, ltext)) if btype == "build" or (kind != "rv" and btype in ("review", "scan")) else False) or e == "reviewed")
     if expected_noop: fail_cause = None
     elif ok_noop: fail_cause = "noop"
+    elif e == "stopped": fail_cause = _tp.classify(e, det or e, "", job)[0]   # a stopped attempt keeps its own cause (stopped_requeued, cancelled, provider_retry)
     elif not ok: fail_cause = cause(e, det, seen, tail)
     elif not success: fail_cause = miss_cause(kind, btype, det or "", log_text or lg)
     else: fail_cause = None
@@ -501,6 +502,7 @@ def _fill_trace(con, now=None, days=7):
         if row:
             cur = con.execute("UPDATE jobs SET ask_id=? WHERE id=? AND (ask_id IS NULL OR ask_id='')", (row[0], rid))
             n += cur.rowcount
+    n += fill_review_links(con, cut) + backfill_stamps(con, cut)
     # outcome from landing records: landed tasks keep their merge sha
     cur = con.execute("""UPDATE task SET landed_sha=coalesce(landed_sha,
         (SELECT merge_sha FROM lands WHERE lands.branch=task.branch AND merge_sha IS NOT NULL ORDER BY ts DESC LIMIT 1),
@@ -523,6 +525,155 @@ def _fill_trace(con, now=None, days=7):
         fc = miss_cause(kind, btype or "", det, lg)
         if fc:
             cur = con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NULL", (fc, rid))
+            n += cur.rowcount
+    con.commit()
+    return n
+
+
+def fill_review_links(con, cut=None):
+    """NULL-only fill of jobs.review_job_id: the review job ids (rv-/rv2- single-target) whose reviewed job is this build row."""
+    rows = con.execute("SELECT id, job, ended FROM jobs WHERE job LIKE 'rv%' AND job NOT LIKE 'rvb-%'").fetchall()
+    links, order = {}, {}
+    for rid, job, ended in rows:
+        tgt = _rv_base(job)
+        if not tgt: continue
+        base = CHAIN.sub("", tgt)
+        links.setdefault(base, []).append(job)
+        order.setdefault(job, ended or "")
+    n = 0
+    for base, ids in links.items():
+        ids = sorted(set(ids), key=lambda j: (order.get(j) or "", j))
+        want = ",".join(ids)
+        cur = con.execute("UPDATE jobs SET review_job_id=? WHERE review_job_id IS NULL AND job=?", (want, base))
+        n += cur.rowcount
+        cur = con.execute("UPDATE jobs SET review_job_id=? WHERE review_job_id IS NULL AND job LIKE ?", (want, base + "-%"))
+        n += cur.rowcount
+    con.commit()
+    return n
+
+
+def backfill_stamps(con, cut):
+    """NULL-only fill of the stage stamps from the job's own settings record when ingest missed it."""
+    root = _T["ROOT"]; n = 0
+    for rid, job, lane in con.execute("SELECT id, job, lane FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
+        try:
+            rec = json.loads((pathlib.Path(root) / "out" / f"{job}.{lane}.json").read_text())
+        except (OSError, ValueError):
+            continue
+        vals = {k: rec.get(k) for k in ("first_edit_ts", "tests_started", "tests_ended") if rec.get(k) is not None}
+        if vals: n += enrich(con, rid, vals, "settings file")
+    con.commit()
+    return n
+
+
+def fill_live(con, root):
+    """NULL-only fill of lands.live_ts from the swarm checkout's deploy log: the first deploy whose release holds the merge commit."""
+    from swarm.core import release as _release
+    deploys = [(r[0], r[1]) for r in _release.history(root) if len(r) > 2 and r[2] == "deploy"]
+    if not deploys: return 0
+    try:
+        gdir = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-common-dir"], capture_output=True, text=True, timeout=60).stdout.strip()
+    except Exception:
+        gdir = ""
+    n = 0
+    for brief, repo, sha in con.execute("SELECT brief_id, repo, merge_sha FROM lands WHERE outcome IS NULL AND coalesce(merge_sha,'')<>'' AND live_ts IS NULL").fetchall():
+        if not gdir or not repo or os.path.realpath(repo) != os.path.realpath(gdir): continue
+        for ts, name in deploys:
+            try:
+                full = subprocess.run(["git", "-C", str(root), "rev-parse", name + "^{commit}"], capture_output=True, text=True, timeout=60).stdout.strip()
+                rc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", sha, full], capture_output=True, timeout=60).returncode
+            except Exception:
+                continue
+            if rc == 0:
+                cur = con.execute("UPDATE lands SET live_ts=? WHERE brief_id=? AND live_ts IS NULL", (ts, brief))
+                n += cur.rowcount
+                break
+    con.commit()
+    return n
+
+
+def _git_log_pairs(cwd, rev_range):
+    """[(sha, full message)] newest first from one git log call; [] when git cannot answer."""
+    from swarm.core.landing import state as _lstate
+    r = _lstate.run_git(cwd, "log", "--format=%H%x00%B%x1e", rev_range, timeout=60, errors="replace")
+    if r is None or r.returncode != 0: return []
+    out = []
+    for part in r.stdout.split("\x1e"):
+        if "\x00" in part:
+            sha, msg = part.split("\x00", 1)
+            out.append((sha.strip(), msg))
+    return out
+
+
+def _revert_of(cwd, main, merge, cache):
+    """The revert commit that took merge out, via proof.reverted(); None when it still stands or git cannot answer."""
+    key = (cwd, main)
+    if key not in cache:
+        cache[key] = _git_log_pairs(cwd, f"refs/heads/{main}") if main else []
+    from swarm.core.landing import proof as _proof
+    pairs = cache[key]
+    prev = set()
+    for i, (sha, _msg) in enumerate(pairs):
+        if sha == merge: break
+        now = _proof.reverted(pairs[:i + 1])
+        if merge in now - prev: return sha
+        prev = now
+    return None
+
+
+def _land_ask(con, brief, job_row_id):
+    for q, a in (("SELECT ask_id FROM jobs WHERE id=? AND ask_id IS NOT NULL AND ask_id<>''", (job_row_id or "",)),
+                 ("SELECT ask_id FROM jobs WHERE brief_id=? AND ask_id IS NOT NULL AND ask_id<>'' ORDER BY ended DESC, rowid DESC LIMIT 1", (brief,))):
+        row = con.execute(q, a).fetchone()
+        if row: return row[0]
+    return None
+
+
+def fill_after_lands(con, root=None):
+    """NULL-only fill of lands after-landing outcomes: reverted_sha (proof.reverted over the repo main log), repaired_brief/repaired_ts (a later landed row naming the same ask or brief within 7 days) and asked_again_ts (a later job on the same ask or brief)."""
+    from swarm.core.landing import restack as _rebase
+    root = pathlib.Path(root or _T["ROOT"])
+    cols = ("brief_id", "repo", "merge_sha", "job_row_id", "ts", "outcome", "reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts")
+    have = {r[1] for r in con.execute("PRAGMA table_info(lands)")}
+    if not {"reverted_sha", "repaired_brief", "asked_again_ts"} <= have: return 0
+    lands = con.execute(f"SELECT {', '.join(c for c in cols if c in have)} FROM lands WHERE outcome IS NULL ORDER BY ts, brief_id").fetchall()
+    lands = [dict(zip((c for c in cols if c in have), r)) for r in lands]
+    jobs = con.execute("SELECT job, brief_id, ask_id, coalesce(started, queued, ended) ts FROM jobs WHERE coalesce(started, queued, ended) IS NOT NULL").fetchall()
+    by_ask, by_brief = collections.defaultdict(list), collections.defaultdict(list)
+    land_info = {l["brief_id"]: _land_ask(con, l["brief_id"], l.get("job_row_id")) for l in lands}
+    for job, brief, aid, ts in jobs:
+        by_ask[aid].append((job, brief, ts))
+        by_brief[brief].append((job, brief, ts))
+    git_cache, n = {}, 0
+    for l in lands:
+        aid, brief, ts, repo, merge = land_info[l["brief_id"]], l["brief_id"], l.get("ts"), l.get("repo") or "", l.get("merge_sha") or ""
+        vals = {}
+        if not l.get("reverted_sha") and merge:
+            cwd = repo if repo and pathlib.Path(repo).exists() else str(root)
+            try: main = _rebase.default_branch(cwd) or ""
+            except Exception: main = ""
+            try:
+                rev = _revert_of(str(cwd), main, merge, git_cache)
+                if rev: vals["reverted_sha"] = rev
+            except Exception: pass
+        if not l.get("repaired_brief") and ts:
+            t0 = _epoch(ts)
+            for x in lands:
+                if x["brief_id"] == brief or not x.get("ts"): continue
+                try: t1 = _epoch(x["ts"])
+                except Exception: continue
+                if t1 <= t0 or (t1 - t0).total_seconds() > 7 * 86400: continue
+                if (aid and land_info.get(x["brief_id"]) == aid) or brief in (x["brief_id"] or "") or any(
+                        brief in (job or "") for job, _b, _ts in by_brief.get(x["brief_id"], [])):
+                    vals["repaired_brief"], vals["repaired_ts"] = x["brief_id"], x["ts"]
+                    break
+        if not l.get("asked_again_ts") and ts:
+            t0 = _epoch(ts)
+            cand = [x[2] for x in (by_ask.get(aid, []) if aid else []) + by_brief.get(brief, []) if x[2] and _epoch(x[2]) > t0]
+            if cand: vals["asked_again_ts"] = min(cand)
+        if vals:
+            sets = ", ".join(f"{k}=?" for k in vals)
+            cur = con.execute(f"UPDATE lands SET {sets} WHERE brief_id=?", (*vals.values(), brief))
             n += cur.rowcount
     con.commit()
     return n
@@ -665,6 +816,10 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             if len(p) >= 5: con.execute("INSERT OR IGNORE INTO tune (ts, lane, old, new, reason) VALUES (?,?,?,?,?)", p[:5])
         con.commit()   # git proofs take seconds: never under the write lock
         _T["credit_lands"](con, now=now, cwds=job_cwd)
+        try: fill_live(con, _T["ROOT"])
+        except Exception: pass
+        try: fill_after_lands(con, _T["ROOT"])
+        except Exception: pass
         con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
         try:
             if TOKEN_USAGE: rollup_day(None, con, db)   # the token-usage study's daily numbers (swarm_day)
@@ -792,6 +947,7 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
         rep = dict(dry_run=dry, **_backfill(con, lanes, now, str(ocdb or _T["OCDB"])))
         rep["trace_filled"] = _fill_trace(con, now, days=400)
         rep["lands_ts_filled"] = _T["lands_backfill_ts"](con, root=_T["ROOT"])
+        rep["after_lands_filled"] = fill_after_lands(con, _T["ROOT"])
         rep["rows_changed"] = con.total_changes - changes
         n_after, after = _nulls(con)
         con.commit()

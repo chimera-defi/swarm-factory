@@ -97,7 +97,7 @@ def rig(swarm_stack, fake_bin, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1})
     r = Rig(st, fake_bin, tmp_path, monkeypatch)
     yield r
-    r.go.touch(); r.run.pools.STOPPING[0] = False
+    (r.root / "STOP").touch(); r.go.touch(); r.run.pools.STOPPING[0] = False
     for t in threading.enumerate():
         if t is not threading.current_thread() and not t.daemon and t.is_alive(): t.join(15)
 
@@ -176,7 +176,7 @@ def test_a_short_box_job_also_survives_a_restart(swarm_stack, fake_bin, tmp_path
         assert wait_for(lambda: r.rows("ok")), rows_for(r.run, "work")
         assert git(r.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n" and r.ran.read_text() == "x\n"
     finally:
-        r.go.touch(); r.run.pools.STOPPING[0] = False
+        (r.root / "STOP").touch(); r.go.touch(); r.run.pools.STOPPING[0] = False
 
 
 def test_a_restart_between_box_release_and_patch_apply_keeps_the_result(swarm_stack, fake_bin, tmp_path, monkeypatch):
@@ -197,7 +197,7 @@ def test_a_restart_between_box_release_and_patch_apply_keeps_the_result(swarm_st
         assert r.created == ["box-1"] and r.ran.read_text() == "x\n"
         assert git(r.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
     finally:
-        r.go.touch(); r.run.pools.STOPPING[0] = False
+        (r.root / "STOP").touch(); r.go.touch(); r.run.pools.STOPPING[0] = False
 
 
 def test_a_save_that_waited_for_the_lock_writes_the_present_boxes(rig):
