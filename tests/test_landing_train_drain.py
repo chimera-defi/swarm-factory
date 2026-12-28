@@ -4,7 +4,7 @@ import threading
 import time
 
 from conftest import git, mkrepo, point_root
-from fixtures_land import add_worktree, land_cfg, make_branch
+from fixtures_land import add_worktree, land_cfg, make_branch, ready
 
 
 def _finished(root, repo, tid, path, text):
@@ -59,3 +59,19 @@ def test_two_repos_test_at_the_same_time(swarm_stack, tmp_path, monkeypatch):
     for repo in repos: _finished(root, repo, "u-" + repo.name, "u.txt", "u\n")
     out = str(merge_train.run_tick(root=root, cfg=cfg, now=time.time()))
     assert out.count("tested, awaiting review") == 2, out
+
+
+def test_approved_work_of_two_repos_tests_at_the_same_time(swarm_stack, tmp_path, monkeypatch):
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repos = [mkrepo(tmp_path / n) for n in ("one", "two")]
+    both = threading.Barrier(2, timeout=10)
+    monkeypatch.setattr(merge_train, "_run_tests", lambda cmd, wt: (both.wait(), (True, "ok"))[1])
+    cfg = {**land_cfg(repos[0]), "parallel_tests": 2}
+    cfg["auto"].append(str(repos[1]))
+    for repo in repos:
+        _finished(root, repo, "u-" + repo.name, "u.txt", "u\n")
+        ready(root, "u-" + repo.name)
+    out = str(merge_train.run_tick(root=root, cfg=cfg, now=time.time()))
+    assert out.count("merged ") == 2, out

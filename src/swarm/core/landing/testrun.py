@@ -1,4 +1,5 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
+import contextlib
 import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.core import history
@@ -206,7 +207,7 @@ def _review_changes_code(repo, ref, tip):
     rc, paths = _run(repo, "diff", "--no-renames", "--name-only", ref, tip)
     return rc or any(not landing_state.REPORT_FILE.search(f) for f in paths.splitlines())
 
-def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None):
+def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
     Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test."""
     stack, ran, base = [], set(), _git(repo, "rev-parse", main)
@@ -230,7 +231,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         stack.append((branch, head, _tests_for(repo, wt, prev, head, tests, name)))   # each step's own command: one without tests keeps its syntax check
     def test(n):
         if _run(wt, "checkout", "-q", "--detach", stack[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None
-        ok, tail = _run_tests(" && ".join(dict.fromkeys(c for _, _, c in stack[:n])), wt)
+        with unlocked(): ok, tail = _run_tests(" && ".join(dict.fromkeys(c for _, _, c in stack[:n])), wt)
         if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != stack[n - 1][1]: return None   # no answer, or the command moved off what it tested
         if ok: ran.add(_git(repo, "rev-parse", f"{stack[n - 1][1]}^{{tree}}"))
         return ok

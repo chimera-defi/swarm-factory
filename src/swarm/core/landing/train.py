@@ -2,7 +2,7 @@
 bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
-import concurrent.futures, fcntl, os, pathlib, threading, time, types
+import concurrent.futures, contextlib, fcntl, os, pathlib, threading, time, types
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
@@ -271,14 +271,14 @@ class Pass:
                 if run and item in run.approved and run.count < self.per_tick and self._proven(repo, item):
                     run.approved.remove(item)
                     self.branch(run, item)
-        for repo in repos:   # then the other approved work
+        def approved(repo):   # then the other approved work, repos side by side: one slow suite holds up no other repo
             held = any(x[3] and self._main_moved(x) for x in self.by_repo[repo])   # a main-moved branch waits for no budget: it is closest to landing
-            if not held and time.monotonic() >= deadline and all(self._proven(repo, x) for x in self.by_repo[repo] if x[3]): continue   # a slow repo never delays another repo's stack test
+            if not held and time.monotonic() >= deadline and all(self._proven(repo, x) for x in self.by_repo[repo] if x[3]): return   # a slow repo never delays another repo's stack test
             run = self._repo(repo) if any(x[3] for x in self.by_repo[repo]) else None
-            if not run or not run.approved: continue
+            if not run or not run.approved: return
             conflicts = run.conflicts
             if self.is_auto(repo):
-                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts)
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts, self._unlocked)
             # Stack probing skips known conflicts. Keep them ahead of newly discovered ones.
             conflicts.update(x[0] for x in run.approved if self.st["branches"].get(x[0], {}).get("state") == "waiting-resolver")
             # stack order, so each merge gives a tree already tested; the stack's conflicts next: they need no test slot, so a full stack cannot starve a resolver
@@ -290,6 +290,7 @@ class Pass:
                 if run.pending and (not nxt or nxt[0] not in run.passed): self.settle(run)   # may put branches back at the front
                 elif not nxt: break
                 else: self.branch(run, run.approved.pop(0))
+        self._fan(repos, approved)
         self._untested(repos, deadline)
         self._drain(repos)
         self.account()
@@ -297,26 +298,31 @@ class Pass:
         """Then the untested. Past the budget one forced test per pass, and a repo it skips keeps its wait, so it is served first next pass.
         One thread per repo, landing.parallel_tests at once: the pass lock covers everything but the test run itself."""
         def serve(repo):
-            with self.lock:
-                if any(x[3] and self._main_moved(x) for x in self.by_repo[repo]): return   # a main-moved branch goes before new work, next pass
-                if self.tested_any and time.monotonic() >= deadline: return
-                run = self._repo(repo) if any(not x[3] for x in self.by_repo[repo]) else None
-                if not run: return
-                limit = max(self.per_tick, run.count + 1)
-                while run.untested and run.count < limit:
-                    if self.tested_any and time.monotonic() >= deadline: break
-                    self.branch(run, run.untested.pop(0))
+            if any(x[3] and self._main_moved(x) for x in self.by_repo[repo]): return   # a main-moved branch goes before new work, next pass
+            if self.tested_any and time.monotonic() >= deadline: return
+            run = self._repo(repo) if any(not x[3] for x in self.by_repo[repo]) else None
+            if not run: return
+            limit = max(self.per_tick, run.count + 1)
+            while run.untested and run.count < limit:
+                if self.tested_any and time.monotonic() >= deadline: break
+                self.branch(run, run.untested.pop(0))
+        self._fan(repos, serve)
+
+    def _fan(self, repos, serve):
+        """serve(repo) for each repo in order, landing.parallel_tests at once. The pass lock covers everything but the test runs."""
+        def one(group):
+            for repo in group:
+                with self.lock: serve(repo)
         workers = self.opt("landing.parallel_tests")
-        if workers <= 1:
-            for repo in repos: serve(repo)
-            return
+        if workers <= 1: return one(repos)
         named = {}   # repos of one folder name share the train worktree, so one thread takes them in turn
         for repo in repos: named.setdefault(self.by_repo[repo][0][2], []).append(repo)
         self.parallel = True
         try:
             with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-                for done in [pool.submit(lambda group: [serve(r) for r in group], g) for g in named.values()]: done.result()
+                for done in [pool.submit(one, group) for group in named.values()]: done.result()
         finally: self.parallel = False
+
     def _drain(self, repos):
         """Every branch the test slots did not reach still gets each outcome that needs no test: landed, report-only, conflict, stale base,
         a finished resolver, a tree already proven. One that needs a test waits."""
@@ -335,12 +341,18 @@ class Pass:
                 for item in waiting:
                     if not self._proven(repo, item): self.branch(run, item)   # proven merges keep to the pass budget, and go first next pass
                     if item[0] not in self.reported: queue.append(item)
-    def _test(self, cmd, wt):
-        """_run_tests, with the pass lock dropped so other repos move while this one tests."""
-        if not self.parallel: return _run_tests(cmd, wt)
+    @contextlib.contextmanager
+    def _unlocked(self):
+        """The pass lock dropped, so other repos move while this one tests."""
+        if not self.parallel:
+            yield
+            return
         self.lock.release()
-        try: return _run_tests(cmd, wt)
+        try: yield
         finally: self.lock.acquire()
+
+    def _test(self, cmd, wt):
+        with self._unlocked(): return _run_tests(cmd, wt)
     # ---- one branch
     def branch(self, run, item):
         branch, job_tid, _, approved = item
@@ -776,7 +788,7 @@ class Pass:
     def settle(self, run):
         """The stack ended before its tested tree: main moves to the merges made so far only when their own tree passes."""
         if not run.pending: return
-        ok = not _worktree(run.repo, run.wt, run.base_ref) and _run_tests(" && ".join(dict.fromkeys(p.tcmd for p in run.pending)), run.wt)[0]
+        ok = not _worktree(run.repo, run.wt, run.base_ref) and self._test(" && ".join(dict.fromkeys(p.tcmd for p in run.pending)), run.wt)[0]
         if ok and not any(self._stopped(p) for p in run.pending) and git(run.repo, "rev-parse", run.main) == run.pending[0].sha_main and not self._move_main(run, run.base_ref):
             self._landed(run)
         else: self.unstack(run)
