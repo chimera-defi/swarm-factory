@@ -622,8 +622,14 @@ def snapshot_lines(root=None, cfg=None, now=None):
     except Exception as e: o(f"telemetry age: unreadable ({e})")
     procs = cpu_procs(10)
     o("top CPU processes by name: " + (", ".join(f"{n} {c:.0f}s" for c, n in procs) or "none"))
-    inputs = [("METERS.md", root / "METERS.md"), ("PULSE.md", root / "PULSE.md"),
-              ("provider_costs.tsv", root / "provider_costs.tsv")]
+    from swarm.core import telemetry as T
+    from swarm.core.landing import state as _lstate
+    status_f, ready_f, tele_f = sr.status_file(root), root / (PULSE.get("ready_tsv") or _lstate.ready_path(root).name), T.db_path(root)
+    route_f = pathlib.Path(getattr(_r, "PATH", "") or "")
+    route = [(PULSE.get("routing_source") or "routing", route_f)] if _r and route_f != pathlib.Path(".") else []
+    inputs = [(status_f.name, status_f), (ready_f.name, ready_f), (tele_f.name, tele_f),
+              ("METERS.md", root / "METERS.md"), ("provider_costs.tsv", root / "provider_costs.tsv"),
+              *route, ("PULSE.md", root / "PULSE.md")]
     try:
         rep = quota_report_rows(root, now)[0]
         if rep: inputs.append(("quota report " + rep.name, rep))
