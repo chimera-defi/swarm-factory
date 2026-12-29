@@ -256,15 +256,98 @@ def holds(repo, tip, old, main):
     return _holds(str(repo), tip, old, _rev(repo, main))
 
 
+HOLDS_FILE = "holds_proofs.json"   # {repo\ttip\told: bits}; immutable pair facts, with the main-dependent part left out
+_HOLDS_KEEP = 8192
+_HA_K, _HA, _HR_K, _HR, _HC_K, _HC = 1, 2, 4, 8, 16, 32
+
+
+@functools.lru_cache(maxsize=16)
+def _holds_file_at(path, mtime_ns, size):
+    got = landing_state.json_read(pathlib.Path(path), {})
+    return got if isinstance(got, dict) else {}
+
+
+def _holds_cache(root):
+    path = pathlib.Path(root) / HOLDS_FILE
+    try:
+        st = path.stat(); stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (-1, 0)
+    return path, _holds_file_at(str(path), *stamp)
+
+
+def _holds_write(path, updates):
+    if not updates: return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_name(path.name + ".lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                got = landing_state.json_read(path, {})
+                got = got if isinstance(got, dict) else {}
+                for key, bits in updates.items(): got[key] = int(got.get(key, 0)) | bits
+                while len(got) > _HOLDS_KEEP: got.pop(next(iter(got)))
+                landing_state.json_write(path, got)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError: pass
+
+
+def _holds_flush(view):
+    for path, updates in getattr(view, "holds_pending", {}).items():
+        _holds_write(pathlib.Path(path), updates)
+
+
+def _holds_note(root, key, bits):
+    path, got = _holds_cache(root)
+    got[key] = int(got.get(key, 0)) | bits
+    while len(got) > _HOLDS_KEEP: got.pop(next(iter(got)))
+    if (view := _PASS_REFS.get()) is not None:
+        pending = getattr(view, "holds_pending", None)
+        if pending is None: pending = view.holds_pending = {}
+        mine = pending.setdefault(str(path), {})
+        mine[key] = int(mine.get(key, 0)) | bits
+    else:
+        _holds_write(path, {key: bits})
+
+
 @functools.lru_cache(maxsize=4096)
 def _holds(repo, tip, old, main_sha):
     """True when tip is a later state of old's branch: it holds old, a rebased old (author time and subject survive conflicts), or copies of its commits.
     A newer date alone is no proof: the name may have been used again for other work."""
-    if _run(repo, "merge-base", "--is-ancestor", old, tip)[0] == 0: return True
-    rc, mine = _run(repo, "log", "-1", "--format=%at %s", old)
-    if not rc and mine and tip not in first_parents(repo, main_sha) and mine in _run(repo, "log", "--format=%at %s", f"{old}..{tip}")[1].splitlines(): return True
-    lines = cherry_lines(repo, tip, old)
-    return bool(lines) and all(l.startswith("-") for l in lines)
+    root = pathlib.Path(ROOT)
+    key = "\t".join((repo_key(repo), str(tip), str(old)))
+    _path, cached = _holds_cache(root)
+    got = int(cached.get(key, 0) or 0)
+    if not got & _HA_K:
+        rc = _run(repo, "merge-base", "--is-ancestor", old, tip)[0]
+        if rc in (0, 1):
+            bits = _HA_K | (_HA if rc == 0 else 0)
+            _holds_note(root, key, bits)
+            got |= bits
+    if got & _HA: return True
+    if tip not in first_parents(repo, main_sha):
+        if not got & _HR_K:
+            rc, mine = _run(repo, "log", "-1", "--format=%at %s", old)
+            hit, valid = False, rc == 0
+            if valid and mine:
+                rc2, lines = _run(repo, "log", "--format=%at %s", f"{old}..{tip}")
+                valid = rc2 == 0
+                hit = valid and mine in lines.splitlines()
+            if valid:
+                bits = _HR_K | (_HR if hit else 0)
+                _holds_note(root, key, bits)
+                got |= bits
+        if got & _HR: return True
+    if not got & _HC_K:
+        rc, out = _run(repo, "cherry", tip, old)
+        lines = out.splitlines() if rc == 0 else []
+        hit = bool(lines) and all(l.startswith("-") for l in lines)
+        if rc == 0:
+            bits = _HC_K | (_HC if hit else 0)
+            _holds_note(root, key, bits)
+            got |= bits
+    return bool(got & _HC)
 
 
 def lane_name(ref):
@@ -483,6 +566,7 @@ def ref_pass():
     finally:
         try:
             _neg_flush(view)
+            _holds_flush(view)
         finally:
             _PASS_REFS.reset(token)
             _pass_ttl_cv.reset(ttl_tok)
@@ -551,6 +635,15 @@ def _ledger_tips(path, mtime_ns, size):
     """{archived tip: its ledger rows}: landing() asks for one tip at a time, thousands of times a pass."""
     out = collections.defaultdict(list)
     for r in _ledger_at(path, mtime_ns, size): out[r[3]].append(r)
+    return dict(out)
+
+
+@functools.lru_cache(maxsize=16)
+def _ledger_branch_tips_at(path, mtime_ns, size):
+    """{(repo, lane): its tips with a landing commit in the ledger}, file order kept."""
+    out = collections.defaultdict(list)
+    for r in _ledger_at(path, mtime_ns, size):
+        if r[6]: out[(r[1], r[2])].append(r[3])
     return dict(out)
 
 
@@ -737,7 +830,7 @@ def archived_proof(root, repo, name, tip, full, main):
     """(tip, commit on main, evidence) when an archived tip of this lane proves it landed, else ("", "", why).
     full: the commit STATUS names, '' when it names none. A name can be used again: a tip that does not hold full proves nothing.
     Without a record a tip on main counts, unless it is one of main's own commits: then it may be only the base the lane started from."""
-    mine = [r[3] for r in ledger(root) if r[2] == name and r[6] and r[3] != tip and r[1] == repo_key(repo)]   # archived again since: every landing still counts
+    mine = [t for t in _cached(_ledger_branch_tips_at, pathlib.Path(root) / LEDGER, {}).get((repo_key(repo), name), ()) if t != tip]   # archived again since: every landing still counts
     for t in dict.fromkeys(x for x in (tip, *reversed(mine), full) if x):
         got, how = landing(root, repo, name, t, main)
         if not got and _on(repo, t, _rev(repo, main)) and (full and t != full or t == full == tip or t not in first_parents(str(repo), _rev(repo, main))): got, how = t, "archived"   # holds() has the last word when STATUS names the commit

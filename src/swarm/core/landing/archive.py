@@ -6,7 +6,7 @@ import argparse, collections, contextlib, contextvars, functools, logging, os, p
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
 from swarm.core.landing import proof as lp, ready, restack as rebase, state as landing_state
-from swarm.core.paths import CHAIN, ROOT
+from swarm.core.paths import CHAIN, ROOT, fit_id
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                            # routing.load
@@ -821,8 +821,8 @@ def lineage_id_exists(root, tid):
 
 def next_requeue_id(root, tid):
     for suffix in ["-cont", "-retry", "-rq", *(f"-rq{n}" for n in range(2, 20))]:
-        if not lineage_id_exists(root, tid + suffix): return tid + suffix
-    return tid + "-cont-" + time.strftime("%H%M%S", time.gmtime())
+        if not lineage_id_exists(root, fit_id("", tid, suffix)): return fit_id("", tid, suffix)
+    return fit_id("", tid, "-cont-" + time.strftime("%H%M%S", time.gmtime()))
 
 
 def requeue_brief(root, entry, records):

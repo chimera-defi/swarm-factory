@@ -368,7 +368,9 @@ def finish_open_owner(root, name, job):
         try:
             row = con.execute("SELECT id, owner, branch FROM task WHERE id=? OR branch=?", (_task.canonical(tid), name)).fetchone()
             if row is not None:
-                con.execute("UPDATE task SET owner=COALESCE(owner,?), branch=COALESCE(branch,?), changed=? WHERE id=?",
+                con.execute("UPDATE task SET owner=COALESCE(owner,?), branch=COALESCE(branch,?),"
+                            " state=CASE WHEN state='closed' THEN 'open' ELSE state END,"
+                            " step=CASE WHEN state='closed' THEN 'built' ELSE step END, changed=? WHERE id=?",
                             (job, name, now, row[0]))
             else:
                 con.execute("INSERT INTO task(id, ask, project, kind, state, step, why, owner, until, branch, source_sha, landed_sha, replaced_by, created, changed)"

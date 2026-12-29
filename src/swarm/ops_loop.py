@@ -275,11 +275,12 @@ ADDON_DUTIES = {   # these run only when ops.addons names their group
 def duties():
     """The duties of one tick, in order: persist finished jobs before grooming, landing or tidy can exhaust the pass.
 
-    The telemetry and PULSE refreshes (telemetry_tick, pulse_snapshot, digest) run before the slow
-    grooming/landing/tidy/drops steps, so a long step cannot leave them stale."""
+    The PULSE refreshes (status_snap, pulse_snapshot) run first, before even the possibly long
+    telemetry_tick, and telemetry_tick and digest run before the slow grooming/landing/tidy/drops
+    steps, so a long step cannot leave telemetry or PULSE.md stale."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
-    return [d for d in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, pulse_snapshot, status_snap, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
+    return [d for d in (paid_guard, credit_todo_clear, config_check, health, status_snap, pulse_snapshot, telemetry_tick, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
             if d.__name__ not in off]
 
 def config_check(st):

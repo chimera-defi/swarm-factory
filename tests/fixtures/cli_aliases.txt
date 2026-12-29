@@ -40,6 +40,7 @@ cmd	pulse	cmd_pulse
 cmd	queue	cmd_queue
 cmd	queue-unmerge	cmd_queue_unmerge
 cmd	quota-pulse	cmd_quota_pulse
+cmd	quota-value	cmd_quota_value
 cmd	reap	cmd_reap
 cmd	regress	cmd_regress
 cmd	research	cmd_research

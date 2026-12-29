@@ -175,7 +175,7 @@ V_ATTEMPTS_ALL = """SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown
 def _views():
     yield f"CREATE VIEW v_attempts_all AS {V_ATTEMPTS_ALL}"
     yield f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut"
-    yield f"""CREATE VIEW v_box_group AS WITH b AS (SELECT w.win, CASE WHEN coalesce(j.group_id,'')='' THEN 'ungrouped' ELSE 'grouped' END grouping, j.id, CASE WHEN coalesce(j.group_id,'')='' THEN j.id ELSE j.group_id END setup_key, j.setup_s, CASE WHEN j.tok_in_fresh IS NOT NULL OR j.tok_output IS NOT NULL THEN coalesce(j.tok_in_fresh,0)+coalesce(j.tok_output,0) END tok, coalesce(j.landed,0) landed FROM jobs j JOIN {_WIN} w ON j.ended>=w.cut WHERE j.where_run='box' AND coalesce(j.box_provider,'agent37') IN ('ssh','agent37') AND j.group_id IS NOT NULL AND j.setup_s IS NOT NULL), s AS (SELECT win, grouping, setup_key, max(setup_s) setup_s FROM b GROUP BY 1,2,3) SELECT b.win, b.grouping, count(*) jobs, round(1.0*(SELECT sum(s.setup_s) FROM s WHERE s.win=b.win AND s.grouping=b.grouping)/count(*),1) setup_s_per_brief, round(1.0*sum(b.tok)/nullif(sum(b.landed),0)) tokens_per_landed_brief, round(100.0*count(*)/(SELECT count(*) FROM b x WHERE x.win=b.win),1) box_share_pct FROM b GROUP BY b.win, b.grouping"""
+    yield f"""CREATE VIEW v_box_group AS WITH b AS (SELECT w.win, CASE WHEN coalesce(j.group_id,'')='' THEN 'ungrouped' ELSE 'grouped' END grouping, j.id, CASE WHEN coalesce(j.group_id,'')='' THEN j.id ELSE j.group_id END setup_key, j.setup_s, CASE WHEN j.group_id IS NOT NULL AND j.setup_s IS NOT NULL THEN 1 ELSE 0 END covered, CASE WHEN j.tok_in_fresh IS NOT NULL OR j.tok_output IS NOT NULL THEN coalesce(j.tok_in_fresh,0)+coalesce(j.tok_output,0) END tok, coalesce(j.landed,0) landed FROM jobs j JOIN {_WIN} w ON j.ended>=w.cut WHERE coalesce(j.where_run,'') NOT IN ('', 'host', 'local')), s AS (SELECT win, grouping, setup_key, max(setup_s) setup_s FROM b WHERE covered=1 GROUP BY 1,2,3) SELECT b.win, b.grouping, count(*) jobs, sum(b.covered) covered_jobs, round(1.0*(SELECT sum(s.setup_s) FROM s WHERE s.win=b.win AND s.grouping=b.grouping)/nullif(sum(b.covered),0),1) setup_s_per_brief, round(1.0*sum(b.tok)/nullif(sum(b.landed),0)) tokens_per_landed_brief, round(100.0*count(*)/(SELECT count(*) FROM b x WHERE x.win=b.win),1) box_share_pct, round(100.0*sum(b.covered)/nullif(count(*),0),1) coverage_pct FROM b GROUP BY b.win, b.grouping"""
     yield _grouped("v_provider", ("win", "provider", "plan", "model", "lane", "brief_type"), (
         "count(*) attempts", "count(sx) n", "count(DISTINCT brief_id) briefs", _pct("sx", "success_pct"),
         "count(CASE WHEN attempt_no=1 THEN sx END) n_first_try", _pct("CASE WHEN attempt_no=1 THEN sx END", "first_try_success_pct"),
@@ -549,7 +549,11 @@ def _m38(con, T=None):
     if {"repaired_brief", "repaired_ts"} <= have:
         con.execute("UPDATE lands SET repaired_brief=NULL, repaired_ts=NULL WHERE repaired_brief IS NOT NULL OR repaired_ts IS NOT NULL")
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38]
+def _m39(con, T=None):
+    """ASKS 830: v_box_group covers every box provider (box, agent37, devin and configured own providers), not only rows with a group id and setup time; it adds covered_jobs and coverage_pct so setup/token figures say how much of the box population they rest on."""
+    con.execute("DROP VIEW IF EXISTS v_box_group"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_box_group ")))
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38, _m39]
 
 
 def _init_task_schema(con):

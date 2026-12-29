@@ -6,6 +6,7 @@ import calendar, json, pathlib, re, time
 
 from swarm.core.brief import PRIV_REPORT_REL
 from swarm.core import config as _config, queue as _queue, settings
+from swarm.core.paths import fit_id
 
 HELD_MIN = 10   # queued briefs from which a load hold means "not empty"
 ROW_CAP, LEFT_CAP = 10, 10
@@ -201,7 +202,7 @@ def rows(env, st, now, busy, stamp):
             continue
         owner = (cells[3].split() or [""])[0].strip(",;")
         by = owner if owner in sessions else boss
-        bid = f"refill-{re.sub(r'[^0-9A-Za-z]', '', rid)}-{stamp}"
+        bid = fit_id("refill-", f"{re.sub(r'[^0-9A-Za-z]', '', rid)}-{stamp}")
         ok = env.add_brief(bid, brief(env, rid, words, by or "swarm-refill", stamp))
         if not env.DRY: mark(book, rid, now, id=bid, text=words)
         if ok:

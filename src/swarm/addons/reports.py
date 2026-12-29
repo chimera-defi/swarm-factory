@@ -575,6 +575,177 @@ def value_lines(rows_, band):
     return o
 
 
+PROVIDER_VALUE_COLS = ("provider", "plan", "window", "interval", "delta_pct", "plan_spend", "jobs", "landed",
+                       "success_pct", "usd_per_job", "usd_per_landed", "usd_per_m_fresh", "usd_per_m_cache", "status")
+
+
+def _meter_history(root, conf, route, nts):
+    """{lane: [reading]} from every dated METERS.md line, keeping plan and reset timestamps for interval breaks."""
+    lanes = conf.get("lanes") or {}
+    aliases = {}
+    for name, L in lanes.items():
+        for tok in (name, (L or {}).get("gateway")):
+            if tok: aliases[str(tok).lower()] = name
+    if callable(getattr(route, "_lane_aliases", None)):
+        try: aliases.update({str(k).lower(): v for k, v in route._lane_aliases(conf).items()})
+        except Exception: pass
+    out = collections.defaultdict(list)
+    for line in _meter_lines(root):
+        parts = line.split()
+        if not parts or parts[0].startswith("#"): continue
+        head = parts[0].lower(); lane = aliases.get(head) or (head if head in lanes else None)
+        if not lane: continue
+        try:
+            m = route.go_meter(None, nts, text=line) if head == "go" else route.meter_line(line, nts)
+        except Exception: m = None
+        if not m or not m.get("dated") or m.get("at") is None: continue
+        pm = re.search(r"(?:^|\s)plan=(.+?)(?=\s+[A-Za-z_][\w-]*=|$)", line)
+        used = {}
+        for k, v in (m.get("used") or {}).items():
+            kind = window_kind(k) or (k if k in QWINS else None)
+            if kind:
+                try: used[kind] = float(v)
+                except (TypeError, ValueError): pass
+        if not used: continue
+        out[lane].append(dict(at=float(m["at"]), used=used, resets=dict(m.get("resets") or {}),
+                              plan=pm.group(1) if pm else "", line=line))
+    return out
+
+
+def _pick_meter_window(period, readings):
+    """The window the value is read on: matching the plan period when present, else the longest window with readings."""
+    match = {"day": "daily", "week": "weekly", "month": "monthly", "year": "monthly"}.get(period or "month")
+    have = {k for r in readings for k in r["used"]}
+    if match and match in have: return match
+    for k in ("monthly", "weekly", "daily", "5h"):
+        if k in have: return k
+    return None
+
+
+def _jobs_between(con, lane, t1_iso, t2_iso):
+    """Jobs that ended in [t1,t2) for one lane, tokens split fresh (input+output) and cached (cache read+write)."""
+    zero = dict(jobs=0, ok=0, landed=0, fresh=0, cache=0)
+    if con is None: return zero
+    have = _columns(con, "jobs")
+    if not have or "ended" not in have or "lane" not in have: return zero
+    col = lambda name, expr: expr if name in have else "0"
+    fresh = f"{col('tok_in_fresh', 'coalesce(tok_in_fresh,0)')} + {col('tok_output', 'coalesce(tok_output,0)')}"
+    cache = f"{col('tok_cache_read', 'coalesce(tok_cache_read,0)')} + {col('tok_cache_write', 'coalesce(tok_cache_write,0)')}"
+    success = "coalesce(success,ok)" if "success" in have else "ok"
+    landed = "coalesce(landed,0)" if "landed" in have else "0"
+    try:
+        got = con.execute(f"SELECT count(*), coalesce(sum(CASE WHEN {success}=1 THEN 1 ELSE 0 END),0), "
+                          f"coalesce(sum({landed}),0), coalesce(sum({fresh}),0), coalesce(sum({cache}),0) "
+                          "FROM jobs WHERE lane=? AND ended IS NOT NULL AND ended>=? AND ended<?", (lane, t1_iso, t2_iso)).fetchone()
+    except sqlite3.Error:
+        return zero
+    return dict(zip(("jobs", "ok", "landed", "fresh", "cache"), (x or 0 for x in (got or ()))))
+
+
+def provider_value_rows(conf=None, root=None, now=None, con=None, route=None):
+    """Value per plan lane from the change in its meter between two readings divided by the work in telemetry between them.
+    Plan $ = plan_usd * delta_fraction * (window_days / plan_period_days), i.e. plan_usd spread over the window the percent
+    belongs to. A meter reset (percent drop or the window's reset time passing) or a plan change starts a new interval;
+    a lane with no meter or fewer than two readings in its current interval is reported unmeasured."""
+    route = route or PULSE.get("routing")
+    conf = conf if conf is not None else (route.load() if route else {})
+    root = pathlib.Path(root or PULSE.get("ROOT") or ".")
+    now = as_utcnow(now); nts = now.timestamp()
+    history = _meter_history(root, conf, route, nts)
+    lanes = conf.get("lanes") or {}
+    per = lambda a, b: (a / b) if a is not None and b else None
+    out = []
+    for lane in sorted(lanes):
+        L = lanes.get(lane) or {}
+        usd, period = L.get("plan_usd"), L.get("plan_period")
+        if not usd and lane not in history: continue
+        try: usd, period = lane_price(lane, conf, con, PULSE.get("routing_source")) if con is not None else (usd, period)
+        except Exception: pass
+        usd = float(usd) if usd else None
+        provider = provider_name(L) or lane
+        plan_label = f"${usd:g}/{period or 'month'}" if usd else "-"
+        rs = sorted(history.get(lane, []), key=lambda r: r["at"])
+        win = _pick_meter_window(period, rs)
+        if not win:
+            out.append(dict(lane=lane, provider=provider, plan=plan_label, plan_usd=usd, window=None, status="unmeasured",
+                            reason="no meter")); continue
+        by_at = {}
+        for r in rs:
+            if win in r["used"]: by_at[r["at"]] = r
+        seq = [by_at[t] for t in sorted(by_at)]
+        segments = []
+        for r in seq:
+            if not segments: segments.append([r]); continue
+            prev = segments[-1][-1]
+            reset_at = (prev["resets"].get(win) or 0)
+            reset = (reset_at and reset_at <= r["at"]) or r["used"][win] < prev["used"][win]
+            plan_changed = bool(prev["plan"] and r["plan"] and prev["plan"] != r["plan"])
+            if reset or plan_changed: segments.append([r])
+            else: segments[-1].append(r)
+        seg = segments[-1] if segments else []
+        if len(seg) < 2:
+            out.append(dict(lane=lane, provider=provider, plan=plan_label, plan_usd=usd, window=win, status="unmeasured",
+                            reason="one reading" if len(seg) == 1 else "no readings")); continue
+        prev, cur = seg[-2], seg[-1]
+        delta = cur["used"][win] - prev["used"][win]
+        if delta < 0:
+            out.append(dict(lane=lane, provider=provider, plan=plan_label, plan_usd=usd, window=win, status="unmeasured",
+                            reason="meter reset")); continue
+        window_days = route.QWIN_S.get(win, 86400) / 86400.0
+        pd = PLAN_PERIOD_DAYS.get(period or "month", 30)
+        plan_spend = usd * (delta / 100.0) * (window_days / pd) if usd is not None else None
+        t1 = dt.datetime.fromtimestamp(prev["at"], UTC).strftime(ISO_MINUTE)
+        t2 = dt.datetime.fromtimestamp(cur["at"], UTC).strftime(ISO_MINUTE)
+        w = _jobs_between(con, lane, t1, t2)
+        jobs, ok, landed, fresh, cache = (w[k] for k in ("jobs", "ok", "landed", "fresh", "cache"))
+        out.append(dict(lane=lane, provider=provider, plan=plan_label, plan_usd=usd, window=win, status="measured",
+                        t1=t1, t2=t2, delta_pct=delta, plan_spend=plan_spend, jobs=jobs, ok=ok, landed=landed,
+                        fresh=fresh, cache=cache,
+                        success_pct=(100.0 * ok / jobs) if jobs else None,
+                        usd_per_job=per(plan_spend, jobs), usd_per_landed=per(plan_spend, landed),
+                        usd_per_m_fresh=(plan_spend * 1e6 / fresh) if plan_spend is not None and fresh else None,
+                        usd_per_m_cache=(plan_spend * 1e6 / cache) if plan_spend is not None and cache else None))
+    return sorted(out, key=lambda r: (r["provider"], r["lane"]))
+
+
+def _val(v, spec):
+    return "-" if v is None else format(v, spec)
+
+
+def provider_value_lines(rows_):
+    """Markdown table of the value per provider; lanes with no meter or one reading print unmeasured."""
+    head = ["provider", "lane", "plan", "window", "interval UTC", "delta %", "plan $", "jobs", "landed", "success %",
+            "$/job", "$/landed", "$/M fresh", "$/M cache", "status"]
+    out = ["| " + " | ".join(head) + " |", "|" + "|".join(["---"] * len(head)) + "|"]
+    for r in rows_:
+        if r.get("status") != "measured":
+            cells = [r["provider"], r["lane"], r["plan"], r.get("window") or "-", "-"] + ["-"] * 9 + ["unmeasured"]
+        else:
+            cells = [r["provider"], r["lane"], r["plan"], r["window"], f"{r['t1']}..{r['t2']}",
+                     _val(r.get("delta_pct"), ".1f"), _val(r.get("plan_spend"), ".4f"), str(r.get("jobs", 0)),
+                     str(r.get("landed", 0)), _val(r.get("success_pct"), ".1f"), _val(r.get("usd_per_job"), ".4f"),
+                     _val(r.get("usd_per_landed"), ".4f"), _val(r.get("usd_per_m_fresh"), ".4f"),
+                     _val(r.get("usd_per_m_cache"), ".4f"), "measured"]
+        out.append("| " + " | ".join(cells) + " |")
+    return out
+
+
+def provider_value_report_path(conf=None, root=None):
+    base = settings.path("site.priv_reports", conf)
+    return (base / "VALUE_PER_PROVIDER.md") if base else pathlib.Path(root or PULSE.get("ROOT") or ".") / "VALUE_PER_PROVIDER.md"
+
+
+def save_provider_value(rows_, conf=None, root=None, now=None, out=None):
+    """Write VALUE_PER_PROVIDER.md (default: site.priv_reports); the result table opens the file."""
+    now = as_utcnow(now); path = pathlib.Path(out) if out else provider_value_report_path(conf, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    head = [f"# Value per provider (reading {now.strftime(ISO_MINUTE)})", ""]
+    note = ["", "Plan $ = plan_usd x meter delta% x window_days/plan_period_days. Work = telemetry jobs ended between the two readings; "
+                "tokens fresh = input+output, cached = cache read+write. A meter reset or plan change starts a new interval."]
+    path.write_text("\n".join(head + provider_value_lines(rows_) + note) + "\n")
+    return path
+
+
 def study_lines(root=None, days=7, now=None, tele=None):
     """The pulse swarm-study block, next to VALUE: per UTC day tokens from the jobs table (fresh and cache input apart),
     commits, jobs landed, lines added, tokens per landed commit and the top lanes. Commits/lines come from swarm_day's
@@ -745,6 +916,69 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         r["dropped_work"] = sum(1 for b in a["ended"] if not bstat[b]["ok"] and b not in landed_all)
         r["ended_briefs"] = len(a["ended"])
         out.append(r)
+    return out
+
+
+def claude_brief_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, routing_load=None, projects=None):
+    """Per operator-zone day Claude assistant turns (usage records) and fresh tokens attributed to each brief landed within
+    land_hours of starting. Unlike claude_usage (a day-level total), each landed brief's own job windows and ids are matched to
+    transcript records with the same attribution ingest uses (telemetry_parse.claude_job_records), so turns/landed is per brief.
+    A brief with no matching transcript counts in briefs_landed but not in claude_briefs; missing usage stays missing, never zero."""
+    tele = tele or PULSE.get("telemetry")
+    routing_load = routing_load or getattr(PULSE.get("routing"), "load", None)
+    root = pathlib.Path(root or tele.ROOT); db = tele.db_path(root)
+    if not db.exists(): return []
+    now = as_utcnow(now); zone = operator_tz(tz, routing_load)
+    keep = [(now.astimezone(zone).date() - dt.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+    keep_set = set(keep); cutoff = iso_minute((now - dt.timedelta(days=days + 2)).astimezone(UTC))
+    with contextlib.closing(tele.open_ro(path=db)) as con:
+        if not columns(con, "jobs"): return []
+        jobs = dict_rows(con, "SELECT * FROM jobs WHERE ended IS NOT NULL AND ended>=?", (cutoff,))
+        lrows = rows(con, "SELECT l.brief_id, l.ts, l.job_row_id FROM lands l", default=[])
+    from swarm.core import telemetry_parse as _tp
+    _ts, pt = {}, lambda v: _ts[v] if v in _ts else _ts.setdefault(v, _parse_ts(v))
+    D = lambda v: (t.astimezone(zone).date().isoformat() if (t := pt(v)) else None)
+    by_id = {r.get("id"): r for r in jobs}; by_b = collections.defaultdict(list)
+    for r in jobs:
+        if r.get("brief_id"): by_b[r["brief_id"]].append(r)
+    allb, landed = set(), {}   # brief -> (day, representative job)
+    for brief, ts, rid in lrows:
+        if not brief: continue
+        allb.add(brief)
+        j = by_id.get(rid) or next(iter(sorted(by_b.get(brief, []), key=lambda x: (x.get("ok") if x.get("ok") is not None else x.get("success") or 0, x.get("ended") or ""), reverse=True)), None)
+        if not j: continue
+        et = pt(j.get("ended")); day = D(j.get("ended"))
+        if not et or day not in keep_set: continue
+        if ((pt(ts) or et) - (pt(j.get("started")) or et)).total_seconds() / 3600 <= land_hours:
+            landed[brief] = (day, j)
+    for r in jobs:
+        b = r.get("brief_id"); et = pt(r.get("ended")); day = D(r.get("ended"))
+        if r.get("landed") != 1 or not b or b in allb or not et or day not in keep_set: continue
+        if (et - (pt(r.get("started")) or et)).total_seconds() / 3600 <= land_hours:
+            landed.setdefault(b, (day, r))
+    recs = _tp._claude_records(projects=projects, max_age_d=days + 3) if landed else []
+    A = {d: dict(day=d, briefs_landed=0, claude_briefs=0, claude_msgs=0, fresh_in=0, tokens_out=0, cache_read=0, cost_usd=0.0) for d in keep}
+    for brief, (day, _j) in landed.items():
+        a = A[day]; a["briefs_landed"] += 1; seen = set()
+        for j in by_b.get(brief, []):
+            st, en = pt(j.get("started")), pt(j.get("ended"))
+            if not st or not en: continue
+            for rec in _tp.claude_job_records(recs, j.get("job") or j.get("id"), st, en):
+                if id(rec) in seen: continue
+                seen.add(id(rec))
+                a["claude_msgs"] += 1; a["fresh_in"] += rec["input_tokens"]; a["tokens_out"] += rec["output_tokens"]
+                a["cache_read"] += rec["cache_read"]; a["cost_usd"] += rec["cost_usd"]
+        if seen: a["claude_briefs"] += 1
+    q = lambda x, n: x / n if n else None
+    out = []
+    for d in keep:
+        a = A[d]
+        if not (a["briefs_landed"] or a["claude_msgs"]): continue
+        n = a["briefs_landed"]
+        a.update(turns_per_landed=q(a["claude_msgs"], n), fresh_in_per_landed=q(a["fresh_in"], n), out_per_landed=q(a["tokens_out"], n),
+                 cache_read_per_landed=q(a["cache_read"], n), cost_per_landed=q(a["cost_usd"], n),
+                 claude_coverage_pct=100.0 * a["claude_briefs"] / n if n else None, claude_api_usd=round(a["cost_usd"], 6))
+        out.append(a)
     return out
 
 

@@ -122,3 +122,24 @@ def test_job_completion_logs_a_failed_branch_record_and_goes_on(tmp_path, monkey
     monkeypatch.setattr(execute, "ROOT", tmp_path, raising=False)
     execute._record_states({"id": "build"})
     assert "branch state job=build failed: OSError" in caplog.text
+
+
+def test_finish_keeps_an_unlanded_branch_open_after_a_closed_review_task(tmp_path):
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/rv-rev1-swarm", "main")
+    (repo / "r.txt").write_text("r")
+    git(repo, "add", "r.txt")
+    git(repo, "commit", "-qm", "r")
+    git(repo, "checkout", "-q", "main")
+    from swarm.core import task as task_store
+    db = tmp_path / "telemetry.db"
+    task_store.open_task(db, "rv-rev1", project="repo", kind="review", owner="rv-rev1", branch="lane/rv-rev1-swarm")
+    task_store.set_step(db, "rv-rev1", "done")
+    A.finish_branches(tmp_path, _task("rv-rev1", repo, "lane/rv-rev1-swarm"))
+    import sqlite3
+    con = sqlite3.connect(db)
+    try:
+        row = con.execute("SELECT id, owner, branch, state FROM task WHERE branch='lane/rv-rev1-swarm'").fetchone()
+    finally:
+        con.close()
+    assert row and row[1] == "rv-rev1" and row[3] == "open", row

@@ -1,7 +1,7 @@
 """Where the swarm's code is (CODE) and where its state is (ROOT): queue, history and logs live in ROOT.
 The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory. Installed as a wheel, CODE is the
 package folder and ROOT is swarm-factory in the user's state folder. SWARM_ROOT overrides all of them."""
-import json, os, pathlib, re, subprocess, sys, threading, time
+import hashlib, json, os, pathlib, re, subprocess, sys, threading, time
 
 _PKG = pathlib.Path(__file__).resolve().parents[1]
 WHEEL = _PKG.parent.name != "src"   # a checkout, a release and a box copy all hold src/swarm
@@ -16,11 +16,46 @@ _RV_SUFFIX = re.compile(r"(?:-(?:cont|retry|rq\d*|again\d*|r\d+|nodiff))+$")
 _RV_RETRY = re.compile(r"-rq(?:-rq|-retry|-cont)*$")
 
 
+def _fit_core(core, budget):
+    """core inside budget chars, stable and unique: a too-long id keeps a readable head and a short sha1 of the full id."""
+    core = str(core or "x")
+    budget = max(1, int(budget))
+    if len(core) <= budget and "--" not in core: return core
+    digest = hashlib.sha1(core.encode()).hexdigest()[:8]
+    if budget <= len(digest): return digest[:budget]
+    head = core[:budget - len(digest) - 1].rstrip("-")
+    if not head: return digest[:budget]
+    return f"{head}-{digest}"[:budget].rstrip("-") or digest[:budget]
+
+
+def fit_id(prefix, core, suffix=""):
+    """prefix+core+suffix inside cli.py's ID_RE (81 chars, no '--'): an id that already fits is unchanged; a long one keeps the prefix and suffix other code reads, with a stable short hash of the full core in the middle."""
+    core = str(core or "x")
+    plain = f"{prefix}{core}{suffix}"
+    if len(plain) <= MAX_ID and "--" not in plain: return plain
+    core = core.strip("-") or "x"
+    budget = MAX_ID - len(prefix) - len(suffix)
+    out = f"{prefix}{_fit_core(core, budget)}{suffix}"
+    return re.sub(r"-{2,}", "-", out)
+
+
+def fit_parts_id(prefix, *parts, suffix=""):
+    """prefix + '-' joined parts + suffix inside MAX_ID; the last part is the source id other code reads as a suffix, so earlier parts are shortened first."""
+    parts = [str(x) for x in parts if str(x)]
+    plain = f"{prefix}{'-'.join(parts)}{suffix}"
+    if len(plain) <= MAX_ID and "--" not in plain: return plain
+    if len(parts) > 1:
+        tail = parts[-1]; head = "-".join(parts[:-1])
+        room = MAX_ID - len(prefix) - len(tail) - len(suffix) - 1
+        if room >= 1:
+            out = f"{prefix}{_fit_core(head, room)}-{tail}{suffix}"
+            if len(out) <= MAX_ID and "--" not in out: return out
+    return fit_id(prefix, "-".join(parts), suffix)
+
+
 def review_retry_id(fam, n=1):
-    """rv-<fam>-rq*n inside cli.py's id rule: a long family is cut only as far as the id rule needs; a trailing dash is dropped so the id never reads '--'."""
-    suffix = "-rq" * n
-    base = fam[:max(1, MAX_ID - len('rv-') - len(suffix))].rstrip("-")
-    return f"rv-{base or 'x'}{suffix}"
+    """rv-<fam>-rq*n inside cli.py's id rule: a long family keeps a readable head and a short hash of the full family."""
+    return fit_id("rv-", fam, "-rq" * n)
 
 
 def _review_core(stem, prefix="rv-"):
@@ -31,38 +66,39 @@ def _review_core(stem, prefix="rv-"):
 
 
 def review_retry_tail(stem, fam, prefix="rv-"):
-    """The retry tail of a review id of fam (rv-fam-rq...), or "" when stem is not that retry; a truncated retry of a long fam matches too."""
+    """The retry tail of a review id of fam (rv-fam-rq...), or "" when stem is not that retry; a shortened retry of a long fam matches too."""
     if stem.startswith(prefix):
         rest = stem[len(prefix):]
         if rest.startswith(fam) and _RV_RETRY.fullmatch(rest[len(fam):]): return rest[len(fam):]
     core, tail = _review_core(stem, prefix)
     if core is None or not core or not _RV_RETRY.fullmatch(tail): return ""
     if core == fam: return tail
-    keep = max(1, MAX_ID - len(prefix) - len(tail))
-    base = fam[:keep].rstrip("-") or "x"
+    base = _fit_core(fam.strip("-") or "x", max(1, MAX_ID - len(prefix) - len(tail)))
     if core == base: return tail
     return ""
 
 
 def review_stem_matches(stem, fam, prefix="rv-"):
-    """True when stem is a review brief/log id for branch family fam, including a retry id whose long family was truncated to fit the id rule."""
+    """True when stem is a review brief/log id for branch family fam, including a shortened retry/base id of a long family."""
     if stem.startswith(prefix):
         rest = stem[len(prefix):]
         if rest == fam: return True
         if rest.startswith(fam) and _RV_SUFFIX.fullmatch(rest[len(fam):]): return True
     core, _ = _review_core(stem, prefix)
     if core is None: return False
-    return core == fam or bool(review_retry_tail(stem, fam, prefix))
+    if core == fam or core == _fit_core(fam.strip("-") or "x", MAX_ID - len(prefix)): return True
+    return bool(review_retry_tail(stem, fam, prefix))
 
 
 def review_starts(fam, prefix="rv"):
-    """Job-name prefixes to search a listing for reviews of fam, including truncated retry ids of a long family."""
-    out = [f"{prefix}-{fam}"]
+    """Job-name prefixes to search a listing for reviews of fam, including shortened retry ids of a long family."""
+    core = fam.strip("-") or "x"
+    out = [f"{prefix}-{fam}", f"{prefix}-{_fit_core(core, MAX_ID - len(prefix) - 1)}"]
     for n in range(1, 40):
         suffix = "-rq" * n
         keep = MAX_ID - len(prefix) - 1 - len(suffix)
         if keep < 1: break
-        out.append(f"{prefix}-{fam[:keep]}")
+        out.append(f"{prefix}-{_fit_core(core, keep)}")
         if keep == 1: break
     return list(dict.fromkeys(out))
 

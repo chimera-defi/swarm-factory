@@ -128,3 +128,21 @@ def test_repo_wide_test_run_briefs_are_heavy():
                   "Run pytest tests/test_a.py -q",
                   "run the failing test once and report"):
         assert offload.brief_heavy({"brief": brief}) == "", brief
+
+
+def test_model_voice_and_audio_synthesis_briefs_are_heavy():
+    from swarm.boxes import offload
+    for brief in ("Synthesize the voice line with chatterbox and commit the wav.",
+                  "Run the torch training script and save the checkpoint.",
+                  "Generate speech with whisper and stitch the audio.",
+                  "Run ollama locally to answer the prompt.",
+                  "Fine-tune the diffusion model on the dataset.",
+                  "Render the narration audio and commit the mp3.",
+                  "Clone the voice and write the sample."):
+        assert offload.brief_heavy({"brief": brief}) == "heavy compute", brief
+    for brief in ("Fix the parser bug and commit.",
+                  "Do not run torch or whisper here; only update the notes.",
+                  "Fix the voice message parser and commit.",
+                  "Document the audio file names in the notes.",
+                  "Check the rendered proof screenshot on the built page."):
+        assert offload.brief_heavy({"brief": brief}) == "", brief

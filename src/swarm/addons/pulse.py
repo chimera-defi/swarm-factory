@@ -349,11 +349,11 @@ def box_table(con, cfg, now, hours=24):
     return out
 
 def box_group_lines(con, win="24h"):
-    """Grouped vs ungrouped box jobs over one window: jobs, setup s/brief, tokens per landed brief, box share."""
-    try: rows = con.execute("SELECT grouping, jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct FROM v_box_group WHERE win=?", (win,)).fetchall()
+    """Grouped vs ungrouped box jobs over one window: jobs, covered jobs, setup s/brief, tokens per landed brief, box share and setup coverage."""
+    try: rows = con.execute("SELECT grouping, jobs, covered_jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct, coverage_pct FROM v_box_group WHERE win=?", (win,)).fetchall()
     except Exception: return ["box groups: view missing (old db)"]
     f2 = lambda v: "unknown" if v is None else f"{v:.1f}"
-    out = [f"-- box groups {win}: grouping jobs setup_s/brief tok/landed share% --"] + [f"{g:9}{j:>5} {f2(s):>12} {f2(t):>13} {sh if sh is None else round(sh,1):>6}" for g, j, s, t, sh in sorted(rows, key=lambda r: -r[1])]
+    out = [f"-- box groups {win}: grouping jobs covered setup_s/brief tok/landed share% cov% --"] + [f"{g:9}{j:>5} {c if c is not None else 0:>7} {f2(s):>12} {f2(t):>13} {sh if sh is None else round(sh,1):>6} {cv if cv is None else round(cv,1):>5}" for g, j, c, s, t, sh, cv in sorted(rows, key=lambda r: -r[1])]
     return out
 
 def box_table_lines(bt, hours):

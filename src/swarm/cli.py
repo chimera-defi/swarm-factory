@@ -849,6 +849,28 @@ def cmd_quota_pulse(_):
         try: fn()
         except Exception as e: print(f"{label}: {type(e).__name__}: {e}")
 
+def cmd_quota_value(a):
+    """Value per provider from the meter change between readings and the work between them; --read reads the APIs and asks Chrome for page-only lanes."""
+    import datetime as _dt
+    conf = load(); now = time.time(); nowd = _dt.datetime.fromtimestamp(now, _dt.timezone.utc)
+    if getattr(a, "read", False):
+        try: print(probe.quota_snapshot(ROOT, conf, now=now, chrome=not getattr(a, "no_send", False)))
+        except Exception as e: print(f"quota read: {type(e).__name__}: {e}")
+        if _telemetry.db_path(ROOT).exists():
+            try:
+                con = _telemetry.connect(); _telemetry.ingest_meter_readings(con, ROOT, conf.get("lanes") or {}, nowd); con.commit(); con.close()
+            except Exception as e: print(f"meter ingest: {type(e).__name__}: {e}")
+    con = None
+    if _telemetry.db_path(ROOT).exists():
+        try: con = _telemetry.open_ro(ROOT)
+        except Exception: con = None
+    try: rows_ = reports.provider_value_rows(conf, ROOT, nowd, con=con)
+    finally:
+        if con: con.close()
+    path = reports.save_provider_value(rows_, conf, ROOT, nowd, out=getattr(a, "out", None))
+    print("\n".join(reports.provider_value_lines(rows_)))
+    print(f"value per provider -> {path}")
+
 def cmd_meter(a):
     """Operator meter update: swarm meter LANE reset | used=NN. Writes one dated METERS.md line, persists the reading and clears a real quota block on reset."""
     action = getattr(a, "value", None)
@@ -1833,7 +1855,10 @@ def cmd_unlanded(a):
     fresh = bool(getattr(a, "fresh", False))
     repo = getattr(a, "repo", None) or None
     state = ROOT / (f"unlanded_rows-{re.sub(r'[^A-Za-z0-9_.-]+', '_', os.path.basename(repo.rstrip('/')))}.json" if repo else unlanded.ROWS_FILE)
-    if fresh or unlanded._cached_rows(state, time.time()) is None: _telemetry.ready()
+    if fresh or unlanded._cached_rows(state, time.time()) is None:
+        try: _telemetry.ready()
+        except SystemExit:
+            if not fresh: raise
     unlanded.print_rows(ROOT, fresh=fresh, repo=repo)
 
 def cmd_unlanded_rv(_):

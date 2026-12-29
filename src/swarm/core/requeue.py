@@ -4,6 +4,7 @@ rebuild a missing brief and queue one continuation through `swarm add`."""
 import collections, datetime as dt, os, pathlib, re, subprocess, sys, tempfile, time
 from swarm.core import history as _history
 from swarm.core.queue import ID_PLACES, _stems, base
+from swarm.core.paths import fit_id
 from swarm.core.successors import (_active_successor_index, _active_successor_seen, _brief_successor_index, _ok_successor_index,  # noqa: F401
                                    _successor_candidates, _successor_ok, sandbox_series, successor_job)
 
@@ -570,9 +571,9 @@ def requeue_needs(rows, root=None, conf=None, dry=True, add=None):
             results.append((bid, "no-lane", "no different build lane"))
             continue
         seed = rec["id"] if rec["place"] in ("done", "queue-parked", "queue-rejected") else row["job"]
-        tid = seed + "-cont"
+        tid = fit_id("", seed, "-cont")
         while tid in taken_ids:
-            tid += "-cont"
+            tid = fit_id("", tid, "-cont")
         text = requeue_text(rec["text"], row, new_lane)
         if dry:
             rc, out = 0, "queued"

@@ -2,7 +2,7 @@
 import bisect, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
+from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 _CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) -> queues the one rebase brief; set by swarm.app, ready may not import the train modules
@@ -457,7 +457,7 @@ def _rows(repos=(), skip_no_code=True):
             rc, _ = landing_state.merge_tree(repo, base, br, messages=False)
             if rc == 1:
                 ready, warn = "CONFLICT", f"conflicts with {base}"
-                bid = f"rb-{pathlib.Path(repo).name}-{restack.tid(br)}"
+                bid = fit_parts_id("rb-", pathlib.Path(repo).name, restack.tid(br))
                 if not rebase_spent(ROOT, br) and _CONFLICT_REBASE is not None:
                     owner = history.brief_owner(tid, landing_state.brief_text(ROOT, tid))
                     fork = git(repo, "merge-base", base, br)

@@ -352,7 +352,7 @@ def save_wip(lane, task, tree, why, rc=None, *, resume=True):
         _post_stuck(task, f"contcap-{b}", f"swarm STUCK: {tid} continuation capped (last lane {lane}, {state}); see swarm/STUCK.md")
         task["parked_cont"] = True; return False
     oom_hint = OOM_HINT if rc in (-9, 137) else ""
-    _run.queue_brief(QUEUE / f"{tid}-cont.md", f"cwd: {cont_cwd}\nlane: any\n{spawn_by_line(task)}{par}{prio}{keep}Continue {tid}: your worktree already holds the commits and WIP of {branch} (git log, git status); do not restart from scratch. Finish the brief, run the tests and commit.\n{oom_hint}Original brief:\n{original_brief(task['brief'])}")
+    _run.queue_brief(QUEUE / f"{_paths.fit_id('', tid, '-cont')}.md", f"cwd: {cont_cwd}\nlane: any\n{spawn_by_line(task)}{par}{prio}{keep}Continue {tid}: your worktree already holds the commits and WIP of {branch} (git log, git status); do not restart from scratch. Finish the brief, run the tests and commit.\n{oom_hint}Original brief:\n{original_brief(task['brief'])}")
 def original_brief(b):
     while b.startswith("Continue ") and "\nOriginal brief:\n" in b: b = b.split("\nOriginal brief:\n", 1)[1]
     return b.strip("\n") + "\n"
@@ -392,7 +392,7 @@ def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, r
     _record_states(task)
     return why, result
 def restart_row(lane, task, tree):
-    tid = task["id"]; parked = task.get("parked_cont"); cont = (QUEUE / f"{tid}-cont.md").exists() and not parked
+    tid = task["id"]; parked = task.get("parked_cont"); cont = (QUEUE / f"{_paths.fit_id('', tid, '-cont')}.md").exists() and not parked
     n = (_run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") or "0") if tree else "0"; pp = OUT / f"{tid}.patch"
     saved = " ".join(([f"commits={n}"] if n != "0" else []) + ([f"patch={pp}"] if pp.exists() else []))
     box = (f" box={_run.BOXED[tid]}" if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
@@ -445,7 +445,7 @@ def recover_taken(skip=()):
     """Briefs left in taken/ by a hard kill or reboot, or missing after a graceful stop: keep dirty/committed work as a cont, else return the brief."""
     rows = status_rows()
     while rows and len(rows[-1]) > 3 and rows[-1][3] in ("stopped", "WIP committed", "stop save failed", "move failed"):
-        r = rows.pop(); tid = r[2]; src = DONE / f"{tid}.md"; names = (f"{tid}.md", f"{tid}-cont.md", f"{_run.base(tid)}-cont.md")
+        r = rows.pop(); tid = r[2]; src = DONE / f"{tid}.md"; names = (f"{tid}.md", f"{_paths.fit_id('', tid, '-cont')}.md", f"{_paths.fit_id('', _run.base(tid), '-cont')}.md")
         if r[3] != "stopped" or len(r) <= 4 or r[4] not in ("requeued", "cont queued") or any((d / n).exists() for d in (QUEUE, TAKEN) for n in names): continue
         try:
             if src.exists(): (QUEUE / f"{tid}.md").write_text(src.read_text())
@@ -546,5 +546,5 @@ def split_done(task, lane, state, log):
     gen = spawn_by_line(task) + tier_line(task)
     hdr = orig_header_lines(orig, set(_brief.parse_headers(gen)[0]))
     for i, p in enumerate(parts, 1):
-        _run.queue_brief(QUEUE / f"{orig}-s{i}.md", f"cwd: {task['cwd']}\nlane: any\n{gen}{hdr}Split from {orig}, which failed twice (last: {why}).\n{p[:1000]}\n")
+        _run.queue_brief(QUEUE / f"{_paths.fit_id('', orig, f'-s{i}')}.md", f"cwd: {task['cwd']}\nlane: any\n{gen}{hdr}Split from {orig}, which failed twice (last: {why}).\n{p[:1000]}\n")
     _run.note(lane, task["id"], "split-done", f"queued {orig}-s1 {orig}-s2")

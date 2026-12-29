@@ -633,11 +633,19 @@ def _ensure_create(did, born):
     _event(did, "create", born)
 
 
+def _alive(pid):
+    """Whether a process id still exists (a box whose holder is dead may be adopted)."""
+    try: os.kill(pid, 0); return True
+    except ProcessLookupError: return False
+    except (PermissionError, OSError): return True
+
+
 def _save():
     """Persist owned boxes so a restart adopts them into the warm pool instead of leaking them; merge with other live writers (merge_train)
-    and replace atomically so one writer never drops another's; keyed-env boxes carry a never-pool flag."""
+    and replace atomically so one writer never drops another's; keyed-env boxes carry a never-pool flag; the holder pid keeps a restart
+    from adopting a box another live process is still testing on."""
     with _slock:   # the snapshot is taken under the lock: an older one written last would drop a keyed flag or bring back a deleted box
-        data = {d: [BORN.get(d, time.time()), USES.get(d, 1), int(d in SECRET), BTYPE.get(d, "vm"), sorted(REPOS.get(d, ())), int(d in TAINT)] for d in list(LIVE)}
+        data = {d: [BORN.get(d, time.time()), USES.get(d, 1), int(d in SECRET), BTYPE.get(d, "vm"), sorted(REPOS.get(d, ())), int(d in TAINT), os.getpid()] for d in list(LIVE)}
         gone = set(_gone); lockp = _BOXES.with_name(_BOXES.name + ".lock"); tmp = _BOXES.with_name(f".{_BOXES.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             with open(lockp, "a") as lf:
@@ -658,6 +666,8 @@ def _load(keep=()):
     try: boxes = json.loads(_BOXES.read_text())
     except (OSError, ValueError): return
     for d, rec in boxes.items():
+        holder = rec[6] if len(rec) > 6 else None
+        if holder not in (None, os.getpid()) and _alive(holder): continue   # another live process (merge train) still holds it
         born, uses = rec[0], rec[1]; _ensure_create(d, born)
         if len(rec) > 2 and rec[2] and d in keep: SECRET.add(d)
         elif len(rec) > 2 and rec[2]:

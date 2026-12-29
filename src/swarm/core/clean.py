@@ -213,6 +213,45 @@ def tidy_merged(repo, base, env=None):
 
 
 PROOF_NEG = "tidy_proofs.json"   # {key: {"ok": false, "how": str}} of not-landed proofs, keyed repo\tbranch\ttip\tbase head
+PROOF_NEG_KEEP = 32768
+FACTS = "tidy_facts.json"   # immutable git facts: ahead\trepo\tbase head\thead and ct\tcommit
+FACTS_KEEP = 65536
+_FACTS = None
+_FACTS_DIRTY = {}
+
+
+def _facts(env):
+    global _FACTS
+    root = os.path.realpath(str(env.root))
+    if _FACTS is None or root not in _FACTS:
+        try: got = json.loads(env.read(env.root / FACTS) or "{}")
+        except ValueError: got = {}
+        if _FACTS is None: _FACTS = {}
+        _FACTS[root] = {k: v for k, v in got.items() if isinstance(v, int)} if isinstance(got, dict) else {}
+    return _FACTS[root]
+
+
+def _fact_note(env, key, value):
+    got = _facts(env)
+    if got.get(key) == value: return
+    got[key] = value
+    while len(got) > FACTS_KEEP: got.pop(next(iter(got)))
+    _FACTS_DIRTY[os.path.realpath(str(env.root))] = True
+
+
+def _facts_flush(env):
+    root = os.path.realpath(str(env.root))
+    if not _FACTS_DIRTY.get(root): return
+    data = (_FACTS or {}).get(root) or {}
+    p = env.root / FACTS
+    try:
+        tmp = p.with_name("." + p.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, p)
+    except OSError: pass
+    _FACTS_DIRTY[root] = False
+
+
 
 
 def _proof_neg_path(env):
@@ -291,7 +330,7 @@ def _landed_proof(repo, branch, base=None, statuses=None, env=None, cache=None):
             neg[key] = {"ok": False, "how": str(how or "")}
             global _NEG_DIRTY
             _NEG_DIRTY[os.path.realpath(str(env.root))] = True
-            while len(neg) > 8192: neg.pop(next(iter(neg)))
+            while len(neg) > PROOF_NEG_KEEP: neg.pop(next(iter(neg)))
     return ok, how
 
 
@@ -349,32 +388,98 @@ def tidy_changes(d, env=None):
     return bad, ignored, regen
 
 
+def _git_fast(path):
+    """(top, gitdir, common gitdir) read from .git itself, or None when its shape is not plain enough."""
+    try:
+        cur = os.path.realpath(str(path))
+        if not os.path.isdir(cur): return None
+        while True:
+            dot = os.path.join(cur, ".git")
+            if os.path.lexists(dot): break
+            parent = os.path.dirname(cur)
+            if parent == cur: return None
+            cur = parent
+        if os.path.isdir(dot):
+            gitdir = os.path.realpath(dot)
+            return cur, gitdir, gitdir
+        if not os.path.isfile(dot): return None
+        with open(dot, encoding="utf-8", errors="replace") as fh:
+            line = fh.readline(4096).strip()
+        kind, sep, raw = line.partition(":")
+        if kind != "gitdir" or not sep or not raw.strip(): return None
+        raw = raw.strip()
+        gitdir = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(cur, raw))
+        if not os.path.isdir(gitdir): return None
+        common = gitdir
+        try:
+            rel = pathlib.Path(gitdir, "commondir").read_text(errors="replace").strip()
+            if rel:
+                common = os.path.realpath(os.path.join(gitdir, rel))
+                if not os.path.isdir(common): return None
+        except OSError: pass
+        return cur, gitdir, common
+    except OSError:
+        return None
+
+
+def _head_file(gitdir):
+    try: head = pathlib.Path(gitdir, "HEAD").read_text(errors="replace").strip()
+    except OSError: return "", ""
+    if head.startswith("ref:"):
+        return head[4:].strip(), ""
+    return "", head if re.fullmatch(r"[0-9a-f]{40,64}", head) else ""
+
+
+def _pass_ref_sha(repo, ref, env):
+    from swarm.core.landing import proof as _lp
+    view = _lp._PASS_REFS.get()
+    got = view.rev(repo, ref) if view is not None else None
+    if isinstance(got, str) and got: return got
+    return (env.gq(repo, "rev-parse", "--verify", "-q", ref) or "").strip() if hasattr(env, "gq") else ""
+
+
 def tidy_wt(d, cache=None, env=None):
     p = os.path.realpath(d)
     if cache is not None and ("wt", p) in cache: return cache[("wt", p)]
+    fast = _git_fast(d)
     ck = ("common", p)
     if cache is not None and ck in cache: common = cache[ck]
     else:
-        common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        common = fast[2] if fast else env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if cache is not None: cache[ck] = common
-    top = env.gq(d, "rev-parse", "--show-toplevel")
-    if not top or not common or os.path.realpath(top.strip()) != p:
+    top = fast[0] if fast else env.gq(d, "rev-parse", "--show-toplevel")
+    if not top or not common or os.path.realpath(str(top).strip()) != p:
         if cache is not None: cache[("wt", p)] = None
         return None
-    repo, branch = os.path.dirname(common.strip()), (env.gq(d, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
-    gitdir = (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
+    repo = os.path.dirname(str(common).strip())
+    gitdir = fast[1] if fast else (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
     busy = bool(gitdir) and any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
     base, ahead = tidy_base(repo, env, cache), None
-    head = (env.gq(d, "rev-parse", "HEAD") or "").strip()
+    ref, head = _head_file(gitdir) if gitdir else ("", "")
+    branch = ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else ""
+    if ref and branch: head = _pass_ref_sha(repo, ref, env)
+    if not branch: branch = (env.gq(d, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
+    if not head: head = (env.gq(d, "rev-parse", "HEAD") or "").strip()
     if base:
         ak = ("ahead", p, base, head)
         if cache is not None and ak in cache: ahead = cache[ak]
         else:
-            cnt = env.gq(d, "rev-list", "--count", f"{base}..HEAD")
-            ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
+            bhk = ("basehead", repo, base)
+            if cache is not None and bhk in cache: base_head = cache[bhk]
+            else:
+                base_head = (env.gq(d, "rev-parse", base) or "").strip()
+                if cache is not None: cache[bhk] = base_head
+            fk = ""
+            if re.fullmatch(r"[0-9a-f]{40,64}", base_head or "") and re.fullmatch(r"[0-9a-f]{40,64}", head or ""):
+                fk = "\t".join(("ahead", os.path.realpath(str(repo)), base_head, head))
+            if fk and fk in _facts(env): ahead = _facts(env)[fk]
+            else:
+                cnt = env.gq(d, "rev-list", "--count", f"{base}..HEAD")
+                ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
+                if fk and ahead is not None: _fact_note(env, fk, ahead)
             if cache is not None: cache[ak] = ahead
     bad, ignored, regen = tidy_changes(d, env)
-    ref_sha = (env.gq(d, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") or "").strip() if branch else ""
+    ref_sha = head if branch and ref else (env.gq(d, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") or "").strip() if branch else ""
     merged = bool(branch and base and branch in _tidy_candidates(repo, base, cache, env) and _tidy_proof(repo, branch, base, None, cache, env))
     info = {"repo": repo, "branch": branch, "dirty": bad, "ignored": ignored, "regen": regen, "busy": busy,
             "base": base, "ahead": ahead, "merged": merged, "head": head, "ref_sha": ref_sha}
@@ -429,8 +534,9 @@ def tidy_repos(R=None, extra=(), env=None):
             p = os.path.join(ws, p)
         p = os.path.realpath(p)
         if not os.path.isdir(p): return
-        top = env.gq(p, "rev-parse", "--show-toplevel")
-        if top and os.path.realpath(top.strip()) == p: out.add(p)
+        fast = _git_fast(p)
+        top = fast[0] if fast else env.gq(p, "rev-parse", "--show-toplevel")
+        if top and os.path.realpath(str(top).strip()) == p: out.add(p)
     if isinstance(repos, dict):
         for k, v in repos.items():
             if k not in ("workspace", "shared_dirs"):
@@ -712,10 +818,11 @@ def _tidy_discover_repos(wts, cache, env):
     """Repos owning the discovered worktrees, cached by common git dir."""
     discovered = set()
     for d in wts:
-        common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        fast = _git_fast(d)
+        common = fast[2] if fast else env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
         cache[("common", os.path.realpath(d))] = common
-        if common and common.strip():
-            repo = os.path.dirname(common.strip())
+        if common and str(common).strip():
+            repo = os.path.dirname(str(common).strip())
             if os.path.isdir(repo): discovered.add(os.path.realpath(repo))
     return discovered
 
@@ -725,7 +832,11 @@ def _wt_ct(cache, d, env, head=""):
     p = os.path.realpath(str(d))
     k = ("ct", p, head)
     if cache is not None and k in cache: return cache[k]
-    ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+    fk = "ct\t" + head if re.fullmatch(r"[0-9a-f]{40,64}", head or "") else ""
+    if fk and fk in _facts(env): ct = _facts(env)[fk]
+    else:
+        ct = int(env.gq(d, "log", "-1", "--format=%ct") or 0)
+        if fk and ct: _fact_note(env, fk, ct)
     if cache is not None: cache[k] = ct
     return ct
 
@@ -822,7 +933,7 @@ def _tidy_sweep_deferred(run, ctx):
 
 
 def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
-    """Other registered worktrees in swept repos: a proven-merged branch, or one under /tmp idle for a day; its commits are pinned."""
+    """Other registered worktrees in swept repos: a proven-merged branch, one under /tmp idle for a day, or an old dirty branch/detached one outside /tmp (pinned and force-removed); its commits are pinned."""
     env, now = ctx.env, ctx.now
     for repo in sweep_repos:
         out = env.niced("git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain")
@@ -833,12 +944,15 @@ def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
             ref = next((l[7:].strip() for l in block.splitlines() if l.startswith("branch ")), "")
             rp = os.path.realpath(wtp) if wtp else ""
             tmp = _inside(rp, TMP) if rp else False
-            if not rp or not (tmp or ref.startswith("refs/heads/")): continue
+            if not rp: continue
             if rp in seen_paths or rp == os.path.realpath(repo) or not os.path.isdir(rp) or os.path.islink(wtp): continue
             seen_paths.add(rp)
             if run.protected(rp): run.keep("systemd unit", rp, None); continue
             info = tidy_wt(rp, ctx.cache, env)
-            if not info or info["dirty"] or info["busy"]: continue
+            if not info or info["busy"]: continue
+            if info["dirty"]:
+                if not tmp: _tidy_dirty_worktree(run, ctx, pathlib.Path(rp), info)
+                continue
             if not info["merged"] and not (tmp and now - max(_wt_ct(ctx.cache, rp, env, info["head"]), env.newest(rp)) > 86400): continue
             size = env.du(rp)
             if tidy_busy(pathlib.Path(rp), ctx.c, env): run.keep("in use", rp, size); continue
@@ -863,8 +977,9 @@ def _tidy_known_paths(briefs, run, conf, env):
     roots = tidy_roots(conf, env)
     known = set()
     for cwd in {rec["cwd"] for rec in briefs.values() if rec.get("cwd") and os.path.isdir(rec["cwd"])}:   # most name a job folder long gone
-        top = env.gq(cwd, "rev-parse", "--show-toplevel")
-        if top: known.add(os.path.realpath(top.strip()))
+        fast = _git_fast(cwd)
+        top = fast[0] if fast else env.gq(cwd, "rev-parse", "--show-toplevel")
+        if top: known.add(os.path.realpath(str(top).strip()))
     known |= {os.path.realpath(r) for r in run.repos}
     return roots, known
 
@@ -1133,6 +1248,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     _tidy_clean_leftovers(run, ctx)
     _tidy_sweep_tmp(run, ctx, known)
     _proof_neg_flush(env)
+    _facts_flush(env)
     return _tidy_finish(run, ctx, sweep_repos, archived, st)
 
 
@@ -1169,12 +1285,13 @@ def tidy_repo_of(path, env=None):
     """Owning repo root for a checkout/worktree path, else None."""
     p = os.path.realpath(os.path.expanduser(str(path)))
     if not os.path.exists(p): return None
-    common = env.gq(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common and common.strip():
-        c = os.path.realpath(common.strip())
+    fast = _git_fast(p)
+    common = fast[2] if fast else env.gq(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common and str(common).strip():
+        c = os.path.realpath(str(common).strip())
         return os.path.dirname(c) if os.path.basename(c) == ".git" else c
-    top = env.gq(p, "rev-parse", "--show-toplevel")
-    return os.path.realpath(top.strip()) if top and top.strip() else None
+    top = fast[0] if fast else env.gq(p, "rev-parse", "--show-toplevel")
+    return os.path.realpath(str(top).strip()) if top and str(top).strip() else None
 
 
 def tidy_reap(repo, branches, root=None, dry=False, env=None):

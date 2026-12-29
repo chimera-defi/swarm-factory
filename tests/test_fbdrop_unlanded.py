@@ -144,6 +144,16 @@ def test_unlanded_fresh_returns_cached_rows_and_scans_in_background(tmp_path):
     assert state["rows"] == []
 
 
+def test_unlanded_fresh_returns_cached_rows_without_telemetry(tmp_path):
+    root = tmp_path / "swarm"; root.mkdir()
+    rows = [{"id": "cached", "repo": "r", "branch": "lane/cached-swarm", "age": "2.0h", "verdict": "none", "reason": "no db"}]
+    old_at = time.time() - 700
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": old_at, "rows": rows}))
+    r = _run_swarm_unlanded(root, "--fresh")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "cached" in r.stdout and "background" in r.stderr, (r.stdout, r.stderr)
+
+
 def test_unlanded_fresh_background_scan_is_one_shared_scan(tmp_path):
     root = tmp_path / "swarm"; root.mkdir()
     counter = tmp_path / "scans.txt"

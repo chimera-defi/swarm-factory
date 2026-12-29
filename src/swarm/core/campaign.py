@@ -3,7 +3,7 @@ What it may not import arrives in _CAMPAIGN_HOOKS, set by swarm.cli."""
 import json, os, pathlib, re, shutil, subprocess, tempfile
 
 from swarm.core.config import git_process
-from swarm.core.paths import ROOT  # noqa: F401 (swarm.cli and the tests set it here)
+from swarm.core.paths import ROOT, fit_id  # noqa: F401 (swarm.cli and the tests set it here)
 from swarm.core.queue import CHAIN, _asks_cells, base  # noqa: F401 (CHAIN is read by its callers)
 
 _CAMPAIGN_HOOKS = {}   # {lp, routing, sr, brief, history, land_ready, merge_train}: set by swarm.cli
@@ -429,16 +429,16 @@ def reconcile(cid, root=None, asks=None, out=print):
         pending_sib = tid in pend
         if st == "dropped":
             dropped.append(f"{tid} ({detail or 'dropped'})")
-            if not pending_sib: followups.append((f"{tid}-cont", f"re-queue dropped campaign work ({detail or 'dropped'})"))
+            if not pending_sib: followups.append((fit_id("", tid, "-cont"), f"re-queue dropped campaign work ({detail or 'dropped'})"))
         elif (is_noop := st in ("noop", "no_work", "no-change") or (st == "ok" and (not detail or detail.startswith(("no-change", "commits=0"))))) or st.startswith("fail") or st in ("stopped", "stuck"):
             if not v["landed"]:
                 premature.append(f"{tid} ({st}: {detail or 'no commits'})" if is_noop else f"{tid} ({st}: {detail[:80]})")
                 if not pending_sib:
-                    followups.append((f"{tid}-cont", f"continue {tid}: closed {st} without landed work" if is_noop else f"continue {tid} after {st} (not landed)"))
+                    followups.append((fit_id("", tid, "-cont"), f"continue {tid}: closed {st} without landed work" if is_noop else f"continue {tid} after {st} (not landed)"))
         elif row is None and b_untraced(v["brief"]):
             premature.append(f"{tid} (done with no STATUS row)")
-            followups.append((f"{tid}-cont", f"trace/re-run {tid}: done without a STATUS receipt"))
-        rv_id = f"rv-{tid}"
+            followups.append((fit_id("", tid, "-cont"), f"trace/re-run {tid}: done without a STATUS receipt"))
+        rv_id = fit_id("rv-", tid)
         if v["verdict"] == "none" and rv_id not in rv_bases:
             if v["landed"]: followups.append((rv_id, f"review landed branch {v['branch']} (no rv verdict)"))
             elif not pending_sib and v["ahead"] and v["ahead"] > 0:

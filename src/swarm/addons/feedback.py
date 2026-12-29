@@ -763,6 +763,15 @@ def _lane_off(L):
     except (TypeError, ValueError): cap = 0
     return cap <= 0 or any(bool(L.get(k)) for k in ("off", "held", "parked", "spent"))
 
+def _lane_takes_kind(L, kind):
+    """True when the lane's `only` list takes jobs of this brief type; empty, rv and build keep their old meaning."""
+    only = settings.lane(L, "only") if isinstance(L, dict) else ""
+    if not only: return True
+    if only == "rv": return kind == "review"
+    if only == "build": return kind == "build"
+    return kind in settings.only_types(only)
+
+
 def _lane_recovered(con, lane, kind, opened):
     at = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(opened)) if isinstance(opened, (int, float)) else opened
     if kind == "build":
@@ -799,6 +808,13 @@ def lane_silent(st, now=None, *, env):
         for k, rec in sorted(tracked.items()):
             lane, kind = rec.get("lane"), rec.get("kind"); L = lanes.get(lane)
             if _lane_off(L) or env.routing.lane_held(holds, lane, L or {}, now): continue
+            if not _lane_takes_kind(L, kind):
+                if not env.DRY:
+                    try: fb.fb_close_row(env.ROOT, rec["key"], stale_reason=f"lane {lane} is not configured for {kind} jobs")
+                    except (ValueError, KeyError): pass
+                    tracked.pop(k, None)
+                out.append(f"closed {rec.get('key')} {lane} {kind}")
+                continue
             opened = rec.get("opened_at", since)
             if not isinstance(opened, str): opened = env._fixf_iso(opened, 0)
             if not _lane_recovered(con, lane, kind, opened): continue
@@ -808,9 +824,11 @@ def lane_silent(st, now=None, *, env):
                 tracked.pop(k, None)
             out.append(f"closed {rec.get('key')} {lane} {kind}")
         targets = {f"{lane}|build": (lane, "build", f"lane {lane}: build jobs finished with zero lands in 24h")
-                   for lane, (n, lands) in build.items() if n >= LANE_SILENT_MIN_JOBS and not lands and not landed_now.get(lane)}
+                   for lane, (n, lands) in build.items() if n >= LANE_SILENT_MIN_JOBS and not lands and not landed_now.get(lane)
+                   and _lane_takes_kind(lanes.get(lane), "build")}
         targets |= {f"{lane}|review": (lane, "review", f"lane {lane}: review jobs with zero verdicts in 24h")
-                    for lane, (n, ok) in review.items() if n >= LANE_SILENT_MIN_JOBS and not ok}
+                    for lane, (n, ok) in review.items() if n >= LANE_SILENT_MIN_JOBS and not ok
+                    and _lane_takes_kind(lanes.get(lane), "review")}
         for k, (lane, kind, title) in sorted(targets.items()):
             L = lanes.get(lane)
             if _lane_off(L) or env.routing.lane_held(holds, lane, L or {}, now) or k in tracked: continue
@@ -832,7 +850,9 @@ HAMSTER_END = "\nEnd with one line: REPORT: <findings or none>\n"
 
 def hamster_reviews(seen, root, lane):
     """Newest landed branch first; the branch tip must be one plain commit whose diff fits the prompt."""
-    conf = config.load()["repos"]
+    cfg = config.load()
+    conf = cfg["repos"]
+    lane = settings.effective_lane(lane, cfg)
     ws = pathlib.Path(conf.get("workspace") or "~/workspace").expanduser()
     lf = proof.landed_file(root)
     names = dict.fromkeys(reversed(lf.read_text().split())) if lf.exists() else {}

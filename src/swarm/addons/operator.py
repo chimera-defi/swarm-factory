@@ -14,6 +14,7 @@ from swarm.boxes import hamster
 from swarm.core.config import default_branch
 from swarm.core import config, secrets, settings, telemetry, telemetry_parse as _tp
 from swarm.core.brief import parse_headers
+from swarm.core.paths import fit_id
 
 def _conf(env):
     """The loaded config; {} when it is unreadable, which leaves every optional duty off."""
@@ -690,7 +691,7 @@ def review_fixes(st, now=None, *, env):
         # one fix per job: an fx- brief, a hand-made <job>2 rebuild or a queued resolver already covers it
         stem = re.sub(r"-\d{4}$", "", tid)   # a rebuild keeps the date suffix last: <job>-fix-MMDD
         globs = (f"{tid}[0-9].md", f"{tid}-fix*.md", f"{stem}-fix*.md", f"{stem}-slim*.md")   # all but fx- begin with stem
-        if any(f"fx-{tid}.md" in names or any(fnmatch.fnmatchcase(n, g) for n in env.land_ready.starting(names, stem) for g in globs)
+        if any(f"{fit_id('fx-', tid)}.md" in names or any(fnmatch.fnmatchcase(n, g) for n in env.land_ready.starting(names, stem) for g in globs)
                for names in (env.land_ready.listing(env.ROOT / d) for d in ("queue", "taken", "done", "queue-merged", "queue-parked"))) \
            or any((env.ROOT / d / f"{p}-{tid}.md").exists() for d in ("queue", "taken", "queue-merged") for p in ("res", "resb")): continue
         brief = next((env.ROOT / "done" / n for n in (f"{log.name.split('.')[0]}.md", f"{tid}.md") if (env.ROOT / "done" / n).exists()), None)
@@ -701,7 +702,7 @@ def review_fixes(st, now=None, *, env):
             try: parts.append((env.ROOT / d / f"{tid}.md").read_text(errors="replace"))
             except OSError: pass
         parts.append(brief.read_text(errors="replace"))
-        for part in (env.ROOT / "done" / f"rv-{tid}.md", env.ROOT / "queue" / f"rv-{tid}.md"):
+        for part in (env.ROOT / "done" / f"{fit_id('rv-', tid)}.md", env.ROOT / "queue" / f"{fit_id('rv-', tid)}.md"):
             try: parts.append(part.read_text(errors="replace"))
             except OSError: pass
         pins = [parse_headers(t)[0] for t in parts]
@@ -717,15 +718,16 @@ def review_fixes(st, now=None, *, env):
         rv = f"lane/{log.name.split('.')[0]}-swarm"
         also = f" and `git merge {rv}` (the reviewer may have fixed some findings there)" if env.land_ready.git(repo, "rev-parse", "--verify", "-q", rv) else ""
         tail = "\n".join(re.sub(r"\x1b\[[0-9;]*m", "", text).rstrip().splitlines()[-30:])[-3500:]
-        if env.DRY: out.append(f"dry: would queue fx-{tid}"); continue
-        if env.add_brief(f"fx-{tid}", f"cwd: {repo}\nlane: {lane_line}\n{model_line}pri: 7\nby: review-fix\n"
+        fx_id = fit_id("fx-", tid)
+        if env.DRY: out.append(f"dry: would queue {fx_id}"); continue
+        if env.add_brief(fx_id, f"cwd: {repo}\nlane: {lane_line}\n{model_line}pri: 7\nby: review-fix\n"
                      f"A review said fix first for {branch}. In your worktree `git merge {branch}`{also}, merge {base} and resolve conflicts, "
                      f"then fix the findings that still hold, each with the smallest change and its test. Run the touched tests. Commit.\n"
                      f"Review output (end of {log.name}):\n{tail}\n"):
-            out.append(f"queued fx-{tid}")
-            for rvn in (f"rv-{tid}", f"rv2-{tid}"):   # the fix supersedes a still-queued review of this branch's older commit
-                if (env.ROOT / "queue" / f"{rvn}.md").exists() and env.swarm("drop", rvn, "--why", f"superseded-by:fx-{tid}")[0] == 0:
-                    out.append(f"dropped {rvn} (superseded-by:fx-{tid})")
+            out.append(f"queued {fx_id}")
+            for rvn in (fit_id("rv-", tid), fit_id("rv2-", tid)):   # the fix supersedes a still-queued review of this branch's older commit
+                if (env.ROOT / "queue" / f"{rvn}.md").exists() and env.swarm("drop", rvn, "--why", f"superseded-by:{fx_id}")[0] == 0:
+                    out.append(f"dropped {rvn} (superseded-by:{fx_id})")
     return "; ".join(out)   # unreviewed built branches are groom_unreviewed's job now
 
 DAILY_USD = settings.get("tick.daily_usd", {})   # for a day limit that is not a number

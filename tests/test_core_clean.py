@@ -271,6 +271,46 @@ def test_old_dirty_worktree_goes_only_with_everything_pinned(ops):
     assert git(repo, "show", "refs/swarm-pin/dk^2:a.txt") == "staged only"
 
 
+def test_old_dirty_worktree_outside_work_is_pinned_and_removed(ops, tmp_path):
+    o, root, repo = ops
+    wt(root, repo, "anchor", merged=True)
+    proj = tmp_path / "projects"; proj.mkdir()
+    old, recent = proj / "od", proj / "rd"
+    now = time.time()
+    for d, when in ((old, now - 3 * 86400), (recent, now)):
+        git(repo, "worktree", "add", "-q", "-b", f"lane/{d.name}-swarm", str(d))
+        commit(d, d.name, when)
+        (d / "a.txt").write_text("dirty " + d.name)
+        age(d, when)
+    o.tidy({}, dry=True)
+    tsv = (root / "out" / "tidy-dry.tsv").read_text()
+    assert f"{old}\tdirty >24h (pinned)\t" in tsv
+    assert f"{recent}\tdirty <24h\t" in tsv
+    o.tidy({}, dry=False)
+    assert not old.exists() and recent.exists()
+    assert git(repo, "show", "refs/swarm-pin/od:a.txt").strip() == "dirty od"
+
+
+def test_old_dirty_detached_worktree_outside_work_is_pinned_and_removed(ops, tmp_path):
+    o, root, repo = ops
+    wt(root, repo, "anchor", merged=True)
+    proj = tmp_path / "projects"; proj.mkdir()
+    old, recent = proj / "odd", proj / "rdd"
+    now = time.time()
+    for d, when in ((old, now - 3 * 86400), (recent, now)):
+        git(repo, "worktree", "add", "-q", "--detach", str(d))
+        commit(d, d.name, when)
+        (d / "a.txt").write_text("dirty " + d.name)
+        age(d, when)
+    o.tidy({}, dry=True)
+    tsv = (root / "out" / "tidy-dry.tsv").read_text()
+    assert f"{old}\tdirty >24h (pinned)\t" in tsv
+    assert f"{recent}\tdirty <24h\t" in tsv
+    o.tidy({}, dry=False)
+    assert not old.exists() and recent.exists()
+    assert git(repo, "show", "refs/swarm-pin/odd:a.txt").strip() == "dirty odd"
+
+
 def test_missing_scratch_path_costs_no_landing_proof(env):
     """A declared scratch path that no longer exists is skipped before proving its producer, so stale briefs spawn no git."""
     root, repo, e = env
@@ -773,3 +813,55 @@ def test_a_proven_branch_re_proves_when_the_base_head_moves(env):
     commit(repo, "base moves", time.time())
     got = sweep()
     assert "lane/job-swarm" in got[1], "a moved base head must re-prove the cached positive"
+
+
+def test_git_fast_reads_worktree_metadata_without_shape_commands(env):
+    root, repo, e = env
+    w = wt(root, repo, "fastmeta", merged=True)
+    calls, orig = [], e.gq
+    def counting(d, *a):
+        calls.append(a)
+        return orig(d, *a)
+    e.gq = counting
+    info = clean.tidy_wt(w, env=e)
+    assert info["repo"] == str(repo) and info["branch"] == "lane/fastmeta-swarm"
+    assert info["head"] == info["ref_sha"] == git(w, "rev-parse", "HEAD").strip()
+    shape = [a for a in calls if a in (("symbolic-ref", "-q", "--short", "HEAD"), ("rev-parse", "HEAD"), ("rev-parse", "--show-toplevel"), ("rev-parse", "--absolute-git-dir"), ("rev-parse", "--path-format=absolute", "--git-common-dir"))]
+    assert shape == []
+
+
+def test_a_stale_gitfile_is_not_treated_as_a_live_worktree(env):
+    root, repo, e = env
+    w = wt(root, repo, "stalegit", merged=True)
+    line = pathlib.Path(w, ".git").read_text().strip()
+    shutil.rmtree(line.split("gitdir: ", 1)[1])
+    assert clean.tidy_wt(w, env=e) is None
+
+
+def test_ahead_and_commit_time_fact_cache_reprove_moved_heads(env):
+    root, repo, e = env
+    w = wt(root, repo, "factmove", merged=False)
+    calls, orig = [], e.gq
+    def counting(d, *a):
+        calls.append(a)
+        return orig(d, *a)
+    e.gq = counting
+    first = clean.tidy_wt(w, env=e)
+    assert first["ahead"] == 1
+    assert clean._wt_ct(None, w, e, first["head"]) > 0
+    assert len([a for a in calls if a[:3] == ("log", "-1", "--format=%ct")]) == 1
+    calls.clear()
+    assert clean._wt_ct(None, w, e, first["head"]) > 0
+    assert not [a for a in calls if a[:3] == ("log", "-1", "--format=%ct")], "an unchanged commit uses the cached commit time"
+    again = clean.tidy_wt(w, env=e)
+    assert again["ahead"] == first["ahead"]
+    assert not [a for a in calls if a[:2] == ("rev-list", "--count")], "unchanged branch and base heads use the cached count"
+    commit(w, "branch moves", time.time())
+    moved = clean.tidy_wt(w, env=e)
+    assert moved["ahead"] == 2
+    assert len([a for a in calls if a[:2] == ("rev-list", "--count")]) == 1, "a moved branch head re-proves the count"
+    calls.clear()
+    commit(repo, "base moves", time.time())
+    rebased = clean.tidy_wt(w, env=e)
+    assert len([a for a in calls if a[:2] == ("rev-list", "--count")]) == 1, "a moved base head re-proves the count"
+    assert rebased["ahead"] == 2

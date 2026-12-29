@@ -409,3 +409,25 @@ def test_archived_lane_lookup_does_not_scan_every_ref_per_lane(tmp_path, monkeyp
         got = [P.lane_ref(repo, f"lane/a{i}-swarm") for i in range(n)]
     assert got == [f"refs/archive/lane/a{i}-swarm" for i in range(n)]
     assert len(calls) <= n, f"{len(calls)} fnmatch calls for {n} lanes"
+
+
+def test_holds_reuses_immutable_pair_facts_and_a_new_tip_reproves(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
+    repo = mkrepo(tmp_path)
+    old = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "lane/holds-swarm")
+    (repo / "h").write_text("h\n"); git(repo, "add", "h"); git(repo, "commit", "-qm", "h")
+    tip = git(repo, "rev-parse", "HEAD")
+    assert P.holds(str(repo), tip, old, "main") is True
+    P._holds.cache_clear()
+    calls, real = [], P._run
+    def spy(repo_, *a):
+        if a[:2] == ("merge-base", "--is-ancestor"): calls.append(a)
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    assert P.holds(str(repo), tip, old, "main") is True
+    assert calls == [], "the unchanged commit pair must come back from the cache"
+    (repo / "h2").write_text("h2\n"); git(repo, "add", "h2"); git(repo, "commit", "-qm", "h2")
+    moved = git(repo, "rev-parse", "HEAD")
+    assert P.holds(str(repo), moved, old, "main") is True
+    assert calls == [("merge-base", "--is-ancestor", old, moved)], "a moved branch head is a new cache key"

@@ -1084,7 +1084,7 @@ def test_silent_lanes_file_one_owned_bug_row_and_close_when_the_lane_lands_or_vo
     assert st.get("lane_silent") == {}, st
 
 
-def _silent_env(tmp_path, jobs):
+def _silent_env(tmp_path, jobs, lanes=None):
     import sqlite3, time, types
     from swarm.addons import feedback
     db = tmp_path / "telemetry.db"
@@ -1097,7 +1097,7 @@ def _silent_env(tmp_path, jobs):
     tm = types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db))
     return types.SimpleNamespace(
         ROOT=tmp_path, DRY=False, fb=feedback,
-        sw=types.SimpleNamespace(load=lambda: {"lanes": {"lane": {"cap": 1}}}),
+        sw=types.SimpleNamespace(load=lambda: {"lanes": lanes or {"lane": {"cap": 1}}}),
         tele=lambda: tm, telemetry_file=lambda root: db,
         _fixf_iso=lambda n, h: iso(n - h * 3600),
         jload=lambda p, d: {},
@@ -1157,6 +1157,28 @@ def test_silent_row_is_not_cleared_by_an_old_land_and_refiled_each_run(tmp_path)
     rows = feedback.read_rows(tmp_path)
     assert [r[4] for r in rows if r[4] in feedback.TERMINAL] == [], rows
     assert len([r for r in rows if r[4] not in feedback.TERMINAL]) == 1, rows
+
+
+def test_lane_only_excludes_kinds_it_does_not_take_and_closes_its_old_alarm(tmp_path):
+    from swarm.addons import feedback
+    import time
+    now = 1_700_000_000
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    env = _silent_env(tmp_path, [("b1", "codex", "build", iso(now - 3600), 0, 0, None),
+                                 ("b2", "codex", "build", iso(now - 1800), 0, 0, None),
+                                 ("r1", "codex", "review", iso(now - 3600), 0, 0, None),
+                                 ("r2", "codex", "review", iso(now - 1800), 0, 0, None)],
+                      lanes={"codex": {"cap": 1, "only": "review,plan"}})
+    title = "lane codex: build jobs finished with zero lands in 24h"
+    key, _ = feedback.fb_file(title, "bug", "swarm-ops", root=tmp_path)
+    st = {"lane_silent": {"codex|build": {"key": key, "lane": "codex", "kind": "build", "opened_at": now - 60}}}
+    feedback.lane_silent(st, now=now, env=env)
+    rows = feedback.read_rows(tmp_path)
+    old = next(r for r in rows if r[0] == key)
+    assert old[4] == "dropped" and "not configured for build" in old[9], old
+    open_rows = [r for r in rows if r[4] not in feedback.TERMINAL]
+    assert [r[8] for r in open_rows] == ["lane codex: review jobs with zero verdicts in 24h"], open_rows
+    assert set(st["lane_silent"]) == {"codex|review"}, st
 
 
 def test_todo_and_ask_rows_go_only_to_configured_files(tmp_path):

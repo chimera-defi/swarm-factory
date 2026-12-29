@@ -3,6 +3,7 @@ import os, pathlib, re, subprocess, sys, threading, time
 from swarm.core import brief as _brief, config as _config, derived as _derived
 from swarm.core import history as _history
 from swarm.core import pools, settings, tools
+from swarm.core.paths import fit_id
 _run = None   # the runner module, set by configure: this module may not import it
 _git = lambda *a, **k: _run.git(*a, **k)
 
@@ -248,7 +249,7 @@ def after_block(tid, ids):
         c = last.get(b)
         if b == _run.base(tid): return "after: names the brief itself"
         if {b, f"split-{b}"} & live_ids: wait = True
-        elif f"{b}-s1" in live_ids or f"{b}-s1" in last: todo += [f"{b}-s1", f"{b}-s2"]
+        elif fit_id("", b, "-s1") in live_ids or fit_id("", b, "-s1") in last: todo += [fit_id("", b, "-s1"), fit_id("", b, "-s2")]
         elif not c: return f"after: {b} is not queued and has no result"
         elif _run.sr.report_outcome(c) != "ok" and c[3] != "skipped" and not " ".join(c[4:5]).startswith("landed"): return f"after: {b} ended {c[3]}"
     return "wait" if wait else ""

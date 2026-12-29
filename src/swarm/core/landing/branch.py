@@ -6,7 +6,7 @@ from swarm.core.landing import proof, ready as _rd, restack, state as landing_st
 from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
 from swarm.core.landing.testrun import _tested_tids, _tested_verdicts
-from swarm.core.paths import ROOT, job_of
+from swarm.core.paths import ROOT, fit_id, job_of
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}   # routing.load
@@ -151,7 +151,7 @@ def _base_tid(tid, root=None):
 def _resolver_id(tid):
     """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res- or res-a--b (intake refuses '--'); runs of dashes collapse.
     Only for naming: jobs may really be called res-x, so the prefix says nothing about whose verdict or review applies."""
-    return landing_state.norm_tid("res-" + landing_state.resolver_name_tid(tid))
+    return fit_id("res-", landing_state.resolver_name_tid(tid))
 
 def _review_header(root, tid):
     """The brief's `review:` header value (none/owner) for tid or its logical base, else ""."""

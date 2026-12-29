@@ -87,6 +87,29 @@ def test_brief_lane_train_review_land_end_to_end(swarm_stack, tmp_path, fake_bin
     assert row[1] == LANE and row[2] == "work" and row[3] == "ok" and "commits=1" in row[4], row
 
 
+def test_merge_message_names_the_tests_the_landing_deletes(swarm_stack, tmp_path):
+    """A landing that removes a test names it in the merge message, before the trailer (CODE_QUALITY_1224, ASKS 829)."""
+    st = _stack(swarm_stack)
+    root = st.root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_old.py").write_text("def test_gone():\n    assert True\n\ndef test_kept():\n    assert True\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base test")
+    make_branch(repo, "dt", [("tests/test_old.py", "def test_kept():\n    assert True\n")])
+    add_worktree(root, repo, "dt")
+    ready(root, "dt", "land")
+
+    out = merge_train.run_tick(root=root, cfg={**land_cfg(repo), "trailer": "Landed-By: robot"}, now=time.time())
+    assert ": merged " in out, out
+    body = merge_train.git(str(repo), "log", "-1", "--format=%B")
+    assert "Deleted tests: test_gone" in body, body
+    assert "test_kept" not in body.split("Deleted tests:", 1)[1], body
+    assert body.rstrip().endswith("Landed-By: robot"), body
+
+
 def test_failing_landing_test_blocks_merge_and_leaves_main(swarm_stack, tmp_path):
     """A red landing test blocks the merge: state test-failed, main untouched, LANDING.md names it."""
     st = _stack(swarm_stack)

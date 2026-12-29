@@ -45,3 +45,31 @@ def test_queue_brief_never_writes_an_ignored_lane(swarm_stack, tmp_path, monkeyp
     assert r.queue_brief(f, f"cwd: {repo}\nlane: devinhaiku\nBrowse the page and commit.\n", hold_running=False)
     text = f.read_text()
     assert "lane: any" in text and "devinhaiku" not in text
+
+
+def test_hamster_review_uses_any_when_its_lane_is_ignored(tmp_path, monkeypatch):
+    from swarm.addons import feedback
+    from swarm.core.landing import proof
+
+    root, ws = tmp_path / "state", tmp_path / "workspace"
+    repo = ws / "pubrepo"
+    repo.mkdir(parents=True)
+    (root / "done").mkdir(parents=True)
+    (root / "done" / "job.md").write_text(f"cwd: {repo}\nlane: any\nBuild the source change and run its narrow test.\n")
+    proof.landed_file(root).write_text("lane/job-swarm\n")
+    cfg = {"brief": {"ignored_lane_pins": ["hamster"]}, "repos": {"workspace": str(ws), "public": ["pubrepo"], "safe": [], "private": []}}
+    monkeypatch.setattr(feedback.config, "load", lambda: cfg)
+    sha = "a" * 40
+
+    def fake_git(cwd, *args):
+        if args[:1] == ("rev-parse",): return sha + "\n"
+        if args[:1] == ("rev-list",): return f"{sha} {'b' * 40}\n"
+        if args[:1] == ("diff",): return "diff --git a/x b/x\n+answer\n"
+        if args[:1] == ("log",): return "small change\n"
+        return ""
+
+    monkeypatch.setattr(feedback, "git", fake_git)
+    picks = list(feedback.hamster_reviews(set(), root, "hamster"))
+    assert len(picks) == 1
+    _key, _stem, text = picks[0]
+    assert "\nlane: any\n" in text and "\nlane: hamster\n" not in text

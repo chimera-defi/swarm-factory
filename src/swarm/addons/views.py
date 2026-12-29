@@ -871,7 +871,7 @@ def stats_view(telemetry, sumcols, window, lane, lever, since=None):
     out = {"window": window, "rows": [dict(zip(cols, r)) for r in rows]}
     try:
         w = window if window in ("24h", "48h", "7d") else "24h"
-        cols2, rows2 = telemetry.query("SELECT grouping, jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct FROM v_box_group WHERE win=?", (w,))
+        cols2, rows2 = telemetry.query("SELECT grouping, jobs, covered_jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct, coverage_pct FROM v_box_group WHERE win=?", (w,))
         out["box_group"] = [dict(zip(cols2, r)) for r in rows2]
     except Exception as e:
         out["box_group_error"] = f"{type(e).__name__}: {e}"

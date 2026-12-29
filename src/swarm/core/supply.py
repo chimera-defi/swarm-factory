@@ -2,6 +2,7 @@
 import hashlib, os, re, subprocess, time
 
 from swarm.core import config as _config, settings
+from swarm.core.paths import fit_id
 from swarm.core.queue import _hdr, _landed_set, base, lanes_with_room, queue_target
 
 SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol)$")
@@ -222,7 +223,7 @@ def supply(st, now=None, *, env):
                     close(item); turn.remove(item); continue
                 name = f"{slug(os.path.basename(repo))}-{slug(path)}"
                 if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
-                tid = f"supply-{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
+                tid = fit_id("supply-", f"{name}-{time.strftime('%Y%m%d', time.gmtime(now))}")
                 kind = "sec" if len(added) % 2 else "hunt"
                 prev = [t for t, open_, _ in passes.get(repo, {}).values() if not open_]
                 note = fm.repeat_note(repo, max(prev)) if prev else ""

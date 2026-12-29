@@ -1,6 +1,6 @@
 """The ops loop duty bodies; every hook arrives in env."""
 from swarm.core import brief as _brief, config as _config, settings as _settings, task as _task
-from swarm.core.paths import CHAIN, review_retry_id, review_retry_tail, review_stem_matches
+from swarm.core.paths import CHAIN, fit_id, review_retry_id, review_retry_tail, review_stem_matches
 import datetime, fcntl, hashlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 _DB = "telemetry" + ".db"   # named apart so this module never writes the owner's file name
 _LANDED_TXT = "landed" + ".txt"
@@ -344,7 +344,7 @@ def _groom_mains(st, cfg, dry, now, *, env):
             else: seen.append(f"{name}: behind {behind}, tree dirty")
         elif not behind: env.flag(st, f"groom_unreviewed {name}: local {main} ahead of origin/{main} by {ahead} (unpushed)")
         else:
-            rid = f"reconcile-{re.sub(r'[^a-z0-9._-]+', '-', name.lower()).strip('-')}-{time.strftime('%m%d', time.gmtime(now))}"
+            rid = fit_id("reconcile-", f"{re.sub(r'[^a-z0-9._-]+', '-', name.lower()).strip('-')}-{time.strftime('%m%d', time.gmtime(now))}")
             if env._reconcile_queued(env.ROOT, repo, rid): seen.append(f"{name}: diverged {ahead}/{behind} (reconcile already queued)")
             elif dry: seen.append(f"dry: would queue {rid} for {name} diverged {ahead}/{behind}")
             elif env.add_brief(rid, f"cwd: {repo}\nlane: any\npri: 8\nby: groom-unreviewed\n"
@@ -408,11 +408,11 @@ def _groom_unreviewed(st, now, *, env):
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
         if again and any(review_retry_tail(f.stem, fam) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob("rv-*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
         if not again and (env.swarm_run.review_exists(tid, repo, br) or (fam != tid and env.swarm_run.review_exists(fam, repo, br)) \
-                or any((env.ROOT / d / f"{pre}-{fam}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2"))):
+                or any((env.ROOT / d / n).exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2") for n in (f"{pre}-{fam}.md", f"{fit_id(pre+'-', fam)}.md"))):
             rec("review already queued or run", name, br); continue
         mb = env.git(repo, "merge-base", base, br)
         if not mb or not env.swarm_run.reviewable_diff(path, mb, head, fam): rec("no code to review", name, br); continue
-        todo.append((again or f"rv-{fam}", name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
+        todo.append((again or fit_id("rv-", fam), name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
     todo.sort(key=lambda t: not t[0].startswith("rv2-"))
     for i, (rid, name, br, repo, on_wt, tid, fam, mb, base, conflict) in enumerate(todo):
         if i >= env.UNREVIEWED_PER_RUN: deferred.append([name, br]); continue
@@ -420,7 +420,7 @@ def _groom_unreviewed(st, now, *, env):
         if dry or (env.ROOT / "queue" / f"{rid}.md").exists(): continue
         if rid.startswith("rv2-"):
             path = str(env.ROOT / "work" / tid) if on_wt else str(env.ROOT / "work" / rid)
-            if env.swarm_run.queue_review(rid[4:], path, br, mb, "", repo): queued_rv.append(rid)
+            if env.swarm_run.queue_review(fam, path, br, mb, "", repo): queued_rv.append(rid)
             else: rec("could not queue review", name, br)
             continue
         tip = env.git(repo, "rev-parse", br)
@@ -485,8 +485,17 @@ def deploy_companion(*, env):
             return []
         finally: env.run("git", "-C", str(repo), "worktree", "remove", "--force", tree)
 
+def landing_batch_hold(root):
+    """The active landhost batch of this swarm checkout, so one batch's per-merge deploys lead to one restart after it."""
+    me = os.path.realpath(root)
+    for p in (p for pat in ("landhost-*.md", "land-*.md") for p in (root / "taken").glob(pat)):
+        try: cwd = _brief.parse_headers(p.read_text(errors="replace"))[0].get("cwd", "")
+        except Exception: continue
+        if cwd and os.path.realpath(os.path.expanduser(cwd)) == me: return f"{p.stem} is landing this repo"
+    return ""
+
 def drift_skip(*, env):
-    """Why auto-restart must wait: a job under 2 min old or nearly at its limit."""
+    """Why auto-restart must wait: a job under 2 min old or nearly at its limit, or this repo's landing batch still running."""
     rows = {}
     for f in env.sr.raw_cells(env.status_file(env.ROOT)):
         if len(f) > 3 and f[3] == "start" and re.fullmatch(r"\d\d:\d\dZ", f[0] or ""): rows[f[2]] = f
@@ -502,6 +511,7 @@ def drift_skip(*, env):
             age = (curmin - (int(f[0][:2]) * 60 + int(f[0][3:5]))) % 1440 * 60 + 30
         if age < 120: why.append(f"{p.stem} ran {int(age)}s")
         elif limit and 0 <= limit - age <= 120: why.append(f"{p.stem} nearly done ({int(limit - age)}s left)")
+    if batch := landing_batch_hold(env.ROOT): why.append(batch)
     return why
 
 def drift_swarm(st, *, env):
@@ -686,7 +696,7 @@ def _landed_info(tid, cells, *, env):
         verdict = "dropped"
     elif state.startswith("fail") or state == "reviewed": verdict = state
     elif state == "stopped":
-        if "cont queued" in " ".join(cells[4:]) or (env.ROOT / "queue" / f"{tid}-cont.md").exists(): return None
+        if "cont queued" in " ".join(cells[4:]) or (env.ROOT / "queue" / f"{fit_id('', tid, '-cont')}.md").exists(): return None
         verdict = "stopped"
     else: return None
     cm, sm = re.search(r"commits=(\S+)", got), re.search(r"sha=(\S+)", got)

@@ -595,7 +595,7 @@ def write_no_api(root, cfg):
     p = root / "NO_API.md"; root.mkdir(parents=True, exist_ok=True)
     if not p.exists() or p.read_text() != text:
         tmp = p.with_suffix(".tmp"); tmp.write_text(text); tmp.replace(p)
-def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep):
+def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep, force=False, append=False):
     root = pathlib.Path(_paths.ROOT if root is None else root); cfg = cfg or _load(); lanes = cfg.get("lanes") or {}
     now = _now(now); cache, done, stopped = {}, [], {}; probes = _probes(cfg)
     for lane in sorted(lanes):
@@ -605,10 +605,10 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
             if rec and rec.get("vals") and now - rec["at"] <= 86400:
                 last = _probe_last(root, lane, now)
                 if last and last.get("at") is not None and last["at"] >= rec["at"] - 60: continue
-                _quota.write_meter_line(root, lane, rec["vals"], rec["resets"], now, at=rec["at"], note=f" (QUOTA_CHROME {rec['source']})")
+                _quota.write_meter_line(root, lane, rec["vals"], rec["resets"], now, at=rec["at"], replace=not append, note=f" (QUOTA_CHROME {rec['source']})")
                 done.append(lane)
             continue
-        if not name or not probe_due(root, lane, L, now): continue
+        if not name or (not force and not probe_due(root, lane, L, now)): continue
         host = probes[name][0].split("/")[2]
         if host in stopped: done.append(f"{lane}:stopped"); continue   # it refused this round's call: no second one, but other providers are read
         keypath = L.get("key") or (str(_config.site_path("opencode_key") or "") if L.get("gateway") == "go" else "")   # OpenCode's own provider: one key for all its gateways
@@ -616,12 +616,49 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
         try: vals, resets, extra, held = _probe_lane(name, _probe_key(keypath), opener, cache, now, cfg)
         except Stopped as e: stopped[host] = str(e); done.append(f"{lane}:stopped"); continue
         except Exception as e: done.append(f"{lane}:{type(e).__name__}"); continue
-        if vals or extra: _quota.write_meter_line(root, lane, vals, resets, now, extra, held); done.append(lane)
+        if vals or extra: _quota.write_meter_line(root, lane, vals, resets, now, extra, held, replace=not append); done.append(lane)
         sleep(PROBE_SLEEP)
     store_quota_chrome(root, cfg.get("lanes") or {}, now)
     write_no_api(root, cfg)
     return ", ".join(done) + (f"; stopped on {', '.join(stopped.values())}" if stopped else "") or "up to date"
 def probe_run(root=None, cfg=None, now=None, dry=False): return "dry: would probe quota" if dry else probe_all(root, cfg, now)
+
+CHROME_SESSION = "chrome-op-1221"
+
+def chrome_pages(root, cfg):
+    """[(lane, url, note)] for lanes whose usage is only on a signed-in page: no-API lanes and browser-meter lanes."""
+    root = pathlib.Path(root); lanes = cfg.get("lanes") or {}; out, seen = [], set()
+    for lane, url, note in no_api_lanes(root, cfg):
+        if lane in lanes and lane not in seen: out.append((lane, url, note)); seen.add(lane)
+    for lane in settings.lanes_with("meter", cfg, "browser"):
+        if lane not in seen: out.append((lane, "https://nexus.fireworks.ai/", "Fireworks plan usage (monthly and session %)")); seen.add(lane)
+    return out
+
+def chrome_request(root, cfg, now=None, send=None):
+    """Send chrome-op one read-only request for the signed-in-page lanes; returns a one-line receipt ("" when none)."""
+    pages = chrome_pages(root, cfg)
+    if not pages: return ""
+    day = time.strftime("%Y-%m-%d", time.gmtime(_now(now)))
+    rows = "; ".join(f"{lane}: {url} ({note})" for lane, url, note in pages)
+    msg = ("Read-only quota check for the signed-in pages below. Navigate and read only: no clicks, forms, typing, or sign-in; stop at a login form. "
+           f"Pages: {rows}. Read each page once and write reports/QUOTA_CHROME_{day}.md as a table with columns "
+           "| Provider | Plan | 5h/daily | Weekly | Monthly | Read |, then report the numbers with their read time.")
+    crss = settings.session_cli(cfg)
+    if send is None:
+        if not crss: return "chrome: no session cli"
+        send = lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    try:
+        send([crss or "crss", "send", CHROME_SESSION, msg])
+    except Exception as e:
+        return f"chrome: send failed: {type(e).__name__}"
+    return f"chrome: requested {len(pages)} page(s) from {CHROME_SESSION}"
+
+def quota_snapshot(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep, send=None, chrome=True):
+    """Timer duty: force-read every API lane, append its dated reading, and send Chrome one read-only request for page-only lanes."""
+    root = pathlib.Path(_paths.ROOT if root is None else root); cfg = cfg or _load(); now = _now(now)
+    got = probe_all(root, cfg, now=now, opener=opener, sleep=sleep, force=True, append=True)
+    asked = chrome_request(root, cfg, now=now, send=send) if chrome else ""
+    return got + ("; " + asked if asked else "")
 
 
 def apply_ultrafast(name, d, now=None):

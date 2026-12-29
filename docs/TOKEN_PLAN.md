@@ -14,7 +14,7 @@ Moved from the operator's 12-22 plan (`../SWARM_UPGRADES_1222.md`, section "Run 
 6. **Status:** one command prints the operator summary (lands, backlog, tokens per land, lanes, what failed), so no session digs for it; reuse `swarm pulse`.
 7. **Track daily:** Claude turns and tokens on swarm sessions, tokens per landed job, unmerged count. Each item must move one of them or be reverted.
 
-Implemented on main: landing path (`6710b8ce7`, `a7399b4fb`), wake-ups (`a54f91dd8`, `f729ae89a`, `4b8de8755`), allocator (`cb3896e8a`, merged `8015ddcf4`, `rebalance.live=true`), grooming (`e52b03ab8`, `e96477138`), retries (`308f6551e`, merged `59fb32864`), pulse/scorecard (`8b037abf1`, `957ad9ada`; `reports.daily_rows`). Not complete: batching trial scoring/winner default, Fireworks Flex/Spot tier move, a single operator status command, and per-brief Claude attribution.
+Implemented on main: landing path (`6710b8ce7`, `a7399b4fb`), wake-ups (`a54f91dd8`, `f729ae89a`, `4b8de8755`), allocator (`cb3896e8a`, merged `8015ddcf4`, `rebalance.live=true`), grooming (`e52b03ab8`, `e96477138`), retries (`308f6551e`, merged `59fb32864`), pulse/scorecard (`8b037abf1`, `957ad9ada`; `reports.daily_rows`), and per-brief Claude attribution (`reports.claude_brief_rows`, 12-29). Not complete: batching trial scoring/winner default and the Fireworks Flex/Spot tier move.
 
 ## 7-day measure (12-23..12-29; baseline 12-22)
 
@@ -33,10 +33,26 @@ Claude side re-derived from session JSONLs under `~/.claude/projects` (`telemetr
 
 \* 12-26 token coverage 76.6% is under the 80% comparability floor. 12-29 is a partial UTC day at 15:11Z. Since 12-26 turns/landed and Claude tokens/landed are below the 12-22 baseline; 12-23..25 ran higher. Job-telemetry fresh tokens/landed (not Claude-only) fell from 1.09M on 12-22 to 259k on 12-25, 208k on 12-26, 245k on 12-27, 236k on 12-28 and 441k on partial 12-29; the older 398k baseline figure came from a different rolling scorecard window and is not reproduced by current `daily_rows`.
 
+## Per-brief Claude attribution (12-29)
+
+The day-level ratio above could not say which landed brief spent the turns. `reports.claude_brief_rows(root=..., days=N)` now matches each landed brief's own job windows and ids to transcript records with the same attribution ingest uses (`telemetry_parse.claude_job_records`), so `turns_per_landed`, `fresh_in_per_landed` and `claude_coverage_pct` are per brief. A brief with no matching transcript counts as landed but not in the Claude numerator; missing usage stays missing. Re-derive on the operator host:
+
+```sh
+PYTHONPATH=src python3 - <<'PY'
+import datetime as dt
+from swarm.addons import reports as R
+from swarm.core import telemetry as T
+rows = R.claude_brief_rows(root='.', days=8, tele=T)
+for r in rows: print(r["day"], r["briefs_landed"], r["claude_msgs"], r["turns_per_landed"], r["fresh_in_per_landed"], r["claude_coverage_pct"])
+PY
+```
+
+Proof: `uv run --frozen python -m pytest tests/test_claude_brief_rows.py -q -p no:cacheprovider` (2 passed). The test covers message-id dedupe and the landed-without-transcript case; it does not run against the live transcript store (not present off the operator host).
+
 ## What still needs agents
 
 - **Judgment and reviews:** substantive code review verdicts, design choices, ambiguous specs, and picking what to build next.
 - **Real failures:** resolving a genuine merge conflict or a failing test that code could not fix, and incident RCA when a check fails.
 - **Host/live-only work:** private files, live ledgers/config, verification that needs the operator host.
 - **Operator dialogue:** status questions, priorities, and decisions code cannot infer.
-- **Not yet automated:** batching-arm scoring/winner selection, tier/trial judgment, and per-brief Claude attribution (day-level ratio only today).
+- **Not yet automated:** batching-arm scoring/winner selection and the Fireworks Flex/Spot tier move.

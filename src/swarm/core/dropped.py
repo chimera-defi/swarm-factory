@@ -2,6 +2,7 @@
 
 import bisect, concurrent.futures, datetime as dt, functools, os, pathlib, re, time
 from swarm.core.landing import state as _landing_state
+from swarm.core.paths import fit_id
 from swarm.core.requeue import (  # noqa: F401 (the audit and its hooks are one surface to callers)
     PLACES, _HOOKS, _branch_name, _status, action_lines, base, branch_names, by_base, git_text, known_ids, lp, normalize_header_order, read_briefs, repair_legacy, repo_candidates, requeue_needs, scan, source_record, status_events, successor_job)
 
@@ -691,9 +692,9 @@ def build_redo(row, rec, taken_ids, briefs=None, root=None, status_rows=None):
             state = " ".join(((status_rows or {}).get(i) or [])[3:4]).split()   # unknown or ended without work: a spare redo beats lost work
             return state[0] in _REDO_LIVE if state else place == "queue-merged"
         if any(alive(i) for i in named): return None
-    tid, n = base_id + "-again", 2
+    tid, n = fit_id("", base_id, "-again"), 2
     while tid in pool:
-        tid = f"{base_id}-again{n}"; n += 1
+        tid = fit_id("", base_id, f"-again{n}"); n += 1
     reason, detail = re.sub(r"\s+", " ", row.get("reason", ""))[:300], re.sub(r"\s+", " ", row.get("detail", ""))[:160]
     note = (
         f"Redo after drop (LOST): branch {row.get('branch', '-')} was dropped ({reason})"

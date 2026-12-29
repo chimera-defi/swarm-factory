@@ -304,3 +304,26 @@ def test_load_pool_trim_logs_delete_failure(iso, monkeypatch, caplog):
         agent37._load()
     msg = " ".join(r.getMessage() for r in caplog.records)
     assert "pool trim delete failed did=warm: RuntimeError" in msg
+
+
+def test_load_leaves_a_box_held_by_another_live_process_alone(iso, monkeypatch):
+    """A runner restart never adopts or deletes a box another live process (the merge train) is testing on."""
+    dead = subprocess.Popen(["true"]); dead.wait()
+    agent37._BOXES.write_text(json.dumps({
+        "held": [1.0, 1, 0, "vm", ["r"], 0, os.getppid()],
+        "held-secret": [1.0, 1, 1, "vm", [], 0, os.getppid()],
+        "orphan": [1.0, 1, 0, "vm", ["r"], 0, dead.pid],
+    }))
+    deleted = []
+    monkeypatch.setattr(agent37, "delete", lambda did: deleted.append(did) or True)
+    agent37._load()
+    assert [d for d, _ in agent37.POOL] == ["orphan"] and "orphan" in agent37.LIVE
+    assert "held" not in agent37.LIVE and "held-secret" not in agent37.LIVE
+    assert not deleted, "a live holder's box is left for that holder to release or delete"
+
+
+def test_save_records_the_holding_process_pid(iso):
+    agent37.LIVE.add("mine")
+    agent37.BORN["mine"] = 1.0
+    agent37._save()
+    assert json.loads(agent37._BOXES.read_text())["mine"][6] == os.getpid()

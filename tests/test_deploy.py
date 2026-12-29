@@ -144,6 +144,16 @@ def test_the_companion_repo_is_installed_only_when_named_and_its_commit_is_a_liv
     assert [cwd for a, cwd in ran if a == ("./install.sh",)][0].endswith("/main")
 
 
+def test_drift_skip_waits_for_this_repos_landing_batch_not_another_repos(tmp_path):
+    root = tmp_path / "swarm"; (root / "taken").mkdir(parents=True)
+    env = types.SimpleNamespace(ROOT=root, sr=types.SimpleNamespace(raw_cells=lambda f: []), status_file=lambda root: root / "STATUS.tsv",
+                                sw=types.SimpleNamespace(load=lambda: {"lanes": {}}))
+    (root / "taken" / "landhost-other-202612291200.md").write_text(f"cwd: {tmp_path / 'other'}\nlane: any\n\nland\n")
+    assert core_state.drift_skip(env=env) == []
+    (root / "taken" / "landhost-swarm-202612291200.md").write_text(f"cwd: {root}\nlane: any\n\nland\n")
+    assert core_state.drift_skip(env=env) == ["landhost-swarm-202612291200 is landing this repo"]
+
+
 def test_drift_swarm_records_the_running_swarm_commit_as_a_live_ref(tmp_path):
     calls = []
 

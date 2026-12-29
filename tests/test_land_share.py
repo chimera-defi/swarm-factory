@@ -119,6 +119,14 @@ def test_land_brief_keeps_host_pin_with_reason_and_runs_tests_on_a_box(tmp_path,
     assert "merge visibly" in text
 
 
+def test_land_brief_batches_repo_deploys_instead_of_deploying_per_merge(tmp_path, monkeypatch):
+    owners, made = _tested(tmp_path, monkeypatch, lambda repo: {"landing": {"pr_only": [str(repo)]}, "repos": {}})
+    assert owners()
+    text = made[0]
+    assert "merge every branch you will merge in this job first, then deploy once for the batch" in text
+    assert "never deploy or restart per branch" in text
+
+
 def test_land_brief_hands_open_pr_to_next_pass_without_waiting(tmp_path, monkeypatch):
     owners, made = _tested(tmp_path, monkeypatch, lambda repo: {"landing": {"pr_only": [str(repo)]}, "repos": {}})
     assert owners()

@@ -55,4 +55,4 @@ def test_stats_view_carries_box_group_json(iso_root, capsys):
     con.close()
     V.stats_view(T, scorecard.SUMCOLS, "7d", None, None)
     out = json.loads(capsys.readouterr().out)
-    assert out["box_group"] and any(r["grouping"] == "grouped" for r in out["box_group"])
+    assert out["box_group"] and any(r["grouping"] == "grouped" and r["covered_jobs"] == 2 and r["coverage_pct"] == 100.0 for r in out["box_group"])

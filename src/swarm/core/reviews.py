@@ -9,7 +9,7 @@ import functools, hashlib, json, os, pathlib, re, subprocess, time
 from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history, config as _config, settings
 from swarm.core.landing import state as _landing_state
-from swarm.core.paths import review_starts, review_stem_matches
+from swarm.core.paths import fit_id, review_starts, review_stem_matches
 from swarm.core.privacy import host_literals
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -146,8 +146,8 @@ def batched_reviews():
 
 def _has_review(prefix, tid):
     """A brief of this one review (rv- or rv2-) is waiting, running or done."""
-    stem = f"{prefix}-{tid}"
-    if stem in batched_reviews(): return True
+    stem = fit_id(f"{prefix}-", tid)
+    if stem in batched_reviews() or f"{prefix}-{tid}" in batched_reviews(): return True
     pfx = prefix + "-"
     for d in (_run.QUEUE, _run.TAKEN, _run.DONE):   # done/ holds 12k briefs
         names = dir_names(d)
@@ -314,13 +314,14 @@ def queue_review(tid, path, branch, base_tip, by="", repo=""):
     cwd = path if os.path.isdir(path) else owner or path   # never queue a review whose cwd is already gone
     at = f"repo: {owner}\ncommit: {tip}\n" if tip else ""   # take() reviews this commit if the worktree is gone by then
     for prefix, first in todo:
-        p = _run.QUEUE / f"{prefix}-{tid}.md"
+        rid = fit_id(f"{prefix}-", tid)
+        p = _run.QUEUE / f"{rid}.md"
         tmp = p.with_name("." + p.name + ".tmp")
         fast = "speed: fast\n" if tiny and prefix == "rv" else ""
         lead = f"{first} review of commits {base_tip[:10]}..HEAD in this repo. "
         text = (f"cwd: {cwd}\nlane: any\npri: 7\n{fast}{by}{at}{lead}"
                 + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
-        tmp.write_text(_derived.mark_derived(_run.ROOT, f"{prefix}-{tid}", text, _run.pools.R))
+        tmp.write_text(_derived.mark_derived(_run.ROOT, rid, text, _run.pools.R))
         os.replace(tmp, p)
     return True
 

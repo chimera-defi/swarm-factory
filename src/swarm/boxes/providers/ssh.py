@@ -26,9 +26,11 @@ def open(job):
     host, task, att = job.host, job.task, job.attach; tid = task["id"]
     if att:
         did = att["did"]; t0 = att.get("t0") or time.time()   # the restarted runner takes the lease over, not a new one
+        if att.get("setup"): job.on_start = lambda st: host._save_box(job.lane, task, did, t0, st, "ssh")
     else:
         did = backend.create(job.task["id"], env=job.env, mirror=mirror.lane_may(job.lane), **({"login": job.login} if job.login else {}), stop=lambda: pools.STOPPING[0])
         t0 = time.time()
+        host._save_box_setup(job.lane, task, did, t0, "ssh")
         job.on_start = lambda st: host._save_box(job.lane, task, did, t0, st, "ssh")
     job.host.SSH_DIDS.add(did)
     left = False

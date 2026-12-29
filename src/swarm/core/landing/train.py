@@ -2,7 +2,7 @@
 bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
-import concurrent.futures, contextlib, fcntl, os, pathlib, threading, time, types
+import concurrent.futures, contextlib, fcntl, os, pathlib, re, threading, time, types
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
@@ -16,7 +16,7 @@ from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
 from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
                                         _tool_env_key, _train_has_lane_commits)
-from swarm.core.paths import ROOT
+from swarm.core.paths import ROOT, fit_id, fit_parts_id
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                  # routing.load
@@ -27,6 +27,12 @@ _DB_PATH = lambda root: None                                # telemetry db_path
 OPERATIONAL = ("res-", "resb-", "rb-", "rbb-", "req-", "prep-land", "surge-prep-land", "probe-", "split-")   # maintenance branches are inputs to their parent branch, not separately reviewable work
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
+DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
+
+def _deleted_tests(repo, base, sha):
+    """Test function names the landing removes, so the merge message can name them (CODE_QUALITY_1224)."""
+    out = git(repo, "diff", "--unified=0", f"{base}..{sha}", "--") or ""
+    return sorted(set(DELETED_TEST.findall(out)))
 
 def _note_files(brst):
     """The conflicting files a waiting row's note names ('conflict: a,b'); empty when the note names none."""
@@ -88,7 +94,9 @@ class Pass:
         # the tips as they were before any verdict was read: a merge is refused when one has moved since
         self.tips = {(os.path.realpath(r), br): sha for r in _rd.listed_repos(self.cfg, self.root) if os.path.isdir(r)
                      for br, sha in (x.split() for x in git(r, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane").splitlines())}
-        for r in _ready_rows(self.root, self.cfg):
+        rows_now = _ready_rows(self.root, self.cfg)
+        self.fresh_ready = {r[1] for r in rows_now if r[5] == "READY"}
+        for r in rows_now:
             if only_branch and r[1] != only_branch: continue
             if only_repo and os.path.realpath(r[7]) != os.path.realpath(only_repo): continue
             if r[1] in dropped or tstates.get(r[1]) == "merged": continue
@@ -542,9 +550,9 @@ class Pass:
             self.stats["folded"] += 1
             self.say(b.name, branch, f"refused stale-base ({s}) folded into {live[0][0]}", stale_bid=live[0][0])
             return True
-        bid = f"rb-{b.name}-{restack.tid(candidate)}"
+        bid = fit_parts_id("rb-", b.name, restack.tid(candidate))
         if (root / "queue-merged" / f"{bid}.md").exists():
-            bid = f"{bid}-{(b.cand_sha or b.sha_main)[:6]}"
+            bid = fit_id("", bid, f"-{(b.cand_sha or b.sha_main)[:6]}")
         if _dropped_landed(root, bid):
             self.stats["cached"] += 1   # dropped as landed: never re-create the same resolver id
             self.say(b.name, branch, f"refused stale-base ({s}) resolver {bid} dropped as landed")
@@ -794,7 +802,9 @@ class Pass:
             return "rebuild"   # rebuild the tree on the new main and test it again, in this same pass
         if stop := self._stopped(b): return self.say(b.name, branch, stop[0], **stop[1])
         trailer = self.opt("landing.trailer")
-        msg = f"Merge {branch}\n\nTested: {' '.join(b.tcmd.split())} pass" + (f"\n{trailer}" if trailer else "")
+        msg = f"Merge {branch}\n\nTested: {' '.join(b.tcmd.split())} pass"
+        if cut := _deleted_tests(repo, b.sha_main, sha): msg += "\nDeleted tests: " + ", ".join(cut)
+        msg += f"\n{trailer}" if trailer else ""
         rc, b.merged = _g(repo, "commit-tree", f"{sha}^{{tree}}", "-p", b.sha_main, "-p", sha, "-m", msg)   # by sha: the tested tree, whatever the train branch says now
         why = b.merged if rc else ""
         if not why and not b.certain:
@@ -871,7 +881,10 @@ class Pass:
                 pass
         # merged/empty used to stay READY until a later pass actually merged something else
         closed = {b for b, v in st.get("branches", {}).items() if isinstance(v, dict) and v.get("state") in ("merged", "empty")}
-        if merged or closed & landing_state.ready_set(root):
+        ready_now = landing_state.ready_set(root)
+        fresh = getattr(self, "fresh_ready", None)
+        gone = ready_now - fresh if fresh is not None else set()   # merged outside the train, dropped, or no longer reviewed
+        if merged or closed & ready_now or gone:
             try: _rd.save_table(root, self.cfg)
             except Exception: pass
         _sandbox_drain()

@@ -117,6 +117,35 @@ def test_a_restart_takes_over_the_box_job_that_still_runs(rig):
     assert rig.released == ["box-1"] and not rig.deleted and not list((rig.root / "live").glob("*.box.json"))
 
 
+def test_a_restart_during_box_setup_keeps_the_box_and_still_runs_the_job(rig, monkeypatch):
+    """12-29: deploys cut box jobs during their first minutes. The box exists and bills setup time before run state exists,
+    so the record cannot wait for the detached job launch: the next runner reuses that box and runs the job once."""
+    setup_started = threading.Event(); setup_go = rig.tmp / "setup-go"; seen = []
+    real_exec = rig.exec
+    def slow_setup(did, cmd, timeout, env=None):
+        seen.append(cmd[:160])
+        if not setup_started.is_set() and "setsid bash" in cmd:
+            setup_started.set()   # the boot runs detached (its timeout is past the direct-call cap): this is its launch call
+            cmd = f"while [ ! -e {setup_go} ]; do sleep 0.1; done; " + cmd
+        out = real_exec(did, cmd, timeout, env=env)
+        if threading.current_thread() in rig.dead: rig.frozen.set(); threading.Event().wait(300)
+        return out
+    monkeypatch.setattr(rig.a37, "_exec", slow_setup)   # the boot's detached launch calls the module function directly, not Rig.exec
+    put_brief(rig.root / "queue", "work", rig.repo, "Add two lines to a.txt and commit it.", "")
+    rig.old = threading.Thread(target=rig.run.worker, args=("free",), daemon=True); rig.old.start()
+    assert wait_for(setup_started.is_set, secs=30), (rows_for(rig.run, "work"), seen, rig.created)
+    assert not rig.ran.exists(), "the model command has not started: this restart lands during box setup"
+    threading.Thread(target=lambda: (time.sleep(0.2), setup_go.touch()), daemon=True).start()
+    rig.stop()
+    assert (rig.root / "live" / "work.box.json").exists(), "a box that is still being set up must already be adoptable"
+    rig.start()
+    assert not (rig.root / "queue" / "work.md").exists(), "the brief of a box job in setup is not queued again"
+    rig.go.touch()
+    assert wait_for(lambda: rig.rows("ok")), rows_for(rig.run, "work")
+    assert rig.created == ["box-1"], "the restarted runner reused the box it adopted; it did not buy a second one"
+    assert rig.ran.read_text() == "x\n" and git(rig.repo, "show", "lane/work-swarm:a.txt") == "base\ntwo\nthree\n"
+
+
 def test_a_job_that_ended_while_the_runner_was_down_is_collected(rig):
     rig.start_job(); rig.stop(); rig.go.touch()
     assert wait_for(rig.done.exists, secs=5), "the detached job never finished"

@@ -1049,6 +1049,21 @@ def test_a_closed_branch_still_marked_ready_is_cleared_without_a_merge(swarm_sta
     rows = [c.split("\t") for c in (root / "LAND_READY.tsv").read_text().splitlines()]
     assert not any(len(c) > 5 and c[1] == br and c[5] == "READY" for c in rows)
 
+def test_ready_row_already_on_main_or_dropped_is_cleared_without_a_merge(swarm_stack, tmp_path):
+    """A stale READY row for a branch merged outside the train or dropped leaves the table on a pass that merged nothing."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "aa", [("a.txt", "a\n")])
+    _branch(root, repo, "bb", [("b.txt", "b\n")])
+    (root / "LAND_READY.tsv").write_text(
+        f"repo\tlane/aa-swarm\t1\tland\tnone\tREADY\t\nrepo\tlane/bb-swarm\t1\tland\tnone\tREADY\t\n")
+    git(repo, "merge", "--no-edit", "lane/aa-swarm")
+    with open(root / "dropped.tsv", "a") as fh:
+        fh.write("lane/bb-swarm\tsuperseded-by:other\t-\n")
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert ": merged " not in out, out
+    rows = [c.split("\t") for c in (root / "LAND_READY.tsv").read_text().splitlines()]
+    assert not any(len(c) > 5 and c[1] in ("lane/aa-swarm", "lane/bb-swarm") and c[5] == "READY" for c in rows), rows
+
 def test_union_merges_keep_one_requirements_row_from_the_incoming_branch(swarm_stack, tmp_path):
     """merge=union leaves the old and new row; the train lands one row per first cell, the incoming branch's version."""
     M, root, repo = _train(swarm_stack, tmp_path, [(".gitattributes", "REQUIREMENTS.md merge=union\n"),

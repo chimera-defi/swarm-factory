@@ -2,7 +2,7 @@
 import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
 from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
-from swarm.core.paths import CHAIN, git_repo  # noqa: F401 (worker/tests import the helper through either module)
+from swarm.core.paths import CHAIN, fit_id, git_repo  # noqa: F401 (worker/tests import the helper through either module)
 from swarm.core.landing import proof as _proof, state as _landing_state
 
 _GATED = r"\b(credentials?|api keys?|sign[- ]?in|log ?in)\b"
@@ -305,7 +305,7 @@ def model_loop(st, name, body, now=None, *, env):
     outcome, detail = env.loop_outcome(st, pending, now)
     due = env.loop_due(st, key, outcome, now, detail)
     if outcome is not None and outcome != "pending": rec["pending"] = []
-    urgent = name == "draft" and env.queued_count(supply=False) < 10   # supply passes, queued first, must not hide a starved ask queue
+    urgent = name == "draft" and (env.queued_count(supply=False) < 10 or _floor(env) > 0)   # supply passes, queued first, must not hide a starved ask queue
     if due > now and not urgent:
         lrec = st["loops"][key]
         env.log_line("model_loops", f"{name}: skip next {(due - now) / 3600:.1f}h (step {LOOP_STEPS_H[lrec['step']]:g}h, {lrec.get('outcome') or '-'}; last {rec.get('result') or '-'})")
@@ -532,7 +532,8 @@ def backfill(st, *, env):
         rec["pending"] = list(dict.fromkeys([*(pending[-1] if pending and isinstance(pending[0], list) else pending), *good]))
     q = env.queued_count(supply=False)
     def body():
-        if q >= 30: return f"queue {q} >= 30; drafts queued {len(good)}, rejected {bad}"
+        limit = _floor(env) or 30
+        if q >= limit: return f"queue {q} >= {limit}; drafts queued {len(good)}, rejected {bad}"
         landed, added, direct, vague = env.read(env.landed_file(env.ROOT)), good, [], []
         skipped = {"no runnable check": 0, "no repo": 0, "gated": 0, "already seen": 0, "already passing": 0}
         for rid, title, check, line in env.open_rows():
@@ -637,6 +638,14 @@ def _sweep_pending(st, key, tid, now, *, env):
     rec["pending"] = list(dict.fromkeys([*(rec.get("pending") or []), tid]))
     rec["result"] = f"queued {tid}"
     env.loop_due(st, key, "pending", now)
+
+
+def _floor(env):
+    """Queue target when the queue is below its floor with an idle lane, else 0."""
+    try:
+        R = env.sw.load()
+        return queue_floor(R if isinstance(R, dict) else {}, env=env)
+    except Exception: return 0
 
 
 def standing_fill(st, *, env):   # no outer loop: it would back every sweep off together
@@ -817,7 +826,7 @@ def requeue(st, *, env):
                 env._stuck_line(jid, "-", f"{status}; every lane that could take it has tried it")
                 continue
         if env.DRY or env.swarm_run.requeue_once({"id": jid, "file": f}, f"Previous attempt ended {status}; satisfy it before ok.", "any", root=env.ROOT, on_stuck=lambda t, l, w: env._stuck_line(t["id"], l, w)):
-            out.append(f"{jid}-retry")
+            out.append(fit_id("", jid, "-retry"))
     for f in (env.ROOT / "queue").glob("*.md"):
         text = env.read(f)
         lane = _hdr(text).get("lane", "any")
@@ -859,8 +868,8 @@ def requeue(st, *, env):
             stale += 1
             continue
         text = env.sr.with_by(text, f"ops_loop:{env.sr.brief_owner(jid, text)}")
-        if env.add_brief(f"{jid}-rq", env.routing.retry_brief(text, nxt, lane)):
-            out.append(f"{jid}-rq")
+        if env.add_brief(fit_id("", jid, "-rq"), env.routing.retry_brief(text, nxt, lane)):
+            out.append(fit_id("", jid, "-rq"))
             stale += 1
     return ", ".join(out) or "nothing to requeue"
 

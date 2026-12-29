@@ -514,7 +514,7 @@ def _with_requirements(out, brief, kind, cwd=None):
 
 def _git_out(cwd, *args):
     try:
-        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+        r = _config.git_process(cwd, *args, text=True, timeout=10, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return ""
     return r.stdout if r.returncode == 0 else ""

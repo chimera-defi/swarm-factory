@@ -3,6 +3,7 @@ import base64, contextlib, functools, json, os, pathlib, re, shlex, shutil, subp
 from swarm.core import config as _config, history, pools, secrets as _secrets, settings, tools
 from swarm.core.execute import CommitError
 from swarm.core.brief import options, parse_headers, without_retry_note
+from swarm.core.paths import fit_id
 from . import agent37, job, mirror, outputs, providers
 from .outputs import _tar_has_secret
 from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, _live_words, _negated, allowed_text, box_brief, box_report, box_ships_report, done_reports_named, host_file_brief, host_need, host_pin, kind_prefix, live_file_named, named_mentions, pin_text, read_only_job, same_path_brief, ship_over, write_ok, write_targets
@@ -112,6 +113,7 @@ _RUN_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:te
 _BARE_PYTEST = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b")
 _HOST_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:repo(?:'s|s)?|project(?:'s|s)?|codebase(?:'s|s)?|suite(?:'s)?|whole\s+(?:repo|project|codebase)(?:'s)?)\s+(?:unit\s+|regression\s+|integration\s+|whole\s+|full\s+)?tests?\b(?![/_-]|\.\w)")
 _HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing)?\s+(?:the\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
+_HEAVY_COMPUTE = re.compile(r"(?i)\b(?:torch|pytorch|tensorflow|cuda|whisper|chatterbox|comfyui|ollama|diffusers)\b|\bstable[- ]diffusion\b|\b(?:voice|speech|audio)\s+(?:synthesis|generation|cloning|clone|render(?:ing)?)\b|\b(?:synthesi[sz]e|generate|render|clone)\s+(?:the\s+|a\s+)?(?:voice|speech|audio|narration|mp3|wav)\b|\bfine-?tun(?:e|ing)\s+(?:a\s+|the\s+)?(?:model|network|diffusion|classifier|checkpoint)\b|\b(?:model|diffusion)\s+training\b|\btrain(?:ing)?\s+(?:a\s+|the\s+)?(?:model|checkpoint|network|diffusion|classifier)\b")
 _PYTEST_WITH_FILE = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b(?:\s+--?[\w-]+(?:\s*=\S+)?)*(?:\s+(?:on|in|for|with|of)\s+)?\s*((?:[\w.-]+/)*test_[\w.-]*\.py)")
 _FULL_PYTEST = re.compile(r"(?i)\b(?:full|whole|entire)\s+pytest\b")
 def _pytest_command(text, m):
@@ -131,6 +133,7 @@ def brief_heavy(task):
     if not files and any(not _negated(text, m.start()) for rx in (_RUN_TESTS, _BARE_PYTEST) for m in rx.finditer(text)): return "big brief"
     if any(not _negated(text, m.start()) for m in _HOST_TESTS.finditer(text)): return "host tests"
     if any(not _negated(text, m.start()) for m in _HEAVY_RENDER.finditer(text)): return "heavy render"
+    if any(not _negated(text, m.start()) for m in _HEAVY_COMPUTE.finditer(text)): return "heavy compute"
     return ""
 def heavy(lane, task, tree):
     if tree and tree[1]:
@@ -381,6 +384,19 @@ def _put_key(did, backend=agent37):
     if not backend.put(did, agent37.KEY_FILE, _run.api_key().encode()): raise RuntimeError("the model key did not reach the box")
 PROBE_WAIT_S, PROBE_TRIES = 20, 10   # looks at a box whose job outlived its runner: a busy box may not answer for minutes, and giving up runs the job twice
 def _box_file(tid): return _run.ROOT / "live" / f"{tid}.box.json"
+def _box_meta(lane, task, did, t0, prov):
+    return dict(lane=lane, did=did, t0=t0, t_start=task.get("t_start") or t0, model=task.get("model_eff"), variant=task.get("variant_eff"), start=task.get("start"), box_only=bool(task.get("box_only")), tier=int(task.get("_tier", 0) or 0), scratch=bool(task.get("_scan_tree")), job_tmp=str(task.get("_job_tmp") or ""), prov=prov)
+
+def _write_box(tid, rec):
+    p = _box_file(tid); p.parent.mkdir(exist_ok=True); tmp = p.with_suffix(".tmp"); tmp.unlink(missing_ok=True)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(rec, f)
+    os.replace(tmp, p)
+
+def _save_box_setup(lane, task, did, t0, prov="agent37"):
+    """Record a box the moment it is leased, while its long setup still has no run state to attach to."""
+    if pools.STOPPING[0]: raise RuntimeError("runner is stopping")
+    _write_box(task["id"], dict(_box_meta(lane, task, did, t0, prov), setup=True))
+
 def _save_box(lane, task, did, t0, st, prov="agent37"):
     """Record the detached box job the moment before it starts, so the next runner finds it; no key and no command goes in.
     A grouped run keeps one record per group under its primary id; group.order is the execution order and current the member just launched."""
@@ -388,17 +404,15 @@ def _save_box(lane, task, did, t0, st, prov="agent37"):
     run = st["run"]
     if isinstance(run.get("ignore"), (set, tuple, frozenset)): run = {**run, "ignore": sorted(str(x) for x in run["ignore"])}
     st["run"] = {**run, "installed": _run.scrub(run["installed"])}
-    rec = dict(st, lane=lane, did=did, t0=t0, t_start=task.get("t_start") or t0, model=task.get("model_eff"), variant=task.get("variant_eff"), start=task.get("start"), box_only=bool(task.get("box_only")), tier=int(task.get("_tier", 0) or 0), scratch=bool(task.get("_scan_tree")), job_tmp=str(task.get("_job_tmp") or ""), prov=prov)
+    rec = dict(st, **_box_meta(lane, task, did, t0, prov))
     grp = task.get("group") if isinstance(task, dict) else None
     if grp:
         ids = [str(x.get("id")) for x in grp if isinstance(x, dict) and x.get("id")]
         rec["group"] = {"id": str(task["id"]), "current": str(task.get("_group_member") or task["id"]),
                         "order": [i for i in ids if i != str(task["id"])] + ([str(task["id"])] if str(task["id"]) in ids else [])}
-    p = _box_file(task["id"]); p.parent.mkdir(exist_ok=True); tmp = p.with_suffix(".tmp"); tmp.unlink(missing_ok=True)
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(rec, f)
-    os.replace(tmp, p)
+    _write_box(task["id"], rec)
 def _valid_box_record(rec):
-    return isinstance(rec, dict) and all(rec.get(k) for k in ("lane", "did", "bg", "end", "run", "t0", "t_start"))
+    return isinstance(rec, dict) and all(rec.get(k) for k in ("lane", "did", "t0", "t_start")) and (rec.get("setup") or all(rec.get(k) for k in ("bg", "end", "run")))
 def box_record(tid):
     """The record of a box job a stopped runner left behind, or None; a grouped member answers with its group's record."""
     try: rec = json.loads(_box_file(tid).read_text())
@@ -474,15 +488,17 @@ def _reattach(lane, task, rec):
         if rec.pop("slot", None): _free_box(tid, did, prov); A37_SLOTS.release()
         elif prov == "ssh": _free_box(tid, did, prov)
         BOXED.pop(tid, None)
-    for i in range(PROBE_TRIES):
-        if pools.STOPPING[0]: return
-        try: state = (agent37 if prov == "agent37" else _run.sandbox_ssh).bg_state(did, rec["bg"]); break
-        except Exception as e:
-            if _run.cancel_requested(tid): state = "running"; break   # its watcher ends it like any cancelled job
-            if i == PROBE_TRIES - 1: _run.note(lane, tid, "reattach failed", _run.scrub(str(e))[:120])
-            else: time.sleep(PROBE_WAIT_S)
+    if rec.get("setup"): state = "setup"   # no job state exists yet: the same box is leased, but its setup must run again
+    else:
+        for i in range(PROBE_TRIES):
+            if pools.STOPPING[0]: return
+            try: state = (agent37 if prov == "agent37" else _run.sandbox_ssh).bg_state(did, rec["bg"]); break
+            except Exception as e:
+                if _run.cancel_requested(tid): state = "running"; break   # its watcher ends it like any cancelled job
+                if i == PROBE_TRIES - 1: _run.note(lane, tid, "reattach failed", _run.scrub(str(e))[:120])
+                else: time.sleep(PROBE_WAIT_S)
     if pools.STOPPING[0]: return
-    if state not in ("running", "done", "dead"):
+    if state not in ("running", "done", "dead", "setup"):
         let_go(); _release_group_members(rec, skip=(tid,)); _run._release(lane, task); _run.restart_row(lane, task, None); return
     if state == "dead": rec.update(dead=True, end=1)   # no result will come: collect its commits now, like a timeout
     _run.note(lane, tid, "reattached", did, state); task["_attach"] = rec
@@ -538,10 +554,10 @@ class BoxRun:
         self.env, self.host = task["opts"].get("env"), sys.modules[__name__]
         self.on_start = self.after = None; self.left = False
 def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches=(), login=None):
-    o = task["opts"]; att = task.pop("_attach", None); found = providers.load()[0]
+    o = task["opts"]; att = task.pop("_attach", None); found = providers.load()[0]; setup_box = bool(att and att.get("setup"))
     timeout = timeout or (int(o["timeout"]) if str(o.get("timeout", "")).isdigit() else settings.get("sandbox.run_timeout_s", pools.R))
     delivered = task.setdefault("_delivered", set())   # grouped members whose result already landed
-    if not task.pop("_tier_resume", False) and not att: _run.reset_tree(tree[1], task.get("start") or tree[3])
+    if not task.pop("_tier_resume", False) and (not att or setup_box): _run.reset_tree(tree[1], task.get("start") or tree[3])
     paths = o.get("paths", "")
     carried = [p for p in (_run.git(tree[1], "diff", "--name-only", "-z", f"{tree[3]}..HEAD") or "").split("\0") if p] if paths else []
     writes = task.get("box_writes") or {}; wrels = list(writes.values())
@@ -608,12 +624,12 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         if not (backend.take_slot() if adopting else prov.take()): continue
         try:
             setup0 = time.time(); record()
-            if not att: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
+            if not att or setup_box: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
             with prov.open(box) as did:
                 BOXED[task["id"]] = task["box_id"] = did
                 if prov.delete: BOX_DELETE[did] = prov.delete
                 try:
-                    if att: kw = {"attach": att}
+                    if att and not setup_box: kw = {"attach": att}
                     else:
                         if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
                         keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and backend is agent37) else None
@@ -712,7 +728,7 @@ def sandbox_run(lane, task, tree, cwd):
         hint = "own-code error: patch boxes/job.py or this brief (paths:/run:) before this retry runs"
         keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "worktree", "branch", "campaign", "campaign_from", "session", "privacy", "media", "timeout") if o.get(k))
         extra = "".join(f"{k}: {o[k]}\n" for k in ("paths", "collect") if o.get(k))
-        _run.queue_brief(_run.QUEUE / f"{task['id']}-retry.md", f"cwd: {task['cwd']}\nlane: {lane}\n{_run.spawn_by_line(task)}{keep}where: sandbox\nrun: {o['run']}\n{extra}{task['brief']}\nPrevious attempt failed: {err}\nFix hint: {hint}\n", hold_running=False)
+        _run.queue_brief(_run.QUEUE / f"{fit_id('', task['id'], '-retry')}.md", f"cwd: {task['cwd']}\nlane: {lane}\n{_run.spawn_by_line(task)}{keep}where: sandbox\nrun: {o['run']}\n{extra}{task['brief']}\nPrevious attempt failed: {err}\nFix hint: {hint}\n", hold_running=False)
         _run.note(lane, task["id"], "sandbox own-code error: requeued as -retry", err)
     else:
         _run.note(lane, task["id"], "sandbox FAILED (no host run)", err)

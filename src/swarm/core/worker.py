@@ -84,7 +84,7 @@ def _release(lane, task, *, look=True, move_to=None):
         except (ValueError, KeyError): pass
         if move_to is not None: _run.move(task["file"], move_to)
 def _cont_target(task):
-    return DONE if (QUEUE / f"{task['id']}-cont.md").exists() else QUEUE
+    return DONE if (QUEUE / f"{_paths.fit_id('', task['id'], '-cont')}.md").exists() else QUEUE
 MODEL_NOT_FOUND = re.compile(r"(?im)^\s*(?:error\s*:\s*)?model not found\b")
 def _mark_model_lane(lane, task):
     now = time.time()
@@ -797,7 +797,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     why, _res = _execute.close_job(lane, task, "reviewed" if review else state, review or got, log, start=start, duration=True,
                                    gate=lambda: _run.accept(lane, task, state) if state == "ok" else None, settle=state == "ok" and not tid.startswith("split-"), receipt_detail=review or got, task_detail=review or got, clean_empty=got)
     _stamp_tests(lane, task)
-    release(); cont_f = queue / f"{tid}-cont.md"; target = None
+    release(); cont_f = queue / f"{_paths.fit_id('', tid, '-cont')}.md"; target = None
     if why is not None:
         _drop_reviews(tid)
         if _run.gate_requeue(task, why): note(lane, tid, "requeued", why, (task.get("check_tail") or "")[:160])
@@ -836,7 +836,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             note(lane, tid, "oom", f"killed at the {settings.get('limits.job_mem_max', pools.R)} memory cap; requeued"); target = _cont_target(task)
             if target == QUEUE and _execute.OOM_HINT not in (old := file.read_text()): file.write_text(f"{old.rstrip()}\n{_execute.OOM_HINT}")
         else:
-            _mark_tried(task, lane); (queue / f"{tid}-cont.md").unlink(missing_ok=True); stuck(task, lane, state, log); target = done_dir
+            _mark_tried(task, lane); (queue / f"{_paths.fit_id('', tid, '-cont')}.md").unlink(missing_ok=True); stuck(task, lane, state, log); target = done_dir
     elif noop:
         b0 = base(tid)
         fast = state == "no_work" and start is not None and time.time() - start < _config.FAST_NOWORK_S \
@@ -849,7 +849,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             nxt = _next_lane_family(lane, skip, fam)            # next try: a lane of another family
         else:
             nxt = _next_lane(lane, task)
-        for q in (cont_f, queue / f"{base(tid)}-cont.md"): q.unlink(missing_ok=True)
+        for q in (cont_f, queue / f"{_paths.fit_id('', base(tid), '-cont')}.md"): q.unlink(missing_ok=True)
         _queue_next(task, lane, state, log, "" if state == "no_work" else _run.NOOP_RETRY_LINE.format(lane=lane), nxt); target = done_dir
     else:
         cont = state != "ok" and cont_f.exists()
@@ -1213,7 +1213,7 @@ def provider_requeue(lane, task, log=None):
         if not _run.requeue_once(task, f"Provider errors on {lane}; requeued to {nxt}.", nxt): _execute.notify_stuck_owner(task, lane)
         _run.move(task["file"], DONE); return   # requeued, landed, or parked stuck: none of them runs again
     note(lane, tid, "stopped", f"provider-retry {n}/2")
-    _run.move(task["file"], DONE if (QUEUE / f"{tid}-cont.md").exists() else QUEUE)
+    _run.move(task["file"], DONE if (QUEUE / f"{_paths.fit_id('', tid, '-cont')}.md").exists() else QUEUE)
 def stall_s(tid, tool=None, lane=None):
     if own := settings.lane(_lane_conf(lane), "stall_s"): return own
     if tools.of(tool or "").silent: return None   # the time limit bounds it, log silence does not

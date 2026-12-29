@@ -20,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 38
+EXPECTED_VERSION = 39
 EXPECTED_MASTER_ROWS = 75
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "d1e088037b947b2e83b0235c4e40fd39b3c04e0f8e20cf571a597638a88a8586"
+EXPECTED_MASTER_SHA256 = "481e099f5435115086382a5a5c5dfaeb92987ef61b20c1f40c252daef3339be8"
 
 
 def master_snapshot(db):
@@ -152,9 +152,9 @@ def test_box_group_view_amortises_one_setup_over_the_group(isolated_root):
     ]
     con.executemany("INSERT INTO jobs (id,job,lane,ended,where_run,box_provider,group_id,setup_s,tok_in_fresh,tok_output,landed) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
-    got = {r[1]: r for r in con.execute("SELECT win, grouping, jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct FROM v_box_group WHERE win='24h'")}
-    assert got["grouped"][1:] == ("grouped", 2, 45.0, 450.0, 66.7)
-    assert got["ungrouped"][1:] == ("ungrouped", 1, 30.0, 75.0, 33.3)
+    got = {r[1]: r for r in con.execute("SELECT win, grouping, jobs, covered_jobs, setup_s_per_brief, tokens_per_landed_brief, box_share_pct, coverage_pct FROM v_box_group WHERE win='24h'")}
+    assert got["grouped"][1:] == ("grouped", 2, 2, 45.0, 450.0, 40.0, 100.0)
+    assert got["ungrouped"][1:] == ("ungrouped", 3, 2, 30.0, 75.0, 60.0, 66.7), got
     con.close()
 
 
@@ -210,3 +210,16 @@ def test_m32_rewrites_malformed_meter_stamps_merging_collisions(isolated_root):
     with T.connect() as con:
         assert con.execute("SELECT count(*) FROM meter").fetchone() == (4,)
     assert_golden(db)
+
+
+def test_box_group_view_counts_every_box_provider_and_reports_coverage(isolated_root):
+    con = T.connect()
+    ended = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    con.executemany("INSERT INTO jobs (id,job,lane,ended,where_run,box_provider,group_id,setup_s,tok_in_fresh,tok_output,landed) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    [("d1", "own-box", "fw", ended, "docker", "docker", "", 12.0, 10, 5, 0),
+                     ("h1", "hamster", "fw", ended, "hamster", "hamster", "", 8.0, 10, 5, 0),
+                     ("v1", "devin-box", "fw", ended, "devin", "devin", "", 4.0, 10, 5, 0)])
+    con.commit()
+    row = con.execute("SELECT grouping, jobs, covered_jobs, tokens_per_landed_brief, box_share_pct, coverage_pct FROM v_box_group WHERE win='24h'").fetchone()
+    assert row == ("ungrouped", 3, 3, None, 100.0, 100.0), row
+    con.close()

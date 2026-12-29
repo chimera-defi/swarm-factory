@@ -12,6 +12,7 @@ from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
 from swarm.core.boxcmd import box_cmd
 from swarm.core.landing import state as _landing_state
+from swarm.core.paths import fit_id
 
 _run = None   # the runner module, set by configure: this module may not import it
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
@@ -479,7 +480,7 @@ def requeue_once(task, why, lane_hint="any", root=None, on_stuck=None):
         o = task.get("opts") or {}
         text = f"cwd: {task.get('cwd', '')}\nlane: any\n" + (f"review: {o['review']}\n" if o.get("review") else "") + f"{task.get('brief', '')}"
     text = _run.sr.with_by(_run.brief_reason.repair_cwd(text, b), f"run:{_run.spawn_owner(task)}")
-    _run.queue_brief(root / "queue" / f"{b}-retry.md", re.sub(r"(?m)^lane: .*$", f"lane: {lane_hint}", text, count=1).rstrip("\n") + f"\n{why}\n")
+    _run.queue_brief(root / "queue" / f"{fit_id('', b, '-retry')}.md", re.sub(r"(?m)^lane: .*$", f"lane: {lane_hint}", text, count=1).rstrip("\n") + f"\n{why}\n")
     return True
 
 

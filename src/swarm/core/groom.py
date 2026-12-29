@@ -4,7 +4,7 @@ Run from ops_loop after restack or `swarm groom [--dry-run]`; idempotent and saf
 import hashlib, os, pathlib, re, sqlite3, statistics, time
 from swarm.core import brief as _cbrief
 from swarm.core import config, history, reviews, settings
-from swarm.core.paths import CHAIN, ROOT
+from swarm.core.paths import CHAIN, ROOT, fit_id
 from swarm.core.landing import proof as lp
 from swarm.core.landing import restack
 from swarm.core.landing import state as lstate
@@ -417,7 +417,7 @@ def _rbb_chunk_n(s, cwd, items, limit_s, min_bm):
 
 def _rbb_batch_id(cwd, brs):
     repo = pathlib.Path(cwd).name
-    return f"rbb-{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}"
+    return fit_id("rbb-", f"{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}")
 
 
 def _rbb_process(s, cwd, pri, items, dry, limit_s, min_bm):
@@ -642,7 +642,7 @@ class _Groom:
             items.sort(key=lambda x: (-_prio(x[0], self.rm), _mtime(x[0]), x[0].name))
             for c in _small_chunks(items, self.sw):
                 ids = [p.stem for p, _t, _h, _b in c]
-                bid = f"merged-sw-{pathlib.Path(c[0][2].get('cwd', '')).name}-{hashlib.sha1(','.join(sorted(ids)).encode()).hexdigest()[:6]}"
+                bid = fit_id("merged-sw-", f"{pathlib.Path(c[0][2].get('cwd', '')).name}-{hashlib.sha1(','.join(sorted(ids)).encode()).hexdigest()[:6]}")
                 if self.has(bid):
                     continue
                 if self.dry:
@@ -812,7 +812,7 @@ class _Groom:
                         self.row("rvb-batch", bid, f"pending auto: would merge {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
 
     def new_id(self, prefix, cwd, paths):
-        return f"{prefix}-{pathlib.Path(cwd).name}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}"
+        return fit_id(f"{prefix}-", f"{pathlib.Path(cwd).name}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}")
 
     def fill(self):
         kind = _HOOKS["fill"]().KIND
@@ -852,9 +852,9 @@ class _Groom:
         for key, ps in sorted(rvgroups.items()):
             lane, k = key[1], 1
             for c in rv_chunks(ps):
-                while self.has(f"rvb-land-{lane}-{k}-{mmdd}b"):
+                while self.has(fit_id("rvb-land-", f"{lane}-{k}-{mmdd}b")):
                     k += 1
-                self.merge_batch("rvb-batch", f"rvb-land-{lane}-{k}-{mmdd}b", c, self.sw.brief_limit(lane))
+                self.merge_batch("rvb-batch", fit_id("rvb-land-", f"{lane}-{k}-{mmdd}b"), c, self.sw.brief_limit(lane))
                 k += 1
 
     def run_files(self):
