@@ -669,6 +669,27 @@ def _line(base, info):
         if (ROOT / "reports" / f"{rv}.md").exists(): parts.append(f"verdict=reports/{rv}.md")
     return " ".join(parts)
 
+DROP_QUIET_PREFIXES = ("superseded-by:", "moved-to:", "dup-of:", "landed:", "carried-by:")
+
+def _drop_quiet(cells, who):
+    """A dropped job has nothing to read when its drop reason moved the work on, or the asker dropped it themself."""
+    if not cells or len(cells) < 4 or cells[3] != "dropped": return False
+    text = " ".join(str(c) for c in cells[4:])
+    m = re.search(r"\bby=([\w.:-]+)", text)
+    if m and who and _same_person(m[1], who): return True
+    return len(cells) > 4 and bool(re.match(r"(?:superseded-by|moved-to|dup-of|landed|carried-by):", str(cells[4]).strip()))
+
+def _drop_quiet_entry(entry):
+    """Same test for a held notice tuple (tid, base, info, tgt, done, ended, rv, why)."""
+    info = entry[2] if len(entry) > 2 else {}
+    if info.get("verdict") != "dropped": return False
+    why = entry[7] if len(entry) > 7 else ""
+    tgt = entry[3] if len(entry) > 3 else None
+    who = tgt.get("who") if isinstance(tgt, dict) else None
+    m = re.search(r"\bby=([\w.:-]+)", why or "")
+    if m and who and _same_person(m[1], who): return True
+    return bool(re.match(r"(?:superseded-by|moved-to|dup-of|landed|carried-by):", (why or "").strip()))
+
 def completion_push(ids=None, wait=True, background=False, flush=False, now=None):
     """Push one message per finished/failed/stuck job to each asker, per person."""
     if background:
@@ -777,6 +798,13 @@ def _completion_push(ids=None, now=None):
                 if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
             if since and not new:
                 seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
+            quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
+                        asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m)))]
+            if new and len(quiet) == len(new):
+                for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
+                seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
+                                "finals": sorted(m for m in mem if infos.get(m))}
+                chain_skipped = True; continue
             lines_out, targets, bad = [f"campaign {cid} done: {len(mem)} job(s)" + (f", {len(new)} new" if since else "")], [], False
             for mid in new[:18]:
                 mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
@@ -809,9 +837,9 @@ def _completion_push(ids=None, now=None):
             save_seen(); campaign_posted.add(nk); posted.append(nk); continue
         if len(posted) >= MAX_POSTS: deferred += 1; continue
         who = asker_of(tid, base, failed=info["verdict"] not in GOOD, automated=automated, text=text)
-        if info["verdict"] == "dropped":
-            m = re.search(r"\bby=([\w.:-]+)", " ".join(cells[4:]))
-            if m and _same_person(m[1], who): skipped.append(f"{base} (self-drop)"); continue
+        if info["verdict"] == "dropped" and _drop_quiet(cells, who):
+            seen_all[tid] = {"at": now, "verdict": "dropped"}; chain_skipped = True
+            continue
         tgt = _target(who, live) if who else None
         if not tgt: drop_skip(tid, base, text, automated); continue
         if info["verdict"] == "ok" and tgt["bus_to"] and not waits_on(ROOT, tid, base):
@@ -827,7 +855,8 @@ def _completion_push(ids=None, now=None):
                 if r == ROOT: pend_items.pop(t, None)
         save_seen()
     deferred += batch.flush(ROOT, held, now, room=MAX_POSTS - len(posted), send=_deliver, mark=mark, line=_line, mailbox_of=mailbox_of, by_of=by_of, posted=posted, failed=failed,
-                            needs=lambda who, tids: any(waits_on(ROOT, t, _base(t)) for t in tids), pend=PEND)
+                            needs=lambda who, tids: any(waits_on(ROOT, t, _base(t)) for t in tids), pend=PEND,
+                            quiet=lambda i: _drop_quiet_entry(i))
     if chain_skipped or stale: save_seen()
     nudge_mod = HOOKS["nudge"]
     if not notice_blocked([nudge_mod.CRSS], strict=True):   # job end: wake a failed job's repo owner now, not in 2 h

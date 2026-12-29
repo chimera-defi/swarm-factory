@@ -36,10 +36,17 @@ def in_flight(root, same_asker, by_of):
             if who and same_asker(who): return True
     return False
 
-def flush(root, held, now, *, room, send, mark, line, mailbox_of, by_of, posted, failed, needs=None, pend=None):
+def flush(root, held, now, *, room, send, mark, line, mailbox_of, by_of, posted, failed, needs=None, pend=None, quiet=None):
     """Send what is due, urgent first (held ones ride along with an asker just woken). Returns how many jobs ran out of room."""
     loud, sent, over = set(), 0, 0
     for (who, later, _, _), items in sorted(held.items(), key=lambda kv: kv[0][1]):
+        if quiet is not None:
+            silent = [i for i in items if quiet(i)]
+            if silent:
+                mark(silent, {})
+                keep = {id(i) for i in silent}
+                items = [i for i in items if id(i) not in keep]
+                if not items: continue
         same = lambda n: mailbox_of(n) == mailbox_of(who)
         ends = [i[5] for i in items]
         wake = any(i[3].get("live_s") for i in items)   # bus-row-only targets never wake: they post at once

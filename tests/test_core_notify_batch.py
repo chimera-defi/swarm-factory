@@ -195,3 +195,47 @@ def test_a_plain_ok_notice_waits_for_the_next_urgent_wake_or_the_digest(tmp_path
     assert sent == [], "still nobody at once"
     notify.completion_push(now=time.time() + batch.BATCH_S + 60)
     assert len(sent) == 1 and sent[0][0] == "alice" and "demo-job3 ok" in sent[0][1], sent   # one periodic digest
+
+
+@pytest.mark.parametrize("why", ["superseded-by:j9 by=carol", "moved-to:j9 by=carol", "dup-of:j9 by=carol",
+                                "landed:abc123 by=carol", "carried-by:j9 by=carol", "void: repeat by=alice"])
+def test_a_drop_with_nothing_to_read_wakes_nobody(tmp_path, monkeypatch, why):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "dropped", why)
+    assert msgs == [], msgs
+    notify.completion_push(now=time.time() + 60)
+    assert msgs == [], msgs   # marked seen: the retry does not name it either
+
+
+def test_a_drop_by_someone_else_still_wakes(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "dropped", "operator: leave it by=carol")
+    assert msgs and "a1 dropped" in msgs[0], msgs
+
+
+def test_a_rejected_drop_still_wakes(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "dropped", "rejected:wrong by=carol")
+    assert msgs and "a1 dropped" in msgs[0], msgs
+
+
+def test_a_failed_job_still_wakes(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "fail rc=1", "-")
+    assert msgs and "a1 fail" in msgs[0], msgs
+
+
+def test_a_batch_of_only_quiet_drops_sends_nothing(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "dropped", "superseded-by:j9 by=carol", push=False)
+    finish("a2", "dropped", "dup-of:j8 by=carol")
+    assert msgs == [], msgs
+    notify.completion_push(now=time.time() + batch.BATCH_S + 60)
+    assert msgs == [], msgs
+
+
+def test_a_quiet_drop_is_left_out_of_a_batch_message(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {})
+    finish("a1", "dropped", "superseded-by:j9 by=carol", push=False)
+    finish("a2", "fail rc=1", "-")
+    assert len(msgs) == 1 and "a2 fail" in msgs[0] and "a1" not in msgs[0], msgs

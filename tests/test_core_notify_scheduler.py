@@ -741,3 +741,27 @@ def test_without_a_bus_a_notice_runs_the_configured_command_or_goes_to_the_log(t
     assert notify.post_bus("a {to} b", "k1", to="ann") and out.read_text() == "ann|k1|a {to} b"
     monkeypatch.setitem(settings.SETTINGS, "site.notify_cmd", (["false"], ""))
     assert notify.post_bus("x", "k2", to="ann") is False
+
+
+def test_a_campaign_of_only_quiet_drops_sends_nothing(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a1", "dropped", "superseded-by:j9 by=carol", push=False)
+    finish("a2", "dropped", "dup-of:j8 by=carol")
+    assert msgs == [], msgs
+    notify.completion_push(now=notify.time.time() + 3600)
+    assert msgs == [], msgs   # marked announced: the retry does not re-announce it
+
+
+def test_a_campaign_with_an_ok_member_still_wakes_and_may_list_the_drop(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a1", "dropped", "superseded-by:j9 by=carol", push=False)
+    finish("a2", "ok", "commits=1 sha=abc")
+    assert msgs and "campaign c done" in msgs[-1] and "a2 ok" in msgs[-1], msgs
+
+
+def test_a_failed_member_after_quiet_drops_still_wakes(tmp_path, monkeypatch):
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "a3": "c"})
+    finish("a1", "dropped", "dup-of:j8 by=carol", push=False)
+    finish("a2", "dropped", "landed:abc by=carol", push=False)
+    finish("a3", "fail rc=1", "-")
+    assert msgs and "a3 fail" in msgs[-1], msgs
