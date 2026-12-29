@@ -156,3 +156,23 @@ def test_a_stale_named_file_outside_the_checkout_stays_no_work(swarm_stack, tmp_
     assert run.named_output(task) is False
     assert run.no_work_brief(task, "no-change") is True
     assert run.build_noop(task, "no-change", "x") is True
+
+
+def test_a_report_committed_directly_under_the_jobs_work_folder_counts_as_its_output(swarm_stack, tmp_path):
+    """A read-only reviewer writes work/<id>/<id>.md (no reports/ subdir) for an output: path outside the repo."""
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    repo = mkrepo(tmp_path / "repo")
+    wt = repo / "work" / "j1"
+    git(repo, "worktree", "add", "-q", "-b", "lane/j1-swarm", str(wt))
+    start = git(wt, "rev-parse", "HEAD").strip()
+    (wt / "work" / "j1").mkdir(parents=True)
+    (wt / "work" / "j1" / "sweep-verify-1229.md").write_text("report\n")
+    git(wt, "add", "-f", "work/j1/sweep-verify-1229.md")
+    git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "report")
+    out = tmp_path / "owner" / "sweep-verify-1229.md"
+    task = {"id": "j1", "cwd": str(repo), "tree": (str(repo), str(wt), "lane/j1-swarm", start),
+            "opts": {"output": str(out)}, "t_start": time.time() - 10}
+    assert run.output_gate(task, "ok") is None
+    assert out.read_text() == "report\n"

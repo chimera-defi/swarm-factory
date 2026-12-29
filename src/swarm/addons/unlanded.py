@@ -495,34 +495,33 @@ def _scan_in_background(root, state, repo):
     lock_path = pathlib.Path(root) / ".unlanded.lock"
     held = landing_state.try_lock(lock_path)
     if held is None: return False
-    held.close()
     try: pid = os.fork()
-    except OSError: return False
+    except OSError:
+        held.close()
+        return False
     if pid == 0:
         try:
             os.setsid()
             if os.fork() > 0: os._exit(0)
             fd = os.open(os.devnull, os.O_RDWR)
             for target in (0, 1, 2): os.dup2(fd, target)
-            lock = landing_state.try_lock(lock_path)
-            if lock is not None:
-                try: _scan_store(root, state, repo)
-                except Exception: pass
-                finally: lock.close()
+            try: _scan_store(root, state, repo)
+            except Exception: pass
         finally: os._exit(0)
     try: os.waitpid(pid, 0)
     except OSError: pass
+    held.close()
     return True
 
 
+def _newest_rows(root, state, repo, fresh):
+    read, now = (_stored_rows if fresh else _cached_rows), time.time()
+    got = [g for p in ([state] + ([root / ROWS_FILE] if repo else [])) if (g := read(p, now)) is not None]
+    return min(got, key=lambda g: g[1]) if got else None
+
+
 def _print_cached(root, state, repo, fresh, started=True):
-    got = None
-    if not fresh:
-        got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
-        if got is None: got = _cached_rows(state, time.time())
-    else:
-        got = _stored_rows(root / ROWS_FILE, time.time()) if repo else None
-        if got is None: got = _stored_rows(state, time.time())
+    got = _newest_rows(root, state, repo, fresh)
     if got is None: return False
     rows, age = got
     if repo: rows = [r for r in rows if r.get("repo") == _repo_name(repo)]
@@ -545,8 +544,7 @@ def print_rows(root, fresh=False, repo=None):
         return
     if _print_cached(root, state, repo, fresh=False): return
     with landing_state.try_lock(root / ".unlanded.lock", wait=True):
-        got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
-        if got is None: got = _cached_rows(state, time.time())
+        got = _newest_rows(root, state, repo, fresh=False)
         if got is not None:
             rows, age = got
             if repo: rows = [r for r in rows if r.get("repo") == _repo_name(repo)]

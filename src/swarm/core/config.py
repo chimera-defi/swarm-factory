@@ -742,7 +742,10 @@ VERDICT_BRIEF_TEXT = re.compile(
     r"|verdict (?:under|at most|of at most|in at most) \d+ lines|receipts that hold or fail"
     r"|verify the receipt is still on main)")
 
-REPORT_OUTPUT_ASK = re.compile(r"(?i)\b(?:report|output|verdict)\b[^\n]{0,40}\b(?:at most|under|of at most|in at most)\s+\d+\s+lines\b")
+REPORT_OUTPUT_ASK = re.compile(
+    r"(?i)\b(?:report|output|verdict)\b[^\n]{0,60}(?:\b(?:at most|under|in at most|of at most|of|in|within|max(?:imum)?)\b[^\n]{0,15}(?:\d+|N)\s+lines?"
+    r"|\(?\s*max(?:imum)?\s+(?:\d+|N)\s+lines?)\b"
+    r"|\b(?:final|answer|verdict|message|report|output)\b[^\n]{0,30}\bone line per (?:row|branch|item)\b")
 COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
 NEGATED_COMMIT = re.compile(r"(?i)(?:\b(?:could not|couldn't|cannot|can't|did not|didn't|failed to|unable to|not|never)\b[^\n]{0,25}\bcommit(?:ted)?\b|\bno commit(?:ted)?\b)")
 CRASH_ENDING = re.compile(r"(?i)(?:\bcrashed\b|^\s*(?:error|fatal|traceback|exception)\s*:|\b(?:box|agent|job)\s+error\b|\b(?:timed|time)\s*out\b)", re.M)

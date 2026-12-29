@@ -9,6 +9,8 @@ OUTPUT = ("Find why the free lane fails; read src/swarm/core/worker.py.\nFix wha
           "Output: at most 20 lines: cause with evidence, what changed.\n")
 VERDICT = ("Add diagnostics for tests/test_install.py flake; reproduce and fix the real cause.\nVerdict under 8 lines.\n")
 PLAIN = "Fix the off-by-one bug in parser.py and commit the fix.\n"
+DRAIN = ("Drain the land rows of `swarm unlanded`; owners are in ~/.config/crss/routing.json.\n"
+         "Delete no unlanded work. Verdict: one line per row id: landed/queued/already on main/owner.\n")
 
 
 def test_report_output_and_verdict_brief_answers_are_not_lane_noops(swarm_stack, tmp_path):
@@ -28,6 +30,7 @@ def test_report_output_and_verdict_brief_answers_are_not_lane_noops(swarm_stack,
         "fx-tidy-cpu2-1228": (REPORT, got, "I made no code change; committed a report instead.\n"),
         "bf-free-402-1228": (OUTPUT, got, "Report commit: abc1234. Cause confirmed.\n"),
         "bf-916-installflake2-1228": (VERDICT, "no-change", "**Verdict: does not reproduce on HEAD.**\n"),
+        "drain-land-rows-915-1229": (DRAIN, got, "Drain done \u2014 report committed as `ef5a92ba4d` on `lane/x-swarm`.\n"),
     }
     for jid, (brief, detail, log) in accepted.items():
         (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")

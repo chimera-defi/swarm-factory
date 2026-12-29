@@ -256,6 +256,21 @@ def test_a_long_job_cannot_hold_dispatch_past_one_drain_limit(tmp_path, monkeypa
     assert not (tmp_path / "DRAIN").exists()
 
 
+def test_deferred_restart_runs_in_the_foreground(tmp_path, monkeypatch, capsys):
+    """The transient unit's KillMode=control-group kills a background waiter when swarm restart exits, so the unit's restart must stay in the foreground."""
+    import argparse, subprocess, time as _time
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    calls = []
+    real_time = _time.time
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(sw, "service_age", lambda: 60)
+    sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
+    cmd = next(c for c in calls if c[0] == "systemd-run")
+    assert "--setenv=SWARM_RESTART_FOREGROUND=1" in cmd, cmd
+
+
 def test_a_deferred_restart_retries_under_a_second_unit_name(tmp_path, monkeypatch, capsys):
     """The deferred restart runs inside swarm-restart-later.service, so systemd refuses that name for its retry (26 Dec: DRAIN stayed on)."""
     import argparse, subprocess, time as _time

@@ -360,7 +360,10 @@ def committed_report(task, path):
     added = [f for f in (_run.git(tree[1], "diff", "--no-renames", "--diff-filter=A", "--name-only", f"{start}..HEAD") or "").splitlines() if f.endswith(path.suffix) and _config.site_path("priv_reports").name + "/" not in f]
     want = f"reports/{path.name}"; pre = f"work/{task.get('id')}/"
     norm = lambda f: f[len(pre):] if f.startswith(pre) else f
-    added = [f for f in added if norm(f) == want] or [f for f in added if norm(f).lower() == want.lower()] or [f for f in added if _run.merge_train.REPORT_FILE.search(norm(f))]
+    added = ([f for f in added if norm(f) == want] or [f for f in added if norm(f).lower() == want.lower()]
+             or [f for f in added if f.startswith(pre) and norm(f) == path.name]
+             or [f for f in added if f.startswith(pre) and norm(f).lower() == path.name.lower()]
+             or [f for f in added if _run.merge_train.REPORT_FILE.search(norm(f))])
     if added:
         pick = min(added, key=lambda f: (f != want, f != want.lower(), f.startswith(pre)))
         added = [f for f in added if norm(f) != norm(pick) or f == pick]

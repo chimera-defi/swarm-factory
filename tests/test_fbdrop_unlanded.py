@@ -301,6 +301,23 @@ def test_unlanded_repo_filter_from_cached_rows(tmp_path):
     assert "in-app" in r.stdout and "in-other" not in r.stdout, r.stdout
 
 
+def test_repo_cache_prefers_the_newer_repo_scan_over_the_full_cache(tmp_path, capsys):
+    from swarm.addons import unlanded
+    root = _ready_root(tmp_path)
+    now = time.time()
+    def row(ident):
+        return {"id": ident, "repo": "app", "branch": f"lane/{ident}-swarm", "age": "2.0h", "verdict": "none", "reason": "x"}
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": now - 30, "rows": [row("global-scan")]}))
+    state = root / "unlanded_rows-app.json"
+    state.write_text(json.dumps({"at": now - 2, "rows": [row("repo-scan")]}))
+    assert unlanded._print_cached(root, state, "app", fresh=False)
+    out = capsys.readouterr().out
+    assert "repo-scan" in out and "global-scan" not in out, out
+    assert unlanded._print_cached(root, state, "app", fresh=True, started=False)
+    out = capsys.readouterr().out
+    assert "repo-scan" in out and "global-scan" not in out, out
+
+
 def test_ten_known_landed_branches_are_not_listed(swarm_stack, tmp_path, monkeypatch):
     swarm_stack({"a": lane()})
     from swarm import ops_loop  # noqa: F401

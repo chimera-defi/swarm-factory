@@ -581,7 +581,7 @@ def restart_later(secs, unit):
     at = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + secs))   # a clock time: every daemon-reload starts an --on-active countdown again, so it kept slipping (12-22)
     keep = [f"--setenv={k}={os.environ[k]}" for k in ("SWARM_ROUTING", "CRSS_HOME") if os.environ.get(k)]
     r = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--on-calendar={at}", "--timer-property=AccuracySec=1s",
-                        f"--unit={unit}", *keep, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)
+                        f"--unit={unit}", "--setenv=SWARM_RESTART_FOREGROUND=1", *keep, str(tool("swarm", ROOT)), "restart"], capture_output=True, text=True)
     return "" if r.returncode == 0 else r.stderr.strip() or f"systemd-run exit {r.returncode}"
 
 def restart_timers_stop():
