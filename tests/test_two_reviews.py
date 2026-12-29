@@ -83,6 +83,7 @@ def test_a_reviewer_uses_another_model_but_never_starves(runner, monkeypatch):
     _rule(monkeypatch, other=True)
     assert run.same_model("rv-x", "a") and not run.same_model("rv-x", "b")
     assert not run.same_model("x", "a"), "builds are not touched"
+    assert run.same_model("rv3-x", "a") and not run.same_model("rv3-x", "b"), "rv3+ reviews follow the same other-model rule"
     run.reviews._review_lane["rv-x"] = "b"
     assert not run.same_model("rv2-x", "c"), "every model is used: any lane may take it"
     run.reviews._review_lane.clear()

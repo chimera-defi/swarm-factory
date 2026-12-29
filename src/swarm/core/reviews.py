@@ -8,10 +8,12 @@ import functools, hashlib, json, os, pathlib, re, subprocess, time
 
 from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history, config as _config, settings
+from swarm.core.landing import state as _landing_state
 from swarm.core.privacy import host_literals
 
 _run = None   # the runner module, set by configure: this module may not import it
 HEADER_KEYS = _brief.KEYS   # one header-key list (routing.HEADER_KEYS); the runner re-exports it
+REVIEW_ID = re.compile(r"^rv\d*-")
 
 
 def configure(run_module=None):
@@ -145,7 +147,7 @@ _review_lane = {}   # review id -> the lane that took it
 
 def same_model(tid, lane, age=0):
     """With review.other_model: this lane's model built the branch or gave the other review. After 6 hours any lane may take it, so one dead lane cannot hold a review for ever."""
-    if not tid.startswith(("rv-", "rv2-")) or age > 21600 or not _run.land_ready.config.review_rule()[1]: return False
+    if not REVIEW_ID.match(tid or "") or age > 21600 or not _run.land_ready.config.review_rule()[1]: return False
     lanes, target = _run.pools.R["lanes"], rv_target(tid)
     model = lambda k: lanes.get(k, {}).get("model") or k
     used = {model(r.lane) for r in _ok_rows() if _run.base(r.job_id) == target}
@@ -354,13 +356,7 @@ def review_patch_seen(tid, cwd=None, branch=None):
 
 def brief_review(tid, root=None, extra=()):
     """The `review:` header value (none/owner) for tid, its logical base or an explicit continuation extra, else ""."""
-    root = pathlib.Path(root or _run.ROOT); seen = set()
-    for bid in dict.fromkeys(x for x in (tid, _run.base(tid), *extra) if x):
-        for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
-            try: headers = _run._read_brief_cached(root / d / f"{bid}.md")[1]
-            except OSError: continue
-            if v := headers.get("review", "").strip().lower(): seen.add(v)
-    return "owner" if "owner" in seen else "none" if "none" in seen else ""
+    return _brief.brief_review(root or _run.ROOT, tid, extra)
 
 
 _reviewed_recent = {}
@@ -450,7 +446,7 @@ def branch_landed(tid, repo, main=None):
 def record_reviewed(task):
     """Write down the commit a review starts on (its header's, else what its brief or the review it continues names, else the branch tip), so landing need not guess from prose."""
     tid, cwd = task["id"], task["cwd"]
-    if not tid.startswith(("rv-", "rv2-")): return
+    if not REVIEW_ID.match(tid or ""): return
     lr, up = _run.land_ready, re.sub(r"-(cont|retry|nodiff)$", "", tid)
     said = (task.get("opts") or {}).get("commit") or _brief.review_sha(task.get("brief", "")) or (lr._reads(_run.ROOT, up) if up != tid else "")
     ref = said or reviewed_branch(tid, cwd)
@@ -481,7 +477,7 @@ def re_review_due(tid, cwd, body):
     branch, repo = reviewed_branch(tid, cwd), repo_root(cwd)
     head = _run.git(repo, "rev-parse", "-q", "--verify", branch + "^{commit}") if branch else ""
     if not head: return False
-    own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))
+    own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and bool(REVIEW_ID.match(tid or ""))
     named, (seen, shas) = _brief.review_sha(body), _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), tid.split("-")[0] if own else "")
     if named and seen: return bool(shas) and not any(_brief.same_commit(named, x) for x in shas)
     hm, rm = re.search(r"(?m)^commit: ([0-9a-f]{40})\b", body), re.search(r"commits \w+\.\.([0-9a-f]{40}|HEAD)\b", body)
@@ -658,7 +654,7 @@ def _skip_reason(tid, cwd, body, commit=""):
         repo = repo_root(cwd)
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"
-        own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and tid.startswith(("rv-", "rv2-"))   # two reviews: each one's own verdict ends it, not the other's
+        own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and bool(REVIEW_ID.match(tid or ""))   # two reviews: each one's own verdict ends it, not the other's
         done = _run.land_ready.verdict(tid.split("-")[0], target, _run.ROOT, dir_names(_run.OUT)) != "none" if own else target and review_verdict_seen(target, cwd, branch)
         if target and done and not re_review_due(tid, cwd, f"commit: {commit}\n{body}" if commit else body):
             return "review verdict already exists"

@@ -13,7 +13,7 @@ import statistics
 from typing import Any
 
 from swarm.addons import rework as _rework
-from swarm.core import settings
+from swarm.core import paths as _paths, settings
 
 PULSE: dict = {}   # what this package may not import; swarm.cli fills it
 UTC = dt.timezone.utc
@@ -348,7 +348,7 @@ def used_pct_cell(text):
 def quota_report_rows(root, now=None):
     """(file, rows) of the newest reports/QUOTA_CHROME_*.md by mtime; columns read from the header row, old or per-window:
     row has provider, plan, read, read_at, windows {kind: {pct, reset, named}}, plus old used/remaining/resets/url keys."""
-    root = pathlib.Path(root); now = as_utcnow(now); fs = list((root / "reports").glob("QUOTA_CHROME_*.md"))
+    root = pathlib.Path(root); now = as_utcnow(now); fs = _paths.quota_reports(root)
     if not fs: return None, []
     f = max(fs, key=lambda p: (p.stat().st_mtime_ns, p.name)); lines = f.read_text(errors="replace").splitlines()
     first = next((l for l in lines if l.strip()), ""); base = parse_day(first, now) or parse_day(f.name, now) or now

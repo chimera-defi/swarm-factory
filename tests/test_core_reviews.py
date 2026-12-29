@@ -138,6 +138,27 @@ def test_a_dated_sweep_gets_its_own_resolver(tmp_path):
     assert not resolve._brief_done(tmp_path, "res-sec-app")
 
 
+def test_resolver_ids_and_targets_collapse_dashes_the_same_way(tmp_path, monkeypatch):
+    from swarm.core import gates, groom
+    from swarm.core.landing import branch, resolve, restack, state
+    old, rid, norm = "hunt-foo---help", "res-hunt-foo-help", "hunt-foo-help"
+    assert branch._resolver_id(old) == rid and "--" not in rid
+    assert state.resolver_tid(rid) == norm
+    assert gates.requeue_target(rid) == gates.requeue_target("res-hunt-foo---help") == norm
+    text = "Resolve the rebase conflict of lane/hunt-foo---help-swarm onto main.\n"
+    branches, tids = resolve._resolver_targets(text, rid)
+    assert tids == {norm} and branches == {"lane/hunt-foo---help-swarm"}
+    (tmp_path / "dropped.tsv").write_text("lane/hunt-foo---help-swarm\toperator: no\n")
+    assert resolve._resolver_target_state(tmp_path, "", branches, tids) == ("dropped", "lane/hunt-foo---help-swarm", "")
+    q = tmp_path / "queue"; q.mkdir()
+    (q / f"{rid}.md").write_text("cwd: /x\nlane: any\n" + text)
+    assert any(b == rid for b, _t, _d in restack.live_briefs(tmp_path, "lane/hunt-foo---help-swarm", kinds=("res-",)))
+    refs = {"lane/res-hunt-foo-help-swarm": "a" * 40}
+    monkeypatch.setattr(groom.lp, "lane_tips", lambda cwd: refs)
+    assert groom._successor_branch("/x/hunt", "lane/hunt-foo---help-swarm") == "lane/res-hunt-foo-help-swarm"
+    assert restack._brief_for_branch(rid, "", "lane/hunt-foo---help-swarm", restack.tid("lane/hunt-foo---help-swarm"), restack.family("lane/hunt-foo---help-swarm"))
+
+
 def test_skip_reason_skips_continuations_and_redos_of_landed_or_dropped_targets(swarm_stack, tmp_path):
     run, root, repo = _run(swarm_stack, tmp_path)
     _branch(repo, "done2", "landed work")
@@ -319,3 +340,16 @@ def test_superseded_first_review(swarm_stack, tmp_path, monkeypatch):
     _branch(repo, "other", "changes")
     git(repo, "checkout", "-q", "lane/other-swarm")
     assert skip() is None
+
+
+def test_review_owner_header_is_read_the_same_by_brief_reviewer_lander_and_unlanded(tmp_path):
+    from swarm.core import brief, reviews
+    from swarm.core.landing import branch
+    from swarm.addons import unlanded
+    root = tmp_path / "swarm"; (root / "done").mkdir(parents=True)
+    (root / "done" / "x.md").write_text("cwd: /tmp\nreview: owner\nDo the work.\n")
+    for tid in ("x", "x-retry2", "x-r2", "x-t2"):
+        assert brief.brief_review(root, tid) == "owner", tid
+        assert reviews.brief_review(tid, root) == "owner", tid
+        assert branch._review_header(root, tid) == "owner" and branch._review_owner(root, tid), tid
+        assert branch._review_owner(root, tid) and unlanded._review_owner(root, tid), tid

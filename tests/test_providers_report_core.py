@@ -648,3 +648,25 @@ def test_daily_rows_parses_each_timestamp_once(tmp_path, monkeypatch):
     row = R.daily_rows(tmp_path, now=now, days=1, tz="UTC", tele=tele)[0]
     assert row["jobs"] == 40 and row["briefs_landed"] == 40
     assert len(calls) <= 5, calls   # two distinct timestamps, not two parses per job row
+
+
+def test_scorecard_shows_claude_session_spend_beside_zero_lane_jobs(swarm_stack, tmp_path, monkeypatch):
+    """Claude lane jobs record cost 0 while the session telemetry carries the real spend: the scorecard shows both, not a bare $0."""
+    from conftest import lane
+    swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1)})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep, scorecard
+    monkeypatch.setattr(T, "ROOT", tmp_path); con = T.connect()
+    now = dt.datetime.now(dt.timezone.utc)
+    con.execute("INSERT INTO claude_usage_proj (day, project, model, messages, tokens_in, tokens_out, cache_read, cache_write, cost_usd) VALUES (?,?,?,?,?,?,?,?,?)",
+                (f"{now:%F}", "-home-agents-x", "opus", 1, 1, 1, 0, 0, 1769.5))
+    con.commit(); con.close()
+    monkeypatch.setitem(rep.PULSE, "ROOT", tmp_path)
+    for m in (pulse, scorecard):
+        monkeypatch.setattr(m, "PULSE", rep.PULSE)
+    d = scorecard.stats_build(tmp_path, cfg={"lanes": {"haiku": {"tool": "claude", "gateway": "claude", "model": "haiku", "cap": 1, "privacy": "any"}}}, now=now)
+    assert d["fleet"]["claude_sessions_usd_7d"] == 1769.5
+    haiku = next(p for p in d["providers"] if p["provider"] == "haiku")
+    assert haiku["claude_sessions_usd_7d"] == 1769.5
+    assert "Claude sessions telemetry $1,769.50" in scorecard.stats_markdown(d)

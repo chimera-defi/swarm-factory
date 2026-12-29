@@ -410,6 +410,17 @@ def test_a_paid_lane_gets_its_share_back_when_quota_returns(tmp_path):
     assert R["lanes"]["paid"]["cap"] == 2 and R["lanes"]["room"]["cap"] == 4, ("a lent-out paid lane rejoins at its share", R["lanes"])
 
 
+def test_lane_facts_keeps_a_lanes_provider_concurrency_limit(tmp_path):
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"prime": {"cap": 8, "provider_max_concurrency": 4}, "work": {"cap": 0}},
+         "bounds": {"prime": [1, 8], "work": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    facts = A.lane_facts({}, R, A.conf(R), time.time(), True, False, env=env)
+    assert facts["prime"].provider_max_concurrency == 4, facts["prime"]
+    A.rebalance({}, now=time.time(), env=env)
+    assert R["lanes"]["prime"]["cap"] == 4, ("prime stays within the provider concurrency limit", R["lanes"])
+
+
 def test_a_rebalancer_save_keeps_a_cap_mult_cut_below_the_lower_bound(tmp_path, capsys):
     from conftest import write_routing
     p = tmp_path / "routing.json"

@@ -348,6 +348,26 @@ def archive_branch(repo_dir, branch, *, reason, archive_prefix="refs/archive/",
 _COPY_PREFIX = re.compile(r"^(?:rv\d*|rvb|rbb?|resb?)-")
 _COPY_END = re.compile(r"-(?:swarm|train|rs)$")
 _COPY_CHAIN = re.compile(r"-(?:cont|retry|rq\d*|again\d*)$")
+_DASH_RUN = re.compile(r"-{2,}")
+_RES_PREFIX = re.compile(r"^(?:res-)+")
+_RESOLVER_PREFIX = re.compile(r"^(?:rv\d*|resb|rbb|rb|req)-")
+
+
+def norm_tid(tid):
+    """A job or branch id with runs of dashes collapsed: intake refuses '--' in an id."""
+    return _DASH_RUN.sub("-", str(tid or ""))
+
+
+def resolver_name_tid(tid):
+    """The tid part of a res- resolver id: repeated res- prefixes and dash runs normalised, never '--'."""
+    return norm_tid(_RES_PREFIX.sub("", str(tid or "")))
+
+
+def resolver_tid(rid):
+    """The job id a resolver id names, using the same normalisation as branch._resolver_id."""
+    t = norm_tid(rid)
+    if t.startswith("res-"): return resolver_name_tid(t)
+    return norm_tid(_RESOLVER_PREFIX.sub("", t))
 
 
 def branch_family(name):
@@ -356,7 +376,7 @@ def branch_family(name):
     while True:
         before = text
         text = _COPY_CHAIN.sub("", _COPY_END.sub("", _COPY_PREFIX.sub("", text)))
-        if text == before: return text
+        if text == before: return norm_tid(text)
 
 
 _branch_core = branch_family

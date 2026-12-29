@@ -250,7 +250,7 @@ def _own_snapshot_cache(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _own_clean_tmp(tmp_path_factory, monkeypatch):
-    """Never let a test's tidy() sweep the host's real /tmp: point clean.TMP (and the /tmp/opencode dir derived from it) at a per-test dir."""
+    """Never let a test's tidy() sweep the host's real /tmp or its tmp sweep read live host files: point clean.TMP (and the /tmp/opencode dir derived from it) at a per-test dir."""
     from swarm.core import clean
     monkeypatch.setattr(clean, "TMP", os.path.realpath(tmp_path_factory.mktemp("clean-tmp")))
 

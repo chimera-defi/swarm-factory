@@ -135,17 +135,25 @@ def test_single_state_owner():
                 assert _owner_ok(m, owner), f"{m} names {token}; only {owner} may"
     old = flat()
     now = {name: p.read_text() for name, p in old.items()}
+    try:
+        probe = subprocess.run(["git", "-C", str(TOP), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        has_git = probe.returncode == 0 and probe.stdout.strip() == "true"
+    except OSError:
+        has_git = False
     for token, owner in STATE_OWNER.items():
         if token not in MOST:
             continue
         for name, p in old.items():
             if _owner_ok(name, owner) or token not in now[name]:
                 continue
+            if not has_git:
+                continue
             try:
-                head = subprocess.run(["git", "-C", str(TOP), "show", f"HEAD:{p.relative_to(TOP).as_posix()}"],
-                                      capture_output=True, text=True, check=True).stdout
-            except (OSError, subprocess.CalledProcessError):
-                head = now[name]
+                r = subprocess.run(["git", "-C", str(TOP), "show", f"HEAD:{p.relative_to(TOP).as_posix()}"],
+                                   capture_output=True, text=True)
+            except OSError:
+                continue
+            head = r.stdout if r.returncode == 0 else ""
             assert token in head, f"old module {name} newly names {token} outside its owner"
 
 

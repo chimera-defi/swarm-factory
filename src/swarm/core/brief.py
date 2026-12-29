@@ -660,6 +660,19 @@ def brief_text(root, stem, dirs=("done", "queue", "taken", "queue-parked"), limi
         return t[:limit] if limit else t
     return ""
 
+
+_REVIEW_CHAIN = re.compile(r"(?:-(?:cont|retry\d*|rq\d*|r\d+|t\d+|again\d*))+$")
+
+def brief_review(root, tid, extra=()):
+    """The `review:` header value (none/owner) for tid, its logical base or an explicit continuation extra, else ""."""
+    root, seen = pathlib.Path(root), set()
+    for bid in dict.fromkeys(x for x in (tid, _REVIEW_CHAIN.sub("", tid or ""), *extra) if x):
+        for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
+            try: text = (root / d / f"{bid}.md").read_text(errors="replace")
+            except OSError: continue
+            if v := parse_headers(text)[0].get("review", "").strip().lower(): seen.add(v)
+    return "owner" if "owner" in seen else "none" if "none" in seen else ""
+
 _CHAIN_BASE = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
 
 def repeat_bounce(root, tid, reason):

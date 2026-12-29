@@ -8,7 +8,7 @@ from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
 from . import devin
 from .agent37 import UV_CACHE_DIR, repo_key
-from .shared import stage_shared_inputs, _project_top, _restore_shared_cmd
+from .shared import stage_shared_inputs, project_shared_inputs, _project_top, _restore_shared_cmd
 
 
 EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache'"
@@ -678,10 +678,12 @@ def _merge_group_refs(dst, src, skip):
 
 
 def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None,
-              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False, key_b64=None):
+              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False, key_b64=None,
+              attach=None, on_start=None):
     """Run same-project job dicts in sequence after one snapshot/boot; each dict carries id, cmd, branch and optional collect/timeout.
     The primary (id == tid) runs last; every other result goes to on_result as its job ends. Returns the primary's run_job tuple plus
-    a per-job result list in jobs order. Member branches are patch readbacks, not promoted refs."""
+    a per-job result list in jobs order. Member branches are patch readbacks, not promoted refs.
+    attach: the group box record of a restarted runner; its current member is waited for on the same box and the rest run after it."""
     if not jobs: raise ValueError("run_group needs at least one job")
     b = backend or devin
     step = getattr(b, "step", lambda name: None)
@@ -689,20 +691,33 @@ def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branch
     drs = b.drs
     beat(did)
     shared = None
-    try:
+    resumed = bool(attach and isinstance(attach.get("group"), dict))
+    if resumed:
+        st = dict(attach["run"])   # same box, same work dir: do not snapshot/boot it again
         top = _project_top(tree_path)
-        staged = stage_shared_inputs(b, did, top, public_only)
-    except Exception as e:
-        raise RuntimeError(f"shared inputs refused for this group: {e}") from None
-    if staged:
-        shared = staged
-        prefix = f"export SWARM_SHARED={shlex.quote(staged[1])}; "
-        jobs = [dict(x, cmd=prefix + str(x.get("cmd") or "")) for x in jobs]
-    boot_cmd = "\n".join(str(x.get("cmd") or "") for x in jobs)
-    st = _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, boot_cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
+        if project_shared_inputs(top):   # the boot's snapshot is still on the box: only restore it before each member
+            key = hashlib.sha1(str(top).encode()).hexdigest()[:12]
+            shared = (key, f"{TMP}/swarm-shared/{key}")
+            prefix = f"export SWARM_SHARED={shlex.quote(shared[1])}; "
+            jobs = [dict(x, cmd=prefix + str(x.get("cmd") or "")) for x in jobs]
+    else:
+        try:
+            top = _project_top(tree_path)
+            staged = stage_shared_inputs(b, did, top, public_only)
+        except Exception as e:
+            raise RuntimeError(f"shared inputs refused for this group: {e}") from None
+        if staged:
+            shared = staged
+            prefix = f"export SWARM_SHARED={shlex.quote(staged[1])}; "
+            jobs = [dict(x, cmd=prefix + str(x.get("cmd") or "")) for x in jobs]
+        boot_cmd = "\n".join(str(x.get("cmd") or "") for x in jobs)
+        st = _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, boot_cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
     ids = [str(x.get("id") or tid) for x in jobs]; main = ids.index(tid) if tid in ids else 0
     order = sorted(range(len(jobs)), key=lambda n: ids[n] == tid)
     done, err, skip = {}, None, {str(x.get("branch") or st["branch"]) for x in jobs}
+    ran_new = [False]
+    cur_id = (attach.get("group") or {}).get("current") if resumed else None
+    agent37_short = getattr(b, "__name__", "") == "swarm.boxes.agent37"
     try:
         for i, n in enumerate(order):
             spec, one_refs = jobs[n], {} if lane_refs is not None else None
@@ -710,12 +725,19 @@ def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branch
             if shared:
                 rc0, said0 = drs(did, _restore_shared_cmd(shared[0]), 120)
                 if (said0 or "").strip() != "ok": raise RuntimeError(f"shared inputs did not restore before {ids[n]}: {(said0 or '')[:120]}")
-            run_st = dict(st, tid=f"{st['tid']}-{i}-{os.urandom(4).hex()}", branch=branch, ignore=skip)   # no job can guess the next one's reset marker
+            cur_att = attach if (resumed and ids[n] == cur_id) else None
+            run_st = dict(attach["run"]) if cur_att else dict(st, tid=f"{st['tid']}-{i}-{os.urandom(4).hex()}", branch=branch, ignore=skip)   # no job can guess the next one's reset marker
+            br = None
+            if not cur_att and before_run and not ran_new[0]: ran_new[0] = True; br = before_run
+            secs = int(spec.get("timeout") or timeout)
+            # Agent37's short runs stay attached; longer ones and other backends keep the group record and detach.
+            detach = not (agent37_short and secs <= 500)
+            member_on_start = (lambda st_, mid=ids[n]: on_start(st_, mid)) if on_start and not cur_att and detach else None
             rc, log, patch, files, refs = _run_box_job(b, did, run_st, ids[n], tree_path, spec["cmd"], spec.get("collect", ""),
-                                                        int(spec.get("timeout") or timeout), branches=branches, env=env, collect_patch=collect_patch,
-                                                 lane_refs=one_refs, before_run=before_run if i == 0 else None,
-                                                 include_setup=include_setup and i == 0, reset_base=st.get("base") or st["head"], cleanup=False,
-                                                 routing_cfg=routing_cfg, transcript=transcript if n == main else None, key_b64=key_b64 if i == 0 else None)
+                                                        secs, branches=branches, env=env, collect_patch=collect_patch,
+                                                        lane_refs=one_refs, before_run=br, attach=cur_att, on_start=member_on_start,
+                                                        include_setup=include_setup and i == 0, reset_base=(attach["run"] if cur_att else st).get("base") or st["head"], cleanup=False,
+                                                        routing_cfg=routing_cfg, transcript=transcript if n == main else None, key_b64=key_b64 if i == 0 else None)
             _merge_group_refs(lane_refs, refs, skip)
             done[n] = {"id": ids[n], "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs}
             if on_result and n != main:

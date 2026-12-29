@@ -350,8 +350,8 @@ def held_why(tid=None):
     """'held: ...' when queued jobs wait on a drain, or this one cannot start (every lane that could take it already tried); else ''."""
     if tid and (hold := _history.disk_hold(ROOT, _config._block("tidy"))): return f"held: {hold}; no job starts until space is freed"
     from swarm.core import claim as _claim
-    drain = _claim.draining(ROOT)   # a waiting restart is not a manual drain: `swarm resume` would call it off
-    if drain: return "held: drain on (swarm resume)" if drain == "manual" else "held: a restart is waiting; only box jobs start until then"
+    drain = _claim.draining(ROOT)   # a waiting restart writes no DRAIN: starts keep going until it fires; only a manual drain holds
+    if drain: return "held: drain on (swarm resume)"
     if not tid: return ""
     try:
         R = runner(); R.load_tried()
@@ -502,7 +502,12 @@ def restart_waits(since=None):
     return [f.stem for f in (ROOT / "taken").glob("*.md") if cut(f.stem)]
 
 def drain_since():
+    """When the wait a restart (or a manual drain) counts jobs from: the DRAIN file's mtime, else the quiet wait's start, else now."""
     try: return (ROOT / "DRAIN").stat().st_mtime
+    except OSError: pass
+    try: return float((ROOT / ".restart_since").read_text().strip())
+    except (OSError, ValueError): pass
+    try: return (ROOT / ".restart_pending").stat().st_mtime
     except OSError: return time.time()
 
 PEND_TTL = 1800   # a pending restart flag expires this long after its waiting process wrote it
@@ -537,15 +542,15 @@ def pend_dead(pend):
     except OSError: return False
 
 def overtaken():
-    """A waiting restart is no longer wanted: `restart --now` came or already served it (pending file says now, or is gone), or `swarm resume` lifted DRAIN; a dead pending flag is ignored too."""
+    """A waiting restart is no longer wanted: `restart --now` came or already served it (pending file says now, or is gone), or `swarm resume` lifted it; a dead pending flag is ignored too."""
     pend = ROOT / ".restart_pending"
     if not pend.exists(): return True
     try: mode = pend_parse(pend)[0]
     except OSError: return True
-    return mode == "now" or not (ROOT / "DRAIN").exists() or pend_dead(pend)
+    return mode == "now" or pend_dead(pend)
 
 def drain_wait(limit=None):
-    """DRAIN is up: wait up to the limit (default 10 min) for the jobs a restart would cut off; False means some still run."""
+    """A quiet wait (or a manual drain): wait up to the limit (default 10 min) for the jobs a restart would cut off; False means some still run."""
     lim = drain_limit() if limit is None else limit
     t0, since = time.time(), drain_since()
     while time.time() - t0 < lim:
@@ -572,7 +577,7 @@ def restart_timers_stop():
     for kind in ("later", "retry"): subprocess.run(["systemctl", "--user", "stop", f"{restart_unit(kind)}.timer"], capture_output=True)
 
 def restart(a):
-    """One graceful restart, coalesced. Plain call drains: DRAIN on, running jobs finish up to drain_limit (10 min), then restart; --now keeps the old kill-and-requeue restart."""
+    """One graceful restart, coalesced. Plain call waits quietly: no DRAIN, starts keep going until it fires; jobs from before the wait finish up to drain_limit (10 min), else the restart lands with WIP saved and leftovers requeued; --now keeps the old kill-and-requeue restart."""
     if a.no_restart: print(f"{_config.ROUTING_NAME} saved; takes effect at the next graceful restart (batch edits, then `swarm restart`)"); return
     pend = ROOT / ".restart_pending"   # coalesce: every request touches this; the first caller waits for 30 s of quiet, then ONE restart serves all edits saved before it
     now = getattr(a, "now", False)
@@ -585,8 +590,8 @@ def restart(a):
     except FileNotFoundError: print("another restart just served this one"); return
     wait = int(max(0, _settings.get("schedule.restart_min_gap_s") - service_age()))
     if wait > 0 and not getattr(a, "now", False):
-        err = restart_later(wait, restart_unit("later"))   # the deferred restart drains when it fires
-        pend.unlink(missing_ok=True)
+        err = restart_later(wait, restart_unit("later"))   # the deferred restart waits quietly when it fires
+        pend.unlink(missing_ok=True); (ROOT / ".restart_since").unlink(missing_ok=True)
         if err and "already" not in err: print("could not schedule the restart:", err[:200], "(--now to force)")
         else: print(f"restart scheduled in {wait // 60} min" if not err else "a restart is already scheduled; your edits go live with it", "(--now to force)")
         return
@@ -594,11 +599,12 @@ def restart(a):
     if getattr(a, "now", False):
         drained = True   # --now keeps the current behaviour: restart at once, jobs are saved and requeued
     else:
-        if not (ROOT / "DRAIN").exists(): (ROOT / "DRAIN").write_text("restart\n")   # the tick clears a leftover of ours, never one the operator set
+        (ROOT / ".restart_since").write_text(f"{time.time()}\n")   # the quiet wait starts now: no DRAIN, starts keep going, jobs started after it are not waited for
         drained = drain_wait()
         if overtaken():
             if pend.exists() and pend_parse(pend)[0] != "now": pend.unlink(missing_ok=True)
-            print("DRAIN was lifted while this restart waited, or another restart served it; standing down"); return
+            (ROOT / ".restart_since").unlink(missing_ok=True)
+            print("another restart served this one, or `swarm resume` called it off; standing down"); return
         if not drained:
             left = len(restart_waits(drain_since()))
             manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"   # reread: the operator may have set it while we waited
@@ -614,7 +620,10 @@ def restart(a):
     manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"   # reread before the restart lands
     restart_timers_stop()   # this restart serves it; a later one would kill jobs again
     subprocess.run(["systemctl", "--user", "restart", _settings.get("ops.service_unit")])
-    if not manual_drain: (ROOT / "DRAIN").unlink(missing_ok=True)   # the new service takes briefs again at once; a manual `swarm drain` stays
+    if not manual_drain:
+        (ROOT / "DRAIN").unlink(missing_ok=True)   # the new service takes briefs again at once; a manual `swarm drain` stays
+        _release.sync_hold(ROOT)
+    (ROOT / ".restart_since").unlink(missing_ok=True)
     pend.unlink(missing_ok=True)   # last: a restart still waiting reads either file and stands down
     print("swarm restarted (WIP saved, leftovers requeued, boxes adopted)")
 
@@ -1025,10 +1034,13 @@ def cmd_status(a):
     except (OSError, StopIteration): pass
     for line in (held_why(), hold := host_hold_line(conf, ROOT, q, run), queue_waits_line(ROOT, hold)):
         if line: print(line)
+    from swarm.core import release as _release
+    for line in _release.upgrade_lines(ROOT): print(line)
     from swarm.core import claim as _claim
-    if _claim.draining(ROOT) == "restart" and any((ROOT / "queue").glob("*.md")):
+    pend = ROOT / ".restart_pending"
+    if pend.exists() and pend_alive(pend) and any((ROOT / "queue").glob("*.md")):
         still = restart_waits(drain_since())
-        print(f"queue held by a restart drain: {len(still)} running job(s) a restart would cut off" + (f" ({', '.join(still[:5])})" if still else ""))
+        print(f"a restart is waiting quietly: {len(still)} running job(s) it would cut off" + (f" ({', '.join(still[:5])})" if still else ""))
     lim = [f"{l} {q.get(l, 0)} queued, run {run.get(l, 0)}/{v.get('cap') or 0} at cap" for l, v in R.items() if q.get(l, 0) and (v.get("cap") or 0) and run.get(l, 0) >= (v.get("cap") or 0)]
     if lim: print("queue lane-limited: " + "; ".join(lim))
     if full: print(briefs_line())
@@ -1413,6 +1425,9 @@ def cmd_nudge(a):
 def cmd_flag(a):
     f = ROOT / "DRAIN"
     f.write_text("manual\n") if a.cmd == "drain" else f.unlink(missing_ok=True)
+    if a.cmd != "drain":   # resume lifts a manual drain and calls off a waiting restart alike
+        (ROOT / ".restart_pending").unlink(missing_ok=True); (ROOT / ".restart_since").unlink(missing_ok=True)
+    _release.sync_hold(ROOT)
     print(f"drain on: no new starts, running jobs finish; ends with `swarm resume`, or by itself after {MANUAL_DRAIN_S // 3600} h" if a.cmd == "drain" else "drain off")
 
 def cmd_config(a):
@@ -1564,7 +1579,9 @@ def _cmd_tick(a):
     waiting = ours and pend.exists() and pend_alive(pend)   # a live restart reads a missing DRAIN as "stand down"; a dead pending flag is ignored
     stale = (d.exists() and not waiting and time.time() - d.stat().st_mtime > (300 if ours else MANUAL_DRAIN_S)
              and not (restart_waits(drain_since()) if ours else any((ROOT / "taken").glob("*.md"))))
-    if stale: d.unlink(); print("stale DRAIN cleared")
+    if stale:
+        d.unlink(); _release.sync_hold(ROOT); print("stale DRAIN cleared")
+    if (ROOT / ".restart_since").exists() and not pend.exists(): (ROOT / ".restart_since").unlink(missing_ok=True)   # a crashed waiter's marker goes with its flag
     try: lr_old = time.time() - ready_path(ROOT).stat().st_mtime > 2700
     except OSError: lr_old = True
     if lr_old: cmd_land(a)

@@ -91,8 +91,11 @@ def _successor_branch(cwd, branch):
     if not branch.startswith("lane/") or not branch.endswith("-swarm"):
         return ""
     tid, repo, refs = branch[len("lane/") : -len("-swarm")], pathlib.Path(str(cwd)).name, lp.lane_tips(cwd)
+    ct = lstate.norm_tid(tid)
     cands = [f"lane/{tid}-rs", f"lane/rb-{repo}-{tid}-swarm", f"lane/rb-{tid}-swarm", f"lane/rb-{repo}-{tid}-rs", f"lane/res-{tid}-swarm"]
-    cands += sorted(b for b in refs if re.fullmatch(rf"lane/res-{re.escape(tid)}-\d+-(swarm|rs)", b))
+    if ct != tid:
+        cands += [f"lane/{ct}-rs", f"lane/rb-{repo}-{ct}-swarm", f"lane/rb-{ct}-swarm", f"lane/rb-{repo}-{ct}-rs", f"lane/res-{ct}-swarm"]
+    cands += sorted(b for b in refs if re.fullmatch(rf"lane/res-(?:{re.escape(tid)}|{re.escape(ct)})-\d+-(swarm|rs)", b))
     return next((b for b in dict.fromkeys(cands) if b in refs), "")
 
 

@@ -276,6 +276,8 @@ def test_cmd_zdr_header_guard_and_422_retry(swarm_stack, tmp_path):
     assert r.zdr_refused("j1.commandcode.log") is True and r.zdr_refused("missing.log") is False
     assert r.zdr_lane(L) and r.zdr_refused("j1.commandcode.log")
     assert routing.retry_lane(r.R, "commandcode", {"commandcode"}) == "fireworks"
+    (st.root / "out" / "j2.commandcode.log").write_text('row = "cmd_zdr_no_providers" if zdr else "model not found"\nZDR_NO_PROVIDERS = re.compile(r"cmd_zdr_no_providers|\\b422\\b[^\\n]{0,100}\\bzdr\\b", re.I)\n')
+    assert r.zdr_refused("j2.commandcode.log") is False, "quoting the ZDR error text in the job log is not a provider refusal"
 
 
 def test_anthropic_credit_error_is_a_provider_quota():

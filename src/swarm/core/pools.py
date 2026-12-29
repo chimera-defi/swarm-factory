@@ -104,10 +104,13 @@ def zdr_env(L):
     zdr_guard(L)
     return {ZDR_ENV: "1"} if zdr_lane(L) else {}
 
+ZDR_ERROR = re.compile(r"(?:\berror(?:\.error)?\s*[=:]|level=ERROR\b|AI_APICallError|providerID=|\bHTTP 422\b|\bstatus(?:[ _]?code)?\W{0,8}422\b|\binvalid\b)", re.I)
+
 def zdr_refused(log_name):
+    """True only for a provider error line refusing ZDR, not source or prose in the job log that quotes the error text."""
     try: text = (_run.OUT / log_name).read_text(errors="replace")
     except (OSError, TypeError): return False
-    return bool(ZDR_NO_PROVIDERS.search(text))
+    return any(ZDR_NO_PROVIDERS.search(line) and ZDR_ERROR.search(line) for line in text.splitlines())
 
 def lane_row(L):
     """What LANES holds of a lane: the model when its tool runs any model, the gateway, public briefs only, the cap."""

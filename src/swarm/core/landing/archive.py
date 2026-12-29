@@ -238,7 +238,13 @@ def _copy_source(name, repo, known):
             for y in [x, *(x[len(rn) + 1:] for rn in sorted(names, key=len, reverse=True) if rn and x.startswith(rn + "-"))]:
                 for z in (y,) if y == x else (y, re.sub(r"-\d+$", "", y)):
                     if z and z not in cands: cands.append(z)
-    return next((f"lane/{c}-swarm" for c in cands if f"lane/{c}-swarm" in known), f"lane/{cands[0]}-swarm" if cands else "")
+    for c in cands:
+        if f"lane/{c}-swarm" in known: return f"lane/{c}-swarm"
+    by_norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
+               if x.startswith("lane/") and x.endswith("-swarm")}
+    for c in cands:
+        if b := by_norm.get(landing_state.norm_tid(c)): return b
+    return f"lane/{cands[0]}-swarm" if cands else ""
 
 
 def _source_state(root, repo, main, src, dropped, last, key):

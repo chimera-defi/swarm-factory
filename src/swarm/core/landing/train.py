@@ -15,7 +15,7 @@ from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_coun
 from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
 from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
-                                        _train_has_lane_commits)
+                                        _tool_env_key, _train_has_lane_commits)
 from swarm.core.paths import ROOT
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
@@ -495,6 +495,8 @@ class Pass:
         stable = brst.get("state") in ("test-failed", "rv-conflict", "empty", "test-timeout") or (brst.get("state") == "tested" and (not b.approved or not self.is_auto(repo)))
         if _box_gap(brst.get("note", "")) or brst.get("state") == "test-failed" and "(host)" not in brst.get("note", ""):
             stable = False   # a failure the host never confirmed is no test result
+        if brst.get("state") in ("test-failed", "test-timeout") and brst.get("envkey", "") != _tool_env_key():
+            stable = False   # cached before the check saw its tool dirs: run it once more under this PATH
         ttl = RED_TTL if brst.get("state") == "test-failed" else TIMEOUT_TTL
         if brst.get("state") in ("test-failed", "test-timeout") and self.now - brst.setdefault("failed_at", self.now) >= ttl: stable = False
         if brst.get("state") == "rv-conflict" and _report_only_rv_conflict(brst.get("note", "")): stable = False
@@ -745,11 +747,11 @@ class Pass:
         b.tag = (f" ({b.rr} rerere-resolved)" if b.rr else "") + (f" ({b.req_note})" if getattr(b, "req_note", "") else "")
         where = dict(rv=b.rvkey, train=train, sha=b.sha, src=b.src, main=b.loc, base=b.sha_main)
         if ok is None:
-            self.say(b.name, branch, f"not tested {tail}", state="test-timeout", tested="", failed_at=self.now, note=f"NOT TESTED `{tcmd}`: {tail}{b.tag}", **where)
+            self.say(b.name, branch, f"not tested {tail}", state="test-timeout", tested="", failed_at=self.now, envkey=_tool_env_key(), note=f"NOT TESTED `{tcmd}`: {tail}{b.tag}", **where)
             return True
         if not ok:
             note = f"FAIL `{tcmd}`: {tail}{b.tag}"
-            self.say(b.name, branch, f"blocked test {note}", state="test-failed", tested="", failed_at=self.now, note=note, **where)
+            self.say(b.name, branch, f"blocked test {note}", state="test-failed", tested="", failed_at=self.now, envkey=_tool_env_key(), note=note, **where)
             return True
         cand_tid = b.candidate.removeprefix("lane/").removesuffix("-swarm") if b.candidate.startswith("lane/") else b.tid
         b.record = dict(state="tested", tested=b.src, repo=str(repo), tid=b.tid, candidate=b.candidate, review_tid=cand_tid, note="test pass" + b.tag, **where)

@@ -145,31 +145,37 @@ def _resolver_targets(text, stem):
     text = text or ""
     branches = {m[1].rstrip(".,;:)") for m in re.finditer(r"(?i)\bconflicts?\s+of\s+(\S+)", text)}
     branches |= {m[1] for m in re.finditer(r"(?m)^\s*\d+\.\s+(\S+)\s+onto\s+\S+", text)}
-    tids = {m[1] for m in re.finditer(r"(?m)^##\s+\d+\.\s+(\S+)", text)}
-    tids |= {m[1].strip() for m in re.finditer(r"Branch intent \(brief ([^)]+)\)", text)}
-    if stem.startswith(("res-", "req-")): tids.add(stem[4:])
-    tids = {t for t in tids if t}
-    branches = {b for b in branches if b} | {f"lane/{t}-swarm" for t in tids}
+    raw = {m[1] for m in re.finditer(r"(?m)^##\s+\d+\.\s+(\S+)", text)}
+    raw |= {m[1].strip() for m in re.finditer(r"Branch intent \(brief ([^)]+)\)", text)}
+    if stem.startswith(("res-", "req-")): raw.add(landing_state.resolver_tid(stem))
+    tids = {landing_state.norm_tid(t) for t in raw if t}
+    branches = {b for b in branches if b}
+    named = {landing_state.norm_tid(b.removeprefix("lane/").removesuffix("-swarm")) for b in branches if b.startswith("lane/")}
+    branches |= {f"lane/{t}-swarm" for t in tids if t not in named}
     return branches, tids
 
 def _resolver_target_state(root, cwd, branches, tids):
     """('landed', target, sha) or ('dropped', target, '') ONLY when EVERY target in the resolver brief is resolved."""
     root = pathlib.Path(root)
     if not branches and not tids: return None
-    last = {_BASE_TID(r.job_id): r for r in history.rows(history.status_file(root)) if r.job_id}
-    dropped = ready.dropped_branches(root) | set(_REJECTED(root))
-    landed, is_git = proof.landed_set(root), bool(cwd) and _run(cwd, "rev-parse", "--show-toplevel")[0] == 0
+    norm = landing_state.norm_tid
+    last = {norm(_BASE_TID(r.job_id)): r for r in history.rows(history.status_file(root)) if r.job_id}
+    dropped_raw = ready.dropped_branches(root) | set(_REJECTED(root))
+    dropped = dropped_raw | {norm(x) for x in dropped_raw}
+    landed_raw = proof.landed_set(root)
+    landed = landed_raw | {norm(x) for x in landed_raw}
+    is_git = bool(cwd) and _run(cwd, "rev-parse", "--show-toplevel")[0] == 0
     main = ready.base_of(cwd) if is_git else ""
     first = None
     for item in sorted(branches or tids):
         tid = item.removeprefix("lane/").removesuffix("-swarm") if branches else item
-        c = last.get(_BASE_TID(tid))
-        if item in dropped or (c and (c.status == "dropped" or c.status.startswith("drop"))):
+        c = last.get(norm(_BASE_TID(tid)))
+        if item in dropped or norm(item) in dropped or (c and (c.status == "dropped" or c.status.startswith("drop"))):
             first = first or ("dropped", item, ""); continue
         if branches:
             tip = _git(cwd, "rev-parse", "--verify", "-q", item) if is_git else ""
             main_ref = _git(cwd, "rev-parse", main) if is_git and main else ""
-            if item in landed or (is_git and main and proof.landed_proof(cwd, item, main, status_file=history.status_file(root))[0]):
+            if item in landed or norm(item) in landed or (is_git and main and proof.landed_proof(cwd, item, main, status_file=history.status_file(root))[0]):
                 first = first or ("landed", item, tip or main_ref); continue
         return None   # at least one target in this brief is still open
     return first

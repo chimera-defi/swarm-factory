@@ -83,3 +83,11 @@ def test_design_pass_edit_file_commit_is_build_not_ok_noop(text):
     from swarm.core.telemetry_ingest import success_of
     assert brief_type("bf-map", text) == "build"
     assert success_of("work", "build", True, "no-change", text, "", report=False, expected=False) is False
+
+
+def test_deeply_nested_continue_briefs_do_not_recurse_to_death():
+    block = "Continue bf-deep: your worktree already holds the commits.\nOriginal brief:\n"
+    assert brief_type("bf-deep-cont", block * 1200 + "Fix the parser.\n") == "build"
+    assert brief_type("bf-deep-cont", block * 40 + "Review the diff of branch Y. VERDICT: land or fix\n") == "review"
+    inner = "Continue bf-x: keep going.\nOriginal brief:\nReview the diff of branch Y. VERDICT: land or fix\n"
+    assert brief_type("bf-x-cont", inner) == "review"

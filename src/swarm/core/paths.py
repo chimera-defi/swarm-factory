@@ -1,7 +1,7 @@
 """Where the swarm's code is (CODE) and where its state is (ROOT): queue, history and logs live in ROOT.
 The same directory in a plain checkout. A release made by deploy carries a STATE_ROOT file naming the state directory. Installed as a wheel, CODE is the
 package folder and ROOT is swarm-factory in the user's state folder. SWARM_ROOT overrides all of them."""
-import json, os, pathlib, re, subprocess, sys, threading
+import json, os, pathlib, re, subprocess, sys, threading, time
 
 _PKG = pathlib.Path(__file__).resolve().parents[1]
 WHEEL = _PKG.parent.name != "src"   # a checkout, a release and a box copy all hold src/swarm
@@ -32,6 +32,21 @@ def state_root(code=CODE):
 
 
 ROOT = state_root()
+
+_QUOTA_REPORTS = {}   # reports dir -> (mtime_ns, names): it holds thousands of job files and every pick listed it several times
+
+
+def quota_reports(root):
+    """The reports/QUOTA_CHROME_*.md files of root, listed again only when the directory's mtime moves."""
+    d = pathlib.Path(root) / "reports"
+    try: m = d.stat().st_mtime_ns
+    except OSError: return []
+    hit = _QUOTA_REPORTS.get(str(d))
+    if not hit or hit[0] != m:
+        try: hit = (m, [n for n in os.listdir(d) if n.startswith("QUOTA_CHROME_") and n.endswith(".md")])
+        except OSError: return []
+        if time.time_ns() - m > 50_000_000: _QUOTA_REPORTS[str(d)] = hit   # a second write inside one clock tick keeps the mtime
+    return [d / n for n in hit[1]]
 
 
 def installed():

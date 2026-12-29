@@ -1,7 +1,7 @@
 """The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. swarm.app injects the names this one may not import."""
 import os, pathlib, re, shlex, shutil, subprocess, time
 
-from swarm.core import config, history, settings
+from swarm.core import brief as _brief, config, history, settings
 from swarm.core.landing import proof, ready as _rd, restack, state as landing_state
 from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
@@ -149,25 +149,13 @@ def _base_tid(tid, root=None):
     return job_of(root or ROOT, tid, re.compile(r"(-(?:cont|retry\d*|r\d+|rq))+$"))   # a -t<date> stamp is another day's job, not a round
 
 def _resolver_id(tid):
-    """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res-...
+    """The brief that resolves this job's conflict. A resolver whose own branch conflicts is asked again under the same name, never res-res- or res-a--b (intake refuses '--'); runs of dashes collapse.
     Only for naming: jobs may really be called res-x, so the prefix says nothing about whose verdict or review applies."""
-    return "res-" + re.sub(r"^(?:res-)+", "", tid)
+    return landing_state.norm_tid("res-" + landing_state.resolver_name_tid(tid))
 
 def _review_header(root, tid):
     """The brief's `review:` header value (none/owner) for tid or its logical base, else ""."""
-    root = pathlib.Path(root); seen = set()
-    for bid in dict.fromkeys(x for x in (tid, _base_tid(tid)) if x):
-        for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
-            try: text = (root / d / f"{bid}.md").read_text(errors="replace")
-            except OSError: continue
-            for line in text.splitlines():
-                if not line.strip(): continue
-                m = re.match(r"([A-Za-z][\w-]*):[ \t]*(.*?)[ \t]*$", line)
-                if not m or m[1].lower() not in _HEADER_KEYS: break
-                if m[1].lower() == "review":
-                    if v := m[2].strip().lower(): seen.add(v)
-                    break
-    return "owner" if "owner" in seen else "none" if "none" in seen else ""
+    return _brief.brief_review(root, tid)
 
 
 def _review_none(root, tid):

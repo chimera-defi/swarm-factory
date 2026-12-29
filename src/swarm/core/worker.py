@@ -468,6 +468,8 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
         if cancel_requested(tid): return None, ("cancelled", "-", log.name)
         if tpath:
             label = "fail key-in-diff" if key_in_tree(tree, pools.key_forms([lane])) else "fail priv-report-in-diff" if priv_report_in_tree(tree) else ""
+            if label == "fail priv-report-in-diff" and drop_report(tree, tid, (task.get("opts") or {}).get("output"), start):
+                note(lane, tid, "report saved", "dropped from the branch, other commits kept"); label = ""
             if label:
                 _execute.reset_tree(tpath, base); note(lane, tid, label, "branch reset to base")
                 key_leaked |= label == "fail key-in-diff"; priv_reported |= label == "fail priv-report-in-diff"   # a retry never clears an earlier leak
@@ -648,7 +650,7 @@ def _claim(lane, provider):
         tool = tools.of(_lane_conf(lane)); used_up = tool.plan_stop and not _run.devin_ok(lane)
         hold = bool(_lane_conf(lane).get("boxes_only")) or ((_run.host_hold(lane) or _run.host_full() or _run.draining() == "restart") and tool.checkout) or used_up
         task = _run.take(lane, True) if sum(active.values()) < _run.TOTAL and active[lane] < (slots if pools.pooled(lane) else max(slots, lanes[lane][3])) else None
-        boxed, host_wait = bool(task), _run.start_due.get("host", 0) - time.time()
+        sbx, host_wait = bool(task), _run.start_due.get("host", 0) - time.time()
         if not task and room:
             if hold:
                 task = _run.box_take(lane)
@@ -657,10 +659,10 @@ def _claim(lane, provider):
                 if not task and host_wait <= 0 and not _lane_conf(lane).get("boxes_only") and not used_up and not _run.host_hold(lane) and not _run.host_full():
                     task = _run.take(lane)   # held by a restart drain only: take() gives just what a running job waits for
             elif host_wait <= 0: task = _run.take(lane)
-            elif _run.offload_why(lane): task = _run.box_take(lane, _run.SPACING)
-            boxed = bool(task and task.get("box_only"))
+            elif _run.box_guards(lane) or _run.offload_why(lane): task = _run.box_take(lane, _run.SPACING)
         now = time.time()   # taking a brief can take seconds: the spacing and the wait before the next look count from here
         if task:
+            boxed = sbx or bool(task.get("box_only")) or bool(_run.offload_why(lane, task))
             with pools.lock: active[lane] += 1
             _run.start_due[provider] = now + max(_run.SPACING, settings.lane(_lane_conf(lane), "spacing_s"))
             if not boxed: _run.start_due["host"] = now + _run.SPACING
@@ -1016,13 +1018,62 @@ def key_in_tree(tree, keys):
             if any(k.encode() in data for k in keys): return True
         except OSError: pass
     return False
-def priv_report_in_tree(tree):
+def _changed_names(tree):
     base_ = _tree_base(tree)
-    if base_ is None: return False
+    if base_ is None: return []
     names = [n for n in (git(tree[1], "diff", "--name-only", "--diff-filter=d", "-z", f"{base_}..HEAD") or "").split("\0") if n]   # d: removing a report leaks nothing
     names += [n for n in (git(tree[1], "diff", "--name-only", "--diff-filter=d", "-z", base_) or "").split("\0") if n]
     names += [n for n in (git(tree[1], "ls-files", "--others", "--exclude-standard", "-z") or "").split("\0") if n]
-    return any(PRIV_REPORT_PATH.search(n) for n in names)
+    return names
+def priv_report_in_tree(tree):
+    return any(PRIV_REPORT_PATH.search(n) for n in _changed_names(tree))
+def drop_report(tree, tid, output, start):
+    """Save each private report the job wrote, then rewrite base..HEAD without it; False (the caller resets) when that fails."""
+    base_, path = _tree_base(tree), pathlib.Path(tree[1])
+    def g(*args, env=None):
+        return subprocess.run(["git", "-C", str(path), *args], capture_output=True, check=True, env={**os.environ, **(env or {})}).stdout
+    def s(*args, **kw): return g(*args, **kw).decode(errors="surrogateescape").strip()
+    index_file = None
+    try:
+        history = g("log", "-m", "--no-renames", "--diff-filter=AM", "--format=", "--name-only", "-z", f"{base_}..HEAD").decode(errors="surrogateescape")
+        names = sorted({n.lstrip("\n") for n in [*_changed_names(tree), *history.split("\0")] if PRIV_REPORT_PATH.search(n.lstrip("\n"))})
+        kept = {n: s("ls-tree", base_, "--", n).split()[:3] for n in names}
+        out = pathlib.Path(os.path.expanduser(output or ""))
+        for n in names:
+            rel = n[PRIV_REPORT_PATH.search(n).start():].lstrip("/")
+            named = out.is_absolute() and str(out).endswith("/" + rel)
+            if named and out.is_file() and out.stat().st_mtime >= start: continue
+            src = path / n
+            if src.is_file() and not src.is_symlink() and src.resolve().is_relative_to(path.resolve()): data = src.read_bytes()
+            elif (last := s("log", "-1", "--format=%H", "--diff-filter=AM", f"{base_}..HEAD", "--", n)): data = g("cat-file", "blob", f"{last}:{n}")
+            else: continue
+            dest = out if named else pathlib.Path(_config.site_path("priv_reports")) / (rel.partition("/")[2] or rel)
+            if dest.exists() and not (dest.is_file() and dest.read_bytes() == data):
+                name, i = dest.name, 1; dest = dest.with_name(f"{tid}-{name}")
+                while dest.exists() and not (dest.is_file() and dest.read_bytes() == data):
+                    i += 1; dest = dest.with_name(f"{tid}-{i}-{name}")
+            dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
+        head, new = s("rev-parse", "HEAD"), {}
+        index = {"GIT_INDEX_FILE": s("rev-parse", "--path-format=absolute", "--git-path", "index.drop-report")}
+        index_file = pathlib.Path(index["GIT_INDEX_FILE"])
+        for c in s("rev-list", "--reverse", "--topo-order", f"{base_}..HEAD").split():
+            g("read-tree", c, env=index)
+            for n, entry in kept.items():
+                if entry: g("update-index", "--add", "--cacheinfo", f"{entry[0]},{entry[2]},{n}", env=index)
+                else: g("update-index", "--force-remove", "--", n, env=index)
+            made = s("write-tree", env=index); old = s("log", "-1", "--format=%P", c).split(); parents = [new.get(p, p) for p in old]
+            if len(old) == 1 and made == s("rev-parse", f"{parents[0]}^{{tree}}"): new[c] = parents[0]; continue
+            an, ae, ad, msg = s("log", "-1", "--format=%an%x00%ae%x00%aI%x00%B", c).split("\0", 3)
+            new[c] = s("commit-tree", made, *(x for p in parents for x in ("-p", p)), "-m", msg,
+                       env={"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae, "GIT_AUTHOR_DATE": ad})
+        g("reset", "-q", new.get(head, head))
+        for n, entry in kept.items():
+            if entry: g("checkout", "-q", base_, "--", n)
+            elif (path / n).parent.resolve().is_relative_to(path.resolve()): (path / n).unlink(missing_ok=True)
+        return not priv_report_in_tree(tree)
+    except (OSError, ValueError, subprocess.CalledProcessError): return False
+    finally:
+        if index_file: index_file.unlink(missing_ok=True)
 def cancel_requested(tid):
     return (ROOT / "live" / f"{tid}.cancel").exists()
 def cancel_why(tid):

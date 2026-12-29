@@ -283,8 +283,8 @@ def test_restart_now_overtakes_a_waiting_restart_which_stands_down(tmp_path, mon
 
     # the waiting restart: --now is coming, is done, or DRAIN was lifted. No second restart, no retry, no new DRAIN
     def now_coming(): (tmp_path / ".restart_pending").write_text("now")
-    def now_done(): (tmp_path / "DRAIN").unlink(); (tmp_path / ".restart_pending").unlink()
-    for overtake in (now_coming, now_done, lambda: (tmp_path / "DRAIN").unlink()):
+    def now_done(): (tmp_path / ".restart_pending").unlink(missing_ok=True)
+    for overtake in (now_coming, now_done, lambda: (tmp_path / ".restart_pending").unlink(missing_ok=True)):
         for drained in (True, False):
             calls.clear(); (tmp_path / ".restart_pending").unlink(missing_ok=True); (tmp_path / "DRAIN").unlink(missing_ok=True)
             monkeypatch.setattr(sw, "drain_wait", lambda: overtake() or drained)
@@ -691,21 +691,23 @@ def test_drain_is_named_as_the_hold_and_no_eta_is_given(swarm_stack, capsys, mon
 
 
 def test_a_waiting_restart_is_not_called_a_manual_drain(swarm_stack, capsys):
+    import os
     st, sw = _held_stack(swarm_stack, {"free": lane()})
-    (st.root / "DRAIN").write_text("restart\n")
+    (st.root / ".restart_pending").write_text(f"{os.getpid()} {int(__import__('time').time() + 1800)}\n")   # a plain restart waits quietly: no DRAIN, no hold
     for out in _three_views(sw, capsys):
-        assert "held: a restart is waiting; only box jobs start until then" in out and "swarm resume" not in out, out
+        assert "held:" not in out and "swarm resume" not in out, out
 
 
-def test_status_names_a_restart_drain_holding_the_queue(swarm_stack, capsys, monkeypatch):
-    import argparse
+def test_status_names_a_restart_waiting_quietly(swarm_stack, capsys, monkeypatch):
+    import argparse, os, time as _time
     st, sw = _held_stack(swarm_stack, {"free": lane()})
-    (st.root / "DRAIN").write_text("restart\n")
-    (st.root / ".restart_pending").write_text("restart drain holding the queue\n")
+    (st.root / ".restart_pending").write_text(f"{os.getpid()} {int(_time.time() + 1800)}\n")
+    (st.root / "taken" / "long.md").write_text("cwd: /tmp\nlane: any\nwork\n")
+    (st.root / "live").mkdir(exist_ok=True); (st.root / "live" / "long.start").write_text(f"{_time.time() - 600}\n")
     monkeypatch.setattr(sw, "sh", lambda *a: "")
     sw.cmd_status(argparse.Namespace(ids=[], json=False, all=False))
     out = capsys.readouterr().out
-    assert "queue held by a restart drain" in out, out
+    assert "a restart is waiting quietly: 1 running job(s) it would cut off" in out, out
 
 
 def test_a_job_every_lane_already_tried_says_so(swarm_stack, capsys):

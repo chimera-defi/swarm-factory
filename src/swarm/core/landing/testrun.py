@@ -23,6 +23,28 @@ _BASE_TID = lambda tid: tid or ""                                     # branch._
 
 _HOST_LOCK = threading.Lock()   # parallel passes still run one test at a time on this host
 GRACE_S = 300   # seconds beyond landing.test_timeout_s that a box may go without progress (a slow upload/boot/test keeps beating): then free the box, not tested
+_TOOL_DIRS = ("~/.local/bin",)   # every install's per-user tool dir; the others are the ~/.../bin folders that site.usual_places names
+
+def _tool_dirs():
+    """The per-user tool dirs, which the service PATH does not carry, that exist: the configured ones first."""
+    places = settings.get("site.usual_places") or []
+    if isinstance(places, str): places = [places]   # one folder written as a string, not a list
+    named = re.findall(r"~/[\w./-]+/bin\b", " ".join(p for p in places if isinstance(p, str)))
+    dirs = [d for d in named if d not in _TOOL_DIRS] + list(_TOOL_DIRS)
+    return [str(d) for d in (pathlib.Path(os.path.expanduser(p)) for p in dict.fromkeys(dirs)) if d.is_dir()]
+
+def _tool_path(base=None):
+    """The PATH a check gets: the per-user tool dirs that exist first, then the inherited PATH."""
+    parts = _tool_dirs()
+    base = os.environ.get("PATH", "") if base is None else base
+    return os.pathsep.join(parts + ([base] if base else []))
+
+def _tool_env():
+    env = dict(os.environ); env["PATH"] = _tool_path(env.get("PATH", "")); return env
+
+def _tool_env_key():
+    """Changes when a test run's tool dirs change, so a cached test failure from the old PATH is run once more."""
+    return ",".join(_tool_dirs())
 
 def _limit():
     return settings.get("landing.test_timeout_s")
@@ -110,7 +132,7 @@ def _remote_cmd(wt):
 def _run_tests_remote(cmd, wt):
     """landing.remote_tests_cmd: it exits as the test did, 124 on a timeout; 2, 3, 75, 126, 127 and signals mean it could not run the test."""
     argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in _remote_cmd(wt)], _limit()
-    try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S)   # a full machine falls back to the host
+    try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())   # a full machine falls back to the host
     except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
     if not r.returncode: return True, tail
@@ -118,7 +140,7 @@ def _run_tests_remote(cmd, wt):
     if r.returncode == 75:
         # the box was busy or just unreachable: boxrun's own word is "run here or retry", so try once more
         # before the host fallback burns the pass serially; a slot freed since the first call is caught here
-        try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S)
+        try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())
         except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
         lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
         if not r.returncode: return True, tail
@@ -168,7 +190,7 @@ def _run_tests_sandbox(cmd, wt):
 def _run_tests_host(cmd, wt):
     limit = _limit()
     try:
-        with _HOST_LOCK: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit)
+        with _HOST_LOCK: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit, env=_tool_env())
     except subprocess.TimeoutExpired: return False, f"timeout {limit} s"
     lines = (r.stdout + r.stderr).strip().splitlines()
     tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
@@ -180,8 +202,11 @@ def _sandbox_drain():
     except Exception: pass
 
 def _box_gap(note):
-    """A failure that says the box lacks a module, tool or git ref; the host's word (marked) is final."""
-    return bool(re.search(r"No module named|No such file or directory|command not found|git <command>|unknown revision|bad revision|Unable to find lockfile", note)) and "(host)" not in note
+    """A failure that says the box lacks a module, tool or git ref; the host's word (marked) is final.
+    Only the note's leading quoted command is dropped (never the result tail): a check's own
+    `echo "... command not found"` is not a gap, but a quoted gap in the output still is."""
+    result = re.sub(r"^(FAIL|NOT TESTED) `[^`]*`", r"\1", note or "")
+    return bool(re.search(r"No module named|No such file or directory|command not found|git <command>|unknown revision|bad revision|Unable to find lockfile", result)) and "(host)" not in result
 
 def _run_tests(cmd, wt):
     start = time.monotonic()

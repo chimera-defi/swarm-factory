@@ -69,7 +69,7 @@ Things people used to do by hand. Each row names a command that already exists.
 | make main live after a merge | `swarm deploy` (undo with `swarm deploy --back`) |
 | test a clean install on another machine, from clone to a merged job | `ssh HOST bash -s < scripts/clean-install.sh` (a script plays the model; it removes what it made) |
 | check the public copy has no private values | `scripts/export.sh OUTDIR` (needs gitleaks; `SWARM_EXPORT_STRICT=1` requires the private config) |
-| apply batched config edits | `swarm restart` (drains first; `--now` kills running jobs) |
+| apply batched config edits | `swarm restart` (waits quietly, starts keep going; `--now` kills running jobs) |
 | find which outside programs are missing | `swarm doctor` (`--install` installs them) |
 | tell owners their READY branches are waiting | `swarm nudge` |
 | find out why jobs failed | `swarm fails --submitter YOU` |

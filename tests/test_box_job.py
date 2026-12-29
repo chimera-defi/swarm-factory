@@ -601,6 +601,69 @@ def test_run_group_boots_once_and_keeps_each_briefs_work_separate(tmp_path, monk
     assert "VERDICT-one" in results[0]["log"] and "VERDICT-two" in results[1]["log"]
 
 
+def test_resumed_group_restores_shared_inputs_for_remaining_members(tmp_path, monkeypatch):
+    import hashlib, shutil
+    repo, wt = _repo_with_worktree(tmp_path)
+    top = _git(repo, "rev-parse", "--show-toplevel")
+    seed = tmp_path / "shared" / "seed.txt"; seed.parent.mkdir(); seed.write_text("seed\n")
+    key = hashlib.sha1(str(top).encode()).hexdigest()[:12]
+    root = pathlib.Path(job.TMP) / "swarm-shared" / key
+    restored = []
+
+    def restore_cmd(k):
+        restored.append(k)
+        dst = root / str(seed).lstrip("/"); dst.parent.mkdir(parents=True, exist_ok=True); dst.write_text(seed.read_text())
+        return "echo '<<<ok>>>'"
+
+    monkeypatch.setattr(job, "_restore_shared_cmd", restore_cmd)
+    monkeypatch.setattr(job, "stage_shared_inputs", lambda *a, **k: pytest.fail("a resumed group must not re-upload shared inputs"))
+    from swarm.core import pools
+    monkeypatch.setattr(pools, "R", {"repos": {"shared_inputs": {top: [str(seed)]}}})
+
+    class Box(FakeBox):
+        release = lambda self, did: None
+
+    head = _git(wt, "rev-parse", "HEAD")
+    st = dict(tid="bj-prev", w=str(wt), branch="lane/job-swarm", head=head, history=False, before=None, installed="", base=head)
+    attach = {"run": st, "group": {"id": "bj", "current": "bj-one", "order": ["bj-one", "bj-two", "bj"]}}
+    jobs = [{"id": "bj-two", "branch": "lane/bj-two-swarm", "cmd": f"echo two=$(cat $SWARM_SHARED{seed})"},
+            {"id": "bj", "branch": "lane/bj-swarm", "cmd": f"echo main=$(cat $SWARM_SHARED{seed})"}]
+    try:
+        rc, _log, _patch, _files, results = job.run_group("box", "bj", str(wt), jobs, 60, backend=Box(), attach=attach)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    assert rc == 0, results
+    assert restored == [key, key], "the resumed group restores the boot's shared snapshot before each member"
+    assert "two=seed" in results[0]["log"] and "main=seed" in results[1]["log"], results
+
+
+def test_grouped_member_longer_than_the_agent37_attach_limit_keeps_a_detached_record(tmp_path, monkeypatch):
+    repo, wt = _repo_with_worktree(tmp_path)
+    calls = []
+
+    class A37Box(FakeBox):
+        __name__ = "swarm.boxes.agent37"
+        release = lambda self, did: None
+
+        def drs(self, did, cmd, timeout=60, env=None, bg=None):
+            calls.append((timeout, bool(bg)))
+            return super().drs(did, cmd, timeout=timeout, env=env)
+
+    monkeypatch.setattr(job.settings, "get", lambda k, default=None: 60 if k == "sandbox.run_timeout_s" else default)
+    head = _git(wt, "rev-parse", "HEAD")
+    st = dict(tid="bj-prev", w=str(wt), branch="lane/job-swarm", head=head, history=False, before=None, installed="", base=head)
+    attach = {"run": st, "group": {"id": "bj", "current": "bj-one", "order": ["bj-one", "bj-two", "bj"]}}
+    starts = []
+
+    def on_start(st_, mid): starts.append((mid, st_["bg"]))
+
+    jobs = [{"id": "bj-two", "branch": "lane/bj-two-swarm", "cmd": "echo two", "timeout": "900"},
+            {"id": "bj", "branch": "lane/bj-swarm", "cmd": "echo main"}]
+    rc, _log, _patch, _files, results = job.run_group("box", "bj", str(wt), jobs, 60, backend=A37Box(), attach=attach, on_start=on_start)
+    assert rc == 0 and [m for m, _ in starts] == ["bj-two"], starts
+    assert [c for c in calls if c[1]] == [(900, True)] and (60, False) in calls, calls
+
+
 class HangBox(FakeBox):
     """drs that never gets a named member's job to run: it answers 124 before anything executes."""
 

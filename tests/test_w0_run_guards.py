@@ -379,6 +379,40 @@ def test_a_job_is_not_told_to_commit_a_private_report(swarm_stack):
     assert "no commit in this worktree" in line and "must commit its report" not in line
 
 
+def test_a_private_report_is_saved_and_dropped_and_the_other_commits_stay(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack(LANES)
+    run = stack.load("run")
+    from swarm.core import worker
+    monkeypatch.setattr(worker._config, "site_path", lambda key: tmp_path / "ledger" / "priv_reports")
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    tree = (str(repo), str(repo), None, base)
+    (repo / "priv_reports" / "B").mkdir(parents=True); (repo / "priv_reports" / "B" / "x.md").write_text("found\n")
+    (repo / "code.py").write_text("x = 1\n")
+    git(repo, "add", "-f", "code.py", "priv_reports/B/x.md"); git(repo, "commit", "-qm", "fix and report")
+    (repo / "priv_reports" / "y.md").write_text("only\n")
+    git(repo, "add", "-f", "priv_reports/y.md"); git(repo, "commit", "-qm", "report only")
+    (repo / "priv_reports" / "z.md").write_text("untracked\n"); (repo / "wip.py").write_text("y = 2\n")
+    assert run.drop_report(tree, "j1", None, 0)
+    assert git(repo, "log", "--format=%s", f"{base}..HEAD").split("\n")[0].strip() == "fix and report"
+    assert git(repo, "log", "--format=", "--name-only", f"{base}..HEAD").split() == ["code.py"]
+    assert (repo / "wip.py").is_file() and not (repo / "priv_reports" / "z.md").exists()
+    saved = tmp_path / "ledger" / "priv_reports"
+    assert [(saved / n).read_text() for n in ("B/x.md", "y.md", "z.md")] == ["found\n", "only\n", "untracked\n"]
+
+
+def test_a_dropped_report_goes_to_output_and_never_overwrites_another(swarm_stack, tmp_path, monkeypatch):
+    stack = swarm_stack(LANES)
+    run = stack.load("run")
+    repo = mkrepo(tmp_path / "repo")
+    tree = (str(repo), str(repo), None, git(repo, "rev-parse", "HEAD").strip())
+    out = tmp_path / "ledger" / "priv_reports" / "x.md"
+    out.parent.mkdir(parents=True); out.write_text("older\n")
+    (repo / "priv_reports").mkdir(); (repo / "priv_reports" / "x.md").write_text("new\n")
+    assert run.drop_report(tree, "j2", str(out), time.time() + 60)
+    assert out.read_text() == "older\n" and (out.parent / "j2-x.md").read_text() == "new\n"
+
+
 def test_the_prompt_names_the_exact_output_path(swarm_stack, monkeypatch):
     monkeypatch.setitem(settings.SETTINGS, "privacy.markers", ({"private-folder": r"/agents/[^/\s]+/private\b"}, ""))
     run = swarm_stack(LANES).load("run")

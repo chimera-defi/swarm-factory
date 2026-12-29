@@ -1,6 +1,7 @@
 """Class every dropped.tsv row (landed, replaced, waiting, LOST, operator, closed): the table of `swarm drops` and the redo briefs for LOST work."""
 
 import bisect, concurrent.futures, datetime as dt, functools, os, pathlib, re, time
+from swarm.core.landing import state as _landing_state
 from swarm.core.requeue import (  # noqa: F401 (the audit and its hooks are one surface to callers)
     PLACES, _HOOKS, _branch_name, _status, action_lines, base, branch_names, by_base, git_text, known_ids, lp, normalize_header_order, read_briefs, repair_legacy, repo_candidates, requeue_needs, scan, source_record, status_events, successor_job)
 
@@ -34,7 +35,7 @@ def _canon_brief(n):
     t = _brief_id(n)
     while (x := _PREFX.sub("", _CHAINX.sub("", t))) != t:
         t = x
-    return t
+    return _landing_state.norm_tid(t)
 
 
 def _is_succ(c, o):
@@ -267,8 +268,8 @@ def _drop_events(events):
 
 def _branches_for(node, mrecs):
     raw = _brief_id(node)
-    tid = _PREFX.sub("", raw) if raw.startswith(("rv-", "rv2-", "res-", "resb-", "rb-", "rbb-")) else raw
-    out = [f"lane/{x}-{s}" for x in (raw, tid) for s in ("swarm", "train", "rs")]
+    tid = _landing_state.resolver_tid(raw) if raw.startswith(("rv-", "rv2-", "res-", "resb-", "rb-", "rbb-")) else _landing_state.norm_tid(raw)
+    out = [f"lane/{x}-{s}" for x in dict.fromkeys((raw, tid)) for s in ("swarm", "train", "rs")]
     for rec in mrecs:
         out += ([_branch_name(b)] if (b := rec["header"].get("branch")) else []) + [
             _branch_name(b) for b in branch_names(rec) if _branch_name(b).startswith("lane/")

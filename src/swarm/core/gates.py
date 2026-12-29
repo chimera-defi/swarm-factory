@@ -11,6 +11,7 @@ from swarm.core.brief import without_retry_note
 from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
 from swarm.core.boxcmd import box_cmd
+from swarm.core.landing import state as _landing_state
 
 _run = None   # the runner module, set by configure: this module may not import it
 RULINGS = None   # routing.RULINGS, taken at configure: run.RULINGS reads and patches it
@@ -413,7 +414,7 @@ REQUEUE_ROUNDS = re.compile(r"(?:-again\d*|-cont|-retry|-rq)+$")
 def requeue_target(tid):
     """The build id whose branch a retry/continuation of tid carries: the reviewed/resolved target of an rv-/rb-/res- job,
     else tid itself with its -cont/-again/-retry/-rq rounds stripped."""
-    return REQUEUE_ROUNDS.sub("", REQUEUE_TARGET_PREFIX.sub("", tid or "").removesuffix("-nodiff"))
+    return REQUEUE_ROUNDS.sub("", _landing_state.resolver_tid(tid or "").removesuffix("-nodiff"))
 
 
 REDO_MARK = re.compile(r"(?m)^Redo after drop \(LOST\):")   # dropped.build_redo writes it into the -again brief
@@ -422,13 +423,13 @@ REDO_MARK = re.compile(r"(?m)^Redo after drop \(LOST\):")   # dropped.build_redo
 def dropped_target(tid, target, body="", root=None):
     """True when the build this job carries on was dropped. A redo queued after a drop, and its review or retry, stands on its own: only a drop of the redo itself counts."""
     root, strip = pathlib.Path(root or _run.ROOT), REQUEUE_ROUNDS
-    own = re.sub(r"(?:-cont|-retry|-rq)+$", "", REQUEUE_TARGET_PREFIX.sub("", tid).removesuffix("-nodiff"))
+    own = re.sub(r"(?:-cont|-retry|-rq)+$", "", _landing_state.resolver_tid(tid or "").removesuffix("-nodiff"))
     if m := re.search(re.escape(target) + r"-again\d*$", own): own = m[0]   # rb-<repo>-X-again
     if REDO_MARK.search(body or "") or REDO_MARK.search(_run.land_ready.landing_state.brief_text(root, own)):
         if not re.search(r"-again\d*$", own): return False
         target, strip = own, re.compile(r"(?:-cont|-retry|-rq)+$")
     if {target, f"lane/{target}-swarm"} & _run.land_ready.dropped_branches(root): return True
-    return any(c.status == "dropped" and c.job_id and not REQUEUE_TARGET_PREFIX.match(c.job_id) and strip.sub("", c.job_id.removesuffix("-nodiff")) == target
+    return any(c.status == "dropped" and c.job_id and not REQUEUE_TARGET_PREFIX.match(c.job_id) and _landing_state.norm_tid(strip.sub("", c.job_id.removesuffix("-nodiff"))) == _landing_state.norm_tid(target)
                for c in _history.rows(_history.status_file(root)))
 
 

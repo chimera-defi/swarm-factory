@@ -179,6 +179,7 @@ def stats_build(root=None, cfg=None, now=None):
         wide = query_rows(con, f"SELECT lane, job, coalesce({T.success_sql()},0), landed, cost_usd, tps, tokens_in, tokens_out, ended, fail_cause FROM jobs WHERE ended>=? AND ended<=?", (iso_minute(now - dt.timedelta(days=31)), iso_minute(now)))
         rows = [r for r in wide if r[8] >= since]
         first = dict(query_rows(con, "SELECT lane, min(ended) FROM jobs GROUP BY lane"))
+        claude_sessions = query_rows(con, "SELECT coalesce(sum(cost_usd),0) FROM claude_usage_proj WHERE day>? AND day<=?", (since[:10], iso_minute(now)[:10]), default=[(None,)])[0][0]
         daycosts = {}
         for ln, d, n, usd, ld, lusd in con.execute("SELECT lane, substr(ended,1,10), count(*), sum(coalesce(cost_usd,0)), sum(coalesce(landed,0)), sum(CASE WHEN coalesce(landed,0)=1 THEN coalesce(cost_usd,0) ELSE 0 END) FROM jobs WHERE ended>=? AND ended<=? GROUP BY 1,2", (since, iso_minute(now))):
             daycosts.setdefault(ln, {})[d] = dict(jobs=n, cost_usd=rnd(usd, 4), cost_per_job=rnd(usd / n, 4) if n else None,
@@ -206,13 +207,14 @@ def stats_build(root=None, cfg=None, now=None):
         c, why_c = cost(lane, L, paid, span, m, costs.get((lane, "spend_7d_usd"), (None, None))[1], parse_ts(first.get(lane)), now, root)
         quota = None if not m or m.get("used_pct") is None else dict(used_pct={w["kind"]: w["used_pct"] for w in m["windows"] if w["used_pct"] is not None}, reading_age_h=rnd(m["age_s"] / 3600) if m.get("age_s") is not None else None, source=m.get("source"))
         row = dict(provider=lane, cap=L.get("cap"), privacy=L.get("privacy"), jobs=len(rs), finished=len(real), successful=ok, success_pct=rnd(100 * ok / len(real)) if real else None,
-                   landed=sum(p[1] for p in paid), tok_s=sp, jobs_per_hour=rate(ends(rs)), quota=quota, cost=c, cost_day=daycosts.get(lane, {}))
+                   landed=sum(p[1] for p in paid), tok_s=sp, jobs_per_hour=rate(ends(rs)), quota=quota, cost=c, cost_day=daycosts.get(lane, {}),
+                   **({"claude_sessions_usd_7d": rnd(claude_sessions, 2)} if L.get("gateway") == "claude" or L.get("tool") == "claude" else {}))
         none = "no jobs in the window" if not rs else None
         missing = dict(privacy=None if L.get("privacy") else "not in the routing config", cap=None if "cap" in L else "not in the routing config", success_pct=None if real else none or "only restarts",
                        tok_s=None if sp["n"] else none or "no successful job recorded a speed", jobs_per_hour=none, quota=None if quota else "no quota reading" if lane in LC else "not in the routing config", cost=why_c)
         providers.append(dict(row, missing={k: v for k, v in missing.items() if v}))
     return dict(as_of=iso_minute(now), window=f"{since} to {iso_minute(now)}", data_from=min((r[8] for r in rows), default=None), data_through=max((r[8] for r in rows), default=None),
-                fleet=dict(jobs=len(rows), jobs_per_hour=rate(ends(rows)), tok_s=speed_of(timed(rows)), agent37_box_spend_7d_usd=costs.get(("agent37", "spend_7d_usd"), (None, None))[1]),
+                fleet=dict(jobs=len(rows), jobs_per_hour=rate(ends(rows)), tok_s=speed_of(timed(rows)), agent37_box_spend_7d_usd=costs.get(("agent37", "spend_7d_usd"), (None, None))[1], claude_sessions_usd_7d=rnd(claude_sessions, 2)),
                 notes=NOTES, providers=providers)
 def stats_markdown(d):
     f = lambda v: "-" if v is None else f"{v:g}"
@@ -223,7 +225,7 @@ def stats_markdown(d):
     for p in d["providers"]:
         t, h, c = p["tok_s"], p["jobs_per_hour"], p["cost"] or {}
         q = " ".join(f"{k} {v:g}" for k, v in p["quota"]["used_pct"].items()) + f" ({f(p['quota']['reading_age_h'])}h old)" if p["quota"] else "-"
-        out.append(f"| {p['provider']} | {f(p['cap'])} | {p['privacy'] or '-'} | {p['jobs']} | {f(p['success_pct'])} | {p['landed']} | {f(t['median'])}/{f(t['p90'])}/{f(t['peak'])} ({t['n']}) | {f(h['avg'])}/{f(h['peak'])} | {q} | {f(c.get('per_finished'))} | {f(c.get('per_success'))} | {f(c.get('per_landed'))} | {', '.join(x for x in (c.get('basis'), c.get('coverage'), c.get('share'), p['missing'].get('cost')) if x)} |")
+        out.append(f"| {p['provider']} | {f(p['cap'])} | {p['privacy'] or '-'} | {p['jobs']} | {f(p['success_pct'])} | {p['landed']} | {f(t['median'])}/{f(t['p90'])}/{f(t['peak'])} ({t['n']}) | {f(h['avg'])}/{f(h['peak'])} | {q} | {f(c.get('per_finished'))} | {f(c.get('per_success'))} | {f(c.get('per_landed'))} | {', '.join(x for x in (c.get('basis'), c.get('coverage'), c.get('share'), p['missing'].get('cost'), None if p.get('claude_sessions_usd_7d') is None else f"Claude sessions telemetry ${p['claude_sessions_usd_7d']:,.2f} over 7d (claude_usage_proj, all projects)") if x)} |")
     return "\n".join(out + [""] + [f"- {n}" for n in d["notes"]]) + "\n"
 def write_stats(root=None, **kw):
     root = pathlib.Path(root or PULSE["ROOT"]); d = stats_build(root, **kw)

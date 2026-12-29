@@ -105,7 +105,7 @@ def tested(root, now, conf=None):
             _bad, _why = _rej.rejected(pathlib.Path(root), repo, _b)
             if _bad: _rejwhy = _why; break
         if _rejwhy and block(f"rejected: {_rejwhy}"): continue
-        if rule not in ("land_skip", "hold", "no-merge", "no-rule") and v.get("src") and OPERATIONAL.match(CHAIN.sub("", re.sub(r"^(?:res-)+", "", tid))) and (git(repo, "diff", "--quiet", f"{main}...{v['src']}") is not None or land_branch._report_only_branch(repo, v["src"], main)) and block("operational report"): continue
+        if rule not in ("land_skip", "hold", "no-merge", "no-rule") and v.get("src") and OPERATIONAL.match(CHAIN.sub("", landing_state.resolver_name_tid(tid))) and (git(repo, "diff", "--quiet", f"{main}...{v['src']}") is not None or land_branch._report_only_branch(repo, v["src"], main)) and block("operational report"): continue
         counts[rule if rule in ("land_skip", "hold", "no-merge", "no-rule") else "owner active" if os.path.realpath(repo) in active else "owner needed"] += 1
         if rule == "no-rule": unruled[repo] += 1
         stamp = git(repo, "show", "-s", "--format=%ct", v.get("src") or next(iter(tips)))

@@ -78,13 +78,12 @@ def test_running_cap_preserves_wip_and_parks(swarm_stack, tmp_path, monkeypatch,
                 cmd=[sys.executable, "-c", script], unit=None, mem=None, tier_plans=[], base_env={}, log=log)
     start = time.time()
     res, early = worker._run_attempt("plain", task, tree, repo, "build", spec, 10)
-    state = "fail priv-report-in-diff" if private else "fail token_cap"
+    state = "fail token_cap"   # a private report is saved and dropped (drop_report), so the cap is the only failure
     assert res is None and early == (state, "30 >= 30 tokens", log.name)
+    assert git(repo, "show", "HEAD:partial") == "work"
     if private:
-        assert git(repo, "rev-parse", "HEAD").strip() == tree[3]
+        assert "priv_reports" not in git(repo, "log", "--format=", "--name-only", f"{tree[3]}..HEAD")
         assert not (repo / "priv_reports/test.md").exists()
-    else:
-        assert git(repo, "show", "HEAD:partial") == "work"
     worker._finish("plain", task, *early, start, slot_release=False)
     assert (root / "queue-parked/j.md").exists()
     assert not list((root / "queue").iterdir())

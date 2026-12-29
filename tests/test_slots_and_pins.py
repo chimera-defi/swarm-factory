@@ -227,34 +227,44 @@ def test_a_restart_drain_keeps_box_starts_and_a_manual_drain_stops_all(swarm_sta
     assert t and t["id"] == "fix-drain" and t["box_only"] and not t["ssh_only"], "the box job starts though load is low and host slots are free"
     old.unlink(); f.write_text(f"cwd: {repo}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(f, (time.time() - 60,) * 2)
     assert claim() is None, "once the jobs from before the drain are done nothing new starts, or one is always setting up and the restart never comes"
+    drain.unlink(); (st.root / ".restart_pending").unlink(missing_ok=True)
+    # a pending plain restart writes no DRAIN: every start keeps going until it fires
+    (st.root / ".restart_pending").write_text(f"{os.getpid()} {int(time.time() + 1800)}\n")
+    old.write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
+    repo2 = mkrepo(tmp_path / "repo2")
+    g = st.root / "queue" / "fix-quiet.md"
+    g.write_text(f"cwd: {repo2}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(g, (time.time() - 60,) * 2)
+    t = claim()
+    assert t and t["id"] == "fix-quiet" and not t.get("box_only"), "a host start goes while the restart waits quietly"
+    assert r.group_claim("free", {"id": "x", "cwd": str(repo), "brief": "b", "opts": {}}, most=4) != [], "a grouped start goes too"
 
 
 @pytest.mark.parametrize("waited_s", [0, 7200])
 def test_a_steady_supply_of_briefs_cannot_starve_a_waiting_restart(swarm_stack, tmp_path, monkeypatch, waited_s):
-    """27 Dec: SSH-box starts resumed after 10 minutes, the restart had to wait for each of them, and it was put off for 70 minutes."""
+    """27 Dec: the drain held starts, so a steady supply put the restart off for 70 minutes. A pending plain restart writes no DRAIN: starts keep going and only jobs from before the quiet wait hold it."""
     st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=9)})
     r = st.load("run"); cli = st.load("swarm.cli")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: False)
     monkeypatch.setattr(r.sandbox_ssh, "available", lambda: True); monkeypatch.setattr(r.sandbox_ssh, "slot_free", lambda: True); monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda p: True)
     old = st.root / "taken" / "old.md"; old.write_text(f"cwd: {tmp_path}\nlane: any\n\nwork\n")
-    drain = st.root / "DRAIN"; drain.write_text("restart\n"); since = time.time() - waited_s; os.utime(drain, (since,) * 2)
+    since = time.time() - waited_s
+    (st.root / ".restart_pending").write_text(f"{os.getpid()} {int(time.time() + 1800)}\n")
+    (st.root / ".restart_since").write_text(f"{since}\n")   # the quiet wait started then: jobs after it are not waited for
     live = st.root / "live"; live.mkdir(exist_ok=True); (live / "old.start").write_text(f"{since - 60}\n")
     def claim(n):   # there is always one more brief waiting
         f = st.root / "queue" / f"new-{n}.md"; f.write_text(f"cwd: {mkrepo(tmp_path / f'repo{n}')}\nlane: any\n\nFix a.txt and commit.\n"); os.utime(f, (time.time() - 60,) * 2)
         r.look_after.clear(); r.start_due.clear(); r.cooling.clear()
         if t := r._claim("free", "g"):
-            assert t["box_only"], "a host start would hold the restart until it ends"
             r._launch("free", t)
         return t
     def record(t): r._save_box("free", t, "job1.ab.x", time.time(), {"bg": "/tmp/bg", "end": time.time() + 60, "run": {"installed": ""}}, "ssh")
     first = claim(1); record(first)
     second = claim(2)
-    assert second, "the box keeps working while an old job holds the restart"
+    assert second, "starts keep going while an old job holds the restart"
+    assert cli.restart_waits(cli.drain_since()) == ["old"], "only the job from before the quiet wait holds it"
     old.unlink()
-    assert claim(3) is None and cli.restart_waits() == [second["id"]], "nothing new starts, so only the job still setting up is waited for"
-    record(second)
-    assert claim(4) is None and cli.restart_waits() == [], "the restart goes through"
+    assert cli.restart_waits(cli.drain_since()) == [], "the restart goes through while the supply keeps starting"
 
 
 def test_a_box_job_starting_during_the_drain_does_not_hold_a_waiting_restart(swarm_stack, tmp_path):
@@ -1012,6 +1022,39 @@ def test_under_the_load_hold_a_lane_still_takes_a_brief_a_box_can_run(swarm_stac
     task = worker._claim("free", "g")
     assert task and task["id"] == "fix-1" and task["box_only"]
     assert "host" not in r.start_due, "a box start does not use up the host's start gap"
+    r.active["free"] = 0
+
+
+def test_a_box_eligible_start_taken_normally_does_not_use_the_host_gap(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)}, tick={"offload_load": 99, "offload_jobs": 99, "daily_usd": 10}, sandbox={"provider": ["agent37"]})
+    r, worker = st.load("run"), st.load("swarm.core.worker"); r.SPACING = 10
+    repo = mkrepo(tmp_path / "repo")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True); monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    monkeypatch.setattr(os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    r.active["free"] = 0; r.look_after.clear(); r.start_due.clear(); r.HOST.clear()
+    task = {"id": "fix-1", "cwd": str(repo), "brief": "Fix the parser bug in a.txt and commit.\n", "opts": {}, "file": repo / "q.md"}
+    monkeypatch.setattr(r, "take", lambda lane, sbx_only=False: None if sbx_only else task)
+    got = worker._claim("free", "g")
+    assert got and got["id"] == "fix-1"
+    assert r.start_due["g"] > time.time(), "provider spacing still applies"
+    assert "host" not in r.start_due, "a brief the box will run does not use up the host's start gap"
+    r.active["free"] = 0
+
+
+def test_box_eligible_work_starts_during_the_host_start_gap(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)}, tick={"offload_load": 99, "offload_jobs": 99, "daily_usd": 10}, sandbox={"provider": ["agent37"]})
+    r, worker = st.load("run"), st.load("swarm.core.worker"); r.SPACING = 10
+    repo = mkrepo(tmp_path / "repo")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False); monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True); monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    monkeypatch.setattr(os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    r.active["free"] = 0; r.look_after.clear(); r.start_due.clear(); r.HOST.clear()
+    r.start_due["host"] = time.time() + 10
+    task = {"id": "fix-1", "cwd": str(repo), "brief": "Fix the parser bug in a.txt and commit.\n", "opts": {}, "file": repo / "q.md"}
+    monkeypatch.setattr(r, "take", lambda lane, sbx_only=False, box=False, floor=False: task if box else None)
+    got = worker._claim("free", "g")
+    assert got and got["id"] == "fix-1" and got["box_only"], "a free box starts the box-eligible brief during the host start gap"
     r.active["free"] = 0
 
 

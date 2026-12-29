@@ -547,6 +547,8 @@ def lane_target(R, lane):
     return 0.5
 
 REVIEW_ID_PREFIXES = ("rv", "hamster-rv", "sec-", "hunt-")
+_HEADERS_RE = re.compile(r"((?:\w+:[^\n]*\n)+)")
+_ORIGINAL_BRIEF_RE = re.compile(r"\nOriginal brief:\n")
 RESOLVER_ID_PREFIXES = ("res-", "resb-", "rb-", "rbb-")
 _CHANGE_RE = re.compile(r"(?:^|[.!?]\s+)(?:please\s+)?(?:implement|fix|add|build)\b", re.I)
 _FIRST_REVIEW_RE = re.compile(r"^(?:\d+[.)]\s*)?(?:please\s+|kindly\s+)?(?:re-)?review\b|^audit\b", re.I)
@@ -561,14 +563,18 @@ def _paths_code(headers):
     return False
 
 def brief_type(job, text):
-    hm = re.match(r"((?:\w+:[^\n]*\n)+)", text)
-    headers = hm.group(1) if hm else ""
-    body = text[len(headers):][:800]
-    first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
-    if first.startswith("Continue ") and (m := re.search(r"\nOriginal brief:\n", text or "")):
-        return brief_type(re.sub(r"(?:-cont|-retry\d*|-rq\d*)+$", "", str(job or "")), text[m.end():])
-    if str(job or "").startswith(REVIEW_ID_PREFIXES): return "review"
-    if str(job or "").startswith(RESOLVER_ID_PREFIXES): return "build"
+    job, pos = str(job or ""), 0
+    while True:
+        hm = _HEADERS_RE.match(text, pos)
+        headers = hm.group(1) if hm else ""
+        body = text[pos + len(headers):][:800]
+        first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        m = _ORIGINAL_BRIEF_RE.search(text, pos) if first.startswith("Continue ") else None
+        if not m: break
+        pos = m.end()
+        job = re.sub(r"(?:-cont|-retry\d*|-rq\d*)+$", "", job)
+    if job.startswith(REVIEW_ID_PREFIXES): return "review"
+    if job.startswith(RESOLVER_ID_PREFIXES): return "build"
     frame = re.search(r"(?mi)^frame:[ \t]*(\w+)", headers)
     if frame and frame[1].lower() in ("build", "review", "rv", "scan", "plan"): return "review" if frame[1].lower() == "rv" else frame[1].lower()
     if re.search(r"(?mi)^by:[ \t]*review-fix\b", headers): return "build"

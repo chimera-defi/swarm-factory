@@ -534,9 +534,10 @@ def lane_facts(st, R, cfg, now, waiting, stuck, *, env):
         if n in spikes and not off:
             stay = stay or spikes[n]
             if to >= was: hi = min(hi, max(1, cap - max(1, cap // 3)))   # gives up a third, once per reversal_s
+        prov = _as_int(v["provider_max_concurrency"], hi) if v.get("provider_max_concurrency") is not None else None
         facts[n] = Lane(cap, min(lo, cap) if tried else lo, max(lo, min(hi, cfg["ceiling"], _onset(n, env) or hi)), off, stay, stuck and busy[n] < cap and n not in started,
                         waiting and busy[n] >= cap, quota_ahead(R, n, now, cfg["stale_s"], env=env), landed.get(n, 0), v.get("plan_usd") or 0,
-                        runmod.LANES[n][2] if n in runmod.LANES else False, (to > was) - (to < was), active=busy[n])
+                        runmod.LANES[n][2] if n in runmod.LANES else False, (to > was) - (to < was), active=busy[n], provider_max_concurrency=prov)
     return facts
 
 

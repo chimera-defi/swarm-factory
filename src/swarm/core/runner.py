@@ -92,7 +92,10 @@ def worker_guard(lane):
         worker(lane)
     except BaseException as e:
         threading.current_thread().crashed = True
-        note("-", lane, "worker died", f"{type(e).__name__}: {e}"[:120])
+        import traceback
+        tb = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+        row = " ".join(pools.scrub(f"{type(e).__name__}: {e}\n{tb}").split())[-4000:]
+        note("-", lane, "worker died", row)
 
 
 def watchdog_ping():
@@ -110,6 +113,7 @@ def serve():
     threads, seen, next_reviews = {}, ROUTING.stat().st_mtime, 0.0
     while True:
         watchdog_ping()
+        deploy.sync_hold()
         nowt = time.time()
         if nowt >= next_reviews:
             try:
@@ -157,6 +161,7 @@ def main():
     threading.Thread(target=_execute.stop_watch, daemon=True).start()
     for d in (QUEUE, TAKEN, DONE, OUT, WORK): d.mkdir(parents=True, exist_ok=True)   # the runner may start before any add, on a new state folder
     deploy.mark_running()
+    deploy.mark_started(); deploy.sync_hold()
     sandbox.cleanup_snaps()
     sandbox_a37._load(_offload.attach_boxes("agent37"))   # adopt boxes a previous process left; those with a recorded job stay with it
     sandbox_a37.QUEUE_WORK = lambda: any(QUEUE.glob("*.md"))

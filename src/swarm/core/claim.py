@@ -275,7 +275,7 @@ def drain_limit():
     except (OSError, ValueError, TypeError, SystemExit): return DRAIN_LIMIT
 
 def draining(root=None):
-    """"" for no DRAIN; "restart" for a waiting restart (box jobs still start: the next runner adopts them); "manual" stops every start."""
+    """"" for no DRAIN (a waiting plain restart writes none: starts keep going until it fires); "restart" for a leftover restart drain; "manual" stops every start."""
     r = pathlib.Path(root) if root else _run.ROOT
     try: txt = (r / "DRAIN").read_text(errors="replace").strip()
     except FileNotFoundError: return ""

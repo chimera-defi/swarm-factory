@@ -550,6 +550,19 @@ def test_a_review_branch_with_code_commits_lands_the_fix_not_the_builders_sha(sw
     assert not (repo / "reports" / "RV_rprep.md").exists()
     assert train_state(root, "lane/rprep-swarm")["state"] == "merged"
 
+@pytest.mark.parametrize("tid", ["x-retry2", "x-r2", "x-t2", "x-r2-retry2-cont"])
+def test_review_owner_inherited_by_numbered_jobs(swarm_stack, tid):
+    root = swarm_stack({"plain": lane()}).root
+    from swarm.addons import unlanded
+    from swarm.core import reviews
+
+    (root / "done" / "x.md").write_text("review: owner\nBuild.\n")
+    (root / "queue" / f"{tid}.md").write_text("review: none\nContinue.\n")
+    assert branch._review_owner(root, tid)
+    assert unlanded._review_owner(root, tid)
+    assert reviews.brief_review(tid, root) == "owner"
+
+
 def test_review_owner_branch_never_lands_and_its_resolver_carries_owner(swarm_stack, tmp_path):
     """review: owner is never merged by the train; status names its owner; a resolve brief for it keeps review: owner."""
     M, root, repo = _train(swarm_stack, tmp_path, [("c.txt", LINES)])

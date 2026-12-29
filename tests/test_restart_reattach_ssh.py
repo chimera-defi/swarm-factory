@@ -195,3 +195,27 @@ def test_two_processes_share_the_file_of_leased_ids(tmp_path, monkeypatch):
     monkeypatch.setattr(ssh, "_jobctl", lambda *a: ssh._record("job7.cc.new"))
     assert ssh.release_leftovers(tmp_path, keep={left[0]}) == (len(left) - 1, [])
     assert (tmp_path / "ssh_dids").read_text().split() == [left[0], "job7.cc.new"], "a lease taken during the cleanup stays on file"
+
+
+def test_a_restart_takes_over_the_ssh_box_group_that_still_runs(rig):
+    """A grouped box run keeps one record; after a restart the runner attaches its running member and finishes the group on the same box."""
+    put_brief(rig.root / "queue", "work", rig.repo, "Add two lines to a.txt and commit it.", "", age=120)
+    put_brief(rig.root / "queue", "work2", rig.repo, "Add one more line to the file and commit it.", "", age=110)
+    rig.old = threading.Thread(target=rig.run.worker, args=("free",), daemon=True); rig.old.start()
+    assert wait_for(rig.ran.exists), rows_for(rig.run, "work")
+    assert rig.launched.wait(5), "the runner never finished its launch call"
+    assert wait_for(lambda: any((rig.root / "live").glob("*.box.json")), secs=5), "the group has a box record"
+    assert wait_for(rig.committed.exists, secs=5), "the first group member never made its commit"
+    rec = __import__("json").loads(next((rig.root / "live").glob("*.box.json")).read_text())
+    assert rec.get("group") and len(rec["group"].get("order", [])) == 2 and rec["group"].get("current") in ("work", "work2"), rec
+    rig.stop()
+    assert not rig.rows("stopped"), "the grouped run is left for the next runner"
+    assert not rig.released, "the lease of the running group is kept"
+    rig.start()
+    assert not (rig.root / "queue" / "work.md").exists() and not (rig.root / "queue" / "work2.md").exists()
+    rig.go.touch()
+    assert wait_for(lambda: rig.rows("ok", "work") and rig.rows("ok", "work2")), rows_for(rig.run, "work")
+    assert wait_for(lambda: (rig.root / "done" / "work.md").exists() and (rig.root / "done" / "work2.md").exists())
+    assert len(rig.dids) == 1, "the group ran once on one lease"
+    assert rig.ran.read_text().count("x\n") == 2, rig.ran.read_text()
+    assert not list((rig.root / "live").glob("*.box.json"))

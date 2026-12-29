@@ -71,8 +71,16 @@ def _usage_row(root, gw, need=()):
     if vals is None or any(not math.isfinite(x) or (k != "balance" and not 0 <= x <= 1) for k, x in vals.items()): return None
     return (int(p[0]), vals) if all(k in vals for k in need) else None
 
+_HOLDS = {}   # pauses.json -> ((mtime_ns, size), holds): read once per POOL_USAGE row otherwise
+
 def _hold_until(root, L, now):
-    try: h = float((json.loads((pathlib.Path(root) / "pauses.json").read_text()).get("holds") or {}).get(L.get("gateway")) or 0)
+    p = pathlib.Path(root) / "pauses.json"
+    try:
+        s = p.stat(); key = (s.st_mtime_ns, s.st_size, s.st_ino); hit = _HOLDS.get(str(p))
+        if not hit or hit[0] != key:
+            hit = (key, json.loads(p.read_text()).get("holds") or {})
+            if time.time_ns() - s.st_mtime_ns > 50_000_000: _HOLDS[str(p)] = hit   # as in paths.quota_reports
+        h = float(hit[1].get(L.get("gateway")) or 0)
     except (OSError, ValueError, TypeError, AttributeError): return 0
     return h if h > now else 0
 
@@ -141,7 +149,7 @@ def no_api_lanes(root, cfg=None):
 
 def _report_rows(root, lanes, now):
     """Newest QUOTA_CHROME report mapped to configured lanes: (file, [(lane, row)])."""
-    has = any(pathlib.Path(root).glob("reports/QUOTA_CHROME_*.md"))   # no report, no add-on code: core picks read quota too
+    has = bool(_paths.quota_reports(root))   # no report, no add-on code: core picks read quota too
     f, rows = _providers().quota_report_rows(root, now) if _providers and has else (None, [])
     provider = {}
     if rows:
@@ -241,7 +249,7 @@ def _quota_source_key(root, cfg):
         # whole seconds still turn any row update into a miss at the next call, never later than a second after it
         try: s = p.stat(); return int(s.st_mtime)
         except OSError: return None
-    reps = tuple(sorted((p.name, mt(p)) for p in (root / "reports").glob("QUOTA_CHROME_*.md")))
+    reps = tuple(sorted((p.name, mt(p)) for p in _paths.quota_reports(root)))
     return (str(root), mt(root / "METERS.md"),
             mt(root / "meters.json"), mt(root / "POOL_USAGE.tsv"), mt(root / "pauses.json"),
             mt_sec(root / _db), mt_sec(root / (_db + "-wal")), reps, repr(cfg.get("lanes")), repr(cfg.get("quota")))

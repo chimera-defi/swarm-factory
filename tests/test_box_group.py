@@ -44,7 +44,6 @@ def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack
         return True
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
         return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
 
@@ -106,7 +105,6 @@ def _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=None, spy
         return True
 
     def plain(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
         return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
 
@@ -190,7 +188,6 @@ def test_group_member_result_lands_before_the_next_job_starts(swarm_stack, tmp_p
     events = []
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         if "T0=$(date +%s)" in cmd:
             for marker in ("VERDICT-one", "VERDICT-two", "VERDICT-three"):
                 if marker in cmd:
@@ -265,7 +262,6 @@ def test_group_raise_during_last_job_keeps_delivered_members_finished_and_releas
     finishes = []
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         if "T0=$(date +%s)" in cmd and "VERDICT-one" in cmd:
             raise RuntimeError("box blew up on the primary")
         r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
@@ -306,7 +302,6 @@ def test_group_member_result_holding_a_key_is_refused_and_not_written(swarm_stac
     finishes = []
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
         return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
 
@@ -343,7 +338,6 @@ def test_group_primary_still_gets_its_own_log_patch_and_transcript(swarm_stack, 
     starts = []
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("this short test run must stay attached")
         if "T0=$(date +%s)" in cmd:
             for marker in ("VERDICT-one", "VERDICT-two"):
                 if marker in cmd:
@@ -472,7 +466,6 @@ def test_shared_inputs_one_upload_and_pristine_between_members(swarm_stack, tmp_
         return True
 
     def drs(did, cmd, timeout=300, env=None, bg=None):
-        if bg: raise AssertionError("attached only")
         r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
         return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
 

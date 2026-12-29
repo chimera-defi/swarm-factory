@@ -60,13 +60,16 @@ def _brief_base(stem):
 
 def _brief_for_branch(stem, text, branch, t, fam):
     if re.search(rf"(?<![\w./-]){re.escape(branch)}(?![\w./-])", text): return True
+    norm = landing_state.norm_tid
+    ct, cf = norm(t), norm(fam)
     base = _brief_base(stem)
-    if base in (t, fam): return True
-    if base.startswith(("rv-", "rv2-")) and _brief_base(re.sub(r"^rv2?-", "", base)) in (t, fam): return True
+    if base in (t, fam) or norm(base) in (ct, cf): return True
+    if base.startswith(("rv-", "rv2-")) and norm(_brief_base(re.sub(r"^rv2?-", "", base))) in (ct, cf): return True
     if stem.startswith(("rbb-", "rb-", "res-", "resb-", "req-")):
         rest = re.sub(r"(-r?\d+)$", "", _brief_base(re.sub(r"^(?:rbb|rb|resb|res|req)-", "", stem)))
         rfam = CHAIN.sub("", rest)
-        if {rest, rfam} & {t, fam} or rest.endswith(("-" + t, "-" + fam)) or rfam.endswith("-" + fam): return True
+        cr, crf = norm(rest), norm(rfam)
+        if {cr, crf} & {ct, cf} or cr.endswith(("-" + ct, "-" + cf)) or crf.endswith(("-" + ct, "-" + cf)): return True
     return False
 
 
@@ -265,9 +268,12 @@ def _active_holds(entries, now):
 def _resolution_branch(repo, branch, main, root, branches):
     """Resolver output for lane/<tid>-swarm: lane/<tid>-rs (new convention), or an existing rb-/res- branch not still running."""
     name = pathlib.Path(repo).name
-    t = tid(branch)
+    t = tid(branch); ct = landing_state.norm_tid(t)
+    ts = list(dict.fromkeys((t, ct)))
     cands = [f"lane/{t}-rs", f"lane/rb-{name}-{t}-swarm", f"lane/rb-{t}-swarm", f"lane/rb-{name}-{t}-rs", f"lane/res-{t}-swarm"]
-    cands += sorted(b for b in branches if re.fullmatch(rf"lane/res-{re.escape(t)}-\d+-(swarm|rs)", b))
+    if ct != t:
+        cands += [f"lane/{ct}-rs", f"lane/rb-{name}-{ct}-swarm", f"lane/rb-{ct}-swarm", f"lane/rb-{name}-{ct}-rs", f"lane/res-{ct}-swarm"]
+    cands += sorted(b for b in branches if re.fullmatch(rf"lane/res-(?:{re.escape(t)}|{re.escape(ct)})-\d+-(swarm|rs)", b))
     found = [c for c in dict.fromkeys(cands) if c != branch and c in branches and not running(root, c)]
     for c in found:
         if c.endswith("-rs"):

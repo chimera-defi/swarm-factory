@@ -1,7 +1,7 @@
 """Releases: code runs from ROOT/releases/<sha> behind the ROOT/current link, so a merge into main is not live until `swarm deploy`,
 and `swarm deploy --back` undoes one. State stays in ROOT. The release a process started from stays on disk until it is pruned.
 A release also carries a routing.snapshot.json of the live routing config, so `--back` can put it back only while nobody edited it since."""
-import contextlib, fcntl, hashlib, io, os, pathlib, shutil, subprocess, sys, tarfile, time
+import calendar, contextlib, fcntl, hashlib, io, os, pathlib, shutil, subprocess, sys, tarfile, time
 
 from swarm.core.config import git_process
 from swarm.core.paths import CODE, ROOT
@@ -52,6 +52,123 @@ def behind(root=ROOT):
 def history(root=ROOT):
     try: return [l.split("\t") for l in (pathlib.Path(root) / "releases" / "LOG.tsv").read_text().splitlines()]
     except OSError: return []
+
+HOLD_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _hts(ts):
+    return time.strftime(HOLD_FMT, time.gmtime(ts))
+
+
+def _hparse(text):
+    try: return calendar.timegm(time.strptime(text, HOLD_FMT))
+    except ValueError: return None
+
+
+def holds(root=ROOT):
+    try: return [l.split("\t") for l in (pathlib.Path(root) / "releases" / "HOLDS.tsv").read_text().splitlines() if l]
+    except OSError: return []
+
+
+def _hold_append(root, *cells):
+    p = pathlib.Path(root) / "releases" / "HOLDS.tsv"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f: f.write("\t".join(cells) + "\n")
+
+
+def mark_started(root=ROOT, now=None):
+    """Runner start row: which release the service runs. Never raises."""
+    try: _hold_append(root, _hts(time.time() if now is None else now), "start", running(root) or "checkout", "")
+    except (OSError, ValueError): pass
+
+
+def sync_hold(root=ROOT, now=None):
+    """Append hold-on/hold-off rows as DRAIN appears and disappears, closing a hold left open across a restart. Never raises."""
+    try:
+        root = pathlib.Path(root); now = time.time() if now is None else now
+        rows = [r for r in holds(root) if len(r) >= 4]
+        last = next((r for r in reversed(rows) if r[1] in ("hold-on", "hold-off")), None)
+        drain = root / "DRAIN"
+        if drain.exists():
+            mtime = drain.stat().st_mtime
+            if last and last[1] == "hold-on" and _hparse(last[0]) == int(mtime): return
+            if last and last[1] == "hold-on": _hold_append(root, _hts(mtime), "hold-off", "", "")
+            reason = (drain.read_text(errors="replace").splitlines() or ["manual"])[0].strip() or "manual"
+            _hold_append(root, _hts(mtime), "hold-on", "", reason)
+        elif last and last[1] == "hold-on":
+            _hold_append(root, _hts(now), "hold-off", "", "")
+    except (OSError, ValueError): pass
+
+
+def hold_pairs(rows, now):
+    """Closed (start, end, reason) intervals from hold-on/hold-off rows; an open hold-on runs to now; start rows are ignored."""
+    out, cur = [], None
+    for r in rows:
+        if len(r) < 4 or r[1] not in ("hold-on", "hold-off"): continue
+        t = _hparse(r[0])
+        if t is None: continue
+        if r[1] == "hold-on":
+            if cur: out.append((cur[0], t, cur[1]))
+            cur = (t, r[3] or "manual")
+        elif cur:
+            out.append((cur[0], max(cur[0], t), cur[1])); cur = None
+    if cur: out.append((cur[0], max(cur[0], now), cur[1]))
+    return out
+
+
+def _mins(sec):
+    return int(round(sec / 60.0))
+
+
+def upgrade_lines(root=ROOT, now=None):
+    """Two status lines for the UTC day: upgrades merged->running and time job starts were held. [] when no HOLDS.tsv."""
+    rows = holds(root)
+    if not rows: return []
+    now = time.time() if now is None else now
+    t = time.gmtime(now); day0 = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, 0))
+    pairs = hold_pairs(rows, now)
+    by = {}
+    for a, b, reason in pairs:
+        dur = min(b, now) - max(a, day0)
+        if dur <= 0: continue
+        acc = by.setdefault(reason, [0.0, 0]); acc[0] += dur; acc[1] += 1
+    total = sum(v[0] for v in by.values())
+    parts = ", ".join(f"{r} {_mins(v[0])} min x {v[1]}" for r, v in by.items())
+    hold_line = f"starts held today: {_mins(total)} min" + (f" ({parts})" if parts else "")
+    starts = [(ts, r[2]) for r in rows if len(r) >= 3 and r[1] == "start" for ts in [_hparse(r[0])] if ts is not None]
+    merges = []
+    try:
+        out = _git(root, "log", "--first-parent", "--merges", "--format=%H\t%ct", "--since", f"@{int(day0)}", "--until", f"@{int(now + 1)}", "main").decode()
+        merges = [(c, int(ct)) for c, ct in (l.split("\t") for l in out.splitlines() if "\t" in l) if float(ct) >= day0]
+    except (subprocess.CalledProcessError, ValueError, UnicodeDecodeError): pass
+    first = {}
+    if starts and merges:
+        names = sorted({r for _, r in starts if r})
+        full = {}
+        try:
+            found = subprocess.run(["git", "-C", str(root), "cat-file", "--batch-check=%(objectname)"], input="".join(x + "^{commit}\n" for x in names),
+                                   capture_output=True, text=True, timeout=60).stdout.splitlines()
+            full = {x: o for x, o in zip(names, found) if o and " " not in o}
+            graph = _git(root, "rev-list", "--parents", "--all").decode()
+        except (OSError, subprocess.CalledProcessError, UnicodeDecodeError): graph = ""
+        parents = {c: p for c, *p in (line.split() for line in graph.splitlines())}
+        for ts, name in starts:
+            stack = [full.get(name)]
+            while stack:
+                c = stack.pop()
+                if c in parents and c not in first:
+                    first[c] = ts; stack.extend(parents[c])
+    delays = [max(0.0, first[c] - ts) for c, ts in merges if c in first]
+    running_n = len(delays)
+    ds = sorted(delays)
+    med = (ds[(len(ds) - 1) // 2] + ds[len(ds) // 2]) / 2 if ds else 0
+    mx = max(delays) if delays else 0
+    first_start = min((ts for ts, _ in starts), default=None)
+    waits = [max(0.0, now - ts) for c, ts in merges if c not in first and (first_start is None or ts >= first_start)]
+    old = max(waits) if waits else 0
+    up_line = (f"upgrades today: {len(merges)} merged, {running_n} running (merged->running median {_mins(med)} min, max {_mins(mx)}), "
+               f"{len(waits)} waiting (oldest {_mins(old)} min)")
+    return [up_line, hold_line]
 
 
 @contextlib.contextmanager

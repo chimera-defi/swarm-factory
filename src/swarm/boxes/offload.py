@@ -379,18 +379,36 @@ def _put_key(did, backend=agent37):
 PROBE_WAIT_S, PROBE_TRIES = 20, 10   # looks at a box whose job outlived its runner: a busy box may not answer for minutes, and giving up runs the job twice
 def _box_file(tid): return _run.ROOT / "live" / f"{tid}.box.json"
 def _save_box(lane, task, did, t0, st, prov="agent37"):
-    """Record the detached box job the moment before it starts, so the next runner finds it; no key and no command goes in."""
+    """Record the detached box job the moment before it starts, so the next runner finds it; no key and no command goes in.
+    A grouped run keeps one record per group under its primary id; group.order is the execution order and current the member just launched."""
     if pools.STOPPING[0]: raise RuntimeError("runner is stopping")
-    st["run"] = {**st["run"], "installed": _run.scrub(st["run"]["installed"])}
+    run = st["run"]
+    if isinstance(run.get("ignore"), (set, tuple, frozenset)): run = {**run, "ignore": sorted(str(x) for x in run["ignore"])}
+    st["run"] = {**run, "installed": _run.scrub(run["installed"])}
     rec = dict(st, lane=lane, did=did, t0=t0, t_start=task.get("t_start") or t0, model=task.get("model_eff"), variant=task.get("variant_eff"), start=task.get("start"), box_only=bool(task.get("box_only")), tier=int(task.get("_tier", 0) or 0), scratch=bool(task.get("_scan_tree")), job_tmp=str(task.get("_job_tmp") or ""), prov=prov)
+    grp = task.get("group") if isinstance(task, dict) else None
+    if grp:
+        ids = [str(x.get("id")) for x in grp if isinstance(x, dict) and x.get("id")]
+        rec["group"] = {"id": str(task["id"]), "current": str(task.get("_group_member") or task["id"]),
+                        "order": [i for i in ids if i != str(task["id"])] + ([str(task["id"])] if str(task["id"]) in ids else [])}
     p = _box_file(task["id"]); p.parent.mkdir(exist_ok=True); tmp = p.with_suffix(".tmp"); tmp.unlink(missing_ok=True)
     with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f: json.dump(rec, f)
     os.replace(tmp, p)
+def _valid_box_record(rec):
+    return isinstance(rec, dict) and all(rec.get(k) for k in ("lane", "did", "bg", "end", "run", "t0", "t_start"))
 def box_record(tid):
-    """The record of a box job a stopped runner left behind, or None."""
+    """The record of a box job a stopped runner left behind, or None; a grouped member answers with its group's record."""
     try: rec = json.loads(_box_file(tid).read_text())
-    except (OSError, ValueError): return None
-    return rec if isinstance(rec, dict) and all(rec.get(k) for k in ("lane", "did", "bg", "end", "run", "t0", "t_start")) else None
+    except (OSError, ValueError):
+        try: files = (_run.ROOT / "live").glob("*.box.json")
+        except Exception: return None
+        for f in files:
+            try: r = json.loads(f.read_text())
+            except (OSError, ValueError): continue
+            g = r.get("group") if isinstance(r, dict) else None
+            if isinstance(g, dict) and tid in (g.get("order") or []) and _valid_box_record(r): return r
+        return None
+    return rec if _valid_box_record(rec) else None
 def _box_records():
     return {t: r for f in (_run.ROOT / "live").glob("*.box.json") if (r := box_record(t := f.name[:-len(".box.json")]))}
 def attach_boxes(only=None):
@@ -402,6 +420,16 @@ def _drop_box(tid, did, delete=True, prov=None):
     try: (back.delete if delete else back.release)(did)
     except Exception: pass
 def _free_box(tid, did, prov=None): _drop_box(tid, did, True, prov)
+def _release_group_members(rec, skip=()):
+    """A group record is gone or gave up: put every member brief still in taken/ back in the queue (the primary is restart_row's)."""
+    g = rec.get("group") if isinstance(rec, dict) else None
+    if not isinstance(g, dict): return
+    for mid in g.get("order") or []:
+        if mid in skip: continue
+        f = _run.TAKEN / f"{mid}.md"
+        if f.exists():
+            try: _run.group_release([{"file": f}])
+            except Exception: pass
 def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
     records = _box_records()
@@ -411,14 +439,15 @@ def reattach_boxes():
     left and _run.note("-", "-", "ssh box leases left behind not released", "; ".join(str(d)[:60] for d in left)[:200])   # leases a dead runner never released
     for tid, rec in records.items():
         f, lane = _run.TAKEN / f"{tid}.md", rec["lane"]
-        if not f.exists(): _free_box(tid, rec["did"], rec.get("prov")); continue   # cancelled, finished or queued again meanwhile
+        if not f.exists():   # cancelled, finished or queued again meanwhile
+            _free_box(tid, rec["did"], rec.get("prov")); _release_group_members(rec); continue
         task = {"id": tid, "file": f, "t_start": rec["t_start"]}
         try:
             headers, brief = parse_headers(f.read_text()); opts = options(headers); cwd, brief = _run.rv_retarget(tid, headers["cwd"], brief, opts); pools.LANES[lane]
             assert os.path.isdir(cwd), f"worktree gone: {cwd}"
             task.update(cwd=cwd, brief=brief, opts=opts, key=_run.repo_slot(cwd, tid.startswith("rv"), opts, tid)[1])
         except Exception as e:
-            _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"], rec.get("prov")); _run.restart_row(lane, task, None); continue
+            _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"], rec.get("prov")); _release_group_members(rec, skip=(tid,)); _run.restart_row(lane, task, None); continue
         opts.pop("media", None)   # made before the box run
         try:
             from swarm.core import queue as _queue
@@ -451,7 +480,7 @@ def _reattach(lane, task, rec):
             else: time.sleep(PROBE_WAIT_S)
     if pools.STOPPING[0]: return
     if state not in ("running", "done", "dead"):
-        let_go(); _run._release(lane, task); _run.restart_row(lane, task, None); return
+        let_go(); _release_group_members(rec, skip=(tid,)); _run._release(lane, task); _run.restart_row(lane, task, None); return
     if state == "dead": rec.update(dead=True, end=1)   # no result will come: collect its commits now, like a timeout
     _run.note(lane, tid, "reattached", did, state); task["_attach"] = rec
     end, got, log = _run._observe(lane, task); HOST.discard(tid)
@@ -551,11 +580,17 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             task["setup_s"] = setup; record()
         return before_run
     def run_box(backend, did, run_timeout, **kw):
-        """run_job for one brief, or run_group for a same-project group; detached restart records stay single-brief."""
+        """run_job for one brief, or run_group for a same-project group; a group record is kept under its primary id."""
         kw = dict(kw); kw.pop("backend", None); kw.pop("branches", None)
         if task.get("group"):
-            kw.pop("on_start", None); kw.pop("attach", None); kw["on_result"] = member_lands
-            kw["public_only"] = group_public_only(lane)
+            orig_start, att_rec = kw.pop("on_start", None), kw.pop("attach", None)
+            if orig_start:
+                def group_start(st, mid):
+                    task["_group_member"] = mid
+                    return orig_start(st)
+                kw["on_start"] = group_start
+            kw["on_result"] = member_lands; kw["public_only"] = group_public_only(lane)
+            if att_rec is not None: kw["attach"] = att_rec
             rc, text, patch, files, results = job.run_group(did, task["id"], tree[1], task["group"], run_timeout, paths, backend=backend, branches=branches,
                                                             extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
             task["group_results"] = results
@@ -862,8 +897,30 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         copied = any(not box_ships_report(pathlib.Path(hp)) for hp in reports)
         if login or why == "ssh slot free" or task.get("ssh_only") or same_path_brief(task, tree) or copied or scan_tree: contract["ssh_only"] = True
         all_reports = list(reports)
-        if not att and not writes and not scan_tree and hasattr(_run, "group_claim"):
+        if att and isinstance(att.get("group"), dict):
+            claimed = []
+            for mid in att["group"].get("order") or []:
+                if mid == task["id"]: continue
+                mf = _run.TAKEN / f"{mid}.md"
+                if not mf.exists(): continue   # already finished and closed before the restart
+                try:
+                    mheaders, mbrief = parse_headers(mf.read_text()); mopts = options(mheaders)
+                    mcwd, mbrief = _run.rv_retarget(mid, mheaders["cwd"], mbrief, mopts)
+                    gt = {"id": mid, "file": mf, "cwd": mcwd, "brief": mbrief, "opts": mopts}
+                    mcwd, mtree = _run.worktree(gt)
+                    if not mtree: raise RuntimeError("no git worktree")
+                    gt.update(cwd=mcwd, tree=mtree, start=_run.git(mtree[1], "rev-parse", "HEAD"), t_start=time.time())
+                    try:
+                        from swarm.core import queue as _queue
+                        gt["git_repo"] = _queue.git_repo(mcwd)
+                    except Exception: gt["git_repo"] = ""
+                    claimed.append(gt)
+                except Exception as e:
+                    _run.note(lane, mid, "box group member reattach failed", _scrub_box_error(task, e)[:120]); _run.group_release([{"file": mf}])
+        elif not att and not writes and not scan_tree and hasattr(_run, "group_claim"):
             claimed = _run.group_open(lane, _run.group_claim(lane, task))
+        else: claimed = []
+        if claimed:
             same_base, dropped = [], []
             for gt in claimed:
                 (same_base if gt.get("tree") and gt["tree"][3] == tree[3] else dropped).append(gt)
@@ -887,12 +944,12 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
                     all_reports = list(dict.fromkeys([*all_reports, *greports]))
                 except Exception as e:
                     _run.note(lane, gt["id"], "box group member not started", _scrub_box_error(gt, e)[:120]); _run.group_release([gt])
-            if group_specs:
+            if group_specs or (att and isinstance(att.get("group"), dict)):
                 primary_spec = {"id": task["id"], "cmd": run, "branch": tree[2], "collect": task.get("opts", {}).get("collect", ""), "timeout": limit,
                                 "task": task, "model": model, "variant": variant}
                 group_specs.insert(0, primary_spec)
                 for x in group_specs: (x.get("task") or {}).update(group_id=task["id"])
-                _run.note(lane, task["id"], "box group", ", ".join(x["id"] for x in group_specs[1:]))
+                if group_specs[1:]: _run.note(lane, task["id"], "box group", ", ".join(x["id"] for x in group_specs[1:]))
         if not login: contract.update({"env": job_env} if keyed else {"box_key": True})
         t2 = dict(task, opts={"where": "sandbox", "run": run, **contract}, keep=True)
         t2["model_eff"], t2["variant_eff"] = model, variant; t2["box_files"] = all_reports; t2["box_writes"] = writes; t2["group_id"] = task["id"] if group_specs else ""

@@ -45,13 +45,7 @@ def _review_dropped(root, job, sha):
 
 def _review_owner(root, tid):
     """True when the brief for tid (or its base continuation) carries review: owner: only its owner lands it."""
-    root = pathlib.Path(root); base = re.sub(r"(?:-(?:cont|retry\d*|rq|r\d+|t\d+))+$", "", tid or "")
-    for bid in dict.fromkeys(x for x in (tid, base) if x):
-        for d in ("done", "taken", "queue", "queue-merged", "queue-parked"):
-            try: text = (root / d / f"{bid}.md").read_text(errors="replace")
-            except OSError: continue
-            if brief_core.parse_headers(text)[0].get("review", "").strip().lower() == "owner": return True
-    return False
+    return brief_core.brief_review(root, tid) == "owner"
 
 
 def _age(now, stamp):
