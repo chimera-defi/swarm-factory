@@ -6,6 +6,7 @@ from swarm.core.requeue import (  # noqa: F401 (the audit and its hooks are one 
     PLACES, _HOOKS, _branch_name, _status, action_lines, base, branch_names, by_base, git_text, known_ids, lp, normalize_header_order, read_briefs, repair_legacy, repo_candidates, requeue_needs, scan, source_record, status_events, successor_job)
 
 CLASSES = ("landed", "replaced-landed", "replaced-waiting", "LOST", "operator", "closed")
+_IDX = None   # per-pass snapshot tip index set by classify_dropped: branch lookups skip the repos that cannot hold the branch
 CLASSIFY_DAYS = 30
 _REVIEW = re.compile(r"(?:hamster-)?rv(?:\d+|b)?-")
 _VERDICT = re.compile(r"(?i)rejected\b.*\bverdict\b")
@@ -95,9 +96,16 @@ def _snaps(conf, briefs):
 def _exists(br, snaps, root):
     """True for a live branch, and for an archived one that still holds the commit STATUS names: archiving never makes work look gone."""
     lp = _HOOKS["lp"]
-    if any(br in s[2] for s in snaps.values()):
-        return True
-    old = [(rp, s[1], s[2][lp.ARCHIVE_REF + br]) for rp, s in snaps.items() if lp.ARCHIVE_REF + br in s[2]]
+    idx = _IDX
+    if idx is None:
+        if any(br in s[2] for s in snaps.values()):
+            return True
+        old = [(rp, s[1], s[2][lp.ARCHIVE_REF + br]) for rp, s in snaps.items() if lp.ARCHIVE_REF + br in s[2]]
+    else:
+        names, tip_index = idx
+        if br in names:
+            return True
+        old = [(rp, snaps[rp][1], snaps[rp][2][lp.ARCHIVE_REF + br]) for rp in tip_index.get(lp.ARCHIVE_REF + br, ())]
     sha = lp.status_shas(_status(root)).get(lp._tid(br), "") if old else ""
     return any(not sha or tip.startswith(sha) or (full := lp._rev(rp, sha)) and lp.holds(rp, tip, full, msha) for rp, msha, tip in old)
 
@@ -116,9 +124,27 @@ def _landed(br, snaps, cache, root, memo=None):
     return ok
 
 
+def _scan_repos(br, snaps, idx):
+    """The snapshot repos whose tips hold br (live or archived), in snapshot order."""
+    lp = _HOOKS["lp"]
+    names, tip_index = idx
+    arch = lp.ARCHIVE_REF
+    base = br.removeprefix(arch)
+    order = {rp: i for i, rp in enumerate(snaps)}
+    seen, out = set(), []
+    for nm in dict.fromkeys((br, arch + base)):
+        for rp in tip_index.get(nm, ()):
+            if rp not in seen:
+                seen.add(rp)
+                out.append(rp)
+    out.sort(key=lambda rp: order[rp])
+    return [(rp, snaps[rp]) for rp in out]
+
+
 def _landed_scan(br, snaps, cache, root):
     lp, status = _HOOKS["lp"], _status(root)
-    for rp, (main, msha, tips, merged) in snaps.items():
+    repos = _scan_repos(br, snaps, _IDX) if _IDX is not None else list(snaps.items())
+    for rp, (main, msha, tips, merged) in repos:
         name = br if br in tips else lp.ARCHIVE_REF + br.removeprefix(lp.ARCHIVE_REF)
         tip = tips.get(name)
         live = not name.startswith(lp.ARCHIVE_REF)
@@ -140,8 +166,22 @@ def _landed_scan(br, snaps, cache, root):
 def _open_work(br, raw, snaps, cache=None):
     """True when the row's own branch still holds something main lacks; cached per tip and main, as every tick asks."""
     lp = _HOOKS["lp"]
-    for rp, (_main, msha, tips, merged) in snaps.items():
-        for b in dict.fromkeys((_branch_name(br), f"lane/{raw}-swarm", f"held/{raw}-swarm", f"held/{raw}")):
+    cands = dict.fromkeys((_branch_name(br), f"lane/{raw}-swarm", f"held/{raw}-swarm", f"held/{raw}"))
+    if _IDX is not None:
+        hits = []
+        for b in cands:
+            hits += _scan_repos(b, snaps, _IDX)
+        seen, repos = set(), []
+        order = {rp: i for i, rp in enumerate(snaps)}
+        for rp, s in hits:
+            if rp not in seen:
+                seen.add(rp)
+                repos.append((rp, s))
+        repos.sort(key=lambda rs: order[rs[0]])
+    else:
+        repos = list(snaps.items())
+    for rp, (_main, msha, tips, merged) in repos:
+        for b in cands:
             name = b if b in tips else lp.ARCHIVE_REF + b
             if name not in tips or b in merged or name != b and lp._on(rp, tips[name], msha):
                 continue
@@ -154,8 +194,13 @@ def _open_work(br, raw, snaps, cache=None):
     return False
 
 
-def _sha_landed(sha, snaps):
-    return any(_HOOKS["lp"]._on(rp, sha, s[1]) for rp, s in snaps.items())
+def _sha_landed(sha, snaps, memo=None):
+    if memo is not None and sha in memo:
+        return memo[sha]
+    ok = any(_HOOKS["lp"]._on(rp, sha, s[1]) for rp, s in snaps.items())
+    if memo is not None:
+        memo[sha] = ok
+    return ok
 
 
 def _merged_sha(reason):
@@ -205,7 +250,7 @@ def _family(idx, x):
 class _Ctx:
     """Shared state the drop classifiers read: parsed rows, indexes, snapshots and caches."""
 
-    def __init__(self, root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, landed_memo=None):
+    def __init__(self, root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, landed_memo=None, idx=None):
         self.root, self.lp, self.dr = root, lp, dr
         self.briefs, self.last, self.oks, self.byraw, self.folded = briefs, last, oks, byraw, folded
         self.last_keys = sorted(last)
@@ -214,6 +259,8 @@ class _Ctx:
         self.snaps, self.cache, self.ready = snaps, cache, ready
         self.all_tips, self.exists = all_tips, exists
         self.landed_memo = {} if landed_memo is None else landed_memo
+        self.idx = idx
+        self.sha_memo = {}
 
 
 def _load_events(root, days, now):
@@ -324,7 +371,7 @@ def _evaluate(ctx, node, origin, seen, no_code):
 
 
 def _judge_ref(ctx, node, ref, sha):
-    if sha and _sha_landed(sha, ctx.snaps):
+    if sha and _sha_landed(sha, ctx.snaps, ctx.sha_memo):
         return "replaced-landed", f"{sha} on main"
     if _landed(ref, ctx.snaps, ctx.cache, ctx.root, ctx.landed_memo):
         return "replaced-landed", f"{ref} landed"
@@ -333,7 +380,7 @@ def _judge_ref(ctx, node, ref, sha):
 
 def _judge_dropped(ctx, raw, origin, seen, no_code, drow):
     kind, target = ctx.dr.parse_why(drow["reason"])
-    if kind == "landed" and target and _sha_landed(target, ctx.snaps):
+    if kind == "landed" and target and _sha_landed(target, ctx.snaps, ctx.sha_memo):
         return "replaced-landed", f"{target} landed"
     if kind in ("operator", "void") or drow["reason"].strip().lower() == "void":
         return "operator", f"successor {raw} closed ({drow['reason']})"
@@ -375,7 +422,7 @@ def _judge(ctx, node, origin, seen, no_code):
     if sha or ("/" in ref and not ref.startswith(("lane/", "held/", "refs/"))):
         return _judge_ref(ctx, node, ref, sha)
     raw = _brief_id(node)
-    if _HEX.fullmatch(raw) and _sha_landed(raw, ctx.snaps):
+    if _HEX.fullmatch(raw) and _sha_landed(raw, ctx.snaps, ctx.sha_memo):
         return "replaced-landed", f"{raw} on main"
     if raw in seen:
         return "LOST", "successor cycle"
@@ -413,11 +460,11 @@ def _initial_class(ctx, rec, kind, target):
     br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
     if br and br != "-" and _landed(br, ctx.snaps, ctx.cache, ctx.root, ctx.landed_memo):
         return "landed", "branch on main"
-    if kind == "landed" and target and _sha_landed(target, ctx.snaps):
+    if kind == "landed" and target and _sha_landed(target, ctx.snaps, ctx.sha_memo):
         return "landed", f"{target} on main"
     if kind in ("operator", "void") or reason.strip().lower() == "void":
         return "operator", "explicit do-not-build"
-    if (sha := _merged_sha(reason)) and _sha_landed(sha, ctx.snaps):
+    if (sha := _merged_sha(reason)) and _sha_landed(sha, ctx.snaps, ctx.sha_memo):
         return "replaced-landed", f"{sha} on main"
     subs = _succs(reason, succ) or sorted(i for i in _family(ctx.allidx, raw) if i != raw and _is_succ(i, raw))
     if subs:
@@ -472,21 +519,31 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
     bmap = by_base(briefs)
     conf = _load_conf(conf)
     snaps, folded, ready = _snaps(conf, briefs), _folded(root), _ready(root)
-    last, oks = _status_summary(events)
-    parsed, byraw = _read_dropped(root)
-    recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
-    drop_ev = _drop_events(events)
-    cache = {} if cache is None else cache
-    lmemo = {}   # _landed per branch for this pass: rows, successors and refs share one snapshot scan
-    _pooled(lambda b: _landed(b, snaps, cache, root, lmemo), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
-    all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
-    exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
-    ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, lmemo)
-    for rec in parsed:
-        kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
-        cls, detail = _initial_class(ctx, rec, kind, target)
-        rec["class"], rec["detail"] = _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev)
-    _prune_cache(cache, snaps)
+    tip_index = {}
+    for rp, s in snaps.items():
+        for nm in s[2]:
+            tip_index.setdefault(nm, []).append(rp)
+    idx = (set(tip_index), tip_index) if snaps else None
+    global _IDX
+    _IDX = idx
+    try:
+        last, oks = _status_summary(events)
+        parsed, byraw = _read_dropped(root)
+        recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
+        drop_ev = _drop_events(events)
+        cache = {} if cache is None else cache
+        lmemo = {}   # _landed per branch for this pass: rows, successors and refs share one snapshot scan
+        _pooled(lambda b: _landed(b, snaps, cache, root, lmemo), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
+        all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
+        exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
+        ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, lmemo)
+        for rec in parsed:
+            kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
+            cls, detail = _initial_class(ctx, rec, kind, target)
+            rec["class"], rec["detail"] = _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev)
+        _prune_cache(cache, snaps)
+    finally:
+        _IDX = None
     cutoff = now - days * 86400
     return [r for r in parsed if not r.get("time") or r["time"] >= cutoff]
 

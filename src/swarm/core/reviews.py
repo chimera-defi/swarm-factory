@@ -9,6 +9,7 @@ import functools, hashlib, json, os, pathlib, re, subprocess, time
 from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history, config as _config, settings
 from swarm.core.landing import state as _landing_state
+from swarm.core.paths import review_starts, review_stem_matches
 from swarm.core.privacy import host_literals
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -147,9 +148,13 @@ def _has_review(prefix, tid):
     """A brief of this one review (rv- or rv2-) is waiting, running or done."""
     stem = f"{prefix}-{tid}"
     if stem in batched_reviews(): return True
-    cont = re.compile(re.escape(stem) + r"(?:-cont|-retry|-rq)+")
-    return any(name.endswith(".md") and (name[:-3] == stem or cont.fullmatch(name[:-3]))
-               for d in (_run.QUEUE, _run.TAKEN, _run.DONE) for name in _run.land_ready.starting(dir_names(d), stem))   # done/ holds 12k briefs
+    pfx = prefix + "-"
+    for d in (_run.QUEUE, _run.TAKEN, _run.DONE):   # done/ holds 12k briefs
+        names = dir_names(d)
+        for start in review_starts(tid, prefix):
+            for name in _run.land_ready.starting(names, start):
+                if name.endswith(".md") and review_stem_matches(name[:-3], tid, pfx): return True
+    return False
 
 
 def review_exists(tid, cwd=None, branch=None):
@@ -360,9 +365,8 @@ def review_patch_seen(tid, cwd=None, branch=None):
         if b != branch and (ot == tid or ot == base_tid or _REBASE_SUFFIX.sub("", ot) == base_tid) and landed(ot) and patch_id(repo, base, b) == pid: return True
     for ot in dict.fromkeys((tid, base_tid)):
         if not landed(ot): continue
-        stem = re.compile(rf"rv2?-{re.escape(ot)}(?:-cont|-retry|-rq|-nodiff)*")
         for d, n in ((d, n) for d in (_run.ROOT / "done", _run.ROOT / "queue-merged") for n in dir_names(d)):
-            if not n.endswith(".md") or not stem.fullmatch(n[:-3]): continue
+            if not n.endswith(".md") or not (review_stem_matches(n[:-3], ot, "rv-") or review_stem_matches(n[:-3], ot, "rv2-")): continue
             try: m = re.search(r"^commit: ([0-9a-f]{40})\b", (d / n).read_text(errors="replace")[:4000], re.M)
             except OSError: continue
             if m and patch_id(repo, base, m[1]) == pid: return True

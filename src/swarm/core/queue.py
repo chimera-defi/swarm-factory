@@ -230,9 +230,23 @@ def _explicit_repo(path, tid="", text="", declared=""):
 def review_id_collision(root, tid, cwd, repo=""):
     """Why rv-<id> in cwd collides with the automatic review namespace of <id> held in another repo, else ''."""
     m = re.match(r"rv\d*-(.+)$", tid or "")
-    target = re.sub(r"(-cont|-retry|-rq)+$", "", m[1].removesuffix("-nodiff")) if m else ""
+    if not m: return ""
+    m1 = m[1].removesuffix("-nodiff")
+    # A job id may itself end in -rq; prefer the held target that preserves it.
+    no_cont = re.sub(r"(-cont|-retry)+$", "", m1)
+    one_rq = re.sub(r"-rq\d*$", "", no_cont)
+    no_rq = re.sub(r"(-cont|-retry|-rq\d*)+$", "", m1)
+    candidates = []
+    for c in (no_cont, one_rq, no_rq):
+        if c and c not in candidates: candidates.append(c)
+    target = ""
+    place, hh, _text = "", {}, ""
+    for c in candidates:
+        p, h, t = id_holder(root, c)
+        if p:
+            target, place, hh, _text = c, p, h, t
+            break
     if not target: return ""
-    place, hh, _text = id_holder(root, target)
     other = (hh.get("cwd") or "").strip()
     if not other: return ""
     here = os.path.expanduser(str(cwd or "").strip())
@@ -1035,7 +1049,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
         done = (root / "done" / f"{target}.md").exists() or (root / "queue-merged" / f"{target}.md").exists()
         known = target != tid and not (rec and _history.report_outcome(rec) == "fail") and (
             place_of(target) or done or rec or re.fullmatch(r"PR-\d+", target, re.I) or (cwd and _branch_known(cwd, target)))
-        if not known: sys.exit(f"drop: {tid}: {kind}:{target} names no live or finished brief, job or branch in {cwd or 'this repo'} (accepted: a job id, an existing local or origin branch, PR-N, or an id with a done/<id>.md or dropped row)")
+        if not known: sys.exit(f"drop: {tid}: {kind}:{target} names no live or finished brief, job or branch in {cwd or 'this repo'} (accepted: a job id, an existing local or origin branch, PR-N, or an id with a done/<id>.md or dropped row; if {target} is a brief not queued yet, add it first, then drop)")
     stem = re.sub(r"-(train|rs|fix|land)$", "", tid)
     branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")),
                        *(f"lane/{p}{x}-swarm" for x in (tid, stem) for p in ("rv-", "rv2-")),
@@ -1046,7 +1060,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
             print(f"warning: {b} kept open: it holds review fix commits that are not on the default branch")
     if not src.exists():
         place = place_of(tid)
-        if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued")
+        if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued" + (f"; a running job stops with: swarm cancel {tid} --why '<why>'" if place == "taken" else ""))
         c = _history.latest_rows_all(root, 0).get(tid)
         if not c: sys.exit(f"drop: no brief {tid} in the queue")
         if c[3] == "dropped": sys.exit(f"drop: {tid} already closed")

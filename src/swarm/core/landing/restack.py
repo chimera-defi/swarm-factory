@@ -10,7 +10,7 @@ import os, pathlib, re, tempfile, time
 from swarm.core import config
 from swarm.core.config import _origin_default, default_branch
 from swarm.core.landing import proof, state as landing_state
-from swarm.core.paths import CHAIN, ROOT
+from swarm.core.paths import CHAIN, ROOT, review_stem_matches
 
 OPEN = re.compile(r"^lane/(?!rv-|rv2-|rb-|rbb-|res-|resb-|req-|train-|land-).+-swarm$")
 
@@ -65,6 +65,7 @@ def _brief_for_branch(stem, text, branch, t, fam):
     base = _brief_base(stem)
     if base in (t, fam) or norm(base) in (ct, cf): return True
     if base.startswith(("rv-", "rv2-")) and norm(_brief_base(re.sub(r"^rv2?-", "", base))) in (ct, cf): return True
+    if any(review_stem_matches(stem, x, p) for x in dict.fromkeys((t, fam)) if x for p in ("rv-", "rv2-")): return True
     if stem.startswith(("rbb-", "rb-", "res-", "resb-", "req-")):
         rest = re.sub(r"(-r?\d+)$", "", _brief_base(re.sub(r"^(?:rbb|rb|resb|res|req)-", "", stem)))
         rfam = CHAIN.sub("", rest)
@@ -324,6 +325,20 @@ def _cont_count(name):
     return len(re.findall(r"-cont(?=-|$)", name))
 
 
+def _unpushed_base(repo, main, branch):
+    """A PR-only repo's local default sha when origin lags it and the branch was built on it: rebasing onto the older origin would show already-landed local commits as the job's work."""
+    if not main.startswith("origin/"):
+        return ""
+    name = main.removeprefix("origin/")
+    for b in dict.fromkeys((name, "main", "master")):
+        sha = git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{b}") if b else ""
+        if not sha or sha == git(repo, "rev-parse", main):
+            continue
+        if _g(repo, "merge-base", "--is-ancestor", main, sha)[0] == 0 and _g(repo, "merge-base", "--is-ancestor", sha, branch)[0] == 0:
+            return sha
+    return ""
+
+
 def _landing_cfg():
     """The landing section of the one config file, else {}."""
     try: return config.load().get("landing", {}) or {}
@@ -340,7 +355,7 @@ def tick(root=None, cfg=None, dry=False):
     if not isinstance(st, dict):
         st = {}
     cache = st.setdefault("conflicts", {})
-    clean, noop, conflicts, dirty, would, cached, folded, held = [], 0, [], 0, 0, 0, 0, 0
+    clean, noop, conflicts, dirty, would, cached, folded, held, stranded = [], 0, [], 0, 0, 0, 0, 0, 0
     holds = _active_holds(cfg.get("hold", []), time.time())
     pr_only = {os.path.realpath(os.path.expanduser(str(x))) for x in (cfg.get("pr_only") or [])}
     for repo in landing_repos(cfg, root):
@@ -366,6 +381,9 @@ def tick(root=None, cfg=None, dry=False):
                 continue
             key = f"{repo}\0{branch}"
             branch_sha = git(repo, "rev-parse", branch)
+            if is_pr and _unpushed_base(repo, main, branch):
+                stranded += 1   # keep the branch on the unpushed local base rather than rewind it onto origin
+                continue
             adopted = not dry and _g(repo, "merge-base", "--is-ancestor", branch, main)[0] != 0 \
                 and _adopt_resolution(repo, branch, main, root, all_lane)
             if adopted:
@@ -399,9 +417,9 @@ def tick(root=None, cfg=None, dry=False):
     if not dry:
         landing_state.json_write(state_f, st)
     if dry:
-        return f"rebase dry: {would} would rebase, {held} held"
+        return f"rebase dry: {would} would rebase, {held} held, {stranded} kept on an unpushed base"
     return (f"rebase: {len(clean)} rebased, {cached} cached, {len(conflicts)} conflicts, "
-            f"{folded} briefs folded, {dirty} dirty, {noop} noop, {held} held")
+            f"{folded} briefs folded, {dirty} dirty, {noop} noop, {held} held, {stranded} kept on an unpushed base")
 
 
 restack = rebase_branch

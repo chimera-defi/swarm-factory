@@ -11,6 +11,54 @@ if os.environ.get("SWARM_TEST") or os.path.basename(sys.argv[0]).startswith("tes
     try: import testguard; testguard.install()
     except ModuleNotFoundError: pass   # a test copied only some files, or a wheel
 CHAIN = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
+MAX_ID = 81   # cli.py ID_RE: one leading character plus 2..80 more, so 81 characters in all
+_RV_SUFFIX = re.compile(r"(?:-(?:cont|retry|rq\d*|again\d*|r\d+|nodiff))+$")
+_RV_RETRY = re.compile(r"-rq(?:-rq|-retry|-cont)*$")
+
+
+def review_retry_id(fam, n=1):
+    """rv-<fam>-rq*n inside cli.py's id rule: a long family is cut only as far as the id rule needs."""
+    suffix = "-rq" * n
+    return f"rv-{fam[:max(1, MAX_ID - len('rv-') - len(suffix))]}{suffix}"
+
+
+def _review_core(stem, prefix="rv-"):
+    if not stem.startswith(prefix): return None, ""
+    rest = stem[len(prefix):]
+    core = _RV_SUFFIX.sub("", rest)
+    return core, rest[len(core):]
+
+
+def review_retry_tail(stem, fam, prefix="rv-"):
+    """The retry tail of a review id of fam (rv-fam-rq...), or "" when stem is not that retry; a truncated retry of a long fam matches too."""
+    core, tail = _review_core(stem, prefix)
+    if core is None or not core or not _RV_RETRY.fullmatch(tail): return ""
+    if core == fam: return tail
+    if fam.startswith(core) and len(core) == max(1, MAX_ID - len(prefix) - len(tail)): return tail
+    return ""
+
+
+def review_stem_matches(stem, fam, prefix="rv-"):
+    """True when stem is a review brief/log id for branch family fam, including a retry id whose long family was truncated to fit the id rule."""
+    if stem.startswith(prefix):
+        rest = stem[len(prefix):]
+        if rest == fam: return True
+        if rest.startswith(fam) and _RV_SUFFIX.fullmatch(rest[len(fam):]): return True
+    core, _ = _review_core(stem, prefix)
+    if core is None: return False
+    return core == fam or bool(review_retry_tail(stem, fam, prefix))
+
+
+def review_starts(fam, prefix="rv"):
+    """Job-name prefixes to search a listing for reviews of fam, including truncated retry ids of a long family."""
+    out = [f"{prefix}-{fam}"]
+    for n in range(1, 40):
+        suffix = "-rq" * n
+        keep = MAX_ID - len(prefix) - 1 - len(suffix)
+        if keep < 1: break
+        out.append(f"{prefix}-{fam[:keep]}")
+        if keep == 1: break
+    return list(dict.fromkeys(out))
 
 
 def job_of(root, tid, chain=CHAIN):

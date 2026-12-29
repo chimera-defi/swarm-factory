@@ -235,7 +235,7 @@ def _short_verdict(text, limit=200):
 def frame_context(cwd, tree):
     """The brief line that tells the job where it writes: its own branch/worktree, or the live directory (item 6: live vs branch)."""
     if not tree: return f"\nYou are editing the live directory {cwd} in place: no git branch, changes apply to the live files."
-    line = f"\nYou are in a fresh git worktree of {tree[0]} on branch {tree[2]}; work and commit here. Do not merge or push unless the brief says so."
+    line = f"\nYou are in a fresh git worktree of {tree[0]} on branch {tree[2]}; work and commit here. Do not merge or push unless the brief says so. Each PASS claim in your report names the test that showed it and what that test does NOT cover."
     tid = tree[2].removeprefix("lane/").removesuffix("-swarm")
     if not tid.startswith(("rv", "rb-", "rbb-", "res-", "resb-")) and tid == _run.base(tid):   # reviews, resolvers and follow-ups start from existing work
         line += " Check git log and lane/* for an existing fix first and report its sha instead of redoing it; if a problem does not reproduce, say so and change nothing."

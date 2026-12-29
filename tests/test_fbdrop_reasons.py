@@ -85,3 +85,23 @@ def test_drop_records_any_branch_name_given_with_branch_for_queued_and_ended_job
     assert "lane/bx2-train-83f22871284d\tvoid: no net change" in (root / "dropped.tsv").read_text()
     r = _drop(root, "bx2", "void: no net change", "has space")
     assert r.returncode != 0 and "--branch takes a branch name" in r.stderr, r.stderr
+
+
+def test_report_reason_needs_an_existing_file_and_running_or_unknown_drops_say_what_to_do(swarm_stack, tmp_path):
+    root = _root(swarm_stack, tmp_path)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "reports").mkdir()
+    (repo / "reports" / "answer.md").write_text("answer\n")
+    _brief(root, "queue", "xask-1", repo)
+    r = _drop(root, "xask-1", "report:reports/answer.md")
+    assert r.returncode == 0 and (root / "done" / "xask-1.md").exists(), (r.stdout, r.stderr)
+    assert "lane/xask-1-swarm\treport:reports/answer.md" in (root / "dropped.tsv").read_text()
+    _brief(root, "queue", "xask-2", repo)
+    r = _drop(root, "xask-2", "report:reports/missing.md")
+    assert r.returncode != 0 and "is not a file" in r.stderr, r.stderr
+    _brief(root, "taken", "run-1", repo)
+    r = _drop(root, "run-1", "superseded-by:PR-7")
+    assert r.returncode != 0 and "swarm cancel run-1 --why" in r.stderr, r.stderr
+    _brief(root, "queue", "succ-1", repo)
+    r = _drop(root, "succ-1", "superseded-by:not-yet-queued")
+    assert r.returncode != 0 and "add it first, then drop" in r.stderr, r.stderr

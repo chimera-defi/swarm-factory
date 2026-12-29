@@ -45,3 +45,11 @@ def test_take_parks_unreadable_private_host_path_1228(swarm_stack, monkeypatch, 
     rows = [l.split("\t") for l in (T / "STATUS.tsv").read_text().splitlines() if l]
     bad = [r for r in rows if r[2] == "privhost" and r[3] == "bad brief"]
     assert bad and ".claude/projects" in bad[-1][4], rows
+
+
+def test_unreadable_host_path_bounce_is_not_cwd_missing_fb76b41():
+    """The refusal says 'sees only its cwd'; it must not be filed as cwd_missing (fb-76b41b)."""
+    from swarm import cli as sw
+    msg = "unreadable host path for where: host with privacy: private (jailed job user sees only its cwd): /srv/x/.claude/projects"
+    assert sw.bounce_reason([msg]) == "unreadable_host_path"
+    assert sw.BRIEF_FIX["unreadable_host_path"]

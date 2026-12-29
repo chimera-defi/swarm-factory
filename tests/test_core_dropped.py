@@ -500,3 +500,34 @@ def test_equal_status_timestamps_pick_the_successor_written_first_like_main(swar
     from swarm.core import dropped
     rows = dropped.classify_dropped(root, now=time.time(), cache={})
     assert [(r["class"], r["detail"]) for r in rows] == [("operator", "successor job-retry closed (operator: stop)")], rows
+
+
+def test_drops_requeue_can_take_one_id_at_a_time(monkeypatch):
+    import argparse, types
+    from swarm import cli
+    seen = []
+    audit = types.SimpleNamespace(
+        classify_dropped=lambda root, days=7, cache=None: [],
+        scan=lambda root, days: [{"brief": "a", "job": "a-job"}, {"brief": "b", "job": "b-job"}],
+        requeue_needs=lambda rows, root, dry=True: seen.extend(r["brief"] for r in rows) or [],
+        render_dropped=lambda rows, all_rows=False, actions=None: "",
+        action_lines=lambda res: [])
+    monkeypatch.setattr(cli, "_ops", lambda: types.SimpleNamespace(drops_audit=audit))
+    monkeypatch.setattr(cli, "_landing_state", types.SimpleNamespace(json_read=lambda p, d: {}))
+    cli.cmd_drops(argparse.Namespace(days=7, requeue=True, dry_run=True, all=False, id="b"))
+    assert seen == ["b"], seen
+
+
+def test_requeue_rebuilds_a_review_brief_whose_work_cwd_is_gone_from_its_repo_header(swarm_stack, tmp_path):
+    from swarm import ops_loop  # noqa: F401  (wires the requeue hooks)
+    from swarm.core import requeue as rq
+    st = swarm_stack({"laneA": lane(), "laneB": lane()})
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "branch", "lane/tgt-swarm")
+    (st.root / "queue-rejected").mkdir(exist_ok=True)
+    (st.root / "queue-rejected" / "rv-tgt.md").write_text(
+        f"cwd: {tmp_path}/work/rv-tgt\nlane: laneA\nrepo: {repo}\nReview the branch lane/tgt-swarm.\n")
+    conf = {"lanes": {"laneA": {"cap": 2}, "laneB": {"cap": 2}}, "kinds": {"build": ["laneA", "laneB"]}}
+    row = {"brief": "rv-tgt", "job": "rv-tgt", "lane": "laneA", "class": "bounced", "disposition": "needs-requeue"}
+    out = rq.requeue_needs([row], root=st.root, conf=conf, dry=True)
+    assert out and out[0][1] in ("dry", "queued"), out

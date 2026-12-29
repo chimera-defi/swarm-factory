@@ -52,7 +52,7 @@ HOST_ONLY_TTL = 10
 def _host_only_key(tid, opts, cwd, body, lane=None):
     try: ver = _run.routing.version()
     except Exception: ver = ""
-    return (tid, cwd, body, tuple(sorted((opts or {}).items())), BOX_FAILS.get(tid, 0), ver, lane)
+    return (tid, cwd, body, tuple(sorted((opts or {}).items())), BOX_FAILS.get(tid, 0), ver, lane, id(mirror.manifest), mirror.manifest_epoch())
 
 def host_only_reason(tid, opts, cwd="", body="", lane=None):
     """Why no box can run this brief: {kind, text, line}, or None. The one function host_only, add and show all ask."""
@@ -75,10 +75,13 @@ def _host_only_reason(tid, opts, cwd="", body="", lane=None):
         return _why("host_why", (m and m.group(1).strip()) or opts.get("host_why") or (m and m.group(0)), line(m))
     if opts.get("where") == "host":
         m = re.search(r"(?im)^where:[ \t]*host[ \t]*$", body or "")
-        return _why("pinned where:host", m.group(0) if m else "where: host", line(m))
+        if not (cwd and os.path.isdir(cwd) and not host_need(tid, cwd, body, opts, lane)):   # the claim drops a pin host_need cannot name
+            return _why("pinned where:host", m.group(0) if m else "where: host", line(m))
     if BOX_FAILS.get(tid, 0) >= 2: return _why("box fallback", "2 box failures")
     r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane)
-    if r is not None: return r
+    if r is not None:
+        if opts.get("where") in ("sandbox", "sandbox-or-local") and r.get("kind") == "brief names a live file": return None   # an explicit box ask clears a live-file pin only: other host-only reasons still hold
+        return r
     try: has_tree = bool(_run.repo_path(cwd, "--show-toplevel")) if cwd else False
     except Exception: has_tree = False
     if not has_tree:

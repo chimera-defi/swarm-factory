@@ -989,6 +989,7 @@ _live_cache = (0.0, None, None)
 def wake_line(text=""):
     """The line `swarm add` prints: the queuing session completion push will wake, or why there is none."""
     who = asker(text); live = (live_sessions() or None) if who else None   # empty: crss ls failed or timed out, not "nobody is live"
+    if who and live is None: live = live_sessions() or None   # one retry: a failed crss ls is not cached, so this asks again
     t = _target(who, live) if who else None
     if t and live is None: return f"the session list gave no answer; {t['live_s'] or _clean(who)} is tried when the job ends"
     if t and t.get("live_s"): return "you will be woken: " + t["live_s"]

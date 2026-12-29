@@ -11,7 +11,7 @@ from .agent37 import UV_CACHE_DIR, repo_key
 from .shared import stage_shared_inputs, project_shared_inputs, _project_top, _restore_shared_cmd
 
 
-EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache'"
+EXCL = "-- . ':(exclude)*.egg-info' ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' ':(exclude)*.pyc' ':(exclude).pytest_cache' ':(exclude).hyperframes'"
 SNAP_CACHE, SNAP_LOCKS = None, pathlib.Path("/var/tmp")
 def snap_cache():
     """Where git bundles are kept between jobs: sandbox.cache_dir, else the user's cache directory."""

@@ -104,7 +104,8 @@ positional arguments:
                         new|relay|arms|referee|score|backoff|artifacts ...
     drops               dropped.tsv audit: counts then LOST rows (--all adds
                         the rest), classed landed/replaced-landed/replaced-
-                        waiting/LOST/operator/closed
+                        waiting/LOST/operator/closed; --requeue [--id ID]
+                        queues a -cont per LOST row or just that one
     landed-verify       audit the landed ledger against git/proof; dry-run
                         unless --apply removes false rows and requeues their
                         briefs

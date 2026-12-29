@@ -1,6 +1,6 @@
 """The ops loop duty bodies; every hook arrives in env."""
 from swarm.core import brief as _brief, config as _config, settings as _settings, task as _task
-from swarm.core.paths import CHAIN
+from swarm.core.paths import CHAIN, review_retry_id, review_retry_tail, review_stem_matches
 import datetime, fcntl, hashlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 _DB = "telemetry" + ".db"   # named apart so this module never writes the owner's file name
 _LANDED_TXT = "landed" + ".txt"
@@ -417,10 +417,10 @@ def _groom_unreviewed(st, now, *, env):
             todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
             continue
         taken = lambda r: any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-rejected"))   # a free id: not queued, running or finished anywhere
-        again = next((r for n in itertools.count(1) if not taken(r := f"rv-{fam}" + "-rq" * n)), "") if br in changed else ""
+        again = next((r for n in itertools.count(1) if not taken(r := review_retry_id(fam, n))), "") if br in changed else ""
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
-        if again and any(re.fullmatch(rf"rv-{re.escape(fam)}-rq(-rq|-retry|-cont)*", f.stem) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob(f"rv-{fam}-rq*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
+        if again and any(review_retry_tail(f.stem, fam) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob("rv-*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
         if not again and (env.swarm_run.review_exists(tid, repo, br) or (fam != tid and env.swarm_run.review_exists(fam, repo, br)) \
                 or any((env.ROOT / d / f"{pre}-{fam}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2"))):
             rec("review already queued or run", name, br); continue

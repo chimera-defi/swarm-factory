@@ -6,6 +6,7 @@ import pathlib
 from conftest import git, lane, mkrepo
 
 
+
 def _ns(f, tid):
     import argparse
     return argparse.Namespace(file=str(f), id=tid, repo=None, task=None, lane=None, where=None,
@@ -92,3 +93,74 @@ def test_groom_picks_a_free_rv_id_when_the_first_is_already_queued(tmp_path, mon
     monkeypatch.setattr(ops_loop, "add_brief", lambda rid, text: made.append(rid) or True)
     ops_loop.groom_unreviewed({})
     assert made and made[0] != "rv-a-1" and made[0].startswith("rv-a-1-rq"), made
+
+
+def test_a_long_review_id_gets_a_retry_id_that_still_passes_the_id_rule():
+    from swarm import cli as sw
+    from swarm.core import state
+    fam = "rv-a-branch-that-is-nearly-at-the-limit-" + "x" * 40
+    rid = state.review_retry_id(fam)
+    assert rid.endswith("-rq") and not sw.id_err(rid), (rid, sw.id_err(rid))
+    assert state.review_retry_id("short", 2) == "rv-short-rq-rq"
+
+
+def test_a_long_review_retry_id_still_matches_its_branch_family(tmp_path):
+    from swarm import cli as sw
+    from swarm.core import paths
+    from swarm.core.landing import ready, restack
+    for n in range(75, 79):
+        fam = "b" * n
+        rid = paths.review_retry_id(fam)
+        assert not sw.id_err(rid), (n, rid, sw.id_err(rid))
+        assert paths.review_stem_matches(rid, fam), (n, rid)
+        assert paths.review_retry_tail(rid, fam), (n, rid)
+        if n == 75: assert rid == f"rv-{fam}-rq", rid
+        root = tmp_path / str(n)
+        for d in ("queue", "out"): (root / d).mkdir(parents=True)
+        (root / "queue" / f"{rid}.md").write_text("cwd: /x\nlane: any\nReview.\n")
+        (root / "out" / f"{rid}.x.log").write_text("VERDICT: land\n")
+        assert ready._asked("rv", fam, root), n
+        assert [x[0] for x in ready._verdict_logs("rv", fam, root)] == [f"{rid}.x.log"], n
+        assert restack._brief_for_branch(rid, "", f"lane/{fam}-swarm", fam, fam), n
+
+
+def test_followup_rv_id_on_own_chain_branch_not_colliding(swarm_stack, tmp_path):
+    """ASKS 696: a follow-up rv-<id>-rq on the job's own chain branch must not collide."""
+    from swarm.core.queue import review_id_collision
+    st = swarm_stack({"free": lane()})
+    sw = st.load("swarm")
+    sw.ROOT = st.root
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/x-swarm")
+    (repo / "a.txt").write_text("change\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "change")
+    tip = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    (st.root / "done" / "x.md").write_text(f"cwd: {repo}\nlane: free\nby: alice\nReview x.\n")
+    # rv-x-rq on lane/x-rq-swarm (chain branch) should NOT collide
+    result = review_id_collision(st.root, "rv-x-rq", str(repo), str(repo))
+    assert result == "", f"Expected no collision on own chain branch, got: {result}"
+
+
+def test_review_id_does_not_strip_rq_from_real_job_id(swarm_stack, tmp_path):
+    """ASKS 696: rv-<id> where <id> ends with -rq must target the rq job, not a shorter prefix."""
+    from swarm.core.queue import review_id_collision
+    st = swarm_stack({"free": lane()})
+    sw = st.load("swarm")
+    sw.ROOT = st.root
+    repo_a = mkrepo(tmp_path / "repo_a")
+    repo_b = mkrepo(tmp_path / "repo_b")
+    # job "triage" exists in repo_a
+    (st.root / "done" / "triage.md").write_text(f"cwd: {repo_a}\nlane: free\nby: alice\nTriage.\n")
+    # job "triage-rq" exists in repo_b (different repo) - this is the real target
+    (st.root / "done" / "triage-rq.md").write_text(f"cwd: {repo_b}\nlane: free\nby: bob\nTriage rq.\n")
+    # reviewing triage-rq in repo_b must not collide with triage in repo_a
+    result = review_id_collision(st.root, "rv-triage-rq", str(repo_b), str(repo_b))
+    assert result == "", f"Expected no collision with unrelated triage job, got: {result}"
+    # same for a follow-up/continuation of that review id
+    result_cont = review_id_collision(st.root, "rv-triage-rq-cont", str(repo_b), str(repo_b))
+    assert result_cont == "", f"Expected no collision for follow-up review id, got: {result_cont}"
+    # but a review whose target really is triage in repo_a should still collide in repo_b
+    result2 = review_id_collision(st.root, "rv-triage", str(repo_b), str(repo_b))
+    assert "collides with triage" in result2, result2

@@ -21,6 +21,10 @@ from .config import OPTIONAL_KEYS
 from .landing import state as landing_state
 from .paths import json_load
 from .state import NOT_CODE as _NOT_CODE
+from .landing.state import (
+    REJECT_REASONS, WHY_RE, default_branch, parse_why, repo_of, verify_landed_sha, lacks, validate_why,
+    ahead_counts, ahead_note, successor_id, rejected_branches, dropped_branches, append_dropped,
+)
 
 OLD_TS = re.compile(r"^(\d{1,2}):(\d{2})Z$")
 ISO_TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z?$")
@@ -99,11 +103,11 @@ def _advance(path, seen_map, fresh, fold):
         s = seen_map.setdefault(str(path), dict(sig=None, off=0, digest=b"", val=None, torn=""))
         if s["sig"] == sig: return s["val"], s["torn"]
         data = fh.read()
-    old, old_off = s["sig"], s["off"]; digest = lambda b: hashlib.blake2b(b, digest_size=16).digest()
-    grow = old is not None and sig[0] == old[0] and sig[3] > old[3] and sig[1] >= old[1] and old_off <= len(data) and digest(data[:old_off]) == s["digest"]
-    start, val = (old_off, s["val"]) if grow else (0, fresh()); end = data.rfind(b"\n") + 1
-    fold(val, data[start:end].decode("utf-8", errors="replace"))
-    s.update(sig=sig, off=end, digest=digest(data[:end]), val=val, torn=data[end:].decode("utf-8", errors="replace")); return val, s["torn"]
+    old, old_off = s["sig"], s["off"]; view = memoryview(data)
+    grow = old is not None and sig[0] == old[0] and sig[3] > old[3] and sig[1] >= old[1] and old_off <= len(data) and (probe := hashlib.blake2b(view[:old_off], digest_size=16)).digest() == s["digest"]
+    start, val = (old_off, s["val"]) if grow else (0, fresh()); end = data.rfind(b"\n") + 1; digest = probe if grow else hashlib.blake2b(view[:end], digest_size=16)
+    fold(val, data[start:end].decode("utf-8", errors="replace")); grow and digest.update(view[start:end])
+    s.update(sig=sig, off=end, digest=digest.digest(), val=val, torn=data[end:].decode("utf-8", errors="replace")); return val, s["torn"]
 
 
 def _fold_rows(acc, text): acc.extend(r for r in map(_line, text.splitlines()) if r is not None)
@@ -645,153 +649,6 @@ def news_display(root=".", n=10):
     except OSError: return ""
     lines = [s.rstrip() for s in text.splitlines() if s.strip() and not s.startswith("#")]
     return "\n\n".join("\n".join(lines[i:i + 3]) for i in range(0, min(len(lines), 3 * n), 3))
-
-
-REJECT_REASONS = ("wrong", "incomplete", "tests-fail", "off-brief", "bloat", "bad-brief")
-WHY_RE = re.compile(r"\b(?:(dup-of):([\w.-]+)|(landed):([0-9a-fA-F]{7,64})(?:@[\w.-]+)?|(superseded-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(carried-by):([\w./-]+(?:@[0-9a-fA-F]{7,64})?)|(operator)\b(?:[ \t]*:[ \t]*(.*))?|(void)\b[ \t]*:?[ \t]*(.*)|(rejected):(.+))")
-
-
-def _git(repo, *args, timeout=15):
-    """Keep stdout even on failure and use status 1 when git cannot run."""
-    try:
-        r = _config.git_process(repo, *args, text=True, timeout=timeout)
-        return r.returncode, r.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired): return 1, ""
-
-
-def default_branch(repo):
-    from .config import default_branch as resolve  # proof imports history
-    return resolve(repo)
-
-
-def _default_refs(main):
-    return (main,) if main.startswith("origin/") else (main, f"origin/{main}")
-
-
-def parse_why(text):
-    if not (m := WHY_RE.search(text or "")): return "", ""
-    if m.group(1): return "dup-of", m.group(2)
-    if m.group(3): return "landed", m.group(4).lower()
-    if m.group(5): return "superseded-by", m.group(6)
-    if m.group(7): return "carried-by", m.group(8)
-    if m.group(11): return "void", (m.group(12) or "").strip()
-    if m.group(13): return "rejected", (m.group(14) or "").strip()
-    return "operator", (m.group(10) or "").strip()
-
-
-def repo_of(cwd):
-    rc, out = _git(cwd, "rev-parse", "--show-toplevel")
-    return os.path.realpath(out) if rc == 0 and out else ""
-
-
-def _on_default(repo, full):
-    main = default_branch(repo)
-    for ref in _default_refs(main):
-        if _git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")[0] == 0 and _git(repo, "merge-base", "--is-ancestor", full, ref)[0] == 0:
-            return True
-    return False
-
-
-def verify_landed_sha(cwd, sha, repos=(), equivalent=None):
-    """(full sha, repo label) when sha is on a default branch, or equivalent(repo, sha) says its work is."""
-    for repo in dict.fromkeys([repo_of(cwd), *(os.path.realpath(r) for r in repos if os.path.isdir(r))]):
-        if not repo: continue
-        rc, full = _git(repo, "rev-parse", "--verify", "-q", str(sha) + "^{commit}")
-        if rc == 0 and full and (_on_default(repo, full) or (equivalent and equivalent(repo, full))):
-            return full, "" if repo == repo_of(cwd) else os.path.basename(repo)
-    return "", ""
-
-
-def _ignorable(path):
-    return bool(re.search(r"(^|/)out/[^/]*\.log$|(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|REPORT[^/]*|AUDIT-[^/]*)\.md$|^reports/[^/]*\.md$", path, re.I))
-
-
-def lacks(cwd, sha, branch):
-    ref = branch if re.fullmatch(r"[0-9a-f]{7,40}", branch or "") else "refs/heads/" + (branch or "")
-    if not branch or _git(cwd, "rev-parse", "--verify", "-q", ref + "^{commit}")[0]: return False
-    if _git(cwd, "merge-base", "--is-ancestor", ref, sha)[0] == 0: return False
-    rc, out = _git(cwd, "cherry", sha, ref)
-    if rc == 0 and not any(l.startswith("+") for l in out.splitlines()): return False
-    base = _git(cwd, "merge-base", sha, ref)[1]
-    if not base: return True
-    touched = [f for f in _git(cwd, "diff", "--name-only", base, ref)[1].splitlines() if f]
-    if not touched: return False
-    return not all(_ignorable(f) for f in _git(cwd, "diff", "--name-only", sha, ref, "--", *touched)[1].splitlines() if f)
-
-
-def validate_why(text, cwd="", own=(), repos=(), equivalent=None):
-    kind, target = parse_why(text)
-    if not kind:
-        return False, "--why must carry dup-of:<id>, landed:<sha>, superseded-by:<id>, carried-by:<id>, operator: <reason>, void: <reason> or rejected:<reason>", "", ""
-    if kind == "operator" and not target:
-        return False, "operator needs a reason: --why 'operator: <what was said>'", kind, target
-    if kind == "void" and not target:
-        return False, "void needs a reason: --why 'void: <why this brief is void>'", kind, target
-    if kind == "rejected" and not target.strip(): return False, "rejected needs a reason: --why 'rejected: <why this work was rejected>'", kind, target
-    if kind == "landed":
-        full, where = verify_landed_sha(cwd or ".", target, repos, equivalent)
-        if not full:
-            return False, f"landed:{target} is not a commit on the default branch or its origin counterpart in this or any configured repo (no fetch)", kind, target
-        check = next((r for r in repos if os.path.basename(r) == where), cwd or ".") if where else (cwd or ".")
-        if missing := [b for b in own if lacks(check, full, b)]:
-            return False, f"landed:{target} does not hold the work on {', '.join(missing)} (checked commits, cherry-pick and touched files in {where or 'this repo'})", kind, target
-        target = f"{full}@{where}" if where else full
-    return True, "", kind, target
-
-
-def ahead_counts(cwd, branches):
-    repo = repo_of(cwd)
-    if not repo or not (main := default_branch(repo)): return {}
-    out = {}
-    for br in branches or []:
-        if not br or _git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + br + "^{commit}")[0]: continue
-        for base in _default_refs(main):
-            rc, cnt = _git(repo, "rev-list", "--count", f"{base}..{br}")
-            if rc == 0:
-                try: n = int(cnt or "0")
-                except ValueError: n = 0
-                if n: out[br] = n
-                break
-    return out
-
-
-def ahead_note(counts):
-    return "; unmerged branch commits retained: " + ", ".join(f"{b} {n} ahead" for b, n in sorted(counts.items())) if counts else ""
-
-
-def successor_id(text):
-    kind, target = parse_why(text)
-    return target if kind in ("dup-of", "superseded-by", "carried-by") else ""
-
-
-def rejected_branches(root):
-    try: lines = (pathlib.Path(root) / "dropped.tsv").read_text(errors="replace").splitlines()
-    except OSError: return {}
-    return {c[0].strip(): c[1] for c in (l.split("\t") for l in lines) if len(c) > 1 and parse_why(c[1])[0] == "rejected"}
-
-
-def dropped_branches(root):
-    """Branch names with a deliberate row in dropped.tsv (first column); the '-' placeholder is ignored."""
-    try: lines = (pathlib.Path(root) / "dropped.tsv").read_text(errors="replace").splitlines()
-    except OSError: return set()
-    out = set()
-    for line in lines:
-        cells = line.split("\t")
-        if cells and cells[0].strip() and cells[0].strip() != "-": out.add(cells[0].strip())
-    return out
-
-
-def append_dropped(root, branches, why, successor=None):
-    root, branches = pathlib.Path(root), [str(b) for b in branches if b] or ["-"]
-    succ = successor_id(why) if successor is None else str(successor or "")
-    clean = lambda x: re.sub(r"\s+", " ", str(x)).strip()
-    lines = "".join("\t".join((clean(br), clean(why), clean(succ))) + "\n" for br in branches)
-    parent = os.path.dirname(os.path.abspath(root / "dropped.tsv"))
-    if parent: os.makedirs(parent, exist_ok=True)
-    with open(root / "dropped.tsv", "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try: f.write(lines); f.flush()
-        finally: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def _review_brief_sha(root, stem):

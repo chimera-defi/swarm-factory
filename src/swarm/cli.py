@@ -300,6 +300,17 @@ def pin_warning(h):
     if lane == "any" or lane in (_settings.get("brief.ignored_lane_pins") or []): return ""
     return f"warning: pinned to {lane}, so it skips balancing between plans; use lane: any unless this lane is the point"
 
+def where_host_warning(tid, h, body):
+    """Warn (never refuse) when where: host has no host_why and the claim will drop the pin: name it so the asker can keep it."""
+    if (h.get("where") or "").strip() != "host" or h.get("host_why") or h.get("session"): return ""
+    cwd = (h.get("cwd") or "").strip()
+    if not cwd or not pathlib.Path(cwd).is_dir(): return ""
+    try:
+        need = getattr(runner(), "host_need", None)
+        if not need or need(tid, cwd, body, _brief.options(h)): return ""
+    except Exception: return ""
+    return "warning: where: host will be ignored at claim (no host_why: and a box can run it); add host_why: WHY to keep it on this host"
+
 def artifact_warning(text):
     """Warn (never refuse) when a brief links a Claude artifact: a swarm job has no Claude sign-in and cannot open it."""
     m = re.search(r"claude\.ai/(?:public/)?artifacts?|claudeusercontent\.com", text or "")
@@ -1168,13 +1179,13 @@ def cmd_lint(a):
     if (e := id_err(f.stem)): sys.exit(e)
     try: text = f.read_text(); err = problems(text, f.stem)
     except (OSError, UnicodeDecodeError) as e: text, err = "", [str(e)]
-    h, _ = header(text)
+    h, body = header(text)
     if (lim := brief_limit(h.get("lane", "any"))) and len(text.encode()) > lim:
         print(f"warning: {len(text.encode())} bytes over {h.get('lane')} brief_max {lim}; add will splice/route/split it")
     if err:
         sys.exit("lint-brief failed:\n  " + "\n  ".join(err))
     print(f"ok {f.name}")
-    warnings = [cwd_repo_warning(f.stem, h, text), pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text), _brief.host_data_warning(text),
+    warnings = [cwd_repo_warning(f.stem, h, text), pin_warning(h), where_host_warning(f.stem, h, body), artifact_warning(text), _brief.deliverable_warning(text), _brief.host_data_warning(text),
                 _brief.private_host_warning(text), ask_warning(f.stem, h, text), *overlap_warnings(text, f.stem)]
     for w in filter(None, warnings): print(w)
 
@@ -1188,6 +1199,12 @@ def with_headers(text, flags):
     h.update(flags)
     keys = [k for k in ("cwd", "lane") if k in h]
     return "".join(f"{k}: {h[k]}\n" for k in keys + [k for k in h if k not in keys]) + body
+
+def unpushed(repo):
+    """Commits of HEAD that no remote-tracking ref holds; 0 when git cannot say."""
+    if not repo: return 0
+    r = subprocess.run(["git", "-C", repo, "rev-list", "--count", "HEAD", "--not", "--remotes"], capture_output=True, text=True)
+    return int(r.stdout) if r.returncode == 0 and r.stdout.strip().isdigit() else 0
 
 def cmd_add(a):
     flags = {k: v for k in ("lane", "where", "run", "model") if (v := getattr(a, k, None))}
@@ -1254,6 +1271,7 @@ def cmd_add(a):
     text = brief_reason.repair_cwd(text, tid)
     if not sr.by_value(text) and (sess := sr.current_session()): text = sr.with_by(text, sess)
     h, body = header(text)
+    if n := unpushed(h.get("cwd", "")): print(f"warning: HEAD of {h['cwd']} has {n} commit(s) not on any remote; the job builds on them, so check its diff base before review", file=sys.stderr)
     for ln, line, why in brief_reason.findings(text):
         print(f"{a.file or tid}:{ln}: {line if not brief_reason._privacy_hit(line) else f'<private line {ln}>'}", file=sys.stderr)
         if fix := brief_reason.fix(why): print(f"  fix: {fix}", file=sys.stderr)
@@ -1276,7 +1294,7 @@ def cmd_add(a):
         print(f"rv {tid}: no diff against its base in {h['cwd']}; nothing to review, not queued"); return
     if twin := queued_twin(h, body, tid): errs.append(f"same cwd, headers and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
-    warnings = (cwd_repo_warning(tid, h, text), pin_warning(h), artifact_warning(text), _brief.deliverable_warning(text),
+    warnings = (cwd_repo_warning(tid, h, text), pin_warning(h), where_host_warning(tid, h, body), artifact_warning(text), _brief.deliverable_warning(text),
                 _brief.host_data_warning(text), _brief.private_host_warning(text), ask_warning(tid, h, text),
                 _r45_advisor_warning(text), _r68_redesign_warning(text), _r13_fork_decider_warning(text),
                 _r19_whole_picture_warning(text), _r29_small_pass_warning(text), _r38_one_hop_warning(text))
@@ -1301,7 +1319,12 @@ def host_only_line(tid, h, body):
     """The one-line host-only reason `swarm add` and `swarm show` both print; '' when a box can take the brief."""
     try:
         fn = getattr(runner(), "host_only_reason", None)
-        return offload.host_why_line(fn(tid, _brief.options(h), (h.get("cwd") or "").strip(), body)) if fn else ""
+        if not fn: return ""
+        reason = fn(tid, _brief.options(h), (h.get("cwd") or "").strip(), body)
+        line = offload.host_why_line(reason)
+        if reason and reason.get("kind") == "brief names a live file":
+            line += "; if that file is not needed, add where: sandbox with run: CMD to run the brief on a box"
+        return line
     except Exception: return ""
 
 def cmd_cancel(a):
@@ -1924,6 +1947,8 @@ def cmd_drops(a):
     actions = None
     if getattr(a, "requeue", False):
         old = drops.scan(ROOT, days)
+        if pick := getattr(a, "id", None):
+            old = [r for r in old if pick in (r.get("brief"), r.get("job"))]
         actions = drops.action_lines(drops.requeue_needs(old, ROOT, dry=getattr(a, "dry_run", False)))
     print(drops.render_dropped(rows, all_rows=getattr(a, "all", False), actions=actions), end="")
 

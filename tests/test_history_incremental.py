@@ -65,6 +65,22 @@ def test_append_is_seen_and_folds_only_the_new_bytes(tmp_path, monkeypatch):
     _check(p)
     assert seen == {"rows": [new], "states": [new]}
     assert H.rows(p)[-1].job_id == "new" and H.state_map(p)[("new", "l9")] == "fail"
+    seen["rows"].clear(); seen["states"].clear()
+    second = LINE.format(lane="l8", job="second", status="ok") + "\n"
+    with open(p, "a") as fh: fh.write(second)
+    _check(p)
+    assert seen == {"rows": [second], "states": [second]}
+
+
+def test_append_does_not_reparse_old_lines(tmp_path, monkeypatch):
+    p = _write(tmp_path / "STATUS.tsv", "".join(LINE.format(lane="a", job=f"j{i}", status="ok") + "\n" for i in range(500)))
+    H.rows(p)
+    real_line, seen = H._line, []
+    monkeypatch.setattr(H, "_line", lambda text: (seen.append(text), real_line(text))[1])
+    new = LINE.format(lane="a", job="new", status="fail") + "\n"
+    with open(p, "a") as fh: fh.write(new)
+    assert H.rows(p)[-1].job_id == "new"
+    assert seen == [new.rstrip("\n")]
 
 
 def test_torn_line_is_returned_then_completed_without_caching(tmp_path):

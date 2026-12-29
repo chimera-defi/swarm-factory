@@ -1,4 +1,5 @@
 """Merge train throughput: READY branches stack even when reviewed, and a fast repo is not left behind a slow one."""
+import json
 import time
 
 import pytest
@@ -219,3 +220,32 @@ def test_a_red_untested_member_does_not_starve_the_green_one(swarm_stack, tmp_pa
     out = merge_train.run_tick(root=root, cfg=land_cfg(repo, tests="test ! -e ub.txt"), now=time.time())
     assert train_state(root, "lane/ua-swarm")["state"] == "tested", out
     assert train_state(root, "lane/ub-swarm")["state"] == "test-failed", out
+
+
+def test_tested_reviewed_ready_work_merges_before_never_tried_work_without_a_retest(swarm_stack, tmp_path):
+    """A READY branch tested green on this main with unchanged review branches is proven (no retest) and served before never-tried work."""
+    root = swarm_stack({}).root
+    from swarm.core.landing import train as merge_train
+    point_root(root, merge_train)
+    repo, runs = mkrepo(tmp_path / "repo"), tmp_path / "runs"
+    _reviewed_code_branch(root, repo, "aa", "a.txt")
+    cfg = land_cfg(repo, tests=f"echo run >> {runs}")
+    base = git(repo, "rev-parse", "main").strip()
+    out = merge_train.run_tick(root=root, cfg=cfg, now=time.time())
+    assert "lane/aa-swarm: merged" in out, out
+    rec = dict(json.loads((root / "train.json").read_text())["branches"]["lane/aa-swarm"], state="tested")
+    git(repo, "reset", "--hard", base)
+    for name in ("landed.txt", "LANDED.tsv"):
+        if (root / name).exists(): (root / name).write_text("")
+    st = json.loads((root / "train.json").read_text())
+    st["branches"]["lane/aa-swarm"] = rec
+    (root / "train.json").write_text(json.dumps(st))
+    add_worktree(root, repo, "aa")
+    make_branch(repo, "zz", [("z.txt", "z\n")])
+    add_worktree(root, repo, "zz")
+    ready(root, "zz")
+    runs.write_text("")
+    out = merge_train.run_tick(root=root, cfg={**cfg, "per_tick": 1}, now=time.time() + 1)
+    assert "lane/aa-swarm: merged" in out, out
+    assert "lane/zz-swarm: merged" not in out, out
+    assert runs.read_text().strip() == "", "the tested tree merges without another test run"

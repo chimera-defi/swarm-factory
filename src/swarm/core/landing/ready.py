@@ -2,7 +2,7 @@
 import bisect, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT, job_of   # noqa: F401  (callers read CODE here)
+from swarm.core.paths import CODE, ROOT, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 _CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) -> queues the one rebase brief; set by swarm.app, ready may not import the train modules
@@ -95,16 +95,20 @@ NOTE_ONLY = ".nocheckout"   # out/<job>.<lane>.nocheckout: that log's verdict is
 def _verdict_logs(prefix, tid, root, names=None, only=None):
     """(log name, job, lane) of this job's review logs that ended ok, in name order."""
     cand, root = [], pathlib.Path(root or ROOT)
-    name = re.compile(rf"^{re.escape(prefix)}-{re.escape(tid)}(?:(?:-cont|-retry|-rq|-nodiff)+)?\..*\.log$")
     if names is None: names = listing(root / "out")
-    for n in sorted(starting(names, f"{prefix}-{tid}")):
-        if n.endswith(".box.log") or not name.match(n): continue   # a box log quotes older verdicts
-        if only is not None and n.split(".")[0] not in only: continue
-        if n[:-4] + NOTE_ONLY in names: continue   # a land from a lane that could not run the code (gates.report_review)
-        job, _, lane = (n[:-4] if n.endswith(".log") else n).partition(".")
-        cand.append((n, job, lane))
+    seen = set()
+    for start in review_starts(tid, prefix):
+        for n in starting(names, start):
+            if n in seen: continue
+            seen.add(n)
+            if not n.endswith(".log") or n.endswith(".box.log"): continue   # a box log quotes older verdicts
+            job, sep, lane = n[:-4].partition(".")
+            if not sep or not review_stem_matches(job, tid, prefix + "-"): continue
+            if only is not None and job not in only: continue
+            if n[:-4] + NOTE_ONLY in names: continue   # a land from a lane that could not run the code (gates.report_review)
+            cand.append((n, job, lane))
     states = _log_states(root)
-    return [(n, job, lane) for n, job, lane in cand if (states.get((job, lane)) is None or states[(job, lane)] in OK_END)]   # an oom/fail/stopped attempt's log is not a verdict
+    return [(n, job, lane) for n, job, lane in sorted(cand) if (states.get((job, lane)) is None or states[(job, lane)] in OK_END)]   # an oom/fail/stopped attempt's log is not a verdict
 
 
 def verdict(prefix, tid, root=None, names=None, only=None):
@@ -128,8 +132,12 @@ def newest_verdict(tid, root=None, names=None):
 def _asked(prefix, tid, root=None):
     """This review was asked for: a branch from before review.count was 2 has no second brief and waits for none."""
     root = pathlib.Path(root or ROOT)
-    name = re.compile(rf"{re.escape(prefix)}-{re.escape(tid)}(?:-cont|-retry|-rq|-nodiff)*\.md")
-    return any(name.fullmatch(n) for d in ("queue", "taken", "done") for n in starting(listing(root / d), f"{prefix}-{tid}"))
+    for d in ("queue", "taken", "done"):
+        names = listing(root / d)
+        for start in review_starts(tid, prefix):
+            for n in starting(names, start):
+                if n.endswith(".md") and review_stem_matches(n[:-3], tid, prefix + "-"): return True
+    return False
 
 
 CHANGED = "changed after its review"
@@ -172,10 +180,9 @@ def reviewed_as_is(repo, main, br, tid, root=None):
     """Review briefs of this job (stems) that read what br holds now, and those that read something else. One with no commit, recorded or named, is in neither unless br's tip is newer than its verdict."""
     root, now, other = pathlib.Path(root or ROOT), [], []
     after, old = [], []   # reviews with no commit: verdict written since br's tip, or before it
-    stem = re.compile(rf"rv2?-{re.escape(tid)}(?:-cont|-retry|-rq|-nodiff)*")
     if not (tree := git(repo, "rev-parse", "-q", "--verify", br + "^{tree}")): return now, other   # unreadable is unknown, not changed
     tip, forks = git(repo, "rev-parse", br), ()
-    for f in sorted(d / n for d in (root / "done", root / "queue-merged") if d.is_dir() for n in _reviews_in(str(d), d.stat().st_mtime_ns) if stem.fullmatch(n[:-3])):
+    for f in sorted(d / n for d in (root / "done", root / "queue-merged") if d.is_dir() for n in _reviews_in(str(d), d.stat().st_mtime_ns) if review_stem_matches(n[:-3], tid, "rv-") or review_stem_matches(n[:-3], tid, "rv2-")):
         if not (sha := _reads(root, f.stem)):
             if end := _review_end(root, f.stem): (old if int(git(repo, "log", "-1", "--format=%ct", br) or 0) > end else after).append(f.stem)
             continue

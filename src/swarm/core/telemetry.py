@@ -295,7 +295,7 @@ def open_ro(root=None, path=None):
 def ingest_meter_readings(con, root, lanes, now=None):
     """Store every quota/spend reading the swarm keeps outside telemetry.db into meter: METERS.md dated lines,
     meters.json operator/reset rows and provider_costs.tsv balance/spend rows (POOL_USAGE and the QUOTA_CHROME report
-    are stored by their own writers). Idempotent; a lane outside the config is skipped."""
+    are stored by their own writers). Idempotent; a quota row for an unknown provider is skipped, and a spend row with no lane is kept under its provider name."""
     root = pathlib.Path(root); now = now or dt.datetime.now(dt.timezone.utc); nts = now.timestamp()
     ins = "INSERT OR IGNORE INTO meter (ts, lane, window, used_frac, remaining, spend) VALUES (?,?,?,?,?,?)"
     def row(ts, lane, win, frac=None, rem=None, spend=None):
@@ -346,6 +346,9 @@ def ingest_meter_readings(con, root, lanes, now=None):
         if len(p) != 5: continue
         ts, prov, metric, val, _src = p
         lane = prov if prov in lanes else next((k for k, L in lanes.items() if ((L or {}).get("gateway") or "") == prov or provider_of(k, L) == prov or (prov in gateways and str((L or {}).get("gateway") or "").lower() == str(gateways[prov]).lower())), None)
+        day_spend = prov.endswith("_day") and re.fullmatch(r"\d{4}-\d\d-\d\d", metric) is not None
+        spendish = day_spend or any(s in metric.lower() for s in ("usd", "balance", "spend", "credit"))
+        if not lane and spendish and not metric.endswith(("_used_pct", "_remaining_pct", "_resets_at")): lane = prov   # agent37 and agent37_day are providers, not lanes; unknown-provider quota stays skipped
         if not lane: continue
         try: v = float(val)
         except ValueError: continue
@@ -353,7 +356,7 @@ def ingest_meter_readings(con, root, lanes, now=None):
         if t is None: continue
         ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
         if metric.endswith("_used_pct"): row(ts, lane, metric[3:-9] if metric.startswith("go_") else metric[:-9], round(v / 100.0, 6), round(max(0.0, 1 - v / 100.0), 6) if v <= 100 else None)
-        elif any(s in metric.lower() for s in ("usd", "balance", "spend", "credit")): row(ts, lane, metric, None, None, round(v, 6))
+        elif spendish: row(ts, lane, metric, None, None, round(v, 6))
 
 def finish_open_owner(root, name, job):
     """Job-finish open branch with its owner: the task row read and write core/landing asks for, here because only this module opens telemetry.db."""

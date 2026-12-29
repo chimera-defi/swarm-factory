@@ -72,6 +72,7 @@ CAUSES = (
     (FIRST_LINE, "bad_format"), (SECOND_LINE, "bad_format"), ("frontmatter", "bad_format"),
     (FEWER_LINES, "bad_format"), (BAD_SESSION, "bad_format"), (EMPTY_TASK, "empty_task"),
     ("brief too large", "brief_too_large"), ("unknown lane", "vague_pin"), ("lane ", "vague_pin"),
+    ("unreadable host path", "unreadable_host_path"),
     ("missing output", "missing_output"), ("no check", "no_check"),
     ("bad id", "bad_id"), ("duplicate", "duplicate"), ("review id ", "review_id_collision"),
 )

@@ -279,3 +279,18 @@ def test_tick_skips_a_repo_or_branch_under_an_active_hold(tmp_path, monkeypatch)
     assert git(other, "rev-parse", "lane/part-swarm") == bsha
     assert git(other, "rev-list", "--count", "lane/free-swarm..main") == "0"
     assert osha != git(other, "rev-parse", "lane/free-swarm")
+
+
+def test_tick_keeps_a_branch_on_unpushed_local_main_when_origin_lags(tmp_path):
+    repo = mkrepo(tmp_path)
+    base = git(repo, "rev-parse", "main")
+    git(repo, "update-ref", "refs/remotes/origin/main", base)
+    git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+    (repo / "landed.txt").write_text("already on local main\n")
+    git(repo, "add", "-A"); git(repo, "commit", "-qm", "landed on local main, not pushed")
+    sha = lane(repo, "built", "b.txt", "b\n", base="main")
+    root = tmp_path / "root"; (root / "queue").mkdir(parents=True); (root / "taken").mkdir()
+    (root / "LAND_READY.tsv").write_text("repo\tlane/built-swarm\t1\tland\tnone\tREADY\t\n")
+    line = restack.tick(root=root, cfg={"auto": [str(repo)], "pr_only": [str(repo)]})
+    assert "1 kept on an unpushed base" in line, line
+    assert git(repo, "rev-parse", "lane/built-swarm") == sha, "the branch is not rewound onto the older origin/main"

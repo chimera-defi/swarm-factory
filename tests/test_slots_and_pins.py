@@ -2191,3 +2191,41 @@ def test_tracked_globs_and_folder_words_leave_a_repo_brief_free(repo):
     assert why("Read work/*.log and report.\n")["kind"] == "brief names a live file"
     (repo_dir / "pkg" / "c.py").write_text("x = 1\n")
     assert why("Fix the lint in pkg/*.py again.\n")["kind"] == "brief names a live file"
+
+
+def test_a_where_host_pin_the_claim_drops_is_not_reported_host_only(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)})
+    r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    monkeypatch.setattr(r.sandbox_a37, "key", lambda: "k")
+    monkeypatch.setattr(r.sandbox_ssh, "allowed", lambda p: True)
+    repo = mkrepo(tmp_path / "repo")
+    body = "Fix a.txt and commit.\n"
+    assert r.host_need("fix-nopin", str(repo), body, {"where": "host"}, "free") == ""
+    assert not r.host_only("fix-nopin", {"where": "host"}, str(repo), body, "free"), "add and the claim agree: a pin host_need cannot name is not host only"
+    assert r.host_need("fix-why", str(repo), body, {"where": "host", "host_why": "needs gpu"}, "free") == "needs gpu"
+    assert r.host_only("fix-why", {"where": "host", "host_why": "needs gpu"}, str(repo), body, "free"), "a pin with a host_why stays host only"
+
+
+def test_add_warns_that_a_where_host_pin_without_host_why_will_be_ignored(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"; repo.mkdir()
+    class R: host_need = staticmethod(lambda *a, **k: "")
+    monkeypatch.setattr(cli, "runner", lambda: R)
+    assert "ignored at claim" in cli.where_host_warning("fix-x", {"cwd": str(repo), "where": "host"}, "Fix f.")
+    assert cli.where_host_warning("fix-x", {"cwd": str(repo), "where": "host", "host_why": "needs gpu"}, "Fix f.") == ""
+
+
+def test_a_where_sandbox_brief_is_not_host_only_and_add_names_the_way_out_for_a_live_file(swarm_stack, tmp_path, monkeypatch):
+    import types
+    st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=2)})
+    r = st.load("run")
+    monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "STATUS.tsv").write_text("x\n")
+    body = "Update the tally from STATUS.tsv.\n"
+    assert r.host_only_reason("fix-live", {}, str(repo), body)["kind"] == "brief names a live file"
+    opts = {"where": "sandbox", "run": "true"}
+    assert r.host_only_reason("fix-live", opts, str(repo), body) is None, "an explicit sandbox ask runs on a box even when a live file is named"
+    monkeypatch.setattr(cli, "runner", lambda: types.SimpleNamespace(host_only_reason=r.host_only_reason))
+    line = cli.host_only_line("fix-live", {"cwd": str(repo)}, body)
+    assert "brief names a live file" in line and "where: sandbox" in line, line

@@ -113,7 +113,7 @@ def test_filter_before_claim_and_free_capacity(swarm_stack, monkeypatch, tmp_pat
     monkeypatch.setattr(run, "PUBLIC", [str(repo)])
     assert run.box_candidate("free", task)
     assert not run.box_candidate("free", dict(task, opts={"privacy": "private"}))
-    assert not run.box_candidate("free", dict(task, opts={"where": "host"}))
+    assert not run.box_candidate("free", dict(task, opts={"where": "host", "host_why": "needs gpu"}))
     run.active["free"] = 1
     monkeypatch.setattr(run, "used_up", lambda L, k: k != "free")
     assert run.slot_cap("free") == 4

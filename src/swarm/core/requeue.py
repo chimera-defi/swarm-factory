@@ -402,12 +402,12 @@ def hamster_rebuild(bid, conf):
     return ""
 
 
-def rv_branch_rebuild(bid, conf):
+def rv_branch_rebuild(bid, conf, repos=()):
     """Rebuild a standard rv brief when its target lane branch still exists but its temporary worktree/brief file is gone."""
     if not (target := review_target(bid)):
         return ""
     branch = f"lane/{target}-swarm"
-    for repo in repo_candidates(conf):
+    for repo in dict.fromkeys([*repos, *repo_candidates(conf)]):
         if not git_text(repo, "rev-parse", "--verify", "-q", branch):
             continue
         main = _HOOKS["rebase"].default_branch(repo)
@@ -421,9 +421,9 @@ def rv_branch_rebuild(bid, conf):
     return ""
 
 
-def reconstructed_text(bid, conf):
+def reconstructed_text(bid, conf, repos=()):
     """High-confidence text for a missing brief, only when the id itself plus repo evidence determines it."""
-    return fill_rebuild(bid, conf) or hamster_rebuild(bid, conf) or rv_branch_rebuild(bid, conf)
+    return fill_rebuild(bid, conf) or hamster_rebuild(bid, conf) or rv_branch_rebuild(bid, conf, repos)
 
 
 def repair_legacy(text):
@@ -532,8 +532,10 @@ def requeue_needs(rows, root=None, conf=None, dry=True, add=None):
             active_bases[base(tid)].add(tid)
     results = []
 
-    def rebuilt_rec(row):
-        if not (text := reconstructed_text(row["brief"], conf)):
+    def rebuilt_rec(row, rec=None):
+        repos = [os.path.expanduser((rec or {}).get("header", {}).get("repo", ""))]
+        repos = [r for r in repos if r and os.path.isdir(r)]
+        if not (text := reconstructed_text(row["brief"], conf, repos)):
             return None
         return {"id": row["job"], "place": "rebuilt", "text": text, "header": _HOOKS["campaign"].header(text), "mtime": 0}
 
@@ -549,7 +551,7 @@ def requeue_needs(rows, root=None, conf=None, dry=True, add=None):
             fixed = _HOOKS["brief_reason"].repair_cwd(rec["text"], rec["id"], conf)
             if fixed != rec["text"]:
                 rec = {**rec, "text": fixed, "header": _HOOKS["campaign"].header(fixed)}
-            elif not (rec := rebuilt_rec(row)):
+            elif not (rec := rebuilt_rec(row, rec)):
                 results.append((bid, "rejected", f"stale cwd {cwd}; not requeued"))
                 continue
         rec = rec or rebuilt_rec(row)

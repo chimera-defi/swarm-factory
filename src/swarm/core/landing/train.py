@@ -235,6 +235,8 @@ class Pass:
             tried = v.get("tried", 0) or 0
             requeue = v.get("state") in ("resolving", "rv-conflict") and v.get("res_id")
             if v.get("state") == "waiting-resolver": return (-1, 1, v.get("since") or 0, br)   # a waiting conflict takes the free slot oldest first, ahead of new work
+            if it[3] and v.get("state") == "tested" and v.get("base") == git(repo, "rev-parse", base_ref):
+                return (-1, 2, tried, br)   # already tested green on this main: closest to landing, before never-tried work
             if requeue or tried:
                 return (3 if requeue else 1, tried, _conflict_count(repo, base_ref, br, _fork(repo, br, base_ref) if is_pr else None), br)
             age = git(repo, "log", "-1", "--format=%ct", br) or "0"
@@ -260,8 +262,10 @@ class Pass:
         v = self.st["branches"].get(branch, {})
         if not (approved and v.get("tested") and self.is_auto(repo)): return False
         ref = _candidate(repo, v, branch)
+        reviews = [] if branch.startswith(("lane/rv-", "lane/rv2-")) else _review_branches(repo, self.root, job_tid)
+        rvkey = ",".join(sha for _, sha in reviews)
         return (v["tested"] == git(repo, "rev-parse", ref) and v.get("base") == git(repo, "rev-parse", _main_ref(repo))
-                and not _review_branches(repo, self.root, job_tid))
+                and v.get("rv", "") == rvkey)
     def mark(self, phase):
         """Where a pass's time goes, in the journal: wall and CPU seconds (children included) since the last mark."""
         now = (time.monotonic(), sum(os.times()[:4]))
