@@ -52,7 +52,7 @@ def named_report_file(task):
     return _run.telemetry.report_name(task.get("brief", "") or "") or (task.get("opts") or {}).get("output") or None
 
 
-WRITE_ASK = re.compile(r"(?:^|[.;:]\s+|\n)[-*\s]*(?:\d+[.)]\s*)?Write\s+[`'\"]?(/[^\s`'\"]+\.\w+)")
+WRITE_ASK = re.compile(r"(?:^|[.;:]\s+|\n)[-*\s]*(?:\d+[.)]\s*)?Write\s+(?:[^\n]{0,160}?\b(?:to|into|at)\s+)?[`'\"]?(/[^\s`'\"]+\.\w+)")
 
 def named_output(task):
     """True when the brief demands a concrete output that exists: paths:/collect: headers, or a report:/output:/artifact: file written since the job started in the worktree/cwd/sandbox."""

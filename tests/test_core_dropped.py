@@ -307,6 +307,73 @@ def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stac
     o.drops_neverland({}, time.time())
     assert adds == (["fx-foo-1225-again"] if redo else [])
 
+
+@pytest.mark.parametrize("reason,cls", [
+    ("superseded: landed on main via its port or merge, checked at ba27fce608 (ASKS 1094 cls b07)", "replaced-landed"),
+    ("superseded: fewest-behind-main-first ordering on main: src/swarm/core/landing/train.py:243-249", "replaced-landed"),
+    ("superseded: Main keeps the behaviour without the refactor: reviews.brief_review searches suffixes", "replaced-landed"),
+    ("rejected: owner: paired readings were reworked in games/readings.js, nothing to land", "closed"),
+    ("drop: adds only the asks-open.new script; its reviews already ruled drop", "closed"),
+    ("drop: only adds a root asks-open.new data file and no code or test; not landable", "closed"),
+    ("rejected: result recorded, do not use; branch kept", "closed"),
+])
+def test_a_terminal_closeout_reason_is_not_requeued_as_lost(swarm_stack, tmp_path, monkeypatch, reason, cls):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-closeout-1229", repo)
+    (root / "dropped.tsv").write_text(f"lane/fx-closeout-1229-swarm\t{reason}\t\n")
+    from swarm import ops_loop as o
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert [r["class"] for r in rows] == [cls]
+    adds = _redo_env(o, root, monkeypatch)
+    o.drops_neverland({}, time.time())
+    assert adds == []
+
+
+def test_a_reviewed_replacement_commit_on_main_closes_the_weaker_drop(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-ledger-incr-1228", repo)
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    reason = f"drop: earlier weaker append-only version replaced by the reviewed fx-ledger-fix-1228 ({sha[:10]}) which fixes the same bug"
+    (root / "dropped.tsv").write_text(f"lane/fx-ledger-incr-1228-swarm\t{reason}\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert [(r["class"], r["detail"]) for r in rows] == [("replaced-landed", f"replacement {sha[:10]} on main")]
+
+
+def test_landed_via_commits_sha_on_main_closes_a_closeout_drop(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-fx974-report-summary-1226", repo)
+    sha = git(repo, "rev-parse", "HEAD").strip()
+    reason = f"superseded: root lever_974.py has all of it; landed via commits {sha[:10]} and feedbeef00, with tests"
+    (root / "dropped.tsv").write_text(f"lane/fx-fx974-report-summary-1226-swarm\t{reason}\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert [(r["class"], r["detail"]) for r in rows] == [("replaced-landed", f"replacement {sha[:10]} on main")]
+
+
+def test_a_negated_on_main_claim_still_counts_as_lost(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-closeout-1229", repo)
+    (root / "dropped.tsv").write_text("lane/fx-closeout-1229-swarm\trejected: not on main; the port is still missing\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert rows[0]["class"] == "LOST"
+
+
+def test_a_test_failure_on_main_does_not_count_as_the_work_landed(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-closeout-1229", repo)
+    (root / "dropped.tsv").write_text("lane/fx-closeout-1229-swarm\trejected: tests fail on main even before the branch\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert rows[0]["class"] == "LOST"
+
+
 def test_one_dropped_job_is_counted_once():
     from swarm.core import dropped
     rows = [{"class": "LOST", "branch": "lane/a-swarm", "brief": "a"}, {"class": "LOST", "branch": "lane/a-swarm"}, {"class": "LOST", "branch": "lane/b-swarm"}]

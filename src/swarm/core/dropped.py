@@ -22,6 +22,23 @@ _SNIP = re.compile(r"(?:-(?:swarm|train|rs))+$")
 _HEX = re.compile(r"(?=[0-9a-f]*\d)[0-9a-f]{7,40}")
 _MERGED = re.compile(r"\b(?:merged|landed)(?: as| at| in)? (" + _HEX.pattern + r")\b")
 _NEGATED = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)|n['’]t)(?:\s+\w+){0,2}\s+$")
+_ON_MAIN = re.compile(
+    r"(?i)\b(?:already\s+)?(?:landed|merged|ported|fixed|present|carried|reworked)\s+(?:on|in|into)\s+(?:main|master)\b"
+    r"|\b(?:is|are|was|were|already)\s+(?:already\s+)?(?:on|in)\s+(?:main|master)\b"
+    r"|\b(?:main|master)\s+(?:already\s+)?(?:has|keeps|carries|contains|holds|lends)\b"
+    r"|\bon\s+(?:main|master)\s*:"
+)
+_NEG_MAIN = re.compile(
+    r"(?i)\b(?:has|keeps|carries|contains|holds|lends)\s+(?:no|none|nothing|not|never)\b"
+    r"|\b(?:nothing|none|no one|nobody|not|never|neither|no)\s+(?!only\b)(?:\w+\s+){0,2}?(?:is|are|was|were)\b"
+)
+
+_REPLACEMENT_SHA = re.compile(r"(?i)\b(?:replaced|superseded|covered)\s+by\b[^.;\n]*?\b(" + _HEX.pattern + r")\b")
+_LANDED_VIA_SHA = re.compile(r"(?i)\b(?:landed|merged)\s+via\s+commits?\s+(" + _HEX.pattern + r")\b")
+_CLOSED_RESULT = re.compile(
+    r"(?i)\breport[- ]only\b|\bnot landable\b|\bnothing to land\b|\bdo not use\b"
+    r"|\breviews?\s+(?:already\s+)?(?:ruled|said)\s+drop\b|\brv2?\s+verdict\s+drop\b"
+)
 
 
 def _brief_id(n):
@@ -206,6 +223,53 @@ def _sha_landed(sha, snaps, memo=None):
 def _merged_sha(reason):
     """The sha a reason says the work merged as; "" for "not yet merged at", "has not been landed in", "to be merged as"."""
     return next((m[1] for m in _MERGED.finditer(reason) if not _NEGATED.search(reason[: m.start()])), "")
+
+
+def _positive(rx, text):
+    """A regex hit not immediately negated: "not on main" and "is not report-only" do not close the work."""
+    return any(not _NEGATED.search((text or "")[: m.start()]) for m in rx.finditer(text or ""))
+
+
+def _on_main_hit(reason):
+    """A positive on-main claim: prefix-negated ("not on main") or contradicted inside the hit ("main has no port",
+    "nothing is in main yet") does not close the work."""
+    t = reason or ""
+    negs = list(_NEG_MAIN.finditer(t))
+    for m in _ON_MAIN.finditer(t):
+        if _NEGATED.search(t[: m.start()]):
+            continue
+        a, b = m.span()
+        if any(n.start() < b and n.end() > a for n in negs):
+            continue
+        return True
+    return False
+
+
+def _sha_clause_neg(reason, sha):
+    """True when the clause naming sha says it never landed: "replaced by X which is not on main" stays LOST."""
+    t = reason or ""
+    i = t.find(sha)
+    if i < 0:
+        return False
+    j = i + len(sha)
+    end = len(t)
+    for sep in (".", ";", "\n"):
+        k = t.find(sep, j)
+        if k != -1:
+            end = min(end, k)
+    return bool(re.search(r"(?i)\bnot\s+on\s+(?:main|master)\b|\bnever\s+landed\b|\bnot\s+landed\b", t[j:end]))
+
+
+def _replacement_sha(reason):
+    """The sha a reason gives for reviewed replacement work; "" when the replacement is named but has no commit."""
+    sha = next((m[1] for m in _REPLACEMENT_SHA.finditer(reason or "") if not _NEGATED.search((reason or "")[: m.start()])), "")
+    return "" if sha and _sha_clause_neg(reason, sha) else sha
+
+
+def _landed_via_sha(reason):
+    """The first sha a reason says the work landed via."""
+    sha = next((m[1] for m in _LANDED_VIA_SHA.finditer(reason or "") if not _NEGATED.search((reason or "")[: m.start()])), "")
+    return "" if sha and _sha_clause_neg(reason, sha) else sha
 
 
 def _ready(root):
@@ -466,6 +530,13 @@ def _initial_class(ctx, rec, kind, target):
         return "operator", "explicit do-not-build"
     if (sha := _merged_sha(reason)) and _sha_landed(sha, ctx.snaps, ctx.sha_memo):
         return "replaced-landed", f"{sha} on main"
+    via_shas = re.findall(r"(?i)\bvia\s+commits?\s+(" + _HEX.pattern + r")", reason or "")
+    if _on_main_hit(reason) and not (via_shas and not any(_sha_landed(s, ctx.snaps, ctx.sha_memo) for s in via_shas)):
+        return "replaced-landed", "drop reason says the work is on main"
+    if (sha := _replacement_sha(reason) or _landed_via_sha(reason)) and _sha_landed(sha, ctx.snaps, ctx.sha_memo):
+        return "replaced-landed", f"replacement {sha} on main"
+    if _positive(_CLOSED_RESULT, reason):
+        return "closed", "drop reason says nothing landable remains"
     subs = _succs(reason, succ) or sorted(i for i in _family(ctx.allidx, raw) if i != raw and _is_succ(i, raw))
     if subs:
         return best([_evaluate(ctx, s, raw, set(), rec["report_only"] or bool(_REVIEW.match(raw))) for s in subs])

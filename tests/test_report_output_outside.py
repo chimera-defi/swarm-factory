@@ -122,3 +122,37 @@ def test_the_canonical_reports_copy_wins_over_a_nested_work_copy(swarm_stack, tm
             "opts": {"output": str(out)}, "t_start": time.time() - 10}
     assert run.output_gate(task, "ok") is None
     assert out.read_text() == "canonical\n"
+
+
+def test_brief_that_writes_a_named_file_outside_the_checkout_counts_as_output(swarm_stack, tmp_path):
+    """A read-only brief that says 'Write ... to /abs/file.jsonl' is ok when that file was freshly written, not no_work."""
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    out = tmp_path / "outside-reads" / "reads" / "batch_006.jsonl"
+    out.parent.mkdir(parents=True)
+    start = time.time() - 10
+    out.write_text('{"path": "x"}\n')
+    brief = f"Read-only job. Change no repo file; no commit.\nWrite one JSON line per block to {out}.\n"
+    task = {"id": "oddlot-r2-006-1229-retry", "cwd": "/w/repo", "brief": brief, "opts": {}, "t_start": start}
+    assert run.named_output(task) is True
+    assert run.noop_task(task) is False
+    assert run.no_work_brief(task, "no-change") is False
+    assert run.build_noop(task, "no-change", "x") is False
+
+
+def test_a_stale_named_file_outside_the_checkout_stays_no_work(swarm_stack, tmp_path):
+    import os
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    out = tmp_path / "outside-reads" / "reads" / "batch_006.jsonl"
+    out.parent.mkdir(parents=True)
+    out.write_text('{"path": "old"}\n')
+    start = time.time()
+    os.utime(out, (start - 3600, start - 3600))
+    brief = f"Read-only job. Change no repo file; no commit.\nWrite one JSON line per block to {out}.\n"
+    task = {"id": "oddlot-r2-006-1229-retry", "cwd": "/w/repo", "brief": brief, "opts": {}, "t_start": start}
+    assert run.named_output(task) is False
+    assert run.no_work_brief(task, "no-change") is True
+    assert run.build_noop(task, "no-change", "x") is True
