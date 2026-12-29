@@ -198,6 +198,7 @@ def rejected(root, repo, branch, main=None, tip=None, ask=False):
     if not tip: return False, ""
     if r.gh_ok and ((ask and pr_state(repo, branch) or (branch in r.closed and "CLOSED")) == "CLOSED"): return True, "its PR was closed unmerged"
     if tip in r.reverts: return True, "its merge was reverted"
+    if not (r.revert_ids or r.drop_ids or r.closed): return False, ""
     ids = branch_ids(repo, main, tip)
     if ids & r.revert_ids: return True, "same content as reverted work under a new branch name"
     if ids & r.drop_ids: return True, "same content as rejected work under a new branch name"

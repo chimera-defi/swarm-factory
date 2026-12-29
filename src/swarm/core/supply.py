@@ -1,5 +1,5 @@
 """Supply: module passes queued while a paid plan is under half its month. Every runtime hook arrives in `env`, as in core.queue."""
-import hashlib, os, re, time
+import hashlib, os, re, subprocess, time
 
 from swarm.core import config as _config, settings
 from swarm.core.queue import _hdr, _landed_set, base, lanes_with_room, queue_target
@@ -54,6 +54,46 @@ def marked(repo, base, path, *, env):
     """True when the file says in its first 5 lines that it is not ours to edit. Asked only of a path about to be taken: a git grep over whole trees cost 100 CPU-seconds a tick."""
     head = (env.gq(repo, "show", f"{base}:{path}") or "").split("\n", 5)[:5]
     return bool(re.search(SUPPLY_VENDOR_HEAD, "\n".join(head), re.I))
+
+
+def marked_many(repo, base, paths):
+    """(path, marked) for paths in order, reading blob heads in one git cat-file --batch (one process, not one git show each)."""
+    proc = subprocess.Popen(["git", "--no-optional-locks", "-C", str(repo), "cat-file", "--batch"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        for path in paths:
+            try:
+                proc.stdin.write(f"{base}:{path}\n".encode())
+                proc.stdin.flush()
+            except OSError:
+                yield path, False
+                continue
+            line = proc.stdout.readline()
+            parts = line.split()
+            if len(parts) < 3 or parts[1] != b"blob":
+                yield path, False
+                continue
+            try: size = int(parts[2])
+            except ValueError:
+                yield path, False
+                continue
+            head = bytearray(); left = size; newlines = 0
+            while left > 0 and newlines < 5:
+                chunk = proc.stdout.read(min(left, 65536))
+                if not chunk: break
+                left -= len(chunk); head.extend(chunk); newlines += chunk.count(b"\n")
+            while left > 0:
+                chunk = proc.stdout.read(min(left, 65536))
+                if not chunk: break
+                left -= len(chunk)
+            proc.stdout.read(1)
+            text = "\n".join(bytes(head).decode("utf-8", "replace").split("\n", 5)[:5])
+            yield path, bool(re.search(SUPPLY_VENDOR_HEAD, text, re.I))
+    finally:
+        try:
+            proc.stdin.close(); proc.terminate(); proc.wait(timeout=5)
+        except Exception:
+            pass
 
 
 def _landed_passes(b, landed):
@@ -114,7 +154,13 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
         if any(env.sw.covers(named, x) for x in (path, os.path.basename(path), f"{repo}/{path}")): _gate("named", 1); continue
         mods.append((int(size), path))
     def gen():
-        for _, p in sorted(mods, reverse=True):
+        ordered = [p for _, p in sorted(mods, reverse=True)]
+        if hasattr(env, "marked_many"):
+            for p, bad in env.marked_many(repo, base, ordered):
+                if bad: _gate("marked", 1); continue
+                yield p
+            return
+        for p in ordered:
             if env.marked(repo, base, p): _gate("marked", 1); continue
             yield p
     return gen(), room
@@ -165,20 +211,25 @@ def supply(st, now=None, *, env):
         mods, room = env.supply_repo(repo, briefs.get(repo, []), passes.get(repo, {}), landed, now, refill=queued <= slots, floor=floor)
         if mods: turn.append([repo, iter(mods), room])
     slug = lambda s: re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
-    while turn and len(added) < want:
-        for item in list(turn):
-            repo, mods, room = item
-            path = next(mods, None) if room > 0 and len(added) < want else None
-            if path is None:
-                turn.remove(item); continue
-            name = f"{slug(os.path.basename(repo))}-{slug(path)}"
-            if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
-            tid = f"supply-{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
-            kind = "sec" if len(added) % 2 else "hunt"
-            prev = [t for t, open_, _ in passes.get(repo, {}).values() if not open_]
-            note = fm.repeat_note(repo, max(prev)) if prev else ""
-            if env.add_brief(tid, f"cwd: {repo}\nlane: any\ntier: 2\npri: 4\npaths: {path}\n{fm.SUPPLY.format(path=path, focus=fm.FOCUS[kind])}{note}{fm.TAIL}"):
-                added.append(tid); item[2] -= 1
+    def close(item):
+        if close_ := getattr(item[1], "close", None): close_()
+    try:
+        while turn and len(added) < want:
+            for item in list(turn):
+                repo, mods, room = item
+                path = next(mods, None) if room > 0 and len(added) < want else None
+                if path is None:
+                    close(item); turn.remove(item); continue
+                name = f"{slug(os.path.basename(repo))}-{slug(path)}"
+                if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+                tid = f"supply-{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
+                kind = "sec" if len(added) % 2 else "hunt"
+                prev = [t for t, open_, _ in passes.get(repo, {}).values() if not open_]
+                note = fm.repeat_note(repo, max(prev)) if prev else ""
+                if env.add_brief(tid, f"cwd: {repo}\nlane: any\ntier: 2\npri: 4\npaths: {path}\n{fm.SUPPLY.format(path=path, focus=fm.FOCUS[kind])}{note}{fm.TAIL}"):
+                    added.append(tid); item[2] -= 1
+    finally:
+        for item in turn: close(item)
     if added: return f"queue {queued}/{target}, under 50%: {', '.join(lanes)}; queued {len(added)}: {', '.join(added)}"
     line = _gates_line()
     return f"queue {queued}/{target} below floor; {line}" if floor else line

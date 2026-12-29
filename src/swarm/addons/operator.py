@@ -310,6 +310,16 @@ def due(st, now=None, *, env):
         if env.DRY or (when != "*" and (now < when or fired.get(key) == when)): continue
         if key not in allowed:
             env._due_ask(st, key); continue
+        if key.startswith("rule-") and st.setdefault("r73_warned", {}).get(key) != (now or "")[:10]:
+            st["r73_warned"][key] = (now or "")[:10]
+            asks_text = ""
+            try:
+                f = settings.path("site.asks_file", _conf(env))
+                asks_text = env.read(f) if f else ""
+            except Exception:
+                asks_text = ""
+            if key.split("-", 1)[1] not in asks_text:
+                print(f"warning: rule 73 check {key} active without an evidenced operator ask; ask before a new check goes live", file=sys.stderr)
         rc, text = env.run("bash", "-c", cmd, cwd=env.ROOT)
         if rc: env.flag(st, f"DUE {key}: check failed rc={rc} {text[-120:]}"); continue
         if when != "*": fired[key] = when

@@ -109,6 +109,13 @@ def test_report_prose_is_not_a_tool_error():
     assert P.classify("fail rc=1", "", "bad paths: foo\n", "j") == ("tool_error", "swarm")
 
 
+def test_a_blocked_gate_failure_is_not_a_tool_error_quoted_in_its_report():
+    """A failed blocked gate is a blocked report/brief, even when its log tail quotes a test's rc=2 or no-such-file prose."""
+    msg = "lane-review: cannot attach image (symlink or not PNG/JPEG):\nrc=2\n"
+    assert P.classify("fail blocked", "- `uv run ...`", msg, "j") == ("blocked", "brief")
+    assert P.classify("fail blocked", "No such file or directory", "provider related report prose\n", "j") == ("blocked", "brief")
+
+
 def test_a_box_header_with_job_output_does_not_hide_the_real_cause():
     """A box header marks a delivery failure only when the log has no job output; quota output and test results keep their own cause."""
     assert P.classify("quota", "no-change", "sandbox ssh job1 rc=1\nrunning the brief hit its quota\n", "j") == ("billing_402", "provider")

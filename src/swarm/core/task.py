@@ -55,15 +55,18 @@ def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+_LOCK_BACKOFF = (0.2, 0.5, 1.0)
+
+
 def _retry_locked(fn):
-    """Retry a task write once after busy_timeout expires; telemetry's bulk passes can hold the database longer than one timeout."""
+    """Retry a task write after busy_timeout expires; telemetry's bulk passes can hold the database longer than one timeout."""
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
-        for attempt in range(2):
+        for attempt in range(len(_LOCK_BACKOFF) + 1):
             try: return fn(*args, **kwargs)
             except sqlite3.OperationalError as e:
-                if "locked" not in str(e).lower() or attempt: raise
-                time.sleep(0.2)
+                if "locked" not in str(e).lower() or attempt == len(_LOCK_BACKOFF): raise
+                time.sleep(_LOCK_BACKOFF[attempt])
     return wrapped
 
 

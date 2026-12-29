@@ -1,5 +1,5 @@
 """Queue choice for the runner: normalize, park, take, and the block reasons show reports; runner hooks arrive in _run."""
-import os, pathlib, re, subprocess, sys, time
+import os, pathlib, re, subprocess, sys, threading, time
 from swarm.core import brief as _brief, config as _config, derived as _derived
 from swarm.core import history as _history
 from swarm.core import pools, settings, tools
@@ -650,10 +650,17 @@ def _delivery_ready(lane, tid, want, cwd, body, opts, rv, tier, age):
         and not lane_refuses_brief(lane, tid, want, cwd, body, opts, False, tier, age, check_host=False)
 
 
+_delivery_asking = threading.local()
+
 def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     """The other lane whose remote sandbox should build this brief, because it costs this machine nothing; else an empty string."""
     if delivery_brief(lane, tid, want, cwd, body, opts, rv): return ""
-    return next((q for q in pools.LANES if q != lane and _delivery_ready(q, tid, want, cwd, body, opts, rv, tier, age)), "")
+    # A candidate's own checks ask about other lanes (over_go asks the Go lane), which asks this again: the inner ask answers "none".
+    asking = vars(_delivery_asking).setdefault("tids", set())
+    if tid in asking: return ""
+    asking.add(tid)
+    try: return next((q for q in pools.LANES if q != lane and _delivery_ready(q, tid, want, cwd, body, opts, rv, tier, age)), "")
+    finally: asking.discard(tid)
 
 
 def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False, potential=False, box_nested=False):

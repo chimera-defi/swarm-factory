@@ -392,14 +392,15 @@ def report(table, slow, made, now, standard="", scan=None):
 def run(root=ROOT, now=None, add=None):
     """(summary line, lanes behind). Without `add` it is a dry pass: it queues and writes nothing."""
     root = pathlib.Path(root); now = dt.datetime.now(dt.timezone.utc).timestamp() if now is None else now
-    seen = landing_state.json_read(root / "LAND_JUDGED.json", {})
-    scan = tested(root, now); repos, mains, attempts = collect(root, now, scan, seen)
-    table = rows(repos, mains, now, discarded_tokens(root, repos)); slow, made = lanes(attempts, repos, now), owners(root, table, mains, now, add) if add else []
-    text = report(table, slow, made, now, done(root, repos, mains), scan)
-    if add:
-        (root / "LAND_SHARE.md").write_text(text); landing_state.json_write(root / "LAND_JUDGED.json", seen)
-        with open(root / "LAND_SHARE.tsv", "a") as fh:
-            fh.writelines("\t".join(map(str, (int(now), r["name"], *r["now"], *r["before"], len(r["wait"])))) + "\n" for r in table if r["wait"] or r["now"][1])
+    with lp.ref_pass():
+        seen = landing_state.json_read(root / "LAND_JUDGED.json", {})
+        scan = tested(root, now); repos, mains, attempts = collect(root, now, scan, seen)
+        table = rows(repos, mains, now, discarded_tokens(root, repos)); slow, made = lanes(attempts, repos, now), owners(root, table, mains, now, add) if add else []
+        text = report(table, slow, made, now, done(root, repos, mains), scan)
+        if add:
+            (root / "LAND_SHARE.md").write_text(text); landing_state.json_write(root / "LAND_JUDGED.json", seen)
+            with open(root / "LAND_SHARE.tsv", "a") as fh:
+                fh.writelines("\t".join(map(str, (int(now), r["name"], *r["now"], *r["before"], len(r["wait"])))) + "\n" for r in table if r["wait"] or r["now"][1])
     return text.split("\n")[1] + f" owners {len(made)}, lanes behind {len(slow)}", slow
 if __name__ == "__main__":
     now = dt.datetime.now(dt.timezone.utc).timestamp()

@@ -261,6 +261,21 @@ def groom_file(st, *, env):
     return env.queue_groom.file_only(env.ROOT, dry, conf, now=time.time()) or ""
 
 
+def _wt_gitdir(w):
+    """The worktree's git dir from its .git file (or directory), None when it is not a git worktree."""
+    try:
+        g = pathlib.Path(w) / ".git"
+        if g.is_dir(): return g.resolve()
+        if not g.is_file(): return None
+        text = g.read_text(errors="replace").strip()
+        if not text.startswith("gitdir:"): return None
+        gd = pathlib.Path(text[7:].strip())
+        if not gd.is_absolute(): gd = pathlib.Path(w) / gd
+        return gd.resolve()
+    except OSError:
+        return None
+
+
 def _groom_repos(root, cfg, *, env):
     """{repo basename: {absolute repo dirs}} from the work worktrees plus every landing repo."""
     repos = {}
@@ -270,13 +285,31 @@ def _groom_repos(root, cfg, *, env):
     try: wts = list((root / "work").iterdir())
     except OSError: wts = []
     for w in wts:
-        rc, common = env._gr(w, "rev-parse", "--git-common-dir")
-        if rc or not common: continue
-        p = pathlib.Path(common)
-        if not p.is_absolute(): p = w / p
-        add(str(p.parent) if p.name == ".git" else str(p))
+        if not w.is_dir(): continue
+        try:
+            gd = _wt_gitdir(w)
+            if gd is None or not gd.exists(): continue
+            cf = gd / "commondir"
+            common = (gd / cf.read_text(errors="replace").strip()).resolve() if cf.is_file() else gd.parent.parent if gd.parent.name == "worktrees" else gd
+            add(str(common.parent) if common.name == ".git" else str(common))
+        except OSError:
+            continue
     for p in env.land_ready.listed_repos(cfg, root): add(p)
     return repos
+
+
+def _wt_branch(wt):
+    """Current branch of a worktree from its HEAD file ('HEAD' when detached), None when unreadable."""
+    try:
+        gd = _wt_gitdir(wt)
+        if gd is None: return None
+        head = (gd / "HEAD").read_text(errors="replace").strip()
+    except OSError:
+        return None
+    if head.startswith("ref: "):
+        ref = head[5:].strip()
+        return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else head
+    return "HEAD" if head else None
 
 def _reconcile_queued(root, repo, rid, *, env):
     """True when this repo already has a live reconcile brief (or today's): one per diverged repo, not one every tick."""
@@ -329,6 +362,11 @@ def _groom_mains(st, cfg, dry, now, *, env):
 
 def groom_unreviewed(st, now=None, *, env):
     """Queue one rv brief per unreviewed ahead branch (bounded); report main drift."""
+    with env.land_ready.lp.ref_pass():
+        return _groom_unreviewed(st, now, env=env)
+
+
+def _groom_unreviewed(st, now, *, env):
     now = time.time() if now is None else now
     dry = env.DRY or (env.ROOT / "NO_GROOM").exists() or (env.ROOT / "DRAIN").exists()
     try: cfg = env.sw.load()
@@ -346,7 +384,7 @@ def groom_unreviewed(st, now=None, *, env):
     for c in rows:
         name, br = c[0], c[1]
         cands = sorted(repos.get(name, ()), key=lambda p: ("/work/" in p, len(p)))
-        repo = next((p for p in cands if env._gr(p, "rev-parse", "-q", "--verify", f"refs/heads/{br}")[0] == 0), None)
+        repo = next((p for p in cands if env.land_ready.lp._rev(p, f"refs/heads/{br}")), None)
         if not repo: rec("repo or branch not found", name, br); continue
         ts = int(env.git(repo, "log", "-1", "--format=%ct", br) or 0)
         k = (repo, env.UNREVIEWED_CHAIN.sub("", br))
@@ -362,7 +400,8 @@ def groom_unreviewed(st, now=None, *, env):
         if tid in states and states[tid] != "ok": rec("job never finished ok", name, br, states[tid]); continue
         fam, base = CHAIN.sub("", tid), env.land_ready.base_of(repo)
         wt = env.ROOT / "work" / tid
-        on_wt = wt.is_dir() and env.git(str(wt), "rev-parse", "--abbrev-ref", "HEAD") == br
+        wbr = _wt_branch(wt) if wt.is_dir() else None
+        on_wt = wt.is_dir() and (wbr if wbr is not None else env.git(str(wt), "rev-parse", "--abbrev-ref", "HEAD")) == br
         path, head = (str(wt), "HEAD") if on_wt else (str(repo), br)
         if br in adv_wait:
             if os.path.basename(os.path.realpath(repo)) in env.land_ready.config.unowned(): rec("unowned repo", name, br); continue
@@ -377,7 +416,7 @@ def groom_unreviewed(st, now=None, *, env):
             if any(s.startswith("rv2-") for s in same) or any(current(f) for f in briefs): rec("review already queued or run", name, br); continue
             todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
             continue
-        taken = lambda r: any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged"))   # a free id: not queued, running or finished anywhere
+        taken = lambda r: any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-rejected"))   # a free id: not queued, running or finished anywhere
         again = next((r for n in itertools.count(1) if not taken(r := f"rv-{fam}" + "-rq" * n)), "") if br in changed else ""
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more

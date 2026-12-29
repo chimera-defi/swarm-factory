@@ -558,6 +558,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
         return ("brief_too_large", "brief") if ("large" in d or brief_bytes > 50000) else ("bad_format", "brief")
     if e in ("fail missing_output", "fail stale_output", "fail no_receipt"): return "missing_output", "brief"
     if e == "fail check_failed": return "check_failed", "brief"
+    if e == "fail blocked": return "blocked", "brief"   # a blocked gate verdict, not a tool failure quoted in its report
     if e.startswith("fail preflight:"): return e.removeprefix("fail ").split()[0], "brief"
     if e == "fail shared-checkout": return "shared_checkout", "swarm"   # before the text rules: the log's prose would blame a provider
     if e == "fail priv-report-in-diff": return "priv_report_in_diff", "swarm"

@@ -148,6 +148,12 @@ def _stats_file(repo):
     return ROOT / "numstats" / (hashlib.sha256(repo_key(repo).encode()).hexdigest()[:32] + ".json")
 
 
+def _snap_file(repo, main_sha):
+    """One snapshot per main tip: a pass whose main has not moved reuses it without any git log."""
+    h = hashlib.sha256(repo_key(repo).encode()).hexdigest()[:32]
+    return ROOT / "numstats" / f"{h}-{str(main_sha)[:16]}.json"
+
+
 def _save_stats(path, main_sha, digests):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -155,9 +161,26 @@ def _save_stats(path, main_sha, digests):
     except OSError: pass
 
 
+def _save_snap(repo, main_sha, digests):
+    try:
+        snap = _snap_file(repo, main_sha)
+        snap.parent.mkdir(parents=True, exist_ok=True)
+        landing_state.json_write(snap, {"main": main_sha, "digests": sorted(digests)})
+        keep = sorted((p for p in snap.parent.glob(snap.name.split("-", 1)[0] + "-*.json")
+                       if p != snap), key=lambda p: p.stat().st_mtime, reverse=True)[3:]
+        for old in keep:
+            try: old.unlink()
+            except OSError: pass
+    except OSError: pass
+
+
 @functools.lru_cache(maxsize=256)
 def _read_main_numstats(repo, main_sha):
     """Digests, not the tables: one drops run holds some 40 mains. A clash only costs the cherry-mark check below."""
+    snap = landing_state.json_read(_snap_file(repo, main_sha), {})
+    if (isinstance(snap, dict) and snap.get("main") == main_sha and isinstance(snap.get("digests"), list)
+            and all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{64}", x) for x in snap["digests"])):
+        return frozenset(snap["digests"])   # same main tip: its history never changed, no git log at all
     path = _stats_file(repo)
     saved = landing_state.json_read(path, {})
     old, seen = (saved.get("main"), saved.get("digests")) if isinstance(saved, dict) else (None, None)
@@ -167,11 +190,13 @@ def _read_main_numstats(repo, main_sha):
         if got is not None:
             got = set(seen) | _digests(got)
             _save_stats(path, main_sha, got)
+            _save_snap(repo, main_sha, got)
             return frozenset(got)
     got = _numstats(repo, main_sha)
     if got is None: return None
     got = _digests(got)
     _save_stats(path, main_sha, got)
+    _save_snap(repo, main_sha, got)
     return frozenset(got)
 
 

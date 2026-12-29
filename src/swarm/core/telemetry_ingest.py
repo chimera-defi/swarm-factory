@@ -191,6 +191,7 @@ def cause(ev, det, seen, tail):
     if re.search(r"rc=-(9|15)\b", ev): return "restart"
     if any(w in ev for w in ("missing_output", "stale_output", "no_receipt")): return "missing_output"
     if "check_failed" in ev: return "check_failed"
+    if ev == "fail blocked": return "blocked"
     txt = f"{ev} {det} {' '.join(seen)} {tail}".lower()
     for pat, lab in _CAUSE_RULES:
         if (lab == "timeout" and "rc=124" in ev) or re.search(pat, txt): return lab
@@ -457,6 +458,7 @@ def outcome(job, lane, e, det, t, st, seen):
     success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, (accepted or _noop_ok(base, text, ltext)) if btype == "build" or (kind != "rv" and btype in ("review", "scan")) else False) or e == "reviewed")
     if expected_noop: fail_cause = None
     elif ok_noop: fail_cause = "noop"
+    elif e in ("held", "requeued"): fail_cause = e   # requeued/host-held attempts are a wait, not an unexplained failure
     elif e == "stopped": fail_cause = _tp.classify(e, det or e, "", job)[0]   # a stopped attempt keeps its own cause (stopped_requeued, cancelled, provider_retry)
     elif not ok: fail_cause = cause(e, det, seen, tail)
     elif not success: fail_cause = miss_cause(kind, btype, det or "", log_text or lg)

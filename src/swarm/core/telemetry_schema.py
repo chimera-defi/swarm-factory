@@ -543,7 +543,13 @@ def _m37(con, T=None):
     con.execute("DROP VIEW IF EXISTS v_waste_day")
     con.execute(WASTE_VIEW)
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37]
+def _m38(con, T=None):
+    """ASKS 1109: clear lands.repaired_brief/repaired_ts filled by the old same-ask-or-brief rule (normal follow-up work counted as a repair); the next after-landing fill refills them under the narrowed rule (fix of the same brief, merge-sha naming, or reverted). asked_again_ts is untouched."""
+    have = {r[1] for r in con.execute("PRAGMA table_info(lands)")}
+    if {"repaired_brief", "repaired_ts"} <= have:
+        con.execute("UPDATE lands SET repaired_brief=NULL, repaired_ts=NULL WHERE repaired_brief IS NOT NULL OR repaired_ts IS NOT NULL")
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38]
 
 
 def _init_task_schema(con):

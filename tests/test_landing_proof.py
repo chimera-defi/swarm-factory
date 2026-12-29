@@ -236,6 +236,24 @@ def test_threads_that_ask_together_read_a_main_once(tmp_path, monkeypatch):
     assert got == {"one": main, "two": ""} and len(reads) == 1
 
 
+def test_main_numstats_reuse_a_snapshot_of_the_same_tip_without_git(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
+    repo = mkrepo(tmp_path)
+    main = git(repo, "rev-parse", "main")
+    P._read_main_numstats.cache_clear()
+    cold = P._read_main_numstats(str(repo), main)
+    assert cold == P._digests(P._numstats(str(repo), main))
+    calls, real = [], P._numstats
+    def spy(repo_, *revs):
+        calls.append(revs)
+        return real(repo_, *revs)
+    monkeypatch.setattr(P, "_numstats", spy)
+    P._read_main_numstats.cache_clear()
+    again = P._read_main_numstats(str(repo), main)
+    assert again == cold
+    assert calls == []   # the tip has not moved: the saved snapshot answers without one git log
+
+
 def test_main_numstats_are_cached_incrementally_and_fall_back_when_rewritten(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "ROOT", tmp_path / "state")
     repo = mkrepo(tmp_path)
