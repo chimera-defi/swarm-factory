@@ -794,6 +794,14 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         if _run.gate_requeue(task, why): note(lane, tid, "requeued", why, (task.get("check_tail") or "")[:160])
         target = done_dir
     elif (state == "ok" and base(tid).startswith("rv") and review is None
+          and log != "-" and not tid.endswith(("-retry", "-rq"))   # one retry, not a loop: requeue_once and this suffix bound it
+          and _run.land_ready.absent_drop(ltext)   # a drop only because that checkout lacked the reviewed branch/commit: no verdict was recorded
+          and _run.review_target_present(tid, task.get("cwd", ""), task.get("brief", ""), task.get("opts"))):
+        reminder = "Your previous review's checkout lacked the branch/commit it was asked to review, so it recorded no verdict. The target is present in this repo now: review it and end with a final line: VERDICT: land | fix | drop."
+        if _run.requeue_once(task, reminder):
+            note(lane, tid, "requeued", "review target was absent from that checkout")
+        target = done_dir
+    elif (state == "ok" and base(tid).startswith("rv") and review is None
           and log != "-" and got.startswith("no-change")   # a review that made commits did other work: a retry would repeat it
           and not tid.endswith(("-retry", "-rq"))):
         reminder = "Your previous review ended without a VERDICT line. End your reply with a final line: VERDICT: land | fix | drop."

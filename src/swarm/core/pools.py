@@ -842,7 +842,7 @@ def _pool_member_can_start(k, tid, want, cwd, body, opts, rv, tier, age, now):
     if want == "any" and not settings.lane(M, "any"): return False
     if M.get("boxes_only"):
         if (not _run.box_available() or not _run.box_slot_free(k) or _run.box_block_reason(k)
-                or _run.host_only(tid, opts, cwd, body)): return False
+                or _run.host_only(tid, opts, cwd, body, k)): return False
     return not _run.lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, as_pool_member=True)
 
 def pool_can_take(pool, tid, want, cwd, body, opts, rv, tier, age):

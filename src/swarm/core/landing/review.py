@@ -18,8 +18,9 @@ _NEG = re.compile(r"(?i)(?:\bdo\s+not|\bdon'?t|\bnever|\bmust\s+not|\bmustn'?t|\
 _FIXFIRST = re.compile(r"(?i)^\W*(?:fix(?!e[sd]\b)|needs?\b|blocked\b|(?:request\s+)?changes\b|reject|hold\b|rework\b|revise\b|not\s+ready\b|(?:ok(?:ay)?\s+to\s+)?land\s+(?:only\s+(?:after|once|if|when)|once|if|when|unless|until|after\s+(?:(?:a|the|this|these)\s+)?(?:fix(?:es)?|changes|rework)\b(?!.*\bfixed\s+(?:in|here|on|by)\b))\b)")
 _CHANGES = re.compile(r"(?i)(?<!\bno\s)(?<!\bnot\s)\bchanges\s+requested\b|(?<!\bno\s)(?<!\bnot\s)\brequested\s+changes\b|(?<!\bno\s)(?<!\bnot\s)\brequest(?:ed|s)?\s+changes?\b|\bneeds?\s+(?:fix|work|changes?)\b")
 _TEMPLATE = re.compile(r"(?i)\b(?:land|drop|fix)(?:\s*[|/]\s*(?:land|drop|fix(?: first)?)\b)+")
-_ABSENT_EP = re.compile(r"""(?is)(?:endpoint|commit|revision|sha|object)\b[^\n]{0,60}?\b(?:does\s+not\s+exist|doesn'?t\s+exist|not\s+exist|not\s+found|unknown\s+revision|bad\s+revision|no\s+such|not\s+in\s+(?:this|the)\s+(?:repo|repository|worktree|snapshot)|(?:can\s*not|cannot|could\s+not)\s+be\s+(?:read|resolved|found))\b|\bfatal:\s*(?:bad\s+revision|unknown\s+revision|ambiguous\s+argument|needed\s+a\s+single\s+revision|no\s+merge\s+base)|\b(?:does\s+not\s+exist|doesn'?t\s+exist|not\s+found|unknown\s+revision|bad\s+revision|no\s+such\s+(?:commit|object|revision|ref)|not\s+in\s+(?:this|the)\s+(?:repo|repository|worktree|snapshot))\b[^\n]{0,60}?\b(?:endpoint|commit|revision|sha|object)\b""")
-_GONE_TIP = re.compile(r"""(?i)\b(?:tip|target|endpoint|commit(?:\s+range)?|range)\b[\s*`'"]*(?:[0-9a-f]{7,40})?[\s*`'"]*(?:is\s+|are\s+)?(?:absent|not\s+present|not\s+an\s+object|not\s+in\s+(?:this|the)\s+(?:repo(?:sitory)?|worktree|snapshot))\b""")
+_ABSENT_EP = re.compile(r"""(?is)(?:endpoint|commit|revision|sha|object)\b[^\n]{0,60}?\b(?:does\s+not\s+exist|doesn'?t\s+exist|not\s+exist|not\s+found|unknown\s+revision|bad\s+revision|no\s+such|not\s+in\s+(?:this|the)\s+(?:repo|repository|worktree|checkout|snapshot)|(?:can\s*not|cannot|could\s+not)\s+be\s+(?:read|resolved|found))\b|\bfatal:\s*(?:bad\s+revision|unknown\s+revision|ambiguous\s+argument|needed\s+a\s+single\s+revision|no\s+merge\s+base)|\b(?:does\s+not\s+exist|doesn'?t\s+exist|not\s+found|unknown\s+revision|bad\s+revision|no\s+such\s+(?:commit|object|revision|ref)|not\s+in\s+(?:this|the)\s+(?:repo|repository|worktree|snapshot))\b[^\n]{0,60}?\b(?:endpoint|commit|revision|sha|object)\b""")
+_GONE_TIP = re.compile(r"""(?i)\b(?:tip|target|endpoint|commit(?:\s+range)?|range)\b[\s*`'"]*(?:[0-9a-f]{7,40})?[\s*`'"]*(?:is\s+|are\s+)?(?:absent|not\s+present|not\s+an\s+object|not\s+in\s+(?:this|the)\s+(?:repo(?:sitory)?|worktree|checkout|snapshot))\b""")
+_BRANCH_GONE = re.compile(r"""(?i)(?:\b(?:branch|ref)\b[^\n]{0,80}?\blane/[A-Za-z0-9_./-]+\b|\blane/[A-Za-z0-9_./-]+\b|\bbranch\s+[A-Za-z0-9_./-]+\b)[^\n]{0,60}?\b(?:is\s+)?(?:missing\s+(?:from|in|at)\s+(?:this|the)\b|missing\s*[.;:,]?\s*$|absent\s+(?:from|in|at)\s+(?:this|the)\b|not\s+present\s+(?:in|from)\s+(?:this|the)\b|not\s+in\s+(?:this|the)\s+(?:repo(?:sitory)?|worktree|checkout|snapshot)\b|does\s+not\s+exist\b|no\s+such\s+branch\b)|\bunknown\s+revision\b[^\n]{0,60}?\blane/[A-Za-z0-9_./-]+\b|\blane/[A-Za-z0-9_./-]+\b[^\n]{0,60}?\bunknown\s+revision\b""")
 _EP_NAMED = re.compile(r"""(?i)\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b|\b(?:endpoint|commit|revision|sha|object)\s+[0-9a-f]{7,40}\b|\breviewed\s+commits?\b|\bfatal:""")
 
 
@@ -35,8 +36,25 @@ def _own_words():
 
 def _absent_ep(text: str) -> bool:
     """The text says a reviewed commit is missing; it must name one ('object not found in the cache' is a finding)."""
-    if _GONE_TIP.search(text) and not re.search(r"(?i)\balready\b|\bsupersed|\bidentical\b", text): return True
+    if re.search(r"(?i)\balready\b|\bsupersed|\bidentical\b", text): return False
+    if _GONE_TIP.search(text) or _BRANCH_GONE.search(text): return True
     return bool(_ABSENT_EP.search(text) and _EP_NAMED.search(text))
+
+
+def absent_drop(text) -> bool:
+    """True when a VERDICT: drop line says the reviewed branch/commit is absent from that checkout (bare drops via their neighbour lines, as in review_outcome)."""
+    lines = _ANSI.sub("", _log.oc2_plain(text or "")).splitlines()
+    for i, line in enumerate(lines):
+        if not (_HEAD.match(line) or _TAIL.match(line) or _BARE.match(line)): continue
+        if not re.search(r"(?i)\bdrop\b", line): continue
+        cand = [line]
+        nxt = next((l for l in lines[i + 1:] if l.strip()), "")
+        if nxt and not (_HEAD.match(nxt) or _TAIL.match(nxt) or _BARE.match(nxt)): cand.append(nxt)
+        if re.fullmatch(r"(?i)\W*(?:verdict)?\W*drop\W*", line):
+            prev = next((l for l in reversed(lines[:i]) if l.strip()), "")
+            if prev: cand.append(prev)
+        if any(_absent_ep(c) for c in cand): return True
+    return False
 
 
 def review_outcome(text):

@@ -132,23 +132,26 @@ def _ledger_changed(env):
     return changed
 
 
-def probe_nochange(env, rid):
-    """True when a read-only probe for rid ended no-change since its ask row last changed: an unchanged row would only repeat it."""
-    flat = re.sub(r"[^0-9A-Za-z]", "", rid)
-    newest, dated = None, False
+def probe_stamps(env, rids):
+    """{ask rid: newest probe epoch, or True when an undated probe keeps refusing} from one status scan."""
+    flats = {rid: re.sub(r"[^0-9A-Za-z]", "", rid) for rid in rids}
+    out = {}
     for r in env.sw.status_rows(14 * 24):
         if len(r) < 4 or r[3] != "ok": continue
         jid = str(r[2] or "")
         if not jid.startswith("refill-"): continue
         det = " ".join(str(x) for x in r[4:]).lower()
-        if det.startswith(("no-change", "commits=0")) or "read-only" in det[:80]:
+        if not (det.startswith(("no-change", "commits=0")) or "read-only" in det[:80]): continue
+        ep = _queue._history.row_stamp(r)[0]
+        for rid, flat in flats.items():
             if jid.startswith(f"refill-{flat}-") or re.search(rf"(?<![0-9A-Za-z]){re.escape(rid)}(?![0-9A-Za-z])", jid):
-                ep = _queue._history.row_stamp(r)[0]
-                if ep is None: return True   # undated probe: keep the old refusal
-                dated = True
-                if newest is None or ep > newest: newest = ep
-    if not dated: return False
-    return _ledger_changed(env) <= newest + 5
+                if ep is None:
+                    out[rid] = True
+                elif out.get(rid) is not True:
+                    cur = out.get(rid)
+                    if cur is None or ep > cur:
+                        out[rid] = ep
+    return out
 
 
 def rows(env, st, now, busy, stamp):
@@ -158,10 +161,14 @@ def rows(env, st, now, busy, stamp):
     book, ids, skips = st.setdefault("rows", {}), [], {}
     cap = int(_config.burn("row_cap", ROW_CAP))
     found = [r for r in env.open_rows() if not r[3].startswith("- [ ]")]
+    stamps = probe_stamps(env, [str(r[0]) for r in found])
+    ledger_changed = _ledger_changed(env)
     for rid, words, check, line in sorted(found, key=lambda r: book.get(str(r[0]), {}).get("n", 0)):
         rid, cells, words = str(rid), line.split(" | "), str(words or "")
+        res = stamps.get(rid)
+        probe = res is True or (isinstance(res, (int, float)) and ledger_changed <= res + 5)
         why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
-               or (probe_nochange(env, rid) and "probe no-change")
+               or (probe and "probe no-change")
                or (spent(book.get(rid), now, MAX_TRIES) and "tried") or "")
         if not why and len(ids) >= cap: why = "over cap"
         if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"

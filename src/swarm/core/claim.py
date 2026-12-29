@@ -368,7 +368,7 @@ def _brief_findings(f, text, cached=True):
     return _run._findings_cached(f) if cached else _run.brief_reason.findings(text)
 
 
-def _reserved_briefs(files):
+def _reserved_briefs(files, lane=None):
     """Inside the start lock, protect the last fleet slots only while demand exists."""
     left = _run.TOTAL - sum(pools.active.values())
     if left > int(settings.get("schedule.host_reserve", pools.R)): return None
@@ -382,7 +382,7 @@ def _reserved_briefs(files):
         if not cwd: continue
         opts = _brief.options(headers)
         if f.stem in _run.unpinned: opts.pop("where", None)
-        if _run.host_only(f.stem, opts, cwd, body) or (
+        if _run.host_only(f.stem, opts, cwd, body, lane) or (
                 repo_path(cwd, "--show-toplevel") and not _run.sandbox_ssh.allowed(cwd)):
             protected.add(f)
     return protected if left > 0 and len(protected) >= left else None
@@ -412,7 +412,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
         return peer_share[q]
     with pools.lock:
         files = _queue_files()
-        protected = _reserved_briefs(files)
+        protected = _reserved_briefs(files, lane)
         if protected is not None: files = [f for f in files if f in protected]
         tiers = {f: _run.tier_of(f) for f in files}   # one pass: w0 only changes GENERIC (sweep) ids, re-tiered below
         if any(t == 0 for t in tiers.values()):
@@ -488,7 +488,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                     if (box or L.get("boxes_only") and not sbx_only) and not _run.box_candidate(
                             lane, dict(id=f.stem, cwd=cwd, opts=opts, brief=body)):
                         refused(f, "no box"); continue
-                    if floor and not _run.host_only(f.stem, opts, cwd, body): refused(f, "host load"); continue
+                    if floor and not _run.host_only(f.stem, opts, cwd, body, lane): refused(f, "host load"); continue
                     if sbx_only and not (opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run")):
                         # Delivery builds also run remotely, without a host start gap.
                         if not _delivery_ready(lane, f.stem, want, cwd, body, opts, f.name.startswith("rv"), tiers[f], age): continue
@@ -546,7 +546,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 _run.running.append(key); pools.pool_count(lane)
                 if rvf: _run.reviews._review_lane[f.stem] = lane
                 _run.skip_yields[lane] = False; _run.refuse_why.pop(lane, None)
-                return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts, **({"host_floor": True} if floor or _run.host_only(f.stem, opts, cwd, body) else {})}   # host_slot lets it in by the rule that claimed it
+                return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts, **({"host_floor": True} if floor or _run.host_only(f.stem, opts, cwd, body, lane) else {})}   # host_slot lets it in by the rule that claimed it
     if scan_why:
         counts = {}
         for r in scan_why.values(): counts[r] = counts.get(r, 0) + 1
@@ -622,7 +622,7 @@ def _box_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     """A lane whose tool only takes the overflow leaves lane:any work to a lane that can use a box; it takes the job itself when no such lane may take this brief."""
     if want != "any" or not tools.of(pools.R["lanes"].get(lane, {})).box_overflow: return ""
     if opts.get("session") or opts.get("where") == "host" or _run.BOX_FAILS.get(tid, 0) >= 2 or not repo_path(cwd, "--show-toplevel"): return ""
-    if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}) or not _run.boxes_configured(): return ""
+    if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane) or not _run.boxes_configured(): return ""
     for q in pools.LANES:
         if q == lane or pools.LANES[q][3] <= 0 or tools.of(pools.R["lanes"].get(q, {})).box_overflow or _run.box_block_reason(q): continue
         if not lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=False, potential=True, box_nested=True): return "box first"
@@ -638,7 +638,7 @@ def delivery_brief(lane, tid, want, cwd, body, opts, rv):
     M = pools.R["lanes"].get(lane, {}); tool = tools.of(M)
     if not tool.delivers or not M.get("sandbox") or lane not in pools.LANES: return False
     if want not in ("any", lane) or rv or str(tid).startswith("rv") or opts.get("session"): return False
-    if not public_brief(cwd, body, opts, tid) or _run.host_only(tid, opts, cwd, body): return False
+    if not public_brief(cwd, body, opts, tid) or _run.host_only(tid, opts, cwd, body, lane): return False
     if want == lane: return True
     try: return bool(tool.connected(cwd))
     except Exception: return False
@@ -748,9 +748,23 @@ def _rv_candidates(cwd, repo):
     add(repo); add(cwd)
     return out
 
+def _rv_branch_retarget(stem, cwd, body, opts):
+    """(cwd, body) of a branch review with no commit header: every lane branch the brief names as its target must resolve in cwd or a candidate repo, else the review cannot start. A candidate that has them becomes cwd. A commits BASE..HEAD review names no branch and is left alone."""
+    if not stem.startswith("rv"): return cwd, body
+    names = _review_target_branches(body or "")
+    if not names: return cwd, body
+    if all(_rv_commit(cwd, n) for n in names): return cwd, body
+    cands = [r for r in _rv_candidates(cwd, str((opts or {}).get("repo") or "")) if os.path.isdir(r)]
+    hit = next((r for r in cands if all(_rv_commit(r, n) for n in names)), "")
+    if hit: return hit, body
+    if cands: raise AssertionError(f"review branch {names[0]} is not in {(opts or {}).get('repo') or cwd}")
+    return cwd, body
+
+
 def rv_retarget(stem, cwd, body, opts):
     """(cwd, body) of a review: read the named commit from the repo (or worktree's parent repo) that has it when the worktree is gone or elsewhere."""
-    if not stem.startswith("rv") or not opts.get("repo") or not opts.get("commit"): return cwd, body
+    if not stem.startswith("rv") or not opts.get("repo") or not opts.get("commit"):
+        return _rv_branch_retarget(stem, cwd, body, opts)
     repo_raw, commit = str(opts["repo"]).strip(), str(opts["commit"]).strip()
     here = os.path.isdir(cwd)
     at_here = _rv_commit(cwd, commit) if here else ""
@@ -773,9 +787,22 @@ def subq_diff_over(cwd, body, most=None):
     d = m and _run.git(cwd, "diff", m.group(1))
     return len(d) if d and len(d) > (most or _run.SUBQ_MAX) else 0
 
+def _review_target_branches(text):
+    """Lane branches a review brief names as its target: a diff range endpoint or the branch after 'review'."""
+    out = []
+    for pat in (r"(?i)\breview\s+(?:of\s+)?(?:the\s+)?(lane/[A-Za-z0-9_./-]+)", r"[\w./-]+\.\.\.?(lane/[A-Za-z0-9_./-]+)", r"(lane/[A-Za-z0-9_./-]+)\.\.\.?[\w./-]+"):
+        out += [b.rstrip(".,;:)`'\"") for b in re.findall(pat, text or "")]
+    return list(dict.fromkeys(out))
+
+
 def box_branches(text, repo=None, extra=(), strict=True):
     named = list(dict.fromkeys([*_brief.named_branches(text or ""), *extra]))
     revs = _run.sandbox.review_revs(text or "")
+    if repo and strict:
+        for b in _review_target_branches(text or ""):
+            if _run.git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{b}^{{commit}}"): continue
+            if any(_rv_commit(c, b) for c in _rv_candidates("", repo)): continue   # it lives in the repo behind this worktree
+            raise RuntimeError(f"review branch {b} is not in {repo}")   # fail before the model starts: a box without it could only say the branch is missing
     if repo and revs:
         for r in list(revs):
             if _run.git(repo, "cat-file", "-t", r): continue

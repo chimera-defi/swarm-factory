@@ -191,6 +191,19 @@ def test_the_tune_pass_refills_a_queue_under_its_floor_between_long_ticks(tmp_pa
     allocator.tune(env=env)
     assert logged == [], logged
 
+    logged.clear()
+    monkeypatch.setattr(ops_loop, "refill", lambda st: "queue 1/10, running 9/30, load 2; rows 0: -; leftovers 0: -; unlanded -; skipped 3 probe no-change")
+    allocator.tune(env=env)
+    assert logged == [], logged   # rows ran out before the floor (all skipped): the tune pass stays silent; the 30-min pass logs the skip counts
+
+    for receipt in ("queue 1/10, running 9/30, load 2; rows 0: -; leftovers 1: refill-drop-1; unlanded -; skipped none",
+                    "queue 1/10, running 9/30, load 2; rows 0: -; leftovers 0: -; unlanded refill-unlanded-20261229; skipped none",
+                    "queue 1/10, running 9/30, load 2; rows 0: -"):   # last one drifted from refill.run's receipt: fail open and log it
+        logged.clear()
+        monkeypatch.setattr(ops_loop, "refill", lambda st, r=receipt: r)
+        allocator.tune(env=env)
+        assert [line for name, line in logged if name == "refill_tune"] and logged[-1][1] == receipt, logged
+
 
 def test_unlanded_output_is_under_cwd(tmp_path):
     from swarm.core import brief
@@ -218,3 +231,35 @@ def test_an_unmerged_job_holds_the_loop_for_a_day_only(tmp_path):
     now = calendar.timegm((2026, 12, 26, 15, 0, 0))
     assert queue.loop_outcome({}, ["bf-7-x"], now, env=env) == ("empty", None)
     assert queue.loop_outcome({}, ["bf-7-x"], now - 86400, env=env) == ("pending", None)
+
+
+def test_rows_scans_the_status_ledger_once_for_the_whole_pass(tmp_path):
+    """probe_nochange used to re-read the status ledger once per open ask row: now one scan per pass."""
+    root = tmp_path / "root"
+    for d in ("queue", "taken", "done"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    (root / "DUE.tsv").write_text("*\tboss\trule-3\ttrue\n")
+    calls = 0
+
+    def status_rows(hours=2, since_restart=False):
+        nonlocal calls
+        calls += 1
+        return []
+
+    def cells(rid):
+        return " | ".join([rid, "12-26", f"words of {rid}", "owner-a", "us", "OPEN", "", ""])
+
+    env = SimpleNamespace(
+        ROOT=root, LEDGER=root, DRY=False, state={},
+        sw=SimpleNamespace(load=lambda: {"schedule": {"total": 30}}, status_rows=status_rows),
+        queued_count=lambda supply=True: 0, load1=lambda: 1.0,
+        read=lambda p: p.read_text() if p.exists() else "",
+        jload=lambda p, d: {},
+        live_sessions=lambda: set(), unowned_names=lambda: set(),
+        repo_of=lambda text: None,
+        open_rows=lambda: iter([(str(i), f"words {i}", "", cells(str(i))) for i in range(1, 31)]),
+        add_brief=lambda bid, text: None,
+    )
+    st, busy = {}, (set(), set(), set(), set(), set())
+    refill.rows(env, st, NOW, busy, "stamp")
+    assert calls == 1, calls   # one status scan for all 30 open rows, not 30

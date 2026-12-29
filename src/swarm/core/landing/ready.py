@@ -28,6 +28,11 @@ def final_message(text, limit=6000):
     return (text or "").rsplit("\x1b[0m", 1)[-1][-limit:].strip()
 
 
+def absent_drop(text):
+    """True when a drop verdict only says the reviewed branch/commit was absent from that checkout: no verdict, not a drop."""
+    return landing_review.absent_drop(text)
+
+
 def wants_fix(text):
     """True when the deciding line asks for a fix (not a drop of the branch)."""
     val, line = review_outcome(text)

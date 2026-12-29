@@ -20,12 +20,30 @@ def lane_may(lane):
     return bool(L) and not L[2]
 
 
+_manifest_read = {}   # the last manifest read per target; it stands while an expired one is re-read and while the box is full
+_manifest_epoch = 0
+
+def manifest_epoch():
+    """Changes when a manifest read completes, so pin caches recompute a pin taken from a never-read manifest."""
+    return _manifest_epoch
+
 def manifest(ssh):
     """{"repos": {rel: {"head", "refs"}}, "files": {rel: sha256}} from a box that answers, has the home hook, keeps the mirror closed
-    to other users and has the jobctl that grants it per lease; else {}."""
-    if not root() or not ssh.available(): return {}
+    to other users and has the jobctl that grants it per lease; else {}. Capacity is offload's job, not the manifest's."""
+    global _manifest_epoch
+    if not root(): return {}
     if hasattr(ssh, "cached_probe"):
-        return ssh.cached_probe(("mirror", *ssh._ssh_base(), root()), lambda: _read_manifest(ssh), TTL_S) or {}
+        key = (*ssh._ssh_base(), root())
+        def read():
+            global _manifest_epoch
+            m = _read_manifest(ssh)
+            _manifest_read[key] = m
+            _manifest_epoch += 1
+            return m
+        last = _manifest_read.get(key)   # taken before the probe starts, so this call never races its own read
+        m = ssh.cached_probe(("mirror", *key), read, TTL_S)
+        val = last if m is None else m
+        return val if isinstance(val, dict) else {}
     return _read_manifest(ssh)
 
 

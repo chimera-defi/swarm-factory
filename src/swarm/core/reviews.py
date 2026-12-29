@@ -75,6 +75,21 @@ def rv_target(tid):
     return _run.base(m[1].removesuffix("-nodiff")) if m else ""
 
 
+def review_target_present(tid, cwd, body="", opts=None):
+    """True when this review's commit, branch or range endpoints resolve in cwd's repo (or the opts repo): its missing-target verdict can be re-asked for here."""
+    opts = opts or {}
+    repos = [x for x in dict.fromkeys((str(opts.get("repo") or ""), str(cwd or ""), repo_root(str(cwd or "")))) if x and os.path.isdir(x)]
+    def has(rev):
+        return any(_run.git(r, "rev-parse", "-q", "--verify", str(rev) + "^{commit}") for r in repos)
+    if opts.get("commit"): return has(opts["commit"])
+    if re.match(r"rv\d*-", tid or ""):
+        target = rv_target(tid)
+        if target and (has(f"lane/{target}-swarm") or has(target)): return True
+    revs = _run.sandbox.review_revs(body or "")
+    if revs: return all(has(r) for r in revs)
+    return any(has(b) for b in _brief.named_branches(body or ""))
+
+
 def reviewed_branch(tid, cwd):
     """The branch an rv brief in cwd reviews; infer lane/<id>-swarm, else a branch named <id>, when cwd is not on a lane branch."""
     br = _run.git(cwd, "rev-parse", "--abbrev-ref", "HEAD") or ""

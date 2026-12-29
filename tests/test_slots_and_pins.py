@@ -549,6 +549,59 @@ def test_the_job_repo_root_is_a_same_path_even_with_an_untracked_shared_checkout
     assert run.host_file_brief(task(f"Read {sub}"), tree), "subpaths keep the unchanged-tree check"
 
 
+def test_pin_caches_recompute_when_a_never_read_manifest_is_next_read(repo, monkeypatch):
+    from swarm.boxes import mirror
+    repo_dir, run = repo
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
+    state = {"m": {}, "epoch": 0}
+    monkeypatch.setattr(mirror, "manifest", lambda ssh: state["m"])
+    monkeypatch.setattr(mirror, "manifest_epoch", lambda: state["epoch"], raising=False)
+    task = {"id": "fix-root", "cwd": str(repo_dir), "brief": f"Read {repo_dir}", "opts": {}}
+    tree = (str(repo_dir), str(repo_dir), "lane/x", git(repo_dir, "rev-parse", "HEAD"))
+    assert run.host_file_brief(task, tree), "a never-read manifest does not mirror the path"
+    assert run.host_need("fix-root", str(repo_dir), task["brief"], {}) == "names a host path"
+    state.update(m={"repos": {}, "files": {}}, epoch=1)
+    assert not run.host_file_brief(task, tree), "the next read's manifest is not kept out by the pin cache"
+    assert run.host_need("fix-root", str(repo_dir), task["brief"], {}) == "", "the need cache follows the next manifest read"
+
+
+def test_a_private_same_path_brief_runs_on_the_ssh_box_only_from_a_lane_that_reads_private_code(repo, monkeypatch):
+    """_paths made every private same-path brief host-only after the SSH box stopped refusing private briefs."""
+    from swarm.boxes import mirror, offload
+    repo_dir, run = repo
+    monkeypatch.setattr(mirror, "manifest", lambda ssh: {"repos": {}, "files": {}})
+    monkeypatch.setattr(mirror, "lane_may", lambda lane: lane == "priv")
+    for name, public in (("priv", False), ("pub", True)):
+        monkeypatch.setitem(offload.pools.LANES, name, (None, "g", public, 1))
+        monkeypatch.setitem(offload.pools.R.setdefault("lanes", {}), name, {"model": "m", "boxes_only": True})
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "takes_new_job", lambda: False)
+    monkeypatch.setattr(offload, "box_available", lambda: True)
+    monkeypatch.setattr(offload, "box_block_reason", lambda lane: "")
+    monkeypatch.setattr(offload, "provider_names", lambda names=None: ["ssh", "agent37"])
+    monkeypatch.setattr(offload, "agent37_open", lambda: True)
+    monkeypatch.setattr(offload.A37_SLOTS, "free", lambda: True)
+    body = f"privacy: private\nRead {repo_dir}\n"
+    opts = {"privacy": "private"}
+    task = {"id": "fix-root", "cwd": str(repo_dir), "brief": body, "opts": opts, "lane": "priv"}
+    tree = (str(repo_dir), str(repo_dir), "lane/x", git(repo_dir, "rev-parse", "HEAD"))
+    assert run.same_path_brief(task, tree) and not run.host_file_brief(task, tree)
+    assert run.same_path_brief(task, tree, None, "priv") and not run.host_file_brief(task, tree, None, "priv")
+    assert not run.host_only("fix-root", opts, str(repo_dir), body, "priv")
+    assert run.same_path_brief(task, tree, None, "pub") is False and run.host_only("fix-root", opts, str(repo_dir), body, "pub"), "a public-only lane keeps it"
+    assert run.host_need("fix-root", str(repo_dir), body, opts, "priv") == ""
+    assert run.host_need("fix-pub", str(repo_dir), body, opts, "pub") == "private brief"
+    assert offload.box_candidate("priv", task, tree), "a private-capable lane may send it to the SSH box"
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: False)
+    assert not offload.box_candidate("priv", task, tree), "a same-path brief never goes to Agent37 or another provider"
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: False)
+    denied = {**task, "id": "fix-denied", "brief": body + " "}
+    assert run.host_only("fix-denied", opts, str(repo_dir), denied["brief"], "priv") and not run.same_path_brief(denied, tree, None, "priv"), "a repo denied on the box stays host"
+
+
 @pytest.mark.parametrize("why", ["privacy", "denied repo"])
 def test_a_same_path_brief_the_ssh_box_may_not_run_is_host_work(repo, monkeypatch, why):
     """Neither the box nor the host slots kept for host work took such a brief, so it went round the queue for hours."""

@@ -1,6 +1,8 @@
 """A review whose commit lives in the repo behind its worktree (or on a box branch), not in the worktree itself, must be accepted."""
 import os, time
 
+import pytest
+
 from conftest import git, lane, mkrepo
 
 
@@ -65,3 +67,24 @@ def test_a_review_queued_for_a_commit_in_the_parent_repo_is_taken(swarm_stack, t
     task = run.take("free")
     assert task and task["id"] == "rv-taken", task
     assert task["cwd"] == str(repo) and task["opts"]["at"] == head, task
+
+
+def test_a_review_whose_checkout_lacked_its_branch_records_no_verdict_and_needs_it_to_start(swarm_stack, tmp_path):
+    run = swarm_stack({"free": lane()}).load("run")
+    repo, base, head = _repo_with_change(tmp_path)
+    git(repo, "branch", "lane/target-1-swarm", head)
+    missing = ("The lane branch lane/target-1-swarm is missing from this worktree\n"
+               "VERDICT: drop - branch lane/target-1-swarm is missing from this worktree\n")
+    assert run.land_ready.review_outcome(missing)[0] is None, "an absent-branch drop is no verdict"
+    assert run.land_ready.absent_drop(missing)
+    assert run.land_ready.review_outcome("VERDICT: drop - branch is missing tests for the parser\n")[0] == "drop"
+    assert run.review_target_present("rv-target-1", str(repo), "review lane/target-1-swarm", {})
+    assert not run.review_target_present("rv-gone-1", str(repo), "review lane/gone-1-swarm", {})
+    cwd, _ = run.rv_retarget("rv-target-1", str(repo), "review lane/target-1-swarm (git diff main...lane/target-1-swarm)", {})
+    assert cwd == str(repo)
+    with pytest.raises(AssertionError, match="review branch"):
+        run.rv_retarget("rv-gone-1", str(repo), "review lane/gone-1-swarm (git diff main...lane/gone-1-swarm)", {})
+    assert "lane/target-1-swarm" in run.box_branches(
+        "review lane/target-1-swarm (git diff main...lane/target-1-swarm)", str(repo), strict=True)
+    with pytest.raises(RuntimeError, match="review branch"):
+        run.box_branches("review lane/gone-1-swarm (git diff main...lane/gone-1-swarm)", str(repo), strict=True)

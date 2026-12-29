@@ -85,7 +85,7 @@ def _need_reason(r):
 def host_need(tid, cwd, body, opts, lane=None):
     body = without_retry_note(body or "")
     a37 = bool(getattr(_run, "sandbox_a37", None) and _run.sandbox_a37.key())
-    key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), opts.get("output"), lane, a37), time.time()
+    key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), opts.get("output"), lane, a37, id(mirror.manifest), mirror.manifest_epoch()), time.time()
     if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
     if len(_needs) > 2000: _needs.clear()
     hw = re.search(r"(?im)^host_why:\s*(.*)$", body or "")
@@ -96,7 +96,7 @@ def host_need(tid, cwd, body, opts, lane=None):
         elif _unnegated(HOST_WORDS, body): why = "says this host"
         elif m := host_tool_hit(body): why = f"uses {m[1] or m[2]}"
         else:
-            r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts})
+            r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane)
             if r: why = _need_reason(r)
         has_tree = bool(_run.repo_path(cwd, "--show-toplevel")) if cwd else False
         if not why and (opts.get("privacy") == "private" or PRIVACY_HEADER.search(body or "") or _run.brief_private(body or "", opts, tid)): why = "private brief"
@@ -366,31 +366,34 @@ def _at(text, needle, m=None):
     return {"kind": "", "text": s[:200], "line": text.count("\n", 0, max(0, pos)) + 1}
 def _why(kind, text, needle, m=None):
     r = _at(text, needle, m); r["kind"] = kind; return r
-def host_pin(task, tree=None, home=None):
+def host_pin(task, tree=None, home=None, lane=None):
     """The reason no box can run this brief: {kind, text, line}, or None. The one rule set behind host_file_brief and host_only."""
-    return _paths(task, tree, home)[2]
-def host_file_brief(task, tree=None, home=None):
-    return host_pin(task, tree, home) is not None
-def same_path_brief(task, tree=None, home=None):
+    return _paths(task, tree, home, lane)[2]
+def host_file_brief(task, tree=None, home=None, lane=None):
+    return host_pin(task, tree, home, lane) is not None
+def same_path_brief(task, tree=None, home=None, lane=None):
     """Runs off this host only because a box holds the same paths: it goes to that box, never to one without them."""
-    return _paths(task, tree, home)[:2] == (False, True)
-def _paths(task, tree, home):
+    return _paths(task, tree, home, lane)[:2] == (False, True)
+def _paths(task, tree, home, lane=None):
     """(needs this host, relies on the box's same paths, reason), cached per brief while its repo state is unchanged, at most mirror.TTL_S."""
     cwd, body = task.get("cwd") or "", task.get("brief") or ""
     body = without_retry_note(body)
     task = dict(task, brief=body)
+    lane = lane if lane is not None else task.get("lane")
     st = _git_state(cwd)
     if _gstate.get(cwd) != st: _gstate[cwd] = st; live_file_named.cache_clear()
     named = []
     for _o, p, _r in named_mentions(allowed_text(pin_text(body))):
         try: s = p.stat(); named.append((str(p), s.st_mtime_ns, s.st_size))
         except OSError: named.append((str(p), 0, 0))
-    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("output"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds))   # the box's own file list changes without this host seeing it
+    key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("output"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds), mirror.manifest_epoch(), lane)   # the box's own file list changes without this host seeing it
     if key in _HB: return _HB[key]
     val = _paths_uncached(task, tree, home)
-    if val[:2] == (False, True) and (not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) or _run.brief_private(body, task.get("opts"), task.get("id", ""))):
-        kind = "repo denied on box" if not _run.sandbox_ssh.allowed(tree[1] if tree else cwd) else "private brief"
-        val = (True, False, _why(kind, body, tree[1] if tree and kind == "repo denied on box" else "privacy: private"))   # the one box with these paths may not run it: only this host can
+    top = tree[1] if tree else cwd
+    if val[:2] == (False, True) and not _run.sandbox_ssh.allowed(top):
+        val = (True, False, _why("repo denied on box", body, top))   # the one box with these paths may not run it: only this host can
+    elif val[:2] == (False, True) and _run.brief_private(body, task.get("opts"), task.get("id", "")) and not mirror.lane_may(lane):
+        val = (True, False, _why("private brief", body, "privacy: private"))   # a private brief stays on the host unless its lane may read private code
     if len(_HB) > 2000: _HB.clear()
     _HB[key] = val; return val
 def _folder_pin(task, cwd, body, home, opts):

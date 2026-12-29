@@ -298,3 +298,42 @@ def test_no_recorded_commit_is_not_shown_as_up_to_date(tmp_path):
     subprocess.run(["git", "-C", tmp_path, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
     write(tmp_path, {"main_sha": "", "synced_at": "2026-12-26T10:00:00Z"})
     assert core_mirror.line(tmp_path, now=1e9).endswith("main ? commits ahead")
+
+
+def test_the_last_manifest_stands_when_the_box_is_full_or_re_read(world, monkeypatch):
+    """A busy box or a manifest re-read is not a box without the mirror: only a read manifest that is empty is empty."""
+    import threading, time
+    from swarm.boxes import ssh as sandbox_ssh
+    home, repo, m = world
+    monkeypatch.setattr(mirror, "_manifest_read", {}, raising=False)
+    monkeypatch.setattr(mirror, "_manifest_epoch", 0, raising=False)
+    monkeypatch.setattr(sandbox_ssh, "_logins", {})
+    monkeypatch.setattr(sandbox_ssh, "_ssh_base", lambda user=None: ["ssh", "fake"])
+    monkeypatch.setattr(sandbox_ssh, "available", lambda: False)   # the box is full or has no load reading yet
+    full, ok = types.SimpleNamespace(returncode=0, stdout=json.dumps(m).encode(), stderr=b""), None
+    gate, started, block = threading.Event(), threading.Event(), [False]
+    def ssh_read(*a, **k):
+        if block[0]:
+            started.set(); gate.wait(2)
+        return full
+    monkeypatch.setattr(sandbox_ssh, "_ssh", ssh_read)
+    def wait():
+        for _ in range(100):
+            if all(until != float("inf") for until, _ in sandbox_ssh._logins.values()):
+                if sandbox_ssh._logins: return
+            time.sleep(0.01)
+    assert mirror.manifest(sandbox_ssh) == {} or wait() is None
+    wait()
+    assert mirror.manifest(sandbox_ssh) == m, "a full box still holds the last manifest it read"
+    for k, (_, v) in list(sandbox_ssh._logins.items()): sandbox_ssh._logins[k] = (0, v)
+    block[0] = True
+    assert mirror.manifest(sandbox_ssh) == m, "the last manifest stands while an expired one is re-read"
+    assert started.wait(1)
+    gate.set(); wait()
+    # a manifest read as empty stays empty, even though an earlier read held repos
+    monkeypatch.setattr(mirror, "_manifest_read", {}, raising=False)
+    monkeypatch.setattr(sandbox_ssh, "_logins", {})
+    block[0] = False
+    monkeypatch.setattr(sandbox_ssh, "_ssh", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=b"", stderr=b""))
+    mirror.manifest(sandbox_ssh); wait()
+    assert mirror.manifest(sandbox_ssh) == {}, "an empty manifest read stays empty"

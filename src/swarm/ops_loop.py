@@ -313,8 +313,8 @@ def refill_tune(st):
     line = refill(st)
     if "; rows " not in line: return ""
     m = re.search(r"; rows (\d+): .*?; leftovers (\d+): .*?; unlanded (.*?); skipped ", line)
-    if m and int(m[1]) == 0 and int(m[2]) == 0 and m[3] == "-": return ""   # nothing queued at all
-    return line
+    if not m: return line   # receipt shape drifted from core/refill.run: log it rather than hide it
+    return line if int(m[1]) or int(m[2]) or m[3] != "-" else ""   # log only a pass that queued something
 
 def refill_env():
     """The live view of this module plus _ENV's hooks that core/refill takes as env."""
