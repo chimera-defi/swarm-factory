@@ -113,13 +113,13 @@ def bounce_reason(errs):
         if (c := brief_reason.cause(e)): return c
     if "duplicate" in t or "already exists" in t: return "duplicate"
     if "first two lines" in t or "frontmatter" in t: return "bad_format"
-    if "cwd" in t: return "cwd_missing"
+    if any(x in t for x in ("no cwd: header", "cwd missing", "cwd is not a directory", " is not a directory", "is not an absolute path", "line 1 must be cwd", "first line must be cwd", "frontmatter brief has no cwd")): return "cwd_missing"
     if "id " in t: return "bad_id"
     if "large" in t or "size" in t or "bytes" in t: return "brief_too_large"
     if "output" in t: return "missing_output"
     if "check" in t or "test" in t: return "no_check"
     if "task" in t: return "empty_task"
-    return "bad_format"
+    return "other"
 
 _AUTO_BY = frozenset(("groom", "groom-unreviewed", "merge_train", "merge-train", "swarm", "swarm-intake", "swarm-ops", "systemd"))
 
@@ -141,7 +141,7 @@ def bounce(tid, errs, text="", root=None, post=None):
         summary = scrub_text(f"swarm brief {tid} duplicate: {'; '.join(errs)[:280]}")
         brief_note("duplicate", tid, summary, root=root)
         return summary
-    summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX[reason]}")
+    summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX.get(reason, 'make the error above right and resubmit')}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
         # a repeat bounce of the same base id for the same reason, or an automatic sender's review-id collision, goes to the audit mailbox
         auto_collision = reason == "review_id_collision" and _automatic_sender(tid, text)
@@ -1981,13 +1981,20 @@ def cmd_research(a):
     print(text, end="" if getattr(a, "out", None) or getattr(a, "out_dir", None) else "\n")
 
 def cmd_feedback(a):
-    """File swarm feedback into FEEDBACK.tsv, close KEY with evidence, or list open and dropped rows."""
+    """File swarm feedback into FEEDBACK.tsv, close KEY with evidence, repair a landed row's sha, or list open and dropped rows."""
     raw = a.text; args = list(raw) if isinstance(raw, (list, tuple)) else ([raw] if raw else [])
     if args and args[0] == "close":
         if len(args) != 2: sys.exit("feedback close: needed KEY")
         try: row = _feedback.fb_close_row(ROOT, args[1], sha=getattr(a, "sha", None), stale_reason=getattr(a, "stale_reason", None))
         except (KeyError, ValueError) as exc: sys.exit(f"feedback close: {exc}")
         print(f"fb-{row[0]} {row[4]}" + (f" merge {row[10]}" if row[4] == "landed" else f": {row[9]}")); return
+    if args and args[0] == "repair":
+        if len(args) != 1: sys.exit("feedback repair: takes no further arguments")
+        apply = getattr(a, "apply", False)
+        rows = _feedback.fb_repair_landed(ROOT, apply=apply)
+        for key, action, detail in rows: print(f"fb-{key}\t{action}\t{detail}")
+        print(f"repair {'applied' if apply else 'dry'}: repointed {sum(1 for r in rows if r[1] == 'repointed')}, "
+              f"dropped {sum(1 for r in rows if r[1] == 'dropped')}"); return
     text = sys.stdin.read() if (args and args[0] == "-") else (" ".join(args) if args else "")
     words = text.lower().split()
     if words in (["list"], ["ls"]): args = []   # `swarm feedback list` lists rows; never files "list" as feedback text, however it is spelled (fb-38b62b)

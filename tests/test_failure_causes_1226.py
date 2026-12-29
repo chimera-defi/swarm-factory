@@ -95,3 +95,13 @@ def test_an_older_dropped_brief_does_not_hold_its_successor(tmp_path, monkeypatc
     env.fb_stems = lambda r: ["bf-fbab12cd-12311000", "bf-fbab12cd-01020900"]
     monkeypatch.setattr(feedback.time, "time", lambda: dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc).timestamp())
     assert feedback.fb_brief_keys(tmp_path, env=env) == {"ab12cd": "bf-fbab12cd-01020900"}, "January follows December"
+
+
+def test_bounce_reason_unknown_is_other_and_cwd_text_is_not_cwd_missing():
+    from swarm import cli as sw
+    assert sw.bounce_reason(["some unrecognised refusal"]) == "other"
+    assert sw.bounce_reason(["PATH lookup failed: cannot run tool, log line mentions cwd"]) == "other"
+    assert sw.bounce_reason(["PATH error in cwd:/x/bin"]) != "cwd_missing"
+    assert sw.bounce_reason(["no cwd: header"]) == "cwd_missing"
+    assert sw.bounce_reason(["cwd is not a directory: /nope"]) == "cwd_missing"
+    assert sw.bounce_reason(["first two lines are cwd: then lane:"]) == "bad_format"

@@ -6,6 +6,37 @@ from swarm.core import pools, settings, tools
 from swarm.core.paths import fit_id
 _run = None   # the runner module, set by configure: this module may not import it
 _git = lambda *a, **k: _run.git(*a, **k)
+_PASS = threading.local()   # active take() pass: {key: answer}, set only inside claim_pass()
+
+class claim_pass:
+    """One take() pass: lane_brief_mine / delivery_first / delivery_brief / public_brief answers are shared
+    across lanes, the two own-loops of take() and the duplicate delivery asks, instead of rescanning every
+    lane (privacy scan, host_only, connected, lane_refuses_brief) per brief under start_lock. It also enters
+    the pools claim pass. An enclosing pass is reused; outside a pass nothing is cached."""
+    def __enter__(self):
+        self._own = getattr(_PASS, "d", None) is None
+        if self._own: _PASS.d = {}
+        self._pools = pools.claim_pass(); self._pools.__enter__()
+        return self
+    def __exit__(self, *exc):
+        self._pools.__exit__(*exc)
+        if self._own: _PASS.d = None
+        return False
+
+def _memo(key, fn, *a):
+    d = getattr(_PASS, "d", None)
+    if d is None or key is None: return fn(*a)
+    try:
+        if key in d: return d[key]
+    except TypeError: return fn(*a)   # an unhashable opts value: never cache
+    v = fn(*a)
+    try: d[key] = v
+    except TypeError: pass
+    return v
+
+def _opts_key(opts):
+    try: return tuple(sorted((opts or {}).items()))
+    except (TypeError, AttributeError): return None
 
 def configure(run_module=None):
     """Wire the runner module; called once by the runner at import."""
@@ -49,6 +80,10 @@ def _want(want):
 
 
 def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
+    return _memo(("mine", lane, want, tid, cwd, body, _opts_key(opts), rv, tier, int(age), pinned_only, long_wait, prefer_delivery),
+                 _lane_brief_mine, lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait, prefer_delivery)
+
+def _lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
     """(mine, the diff a tool without a checkout would get): whether lane's family may claim this brief, owned here for both the scan and the waiting answer."""
     want = _want(want)
     M = pools.R["lanes"].get(lane, {}); tool, diff = tools.of(M), None
@@ -390,6 +425,11 @@ def _reserved_briefs(files, lane=None):
 
 
 def take(lane, sbx_only=False, box=False, floor=False):
+    """Oldest brief this lane may run, as _take_scan, inside one claim pass (see claim_pass)."""
+    with claim_pass():
+        return _take_scan(lane, sbx_only, box, floor)
+
+def _take_scan(lane, sbx_only=False, box=False, floor=False):
     """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane. floor: under a load hold, only a brief that no box can run."""
     drain = draining()
     awaited = awaited_children() if drain == "restart" and not box else None   # None: any brief
@@ -598,6 +638,9 @@ def brief_private(body="", opts=None, tid=""):
     return inherited or bool(_run.routing.privacy_scan(body or "", pools.R))
 
 def public_brief(cwd, body="", opts=None, tid=""):
+    return _memo(("public", cwd, body, _opts_key(opts), tid), _public_brief, cwd, body, opts, tid)
+
+def _public_brief(cwd, body="", opts=None, tid=""):
     return public(cwd) and not brief_private(body, opts, tid)
 
 def public_reason(cwd, body="", opts=None):
@@ -645,6 +688,9 @@ def _api_review_retry(lane_conf, tid, want):
 
 
 def delivery_brief(lane, tid, want, cwd, body, opts, rv):
+    return _memo(("delivery", lane, tid, want, cwd, body, _opts_key(opts), rv), _delivery_brief, lane, tid, want, cwd, body, opts, rv)
+
+def _delivery_brief(lane, tid, want, cwd, body, opts, rv):
     """True when lane's tool may build this public brief in its own remote sandbox: a brief pinned to it, or lane:any work in a repo connected there."""
     want = _want(want)
     M = pools.R["lanes"].get(lane, {}); tool = tools.of(M)
@@ -665,6 +711,10 @@ def _delivery_ready(lane, tid, want, cwd, body, opts, rv, tier, age):
 _delivery_asking = threading.local()
 
 def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
+    return _memo(("first", lane, tid, want, cwd, body, _opts_key(opts), rv, tier, int(age)),
+                 _delivery_first, lane, tid, want, cwd, body, opts, rv, tier, age)
+
+def _delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     """The other lane whose remote sandbox should build this brief, because it costs this machine nothing; else an empty string."""
     if delivery_brief(lane, tid, want, cwd, body, opts, rv): return ""
     # A candidate's own checks ask about other lanes (over_go asks the Go lane), which asks this again: the inner ask answers "none".

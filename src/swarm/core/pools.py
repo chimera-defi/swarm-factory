@@ -20,6 +20,37 @@ meter = [0.0, True, 0.0, 0.0]
 lock = threading.RLock()
 
 _used = {}   # lane -> (read at, answer): used_up() caches for _run.USED_TTL s
+_PASS = threading.local()   # active claim pass: {key: answer}, set only inside claim_pass()
+
+class claim_pass:
+    """One claim pass. Only the cheap, stamp-keyed `paid_halted` answer is shared across the lanes/briefs the pass
+    asks instead of re-reading PAID_STOP.json per ask under start_lock. host_hold/host_full/draining/devin_ok and
+    box guards are live host inputs read on every ask, so slot_cap, pool_yield(+targets) and wants_slot are not
+    memoised for the pass: a host change mid-pass answers as a fresh check does."""
+    def __enter__(self):
+        self._own = getattr(_PASS, "d", None) is None
+        if self._own: _PASS.d = {}
+        return self
+    def __exit__(self, *exc):
+        if self._own: _PASS.d = None
+        return False
+
+def _pass_d():
+    return getattr(_PASS, "d", None)
+
+def _memo(key, fn, *a):
+    d = _pass_d()
+    if d is None: return fn(*a)
+    if key in d: return d[key]
+    v = fn(*a); d[key] = v; return v
+
+def _paid_stamp():
+    try:
+        st = os.stat(_run.ROOT / "PAID_STOP.json")
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
 _PAUSES = "pauses.json"
 BOX_LIMIT_S = 3600
 FREE_LIMIT = re.compile(r"free usage limit reached|FreeUsageLimit", re.I)
@@ -625,17 +656,23 @@ def pool_count(lane):
         starts[L["gateway"]] = [cur, (st[1] if st[0] == cur else 0) + _price_mult(L)]
         save_pauses()
 
-def eff_cap(lane):
+def eff_cap(lane, now=None):
+    return _eff_cap(lane, now)
+
+def _eff_cap(lane, now=None):
     """A pool lane's cap now: routing cap x the current window's cap_mult, or a boost's cap; never above the bounds' upper end. A held peer does not raise it: that undid the tuner's cuts."""
     L = R["lanes"].get(lane, {}); base = cap.get(lane, 0)
     if "pool" not in L: return base
-    now = time.time()
+    now = time.time() if now is None else now
     hi = R.get("bounds", {}).get(lane, [base, base])[1]
     e = max(1, round(base * _run.routing.window_of(L, now)["cap_mult"])) if base else 0
     if base and (b := boost_of(L, now)) and b.get("cap"): e = max(e, b["cap"])
     return min(e, hi)
 
 def wants_slot(lane, now):
+    return _wants_slot(lane, now)
+
+def _wants_slot(lane, now):
     """True while this lane may start work: not held, stopped or halted, and it has not just looked and found nothing it may run.
     A lane whose provider is paused, whose quota is spent or that a host-load hold (or a full host, or a restart drain) stops from
     starting host work wants no slot either: its spare share stays lent while it cannot start, and goes back the moment it can."""
@@ -644,21 +681,33 @@ def wants_slot(lane, now):
     return (now >= gated.get(lane, ("", 0))[1] and now >= look_after.get(lane, 0) and now >= lane_stops.get(lane, 0) and not hold_active(lane, now)
             and not paid_halted(lane) and not used_up(L, lane) and not host_stopped)
 
-def slot_cap(lane):
+def slot_cap(lane, now=None):
+    now = time.time() if now is None else now
+    return _slot_cap(lane, now)
+
+def _slot_cap(lane, now=None):
     """The lane's own share now, plus slots other lanes leave idle, up to the lane's top bound. The total stays fixed and every lane
     that can work keeps its share, so lent slots go back as soon as their owner finds a brief. A lane at 0, a pay-per-use lane, a lane
     still climbing back after a cut and a lane whose provider pushed back since its last success borrow nothing."""
+    now = time.time() if now is None else now
     own = eff_cap(lane) if _run.pooled(lane) else cap[lane]
     hi = R.get("bounds", {}).get(lane, [0, 0])[1]
     if not own or active[lane] < own or own >= hi or cap[lane] < LANES[lane][3] or R["lanes"].get(lane, {}).get("billing") == "payg": return own
     L = R["lanes"][lane]
     if L.get("boxes_only") and not (_run.routing.is_free_lane(L, lane) and _run.box_guards(lane)): return own
     if {lane, LANES[lane][1], LANES[lane][1] + "-outage"} & backoff.keys(): return own
-    now = time.time()
     kept = sum(max(0, (eff_cap(k) if _run.pooled(k) else cap[k]) - active[k]) for k in LANES if k != lane and wants_slot(k, now))
     return min(hi, active[lane] + max(0, _run.TOTAL - sum(active.values()) - kept))
 
 def paid_halted(lane):
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    L = R.get("lanes", {}).get(lane) or {}
+    tick = R.get("tick", {})
+    ck = (L.get("billing"), L.get("paid"), L.get("floor_usd"), L.get("daily_usd"),
+          tick.get("promo_usd"), tick.get("daily_usd"))
+    return _memo(("paid", lane, _paid_stamp(), day, ck), _paid_halted, lane)
+
+def _paid_halted(lane):
     """ops_loop's paid_guard wrote PAID_STOP.json for today (UTC) listing this lane: its own day spend passed lane.daily_usd (or tick.daily_usd), its balance hit floor_usd, or its promo lane total passed tick.promo_usd. Plan and free lanes are never halted, even if an old file lists them. A file whose ceiling or floor no longer matches the config, or whose stored spend is at or under that ceiling, is stale and blocks nobody."""
     try: d = json.loads((_run.ROOT / "PAID_STOP.json").read_text())
     except (OSError, ValueError): return False
@@ -781,11 +830,15 @@ def over_go(lane, tid, want, *brief):
 
 def _lane_unavailable(lane, L, now, slots=False):
     """This lane cannot start now: held, at its effective (or borrowed-slot) cap, or spent."""
-    cap_now = slot_cap(lane) if slots else eff_cap(lane)
+    cap_now = slot_cap(lane, now) if slots else eff_cap(lane)
     return hold_active(lane, now) or active.get(lane, 0) >= cap_now or used_up(L, lane)
 
 
 def pool_yield_targets(lane, now=None):
+    n = time.time() if now is None else now
+    return set(_pool_yield_targets(lane, n))
+
+def _pool_yield_targets(lane, now=None):
     """Lanes this lane should leave the next brief to (same preference order as pool_yield); empty when it should take it."""
     L = R["lanes"].get(lane, {})
     lk = _run.routing.lane_kind(L, lane)
@@ -828,6 +881,9 @@ def pool_yield_targets(lane, now=None):
     return {k for k in peers if window_used(k) < mine}
 
 def pool_yield(lane):
+    return _pool_yield(lane)
+
+def _pool_yield(lane):
     """True: take nothing (this lane is held or at its effective cap). "share": a plan lane or pool sibling should get the next brief. Else False."""
     L = R["lanes"].get(lane, {})
     lk = _run.routing.lane_kind(L, lane)

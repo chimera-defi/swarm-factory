@@ -573,7 +573,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
         return "stopped_requeued", "restart"
     if re.search(causes.KEY_IN_DIFF.pattern, f"{e} {d}"): return "key_in_diff", "swarm"
     if causes.OPERATOR_STOP.search(both): return "cancelled", "self"   # a kill/hang the text says the operator stopped
-    if e == "fail rc=-15": return "killed_sigterm", "self" if sigterm_self else "host"
+    if e in ("fail rc=-15", "fail rc=143"): return ("cancelled", "self") if sigterm_self else ("stopped_requeued", "restart")   # SIGTERM is a service stop, not a crash
     if hit := _match_rules(both, _HOST_RULES): return hit
     if e == "outage": return "provider_outage", "provider"
     if "sandbox" in e.lower(): return "sandbox_error", "swarm"
@@ -591,8 +591,9 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
                  r"(?:config(?:uration)?|serializ\w*|snapshot|uv bootstrap|bad paths|upload size|pathspec)\b[^\n]{0,40}"
                  r"(?:error|failed|failure|invalid|missing|not found|not reached|did not match|unreadable|exceeded|too large|mismatch|over \d+)\b|"
                  r"pathspec[^\n]{0,60}did not match|worktree add failed|already checked out|requeue race|cannot lock|lock timeout|lock held|bad paths\b", both): return "tool_error", "swarm"
+    if re.search(r"\b(?:service stopped|swarm (?:stop|restart)(?:ped|ed|ing)?|restart(?:ed|ing)? the swarm|stopping the swarm|terminated by (?:the )?(?:swarm|service)|stop requested)\b", both): return "stopped_requeued", "restart"
     if e.startswith("fail ") and not e.startswith("fail rc="): return "tool_error", "swarm"   # exception from run() before the tool ran, not a worker crash
-    if e.startswith("fail"): return "crash", "swarm"
+    if e.startswith("fail"): return "crash", "lane"   # a bare non-zero exit is the lane process itself crashing, not swarm
     return "other", "swarm"
 
 def job_cost(L, ti, to, reported=None, *, cache_read=0):

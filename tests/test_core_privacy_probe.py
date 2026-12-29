@@ -449,3 +449,13 @@ def test_privacy_unsafe_skips_the_path_markers_that_stall_on_long_lines(monkeypa
         def finditer(self, line): raise AssertionError("a non-key marker ran")
     monkeypatch.setattr(P, "PRIVACY_MARKERS", (("secret-path", Stall()), *(m for m in P.PRIVACY_MARKERS if m[0] in P.PRIVACY_UNSAFE)))
     assert P.privacy_unsafe("a" * 1000 + "\napi_key = " + "sk-" + "a1" * 10) == [(2, "key-token"), (2, "key-assign")]
+
+
+def test_secret_path_marker():
+    marks = P.markers()
+    rx = next((r for n, r in marks if n == "secret-path"), None)
+    assert rx is not None, "secret-path marker should exist"
+    assert rx.search("/home/user/.config/swarm/secrets")
+    assert rx.search("/Users/you/.config/swarm/secrets")
+    assert rx.search("/home/user/priv_reports")
+    assert not rx.search("just some normal text")

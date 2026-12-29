@@ -3,6 +3,7 @@ for repeated db/file work. Hermetic: temp root, routing and repo; no live state.
 
 Run: uv run --frozen python -m pytest tests/test_claim_lock_budget.py -q
 """
+import json
 import os
 import sqlite3
 import time
@@ -59,6 +60,62 @@ def test_n_lane_claims_share_one_quota_read_per_window(swarm_stack, tmp_path, mo
         os.utime(root / "telemetry.db", None)
         _claim(run, i)
     assert len(calls) == 1, f"four lane claims in one 10 s window read the quota db {len(calls)} times"
+
+
+def test_pass_memos_see_a_mid_pass_host_change(swarm_stack, tmp_path, monkeypatch):
+    """Review rv2: the pass memo key dropped live host inputs (host_hold/host_full/draining/devin_ok, box guards),
+    so a host change mid-pass served the old slot_cap/pool_yield answer (grid: slot 5 vs fresh 2, yield False vs
+    fresh True) and let starts through that old code stopped. The host-dependent answers are re-checked per ask."""
+    lanes = {f"l{i}": lane(model=f"m{i}/x", gateway=f"g{i}", cap=2, pool="p",
+                           budget_jobs=100, reset="daily") for i in range(4)}
+    st = swarm_stack(lanes)
+    run = st.load("run")
+    run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
+    run.active = {k: 0 for k in lanes}; run.active["l1"] = 2
+    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    held = [True]   # peers held at first: l1 borrows their slots; then the hold lifts and they reclaim them
+    monkeypatch.setattr(run, "host_hold", lambda ln: held[0])
+    with run.pools.claim_pass():
+        assert run.pools.slot_cap("l1") == 5
+        assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1")
+        held[0] = False
+        assert run.pools.slot_cap("l1") == run.pools._slot_cap("l1") == 2, "mid-pass host_hold change served the old slot cap"
+        assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1") is True, "mid-pass host_hold change served the old yield answer"
+        run.active["l1"] = 1
+        assert run.pools.slot_cap("l1") == run.pools._slot_cap("l1")
+        assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1")
+
+
+def test_claim_pass_shares_the_delivery_scan_across_lanes(swarm_stack, tmp_path, monkeypatch):
+    """lane_brief_mine's delivery_first scan (every lane: public_brief, host_only, connected, lane_refuses_brief)
+    runs once per brief per take() pass, not per lane/loop/ask: a delivering hamster lane keeps lane:any briefs
+    queued while each pool lane looks, and connected() is asked once per brief per claim."""
+    from conftest import healthy_host
+    import swarm.boxes.offload as offload_mod
+    from swarm.core import tools
+    nlanes, nbriefs = 4, 5
+    lanes = {f"l{i}": lane(model=f"m{i}/x", gateway=f"g{i}", cap=2, pool="p", plan_usd=10,
+                           budget_jobs=100, reset="daily", wait_s=100000) for i in range(nlanes)}
+    lanes["zham"] = lane(tool="hamster", model="h/x", gateway="gh", cap=1, sandbox=True, wait_s=100000)
+    st = swarm_stack(lanes, repos={"public": [str(tmp_path)]})
+    run = st.load("run")
+    healthy_host(monkeypatch, offload_mod, run)
+    repo = mkrepo(tmp_path / "repo")
+    for i in range(nbriefs):
+        f = st.root / "queue" / f"b{i:02d}.md"
+        f.write_text(f"cwd: {repo}\nlane: any\nDo the thing number {i} and run its test for a while.\n")
+        old = time.time() - 300 - i
+        os.utime(f, (old, old))
+    run.active = {k: 0 for k in lanes}
+    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    run.METER, run.cooling, run.start_due = {}, {}, {}
+    run.SPACING = 0
+    calls = []
+    monkeypatch.setattr(tools.of({"tool": "hamster"}), "connected",
+                        lambda cwd: calls.append(cwd) or ("o/r", "https://x/r.git"))
+    for i in range(nlanes):
+        _claim(run, i)
+    assert len(calls) <= 2 * nbriefs * nlanes, f"four claims asked connected() {len(calls)} times for {nbriefs} briefs"
 
 
 def test_quota_ttl_still_applies_a_fresh_db_stop_within_10s(tmp_path):
@@ -145,3 +202,65 @@ def test_quota_row_updated_10_25s_ago_is_not_served_old(swarm_stack, tmp_path):
     run.pools._quota_row("l0", u + 8)
     q = run.pools._quota_row("l0", u + 10.25)
     assert q is not None and q.get("used") == 1.0, f"old reading served 10.25 s after the row update: {q and q.get('used')}"
+
+
+def test_pass_memos_key_now_a_mid_pass_stop_is_not_let_through(swarm_stack, tmp_path):
+    """Review rv2: the pass memos keyed per lane without `now`, so the first ask's answer served the whole pass and a
+    stop appearing mid-pass was let through where the old per-ask check stopped it. Keying by now re-asks per now."""
+    lanes = {f"l{i}": lane(model=f"m{i}/x", gateway=f"g{i}", cap=2, pool="p",
+                           budget_jobs=100, reset="daily") for i in range(4)}
+    st = swarm_stack(lanes)
+    run = st.load("run")
+    run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
+    run.active = {k: 2 for k in lanes}
+    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    t0 = time.time()
+    with run.pools.claim_pass():
+        for now, mutate in [(t0, None), (t0 + 1, lambda: run.look_after.__setitem__("l0", t0 + 50)),
+                            (t0 + 2, lambda: run.look_after.pop("l0")),
+                            (t0 + 3, lambda: run.gated.__setitem__("l0", ("x", t0 + 50))),
+                            (t0 + 4, lambda: run.gated.__setitem__("l0", ("x", t0 - 5)))]:
+            if mutate: mutate()
+            new, old = run.pools.wants_slot("l0", now), run.pools._wants_slot("l0", now)
+            assert new == old, f"wants_slot memo served {new} where the fresh check says {old} at now={now:.1f}"
+            tn, to = run.pools.pool_yield_targets("l0", now), run.pools._pool_yield_targets("l0", now)
+            assert tn == to, f"pool_yield_targets memo served {tn} where the fresh check says {to} at now={now:.1f}"
+
+
+def test_pass_memos_see_a_halt_written_between_two_asks(swarm_stack, tmp_path):
+    """Review: paid_halted (and wants_slot/slot_cap/pool_yield/targets) was memoised per lane for the whole pass, so a
+    PAID_STOP.json written mid-pass was ignored until the next pass. The key now changes with the file stamp and state."""
+    lanes = {f"l{i}": lane(model=f"m{i}/x", gateway=f"g{i}", cap=2, pool="p",
+                           budget_jobs=100, reset="daily", paid=True, daily_usd=5) for i in range(4)}
+    st = swarm_stack(lanes)
+    run = st.load("run")
+    run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
+    run.active = {k: 2 for k in lanes}; run.active["l0"] = 0
+    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    stop = st.root / "PAID_STOP.json"
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    t0 = time.time()
+    with run.pools.claim_pass():
+        assert run.pools.paid_halted("l0") is False
+        before = {name: fn(*a) for name, fn, a in [
+            ("paid", run.pools.paid_halted, ("l0",)),
+            ("wants", run.pools.wants_slot, ("l0", t0)),
+            ("slot", run.pools.slot_cap, ("l1",)),
+            ("yield", run.pools.pool_yield, ("l1",)),
+            ("targets", run.pools.pool_yield_targets, ("l1", t0))]}
+        stop.write_text(json.dumps({"day": day, "lanes": ["l0"], "limit": 5, "spend": {"l0": 10.0}}))
+        after = {name: fn(*a) for name, fn, a in [
+            ("paid", run.pools.paid_halted, ("l0",)),
+            ("wants", run.pools.wants_slot, ("l0", t0)),
+            ("slot", run.pools.slot_cap, ("l1",)),
+            ("yield", run.pools.pool_yield, ("l1",)),
+            ("targets", run.pools.pool_yield_targets, ("l1", t0))]}
+        fresh = {"paid": run.pools._paid_halted("l0"), "wants": run.pools._wants_slot("l0", t0),
+                 "slot": run.pools._slot_cap("l1"), "yield": run.pools._pool_yield("l1"),
+                 "targets": run.pools._pool_yield_targets("l1", t0)}
+    assert after["paid"] is True, "a halt written mid-pass was ignored by paid_halted"
+    assert after["wants"] is False, "wants_slot served the pre-halt answer for the rest of the pass"
+    for name in after:
+        assert after[name] == fresh[name], f"{name} memo served {after[name]} where the fresh check says {fresh[name]}"
+        if name in ("wants", "slot"):
+            assert after[name] != before[name], f"{name} did not change after the halt: {before[name]}"

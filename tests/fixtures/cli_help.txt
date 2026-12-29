@@ -119,7 +119,8 @@ positional arguments:
                         coverage; low coverage not comparable)
     feedback            swarm feedback TEXT [--kind papercut|idea|bug] [--from
                         NAME] | show KEY | close KEY --sha SHA | --stale-
-                        reason TEXT | no args lists open and dropped rows
+                        reason TEXT | repair [--apply] | no args lists open
+                        and dropped rows
     news                print the 10 newest SWARM_NEWS.md entries
     notify              watch brief prefixes for landed_notify: swarm notify
                         add PREFIX [--to MAILBOX] | ls | rm PREFIX

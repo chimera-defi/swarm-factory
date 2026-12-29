@@ -97,5 +97,6 @@ def classify_error(text, rc=0) -> str:
     if PROVIDER_ERR.search(t): return "provider_error"
     if TOOL_ERROR.search(t): return "tool_error"
     if OOM.search(t) or rc_int in (-9, 137): return "oom"
-    return "crash" if rc_int == -15 else "other"
+    if rc_int in (-15, 143): return "killed_sigterm"   # SIGTERM (or shell 128+15) is a stop kill, never a lane crash
+    return "other"
 

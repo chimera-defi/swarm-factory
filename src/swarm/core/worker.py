@@ -260,7 +260,8 @@ def media_step(lane, task, tree, cwd):
 def job_fixed(public_only=False):
     """The job-independent prompt rules, placed before job-specific text so prompts share a cache prefix."""
     rules = str(settings.get("site.job_rules", pools.R) or "").strip()
-    t = ("\n" + (rules + " " if rules else "") + "Run the narrowest test that proves your change, not the whole suite. Name the test files on the command line (a bare pytest collects everything)."
+    t = ("\nDo what was asked in full. Add no hook, guard, gate, lint, block or safety check the brief does not ask for. Slimming cards, lessons, memory or transcripts deletes or keeps text and never turns it into a check. A reviewer reports an unasked added check as a finding."
+         "\n" + (rules + " " if rules else "") + "Run the narrowest test that proves your change, not the whole suite. Name the test files on the command line (a bare pytest collects everything)."
          "\nFull suites never run on this host: `boxrun . 'uv run --frozen python -m pytest tests -q -n 8 -p no:cacheprovider'`; targeted test files may run locally, and a job already on a box runs it there directly."
          "\nIn your final result name the commit sha, the exact test command you ran and what you did not run.")
     line = _run.routing.public_only_line(public_only)
@@ -648,6 +649,11 @@ def _ready(lane, provider):
     if (wait := _run.start_due.get(provider, 0) - time.time()) > 0: time.sleep(wait); return False
     return True
 def _claim(lane, provider):
+    """_claim_scan inside one pools claim pass, shared by the takes it makes (see pools.claim_pass)."""
+    with pools.claim_pass():
+        return _claim_scan(lane, provider)
+
+def _claim_scan(lane, provider):
     active, cap, lanes, look = pools.active, pools.cap, pools.LANES, pools.look_after
     with _run.start_lock:
         now = t_look = time.time()

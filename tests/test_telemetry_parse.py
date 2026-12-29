@@ -32,7 +32,20 @@ def test_parse_classify_and_kept_causes_difference():
     assert P.classify("fail priv-report-in-diff", "branch reset to base", "no such file", "j") == ("priv_report_in_diff", "brief")
     assert P.classify("fail rc=1", "no-change", "grep STATUS.tsv: fail key-in-diff", "j") != ("key_in_diff", "swarm")
     # causes.auth accepts "authentication failed"; telemetry's wording never did, so its result is kept.
-    assert P.classify("fail rc=1", "", "authentication failed", "j") == ("crash", "swarm")
+    assert P.classify("fail rc=1", "", "authentication failed", "j") == ("crash", "lane")
+
+
+def test_a_sigterm_kill_is_a_stop_not_a_crash_and_a_lane_crash_stays_with_the_lane():
+    """A kill by the swarm's restart/stop is requeue/stopped, never crash/swarm; a bare lane-process exit is the lane's own crash."""
+    from swarm.core import causes
+    assert P.classify("fail rc=-15", "", "", "j") == ("stopped_requeued", "restart")
+    assert P.classify("fail rc=143", "", "Terminated", "j") == ("stopped_requeued", "restart")
+    assert P.classify("fail rc=-15", "", "", "j", sigterm_self=True) == ("cancelled", "self")
+    assert P.classify("fail rc=1", "", "service stopped, continue", "j") == ("stopped_requeued", "restart")
+    assert P.classify("fail rc=1", "", "", "j") == ("crash", "lane")
+    assert P.classify("fail rc=139", "", "", "j") == ("crash", "lane")
+    assert causes.classify_error("", rc=-15) == "killed_sigterm"
+    assert causes.classify_error("", rc=143) == "killed_sigterm"
 
 
 def test_a_committed_private_report_is_the_jobs_own_act_not_a_swarm_bug():
@@ -67,9 +80,9 @@ def test_a_sigkill_takes_the_cause_its_text_shows_but_real_oom_stays_oom():
     assert P.classify("fail rc=-9", "cancelled: operator stop", "", "j") == ("cancelled", "self")
     assert P.classify("fail rc=-9", "", "box rebooted while the job ran", "j") == ("sandbox_error", "swarm")
     assert P.classify("fail rc=-9", "", "sandbox agent37 box rc=-9\n", "j") == ("sandbox_error", "swarm")
-    assert P.classify("fail rc=1", "", "test_oom_rules: 1 passed\n", "j") == ("crash", "swarm")   # prose mentioning oom is not a kill
+    assert P.classify("fail rc=1", "", "test_oom_rules: 1 passed\n", "j") == ("crash", "lane")   # prose mentioning oom is not a kill
     assert P.classify("fail rc=1", "", "Error: operation cancelled: deadline exceeded", "j") == ("cancelled", "provider")   # a provider cancel is counted, not dropped as self
-    assert P.classify("fail rc=1", "", "run the golden file by hand", "j") == ("crash", "swarm")   # mere prose "by hand" is not an operator stop
+    assert P.classify("fail rc=1", "", "run the golden file by hand", "j") == ("crash", "lane")   # mere prose "by hand" is not an operator stop
     assert causes.classify_error("cancelled: operator stop", rc=-9) == "cancelled"
     assert causes.classify_error("box rebooted", rc=-9) == "box_error"
     assert causes.classify_error("timed out", rc=-9) == "timeout"

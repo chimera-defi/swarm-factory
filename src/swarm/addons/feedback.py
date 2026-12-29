@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime, fcntl, hashlib, itertools, os, pathlib, re, statistics, subprocess, sys, time
 
 from swarm.boxes.hamster import git
-from swarm.core import config, derived as _derived, history, secrets, settings, telemetry_parse as _tp
+from swarm.core import brief as _brief, config, derived as _derived, history, secrets, settings, telemetry_parse as _tp
 from swarm.core import paths as _paths
 from swarm.core.landing import proof
 from swarm.core.paths import ROOT as _ROOT   # private: ops_loop forwards this module, and a public ROOT would shadow its own
@@ -121,6 +121,15 @@ def fb_open_rows(root):
     return [r for r in read_rows(root) if r[4] not in TERMINAL]
 
 
+def _sha_on_main(repo, sha):
+    """True when sha names a commit and is an ancestor of repo's main."""
+    sha = (sha or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", sha):
+        return False
+    return subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", sha, "main"],
+                          capture_output=True, stdin=subprocess.DEVNULL).returncode == 0
+
+
 def fb_close_row(root, key, sha=None, stale_reason=None):
     """Close one open row: --sha proves it landed on main; --stale-reason drops it with the reason stored."""
     key = (key or "").removeprefix("fb-").strip()
@@ -132,9 +141,7 @@ def fb_close_row(root, key, sha=None, stale_reason=None):
         sha = sha.strip()
         if not re.fullmatch(r"[0-9a-fA-F]{4,40}", sha):
             raise ValueError(f"bad sha {sha!r}")
-        rc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", sha, "main"],
-                            capture_output=True, stdin=subprocess.DEVNULL).returncode
-        if rc != 0:
+        if not _sha_on_main(root, sha):
             raise ValueError(f"--sha {sha} is not an ancestor of main")
     else:
         stale_reason = scrub(stale_reason).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
@@ -298,6 +305,53 @@ def fb_landed(root, stem, *, env):
     if not sha:
         sha = env.git(cwd, "rev-parse", "--verify", "-q", branch) or env.git(cwd, "rev-parse", "main")
     return bool(sha), sha
+
+
+def _brief_repo(root, stem):
+    """The repo a brief names, from the first done/taken/queue copy, else None."""
+    brief = next((p for d in ("done", "taken", "queue") if (p := pathlib.Path(root) / d / f"{stem}.md").is_file()), None)
+    if brief is None: return None
+    cwd = _brief.parse_headers(brief.read_text())[0].get("cwd")
+    return pathlib.Path(cwd) if cwd else None
+
+
+def _landing_sha(repo, stem):
+    """The merge sha of lane/<stem>-swarm when it is on repo's main, else ''."""
+    branch = proof.lane_ref(str(repo), f"lane/{stem}-swarm") or f"lane/{stem}-swarm"
+    if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", branch, "main"],
+                      capture_output=True, stdin=subprocess.DEVNULL).returncode != 0:
+        return ""
+    sha = subprocess.run(["git", "-C", str(repo), "log", "main", "--merges", "-1", "--format=%H", f"--grep={stem}"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    if not sha:
+        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", branch],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    return sha if _sha_on_main(repo, sha) else ""
+
+
+def fb_repair_landed(root, *, apply=False):
+    """Landed rows whose sha is not on main: re-point at the brief's on-main merge, else drop with the reason.
+
+    Dry unless apply; returns [(key, action, detail)] for every row it reports or changes."""
+    rows = read_rows(root)
+    out = []
+    for r in rows:
+        if r[4] != "landed": continue
+        sha = (r[10] or "").strip()
+        stem = (r[5] or "").strip()
+        if not stem and re.fullmatch(r"bf-[\w.-]+", sha): stem = sha
+        repo = _brief_repo(root, stem) if stem else None
+        if _sha_on_main(repo if repo and repo.exists() else root, sha): continue
+        fixed = _landing_sha(repo, stem) if repo else ""
+        if fixed:
+            r[10] = fixed
+            out.append((r[0], "repointed", fixed))
+        else:
+            r[4] = "dropped"
+            r[9] = f"landed sha {sha or '-'} is not on main and no on-main merge names {stem or 'the row'}"
+            out.append((r[0], "dropped", r[9]))
+    if apply and out: write_rows(root, rows)
+    return out
 
 
 def _fb_watch(root, key, to, env):

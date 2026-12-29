@@ -43,7 +43,7 @@ def test_a_lane_borrows_only_what_others_cannot_use(lanes):
 def test_a_pool_lane_may_borrow(lanes, monkeypatch):
     r = lanes
     r.R["lanes"]["work"]["pool"] = "go"; r.look_after["idle"] = time.time() + 60
-    monkeypatch.setattr(r, "used_up", lambda *a: False); monkeypatch.setattr(r, "pool_yield_targets", lambda *a: set()); monkeypatch.setattr(r, "eff_cap", lambda l: r.cap[l])
+    monkeypatch.setattr(r, "used_up", lambda *a: False); monkeypatch.setattr(r, "pool_yield_targets", lambda *a: set()); monkeypatch.setattr(r, "eff_cap", lambda l, now=None: r.cap[l])
     assert r.pool_yield("work") is False
     r.active["work"] = 7; assert r.pool_yield("work") is True
 
