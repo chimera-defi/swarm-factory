@@ -141,6 +141,7 @@ class _Hooks:
     def unowned_names(self): return _queue.unowned(sw.load())
     def repo_name(self, cwd): return _queue.repo_name(cwd, env=self)
     def base(self, tid): return _queue.base(tid)
+    def review_id_collision(self, root, rid, cwd, repo=""): return _queue.review_id_collision(root, rid, cwd, repo)
     def drop_rows(self): return _requeue.scan(root=ROOT, days=2)
     def requeue_rows(self, rows):
         def add(root, file, tid):   # lane: any, never a pin on a lane that is off

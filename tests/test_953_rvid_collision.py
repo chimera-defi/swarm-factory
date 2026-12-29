@@ -95,6 +95,44 @@ def test_groom_picks_a_free_rv_id_when_the_first_is_already_queued(tmp_path, mon
     assert made and made[0] != "rv-a-1" and made[0].startswith("rv-a-1-rq"), made
 
 
+def test_groom_does_not_queue_a_review_retry_whose_id_collides_across_repos(tmp_path, monkeypatch):
+    """ASKS 1047: a retry id that would collide with a done job in another repo is reported, not re-queued."""
+    from swarm.core.landing import ready as land_ready
+    from swarm import ops_loop
+    ENV = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    import subprocess
+    r, other, root = tmp_path / "repo", tmp_path / "other", tmp_path / "swarm"
+    r.mkdir(); other.mkdir()
+    for d in ("done", "queue", "queue-merged", "taken", "out", "work"): (root / d).mkdir(parents=True)
+    g = lambda *a: subprocess.run(["git", "-C", str(r), *ENV, *a], capture_output=True, text=True, check=True).stdout.strip()
+    g("init", "-q", "-b", "main"); g("commit", "-q", "--allow-empty", "-m", "start")
+    (r / "f").write_text("1\n"); g("add", "f"); g("commit", "-qm", "f"); g("branch", "lane/a-1-swarm")
+    g("checkout", "-q", "lane/a-1-swarm")
+    (r / "g").write_text("new\n"); g("add", "g"); g("commit", "-qm", "g"); tip = g("rev-parse", "HEAD")
+    g("checkout", "-q", "main")
+    for m in (land_ready, ops_loop): monkeypatch.setattr(m, "ROOT", root)
+    monkeypatch.setattr(land_ready, "LANDED_F", root / "landed.txt"); monkeypatch.setattr(land_ready, "LANDED", set())
+    (root / "done" / "rv-a-1.md").write_text(f"cwd: {r}\nlane: any\ncommit: {tip}\nReview.\n")
+    (root / "out" / "rv-a-1.x.log").write_text("VERDICT: land\n")
+    (root / "STATUS.tsv").write_text("12:00Z\tx\ta-1\tok\tcommits=1\t2026-12-23T12:00Z\n")
+    # a later change, with the first review id still live in queue (not done)
+    g("checkout", "-q", "lane/a-1-swarm")
+    (r / "g").write_text("changed\n"); g("add", "g"); g("commit", "-qm", "g2")
+    g("checkout", "-q", "main")
+    (root / "queue" / "rv-a-1.md").write_text((root / "done" / "rv-a-1.md").read_text())
+    rows = land_ready.rows([str(r)])
+    (root / "LAND_READY.tsv").write_text("".join("\t".join(x[:7]) + "\n" for x in rows if x[1] == "lane/a-1-swarm"))
+    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
+    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(r)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
+    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
+    monkeypatch.setattr(ops_loop.swarm_run, "batched_reviews", lambda: set())
+    (root / "done" / "a-1.md").write_text(f"cwd: {other}\nlane: any\nby: alice\nBuild a-1.\n")
+    made = []
+    monkeypatch.setattr(ops_loop, "add_brief", lambda rid, text: made.append(rid) or True)
+    ops_loop.groom_unreviewed({})
+    assert made == [], made
+
+
 def test_a_long_review_id_gets_a_retry_id_that_still_passes_the_id_rule():
     from swarm import cli as sw
     from swarm.core import state

@@ -410,9 +410,13 @@ def _groom_unreviewed(st, now, *, env):
         if not again and (env.swarm_run.review_exists(tid, repo, br) or (fam != tid and env.swarm_run.review_exists(fam, repo, br)) \
                 or any((env.ROOT / d / n).exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2") for n in (f"{pre}-{fam}.md", f"{fit_id(pre+'-', fam)}.md"))):
             rec("review already queued or run", name, br); continue
+        rid = again or fit_id("rv-", fam)
+        _cwd = str(env.ROOT / "work" / rid) if not on_wt else str(env.ROOT / "work" / tid)
+        if env.review_id_collision(env.ROOT, rid, _cwd, repo):
+            rec("review id collides across repos", name, br); continue
         mb = env.git(repo, "merge-base", base, br)
         if not mb or not env.swarm_run.reviewable_diff(path, mb, head, fam): rec("no code to review", name, br); continue
-        todo.append((again or fit_id("rv-", fam), name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
+        todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
     todo.sort(key=lambda t: not t[0].startswith("rv2-"))
     for i, (rid, name, br, repo, on_wt, tid, fam, mb, base, conflict) in enumerate(todo):
         if i >= env.UNREVIEWED_PER_RUN: deferred.append([name, br]); continue
