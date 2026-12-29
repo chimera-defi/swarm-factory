@@ -1,5 +1,5 @@
 """Which briefs may run off this host: what a brief names that only this host holds, the files and done reports a box may be sent, and why a pin stays. The runner module arrives through configure()."""
-import functools, glob, os, pathlib, re, time
+import functools, glob, os, pathlib, re, tempfile, time
 from swarm.core import settings
 from swarm.core.brief import allowed_text, parse_headers, without_retry_note
 from . import mirror
@@ -327,6 +327,10 @@ def _live_words(cwd, body, dirs=False):
     text = allowed_text(pin_text(body))
     marks = PATH_END.replace(".", "") + "`'\"()*"
     words = dict.fromkeys(x.lstrip(marks).rstrip(marks + ".").removeprefix("./") for x in text.split())
+    for x in text.split():
+        if x.startswith("-") and "=" in x:   # --input=data.csv: the value is a file in cwd the box must be sent too
+            v = x.split("=", 1)[1].lstrip(marks).rstrip(marks + ".").removeprefix("./")
+            if v and not v.startswith(("/", "~", "-", "..")): words.setdefault(v, None)
     def there(w):
         try: return getattr(pathlib.Path(cwd or "/nowhere") / w, "exists" if dirs else "is_file")()
         except OSError: return False
@@ -423,6 +427,12 @@ def _folder_pin(task, cwd, body, home, opts):
         elif p.is_relative_to(home):
             count += 1
             if not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
+    tmpd = pathlib.Path(tempfile.gettempdir()).resolve()
+    for orig, p, raw in named_mentions(allowed):
+        if p.exists() or p.is_relative_to(home) or _system_path(p, home): continue
+        try: under = p.is_relative_to(tmpd) or str(p).startswith(("/tmp/", "/var/tmp/"))
+        except (OSError, RuntimeError): under = False
+        if under and not reads_only(allowed, raw, p): return _why("writes a host path", body, raw)   # a box run leaves a temp-dir output behind: it never comes back
     if g := _live_globs(cwd, body): return _why("brief names a live file", body, g[0][0])
     for w in _live_words(cwd, body, True):
         try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
