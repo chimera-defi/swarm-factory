@@ -92,7 +92,6 @@ def test_snapshot_empty_lanes_and_missing_routing_path(tmp_path, monkeypatch):
 
 def test_cpu_procs_ignores_reaped_children(monkeypatch):
     import io
-    import os
     from swarm.addons import top as top
     from swarm.core.jobproc import CLK_TCK
     fields = [0] * 15

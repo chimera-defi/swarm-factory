@@ -29,6 +29,7 @@ def test_review_prompts_require_final_land_fix_drop_line():
     assert "run its new tests on the base code" in H.RV_ASK
     assert "Open any check a report cites and confirm it tests what is claimed." in H.RV_ASK
     assert "Name any address, host, user or key file name" in H.RV_ASK
+    assert "run each test file of the tool it touches, whole (no -k or single-test filter), naming any file you could not run." in H.RV_ASK
     assert "End with exactly: VERDICT: land | fix | drop" in claim.REVIEW
 
 
