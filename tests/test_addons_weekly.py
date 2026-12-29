@@ -59,7 +59,7 @@ def test_weekly_line_shows_dash_for_windows_without_or_with_partial_data(tmp_pat
         assert w["prev"]["okh"] is None and w["week"]["okh"] is None
         assert w["prev"]["idle"] is None and w["week"]["idle"] is None
         assert w["prev"]["fails"] is None and w["week"]["fails"] is None
-        assert "ok/h - | queue depth - | idle slot-min - | failures by cause: -" in weekly_line(w)
+        assert "ok/h - | queue depth - | idle slot-min - | claude tok per landed branch - | failures by cause: -" in weekly_line(w)
         con.execute("INSERT INTO jobs VALUES (?,?,?,?,?)", ("b", "j2", "x", "2026-12-19T00:00Z", 1))
         w = weekly_trend(con, NOW)
         assert w["prev"]["okh"] is None and w["week"]["okh"] is not None

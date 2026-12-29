@@ -71,3 +71,26 @@ def test_pinned_subq_rv_host_brief_stays_on_subq(swarm_stack, monkeypatch, tmp_p
     assert r.take("prime") is None, "keep_pins always: another lane must not take the pinned review"
     task = r.take("subq")
     assert task and task["id"] == "rv-rows-verify-subq-1229", "the pinned lane takes it"
+
+
+def test_pinned_subq_review_stays_off_another_subq_lane(swarm_stack, monkeypatch, tmp_path):
+    repos = {"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "pub")],
+             "safe": [], "private": [], "shared_dirs": []}
+    st = swarm_stack({
+        "subq": lane(tool="subq", model="test/subq", gateway="subq", privacy="public", cap=1, only="rv", keep_pins="always"),
+        "subq2": lane(tool="subq", model="test/subq2", gateway="subq2", privacy="public", cap=1, only="rv"),
+    }, repos=repos)
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "devin_ok", lambda lane=None: True)
+    repo = mkrepo(tmp_path / "pub")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    commit(repo, "change", time.time())
+    f = st.root / "queue" / "rv-subq-delegate-1229.md"
+    f.write_text(f"cwd: {repo}\nlane: subq\ncommits {base[:12]}..HEAD\nReview the branch.\n")
+    os.utime(f, (time.time() - 60,) * 2)
+    assert r.take("subq2") is None, "keep_pins always: another subq lane must not take the pinned review"
+    task = r.take("subq")
+    assert task and task["id"] == "rv-subq-delegate-1229", "the pinned lane takes it"

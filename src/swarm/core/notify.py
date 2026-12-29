@@ -352,7 +352,11 @@ def wake_failures(live, parked, now, ctx):
     by_owner = {}
     for tid, row in fails.items():
         if tid in woken or ctx.is_automated(tid) or chain_alive(tid, latest, root, ctx.base_of, ctx.pending_bases): continue
-        owner = owner_for_job(tid, brief_text(root, tid), ctx.brief_owner)
+        text = brief_text(root, tid) or brief_text(root, _base(tid))
+        script = failscript_note(root, tid, text, now)
+        if script and failscript_quiet(root, script, now):
+            print(f"nudge: failure {tid} routine script {script} (no wake)"); woken[tid] = now; continue
+        owner = owner_for_job(tid, text, ctx.brief_owner)
         if owner not in OWNER: continue
         live_owner = resolve_base(owner, live) if owner in BASE_OWNERS else owner
         if (live_owner is None or live_owner not in live) and FALLBACK in live: live_owner = FALLBACK
@@ -506,6 +510,65 @@ def seen_file(root=None):
 
 def is_automated(tid):
     return (_base(tid).split("-", 1)[0] or "").lower() in AUTOMATED
+
+
+FAIL_SCRIPT_MIN = 3   # a script failing this often in 24 h is routine: nobody is woken to read it again
+_FAIL_DAY = 86400.0
+
+
+def script_of(text):
+    """The script a job ran: its run:/check: command's script token, verb when the command names none, '' without a brief."""
+    try: h, _ = _brief.parse_headers(text or "")
+    except Exception: return ""
+    for k in ("run", "check"):
+        cmd = (h.get(k) or "").strip()
+        if cmd:
+            toks = cmd.split()
+            hit = next((t for t in toks if "/" in t or t.endswith((".sh", ".py"))), toks[0] if toks else "")
+            return pathlib.Path(hit).name or hit
+    return ""
+
+
+def _failnote_seen(root):
+    f = pathlib.Path(root) / "failnote.json"
+    try: data = json.loads(f.read_text()) if f.exists() else {}
+    except ValueError: data = {}
+    return f, data if isinstance(data, dict) else {}
+
+
+def failscript_note(root, tid, text, now):
+    """Record a failed job's script once a day, so repeats pile up and routine scripts go quiet."""
+    script = script_of(text)
+    if not script: return ""
+    f, seen = _failnote_seen(root)
+    if seen.get(tid) and now - seen[tid] <= _FAIL_DAY: return script
+    seen[tid] = now
+    f2 = pathlib.Path(root) / "failscript.json"
+    try: counts = json.loads(f2.read_text()) if f2.exists() else {}
+    except ValueError: counts = {}
+    if not isinstance(counts, dict): counts = {}
+    row = [t for t in (counts.get(script) or []) if now - t <= _FAIL_DAY] + [now]
+    counts[script] = row[-50:]
+    f2.write_text(json.dumps(counts))
+    f.write_text(json.dumps({k: v for k, v in seen.items() if now - v <= _FAIL_DAY}))
+    return script
+
+
+def failscript_quiet(root, script, now):
+    """True when this script's failures are routine: FAIL_SCRIPT_MIN of them inside 24 h."""
+    if not script: return False
+    try: counts = json.loads((pathlib.Path(root) / "failscript.json").read_text())
+    except Exception: return False
+    if not isinstance(counts, dict): return False
+    ts = [t for t in (counts.get(script) or []) if now - t <= _FAIL_DAY]
+    return len(ts) >= FAIL_SCRIPT_MIN
+
+
+def _member_fail_quiet(mid, mi, now):
+    """A failed campaign member whose script fails routinely: treated like an automated job."""
+    if not mi or mi["verdict"] in GOOD: return False
+    s = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
+    return bool(s) and failscript_quiet(ROOT, s, now)
 
 def recorded_of(tid, base):
     """This job's job_submitters rows (own id, then -cont/-retry base), ignoring rv's placeholder; the first that is a mailbox, else the first."""
@@ -756,6 +819,10 @@ def _completion_push(ids=None, now=None):
         base, automated = _base(tid), is_automated(tid)
         try: text, cid = _text_of(tid, base), campaign.brief_campaign(tid, ROOT) or campaign.brief_campaign(base, ROOT)
         except FileNotFoundError: skipped.append(tid); continue
+        quiet_fail = False
+        if cells[3].startswith("fail"):
+            s = failscript_note(ROOT, tid, text or brief_text_of(tid) or brief_text_of(base), now)
+            quiet_fail = bool(s) and failscript_quiet(ROOT, s, now) and not waits_on(ROOT, tid, base)
         if not cid and tid.startswith(("rv-", "rv2-")) and base.split("-", 1)[1] in last: continue   # the build's own completion woke the asker; a review with no build is a job of its own
         if base in pending:
             if chain_pending(tid) and landed_info(tid, cells):
@@ -803,7 +870,7 @@ def _completion_push(ids=None, now=None):
             if since and not new:
                 seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
             quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
-                        asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m)))]
+                        asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]
             if new and len(quiet) == len(new):
                 for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
                 seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
@@ -817,6 +884,9 @@ def _completion_push(ids=None, now=None):
                     lines_out.append(_line(mid, {**mi, "branch": mb}))
                 else: lines_out.append(f"{mid} state={mc[3] if len(mc) > 3 else '?'}")
                 auto, failed_m = is_automated(mid), bool(mi and mi["verdict"] not in GOOD)
+                if failed_m:
+                    s_m = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
+                    if s_m and failscript_quiet(ROOT, s_m, now): auto = True
                 bad = bad or bool(mi and not auto and failed_m)
                 try: tgt = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
                 except FileNotFoundError: tgt = None
@@ -860,6 +930,8 @@ def _completion_push(ids=None, now=None):
             tgt = {**tgt, "live_s": None}   # bus row only: mailbox-watch batches the wake
         done = old["to"] if isinstance(old, dict) and isinstance(old.get("to"), dict) else {}
         if sent(tgt, done.get(tgt["who"], {})): continue
+        if quiet_fail:
+            seen_all[tid] = {"at": now, "verdict": "failscript-quiet"}; chain_skipped = True; continue
         batch.add(held, tid, base, info, tgt, done, ep, _rv(base), " ".join(cells[4:]))
     def mark(items, done):
         for t, _b, i, *_ in items:

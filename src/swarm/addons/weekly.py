@@ -13,6 +13,15 @@ def _pt(value):
     return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(UTC)
 
 
+def _claude_tok_per_branch(con, lo, hi):
+    """Claude tokens spent per branch landed in the window (lands rows that count, outcome NULL); (None, None) without the columns."""
+    try:
+        tok = con.execute("SELECT coalesce(sum(x.tok),0) FROM (SELECT coalesce(j.tok_in_fresh,0)+coalesce(j.tok_cache_read,0)+coalesce(j.tok_cache_write,0)+coalesce(j.tok_output,0) tok FROM jobs j JOIN lands l ON l.job_row_id=j.id WHERE l.outcome IS NULL AND l.ts>=? AND l.ts<? AND (j.provider_key='anthropic api' OR j.lane LIKE 'api%' OR j.model LIKE 'claude-%')) x", (iso(lo), iso(hi))).fetchone()[0] or 0
+        br = con.execute("SELECT count(DISTINCT branch) FROM lands WHERE outcome IS NULL AND ts>=? AND ts<?", (iso(lo), iso(hi))).fetchone()[0] or 0
+    except sqlite3.Error: return None, None
+    return (tok / br) if br else None, br
+
+
 def _failure_causes(con, lo, hi):
     """Failure causes of a window, without the by-design restart stops (ASKS 916): the graceful restart/deploy drain receipts."""
     try:
@@ -60,7 +69,8 @@ def weekly_trend(con, now, root=None):
             sg = (_pt(rows[0][0]) - lo).total_seconds() / 86400
             eg = (hi - _pt(rows[-1][0])).total_seconds() / 86400
             fr = (_pt(rows[-1][0]) - _pt(rows[0][0])).total_seconds() / (hi - lo).total_seconds()
-        return dict(okh=okh, jobs=n, depth=depth, idle=idle, fails=fails, sg=sg, eg=eg, fr=fr, has=bool(rows))
+        ctb, _br = _claude_tok_per_branch(con, lo, hi)
+        return dict(okh=okh, jobs=n, depth=depth, idle=idle, fails=fails, sg=sg, eg=eg, fr=fr, has=bool(rows), ctb=ctb)
     prev = win(now - dt.timedelta(days=14), now - dt.timedelta(days=7)); week = win(now - dt.timedelta(days=7), now)
     if prev["has"] and week["has"] and (prev["sg"] > week["sg"] + 1e-9 or prev["eg"] > week["eg"] + 1e-9 or prev["fr"] < week["fr"] - 1e-9):
         prev["depth"] = prev["idle"] = None
@@ -73,7 +83,8 @@ def weekly_line(w):
     cell = lambda a, b, d=1: "-" if b is None else f"{'?' if a is None else f'{a:.{d}f}'}->{b:.{d}f}"
     causes = sorted(set(p["fails"] or {}) | set(k["fails"] or {}), key=lambda c: -((k["fails"] or {}).get(c, 0) or 0))
     fl = "-" if k["fails"] is None else (", ".join(f"{c} {'?' if p['fails'] is None else p['fails'].get(c, 0)}->{k['fails'].get(c, 0)}" for c in causes) or ("none" if p["fails"] is not None else "?->none"))
-    return f"-- weekly better? (7d vs prev 7d) -- ok/h {cell(p['okh'], k['okh'], 2)} | queue depth {cell(p['depth'], k['depth'])} | idle slot-min {cell(p['idle'], k['idle'])} | failures by cause: {fl}"
+    cellk = lambda a, b: "-" if b is None else f"{'?' if a is None else f'{a/1000:.0f}k'}->{b/1000:.0f}k"
+    return f"-- weekly better? (7d vs prev 7d) -- ok/h {cell(p['okh'], k['okh'], 2)} | queue depth {cell(p['depth'], k['depth'])} | idle slot-min {cell(p['idle'], k['idle'])} | claude tok per landed branch {cellk(p['ctb'], k['ctb'])} | failures by cause: {fl}"
 
 
 def weekly_lines(w):

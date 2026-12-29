@@ -22,10 +22,11 @@ def quiet(verdict, rv="", why=""):
     return not (verdict == "dropped" and re.search(r"\boperator:", why))
 
 def add(held, tid, base, info, tgt, done, ended, rv, why):
-    """Hold one notice. Urgent ones get their own group; a notice already on the bus keeps apart so only its wake is retried."""
+    """Hold one notice. Urgent ones get their own group; a notice already on the bus keeps apart so only its wake is retried.
+    Landing notices (routine verdicts) of one asker share one group whatever their bus state, so one verdict read covers the batch."""
     lone = base.startswith(("rv-", "rv2-", "rvb-")) and info["verdict"] != "dropped"   # a review with no build: its verdict is in why
     later = quiet(info["verdict"], rv, why) and not (lone and not re.match(r"\W*land\b", why, re.I))
-    held.setdefault((tgt["who"], later, "" if later else tid, bool(done.get(tgt["who"], {}).get("bus"))), []).append((tid, base, info, tgt, done, ended, rv, why))
+    held.setdefault((tgt["who"], later, "" if later else tid, False if later else bool(done.get(tgt["who"], {}).get("bus"))), []).append((tid, base, info, tgt, done, ended, rv, why))
 
 def in_flight(root, same_asker, by_of):
     """True while a queued or running brief names this asker: more results are coming, so this one can ride with them."""

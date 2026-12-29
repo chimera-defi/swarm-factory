@@ -56,7 +56,7 @@ def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only
     open_to_all = want == "any" and settings.lane(M, "any")
     free_pool = want == "free" and _run.routing.is_free_lane(M, lane)
     if not tool.checkout:
-        if rv and (tool.any_review or open_to_all or free_pool or want == lane and not tool.builds): diff = _run.subq_diff(cwd, body, diff_limit(tool))
+        if rv and ((tool.any_review and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always") or open_to_all or free_pool or want == lane and not tool.builds): diff = _run.subq_diff(cwd, body, diff_limit(tool))
         mine = (want == lane and tool.builds) or (free_pool and (tool.builds or tool.any_review)) or diff is not None or delivery_brief(lane, tid, want, cwd, body, opts, rv)
     else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or free_pool or (rv and tool.any_review and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always"))
     if settings.lane(M, "reserve") and want != lane: mine = tier == 0 and not rv and (long_wait or age > 1800)
@@ -491,7 +491,13 @@ def take(lane, sbx_only=False, box=False, floor=False):
                     if (box or L.get("boxes_only") and not sbx_only) and not _run.box_candidate(
                             lane, dict(id=f.stem, cwd=cwd, opts=opts, brief=body)):
                         refused(f, "no box"); continue
-                    if floor and not _run.host_only(f.stem, opts, cwd, body, lane): refused(f, "host load"); continue
+                    if floor and not _run.host_only(f.stem, opts, cwd, body, lane):
+                        if want == lane and age >= 600 and not f.stem.startswith(("rv", "rv2")) \
+                                and _run.box_block_reason(lane) and _run.box_slot_free():
+                            at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run._invalidate_brief_cache(f)
+                            _run.note(want, f.stem, "relaned", "host hold: pinned to a lane no box can take; any")
+                            continue
+                        refused(f, "host load"); continue
                     if sbx_only and not (opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run")):
                         # Delivery builds also run remotely, without a host start gap.
                         if not _delivery_ready(lane, f.stem, want, cwd, body, opts, f.name.startswith("rv"), tiers[f], age): continue
