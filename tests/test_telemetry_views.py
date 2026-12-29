@@ -256,3 +256,52 @@ def test_thinking_from_options_reasoning_effort_and_stats_lever(tmp_path, monkey
     rows = con.execute("SELECT value FROM settings_summary WHERE win='24h' AND lane='deepseek' AND lever='thinking'").fetchall()
     assert rows == [("low",)], rows
     con.close()
+
+
+def test_failure_rows_reads_config_rules_once_not_per_job(tmp_path, monkeypatch):
+    from swarm.core import telemetry as T
+    old = T.ROOT
+    T.ROOT = tmp_path
+    try:
+        con = T.connect()
+        now = dt.datetime(2026, 12, 21, 12, 0, tzinfo=dt.timezone.utc)
+        ended = (now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%MZ")
+        for i in range(100):
+            con.execute("INSERT INTO jobs (id,job,lane,provider_key,model_key,model,success,ok,fail_cause,brief_type,ended) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (f"id{i}", f"job{i}", "fw", None, None, f"prov/Model{i % 3}", 0, 0, "timeout", "build", ended))
+        con.commit()
+        reads = []
+        orig = V._setting
+
+        def counted(key):
+            reads.append(key)
+            return orig(key)
+
+        monkeypatch.setattr(V, "_setting", counted)
+        got = V.failure_rows(con, now, hours=24, lanes={})
+        assert got and sum(r["count"] for r in got) == 100
+        assert len(reads) <= 6, reads   # the naming rules are cached per call, not read per job row
+        con.close()
+    finally:
+        T.ROOT = old
+
+
+def test_failure_rows_job_keys_keep_the_first_row_even_when_it_ended_before_the_window(tmp_path, monkeypatch):
+    from swarm.core import telemetry as T
+    old = T.ROOT
+    T.ROOT = tmp_path
+    try:
+        con = T.connect()
+        now = dt.datetime(2026, 12, 21, 12, 0, tzinfo=dt.timezone.utc)
+        old_ended = (now - dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%MZ")
+        ended = (now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%MZ")
+        con.execute("INSERT INTO jobs (id,job,lane,provider_key,model_key,model,success,ok,fail_cause,brief_type,ended) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("old", "shared", "alpha", "oldprov", "oldmodel", "old/model", 1, 1, None, "build", old_ended))
+        con.execute("INSERT INTO jobs (id,job,lane,provider_key,model_key,model,success,ok,fail_cause,brief_type,ended) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", ("new", "shared", "beta", None, None, "prov/NewModel", 0, 0, "timeout", "build", ended))
+        con.commit()
+        got = V.failure_rows(con, now, hours=24, lanes={})
+        assert [(r["provider"], r["model"]) for r in got] == [("oldprov", "oldmodel")], got
+        con.close()
+    finally:
+        T.ROOT = old

@@ -52,6 +52,14 @@ def test_warm_pool_take_release_drain_and_purge(iso, monkeypatch):
     assert deleted[-1] == "old" and agent37.POOL == []
 
 
+def test_pool_release_clears_the_result_archive(iso, monkeypatch):
+    seen = []
+    monkeypatch.setattr(agent37, "drs", lambda did, cmd, timeout=60: seen.append(cmd) or (0, "<<<ok>>>"))
+    monkeypatch.setattr(agent37, "delete", lambda did: True)
+    agent37.release("rec")
+    assert seen and "/tmp/*.both.tar" in seen[-1] and "/tmp/*.patch" in seen[-1] and "/tmp/*.files.tgz" not in seen[-1]
+
+
 def test_delete_calls_the_service_and_frees_the_box(iso, monkeypatch):
     """req-verify-8: delete must reach the service and drop the box's marks."""
     calls = []

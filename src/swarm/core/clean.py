@@ -238,8 +238,10 @@ def _tidy_proof(repo, branch, base=None, statuses=None, cache=None, env=None):
     if not branch or not base: return False
     key = ("proof", repo, base, branch)
     if cache is not None and key in cache: return cache[key]
-    ok, _ = _landed_proof(repo, branch, base, statuses if statuses is not None else _tidy_statuses(cache, env), env)
-    if cache is not None: cache[key] = ok
+    ok, how = _landed_proof(repo, branch, base, statuses if statuses is not None else _tidy_statuses(cache, env), env)
+    if cache is not None:
+        cache[key] = ok
+        cache[("proofhow", repo, base, branch)] = how
     return ok
 
 
@@ -378,8 +380,15 @@ def tidy_reconcile(c, repos, dry, env=None, cache=None):
         if base:
             proven[repo] = {}
             for b, tip in _tidy_candidates(repo, base, cache, env).items():
-                ok, how = (True, "") if before.get(repo, {}).get(b) == tip else _landed_proof(repo, b, base, st, env)
+                memo = cache.get(("proof", repo, base, b)) if cache is not None else None
+                if before.get(repo, {}).get(b) == tip:
+                    ok, how = True, ""
+                elif memo is not None:
+                    ok, how = memo, cache.get(("proofhow", repo, base, b), "")
+                else:
+                    ok, how = _landed_proof(repo, b, base, st, env)
                 if cache is not None: cache[("proof", repo, base, b)] = ok
+                if cache is not None: cache[("proofhow", repo, base, b)] = how
                 if ok: proven[repo][b] = tip
                 elif not dry: env.log_no_landed(env.root, b, how)
     if not dry: env.put(PROVEN, json.dumps(proven))

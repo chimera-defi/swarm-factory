@@ -1,7 +1,7 @@
 """Run a box job: snapshot/bundle a worktree, run the job, and bring branches, patch and files back."""
 from __future__ import annotations
 
-import base64, copy, fcntl, hashlib, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, time
+import base64, copy, fcntl, hashlib, io, os, pathlib, re, shlex, shutil, subprocess, sys, tarfile, tempfile, time
 
 from swarm.core.config import git_process as _git
 from swarm.core import secrets, settings
@@ -465,10 +465,16 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     if cap is not None and len(tar) > cap: raise RuntimeError(f"snapshot {len(tar)} bytes over {cap}")
     w = f"{TMP}/job-{tid}"
     step("snapshot")
+    bb_inline = ""
     with snap:
         if tar is not None and not put(did, f"{TMP}/{tid}.tgz", tar): raise RuntimeError("upload size mismatch")
         if delta is not None and not put(did, f"{TMP}/{tid}.delta", delta): raise RuntimeError("upload size mismatch")
-        if bb is not None and not put(did, f"{TMP}/{tid}.branches", bb[0] if cap is None else bb[0].read_bytes()): raise RuntimeError("branch bundle upload size mismatch")
+        if bb is not None:
+            bbb = bb[0].read_bytes() if isinstance(bb[0], pathlib.Path) else bytes(bb[0])
+            if hasattr(b, "release") and cap is None and len(bbb) <= 45_000:
+                b64b = base64.b64encode(bbb).decode()
+                bb_inline = f"echo {b64b} | base64 -d > {TMP}/{tid}.branches && [ \"$(wc -c < {TMP}/{tid}.branches)\" = {len(bbb)} ] || {{ echo '<<<97||>>>'; exit 0; }}; "
+            elif not put(did, f"{TMP}/{tid}.branches", bb[0] if cap is None else bbb): raise RuntimeError("branch bundle upload size mismatch")
     beat(did); step("upload")
     branch = _git(tree_path, "symbolic-ref", "-q", "--short", "HEAD", text=True).stdout.strip() or "swarm"
     if history:
@@ -501,7 +507,7 @@ def _boot(b, did, tid, tree_path, cmd, paths, extra_paths, branches, history, sn
     mf = getattr(b, "manifest_boot", None)
     boots = [mf(w), *(b.BOOTS[k] for k in getattr(b, "kinds", lambda c: [])(cmd))] if mf else []
     _t0 = time.time()
-    rc, said = drs(did, f"S=no; U=none; {{ {clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > {TMP}/{tid}.base && S=ok; }} 2>{TMP}/{tid}.err; [ $S = ok ] || U=$(tail -c 300 {TMP}/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
+    rc, said = drs(did, f"S=no; U=none; {{ {bb_inline}{clear}rm -rf {w} && mkdir {w} && {unpack} && {setup}{keep_repo} && git config user.email s@s && git config user.name s && git rev-parse HEAD > {TMP}/{tid}.base && S=ok; }} 2>{TMP}/{tid}.err; [ $S = ok ] || U=$(tail -c 300 {TMP}/{tid}.err | tr '|\\n' '  '); " "if [ $S = ok ]; then export PATH=$HOME/.local/bin:$PATH; command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null 2>&1; U=$(command -v uv || echo none); fi; "
         "if [ $S = ok ] && [ $U != none ]; then " + _cache_env(cache_env) + "".join(f"( {x} ); " for x in boots) + f"cd {w} && git add -A -- . ':(exclude)node_modules' ':(exclude).venv' ':(exclude)__pycache__' && git -c user.email=s@s -c user.name=s commit -qm boot; git rev-parse HEAD > {TMP}/{tid}.base; fi; " f"echo \"<<<$S|$U|{'$(tail -c 3000 {TMP}/manifest.log | base64 -w0)' if mf else ''}|$({HEADS})>>>\"", 500 + 1200 * bool(mf) + 900 * max(0, len(boots) - 1))
     got = said.strip().split("|")
     if got[0] != "ok":
@@ -537,7 +543,7 @@ def _refs_copy(refs):
 
 
 def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=(), env=None, collect_patch=True, lane_refs=None,
-                 before_run=None, attach=None, on_start=None, include_setup=True, reset_base=None, cleanup=True, routing_cfg=None, transcript=None):
+                  before_run=None, attach=None, on_start=None, include_setup=True, reset_base=None, cleanup=True, routing_cfg=None, transcript=None, key_b64=None):
     """Run one command in an already booted box repo and read back its log, patch, files and refs."""
     step = getattr(b, "step", lambda name: None)
     beat = getattr(b, "touch", None) or (lambda did: None)
@@ -558,10 +564,12 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
                    f"git checkout -q -B {shlex.quote(branch)} HEAD && echo {shlex.quote(head)} > {TMP}/{tid}.base && git branch -D swarm-own-tmp >/dev/null 2>&1 || {{ git rebase --abort >/dev/null 2>&1; git checkout -q -f {shlex.quote(branch)} >/dev/null 2>&1; git branch -D swarm-own-tmp >/dev/null 2>&1; }}; fi; "
                    f"elif [ -n \"$cur\" ] && [ \"${{cur#lane/}}\" != \"$cur\" ]; then git add -A {EXCL}; git diff --cached --quiet || git -c user.email=s@s -c user.name=s commit -qm {shlex.quote('sandbox result of ' + job_id)}; fi; ")
     sampler = base64.b64encode(BOX_SAMPLER.encode()).decode()
-    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}T0=$(date +%s); {box_env}( {cmd} ) > {TMP}/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > {TMP}/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
+    route_b64 = base64.b64encode(routing_cfg).decode() if routing_cfg is not None else ""
+    keyfile = getattr(b, "KEY_FILE", "/tmp/oc-key") if key_b64 else ""
+    clear_results = " ".join(f"{TMP}/{tid}.{x}" for x in ("patch", "files.tgz", "both.tar", "both.tar.b64", "wip", "idx", "mt", "setup", "err", "session.json"))
+    run_cmd = (f"cd {w} || {{ echo \"<<<1||>>>\"; exit 0; }}; {reset}" + (f"echo {route_b64} | base64 -d > {route} && [ \"$(wc -c < {route})\" = {len(routing_cfg) if routing_cfg is not None else 0} ] || {{ echo '<<<97||>>>'; exit 0; }}; " if route_b64 else "") + (f"echo {key_b64} | base64 -d > {keyfile}; " if key_b64 else "") + f"rm -f {clear_results}; T0=$(date +%s); {box_env}( {cmd} ) > {TMP}/{tid}.log 2>&1 & P=$!; python3 -c \"$(echo {sampler} | base64 -d)\" $P $T0 > {TMP}/{tid}.res 2>/dev/null & M=$!; wait $P; R=$?; wait $M; {own_cmd}echo \"<<<$R|{tail}|$({HEADS})>>>\"")
     if attach: out = b.bg_wait(did, attach["bg"], attach["end"])
     else:
-        if routing_cfg is not None and not b.put(did, route, routing_cfg): raise RuntimeError("the routing file did not reach the box")
         if before_run: before_run()
         beat(did); kw = {"env": env} if env else {}
         if on_start:
@@ -602,7 +610,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
             ref = shlex.quote(f"refs/heads/{branch}")
             safe_ref_diff = _safe_diff(tid, EXCL, ref)
             since = (f"git diff --cached --binary HEAD {EXCL} > {TMP}/{tid}.wip && (export GIT_INDEX_FILE={TMP}/{tid}.idx; git read-tree {ref} || exit 1; if [ -s {TMP}/{tid}.wip ] && ! git apply --cached --3way {TMP}/{tid}.wip >/dev/null 2>&1; then git read-tree {ref}; {safe_ref_diff}; exit 1; fi; {safe_ref_diff})")
-        out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>{TMP}/{tid}.err; st=$?; tar czf {TMP}/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P={TMP}/{tid}.patch; F={TMP}/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else echo \"<<<$st>>>\"; fi", 500)[1]
+        out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>{TMP}/{tid}.err; st=$?; tar czf {TMP}/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P={TMP}/{tid}.patch; F={TMP}/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else tar cf {TMP}/{tid}.both.tar $P $F 2>/dev/null; echo \"<<<$st>>>\"; fi", 500)[1]
         out, *inline = out.strip().split("|")
         if out != "0" and not from_job:
             why = f"box work could not be read back (git exit {out[:20]}): " + " ".join(drs(did, f"echo \"<<<$(tail -c 300 {TMP}/{tid}.err)>>>\"", 60)[1].split())
@@ -610,7 +618,23 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
             log, patch, files = f"{log}\n{why}\n", b"", b""   # out of time: the log is what is left of the run
         else:
             if from_job and out != "0": lane_refs.setdefault("error", "uncommitted box work did not apply to the job branch: not in the patch")
-            patch, files = map(base64.b64decode, inline) if inline else (get(did, f"{TMP}/{tid}.patch"), get(did, f"{TMP}/{tid}.files.tgz"))
+            if inline:
+                patch, files = map(base64.b64decode, inline)
+            else:
+                both = get(did, f"{TMP}/{tid}.both.tar")
+                patch, files, got_p, got_f, members = b"", b"", False, False, 0
+                try:
+                    with tarfile.open(fileobj=io.BytesIO(both)) as t:
+                        for m in t.getmembers():
+                            if not m.isfile(): continue
+                            members += 1
+                            data = t.extractfile(m).read()
+                            if m.name.endswith(".patch"): patch, got_p = data, True
+                            elif m.name.endswith(".files.tgz"): files, got_f = data, True
+                except Exception as e:
+                    raise RuntimeError(f"box work archive unreadable: {type(e).__name__}: {e}") from None
+                if not got_p: raise RuntimeError("box work archive missing the patch member")
+                if not got_f and members: raise RuntimeError("box work archive missing the files member")
     else:
         patch, files = b"", b""
     if transcript is not None and reset_ran:
@@ -624,7 +648,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     return rc, (f"[setup] {installed.strip()}\n" if include_setup and installed.strip() else "") + log, patch, files, refs
 
 
-def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None, routing_cfg=None, transcript=None):
+def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None, routing_cfg=None, transcript=None, key_b64=None):
     """Returns (exit code, log text, patch bytes, files tar bytes) for a job in a box; before_run runs once.
     on_start gets the run state just before a detached launch; attach (that state) collects this job without starting it again."""
     b = backend or devin
@@ -634,7 +658,7 @@ def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, 
     st = attach["run"] if attach else _boot(b, did, f"{tid}-{time.time_ns():x}", tree_path, cmd, paths, extra_paths, branches, history, snapshot, lane_refs, step, beat)
     rc, log, patch, files, _refs = _run_box_job(b, did, st, tid, tree_path, cmd, collect, timeout, branches=branches, env=env, collect_patch=collect_patch,
                                                 lane_refs=lane_refs, before_run=before_run, attach=attach, on_start=on_start, include_setup=include_setup,
-                                                routing_cfg=routing_cfg, transcript=transcript)
+                                                routing_cfg=routing_cfg, transcript=transcript, key_b64=key_b64)
     return rc, log, patch, files
 
 
@@ -654,7 +678,7 @@ def _merge_group_refs(dst, src, skip):
 
 
 def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None,
-              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False):
+              collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False, key_b64=None):
     """Run same-project job dicts in sequence after one snapshot/boot; each dict carries id, cmd, branch and optional collect/timeout.
     The primary (id == tid) runs last; every other result goes to on_result as its job ends. Returns the primary's run_job tuple plus
     a per-job result list in jobs order. Member branches are patch readbacks, not promoted refs."""
@@ -689,9 +713,9 @@ def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branch
             run_st = dict(st, tid=f"{st['tid']}-{i}-{os.urandom(4).hex()}", branch=branch, ignore=skip)   # no job can guess the next one's reset marker
             rc, log, patch, files, refs = _run_box_job(b, did, run_st, ids[n], tree_path, spec["cmd"], spec.get("collect", ""),
                                                         int(spec.get("timeout") or timeout), branches=branches, env=env, collect_patch=collect_patch,
-                                                        lane_refs=one_refs, before_run=before_run if i == 0 else None,
-                                                        include_setup=include_setup and i == 0, reset_base=st.get("base") or st["head"], cleanup=False,
-                                                        routing_cfg=routing_cfg, transcript=transcript if n == main else None)
+                                                 lane_refs=one_refs, before_run=before_run if i == 0 else None,
+                                                 include_setup=include_setup and i == 0, reset_base=st.get("base") or st["head"], cleanup=False,
+                                                 routing_cfg=routing_cfg, transcript=transcript if n == main else None, key_b64=key_b64 if i == 0 else None)
             _merge_group_refs(lane_refs, refs, skip)
             done[n] = {"id": ids[n], "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs}
             if on_result and n != main:

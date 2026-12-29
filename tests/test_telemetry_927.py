@@ -54,7 +54,7 @@ def test_tool_logs_and_sar_history_ingest(tmp_path, monkeypatch):
         assert h[7].startswith("unsupported: hamster") and "tokens,tps,tool_calls" in h[7] and h[7].endswith("estimated text only in=1000 out=200"), h
         d = con.execute("SELECT tokens_in, tokens_out, tps, tool_calls, usage_note FROM jobs WHERE job='d1'").fetchone()
         assert d[:4] == (None, None, None, None), d
-        assert d[4] == "no-data: devin/devinhaiku log exposes no tokens/tps/tool_calls", d
+        assert d[4] == "no-data: no Devin session transcript matched this job", d
         con.execute("INSERT INTO jobs (id, job, lane, started, ended, ok, success) VALUES ('x','x','ham','2026-12-26T10:05Z','2026-12-26T10:20Z',1,1)")
         con.commit()
     finally:

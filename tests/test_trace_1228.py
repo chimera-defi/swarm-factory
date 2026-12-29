@@ -83,7 +83,7 @@ def test_trace_fixture_totals_match_hand_counted_values(trace_db):
     assert lines[5] == "  job=rv-bf-1084-demo lane=fw type=review#1 result=ok wait=15s run=90s tokens=50 cache=12000 cost=$0.002 calls=2 head=- verdict=land"
     assert lines[6] == "  job=fx-1084-note lane=fw type=scan#1 result=ok wait=10s run=30s tokens=80 cache=250 cost=$0.003 calls=1 head=-"
     assert lines[7] == "commits: headheadhe(bf-1084-demo)"
-    assert lines[8] == "landing: bf-1084-demo landed mergemerge at 2026-12-20T10:30Z cost=$0.01 tokens=1000, fx-1084-note not landed"
+    assert lines[8] == "landing: bf-1084-demo landed mergemerge at 2026-12-20T10:30Z cost=$0.014 tokens=1200, fx-1084-note not landed"
     assert len(lines) <= 20
 
 

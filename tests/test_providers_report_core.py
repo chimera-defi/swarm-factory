@@ -620,3 +620,31 @@ def test_daily_scorecard_reads_claude_spend_from_claude_usage_table(tmp_path):
     rows = {r["day"]: r for r in R.daily_rows(tmp_path, now=now, days=2, tz="UTC", tele=tele)}
     assert rows["2026-12-19"]["jobs"] == 0 and rows["2026-12-19"]["claude_api_usd"] == 2.5
     assert rows["2026-12-20"]["claude_api_usd"] == 1621.0
+
+
+def test_daily_rows_parses_each_timestamp_once(tmp_path, monkeypatch):
+    db = tmp_path / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.executescript("CREATE TABLE jobs(id TEXT, job TEXT, lane TEXT, brief_id TEXT, brief_type TEXT, started TEXT, ended TEXT,"
+                      " ok INTEGER, success INTEGER, fail_cause TEXT, landed INTEGER, tokens_in INTEGER, tokens_out INTEGER,"
+                      " tok_in_fresh INTEGER, tok_output INTEGER, tok_cache_read INTEGER, tok_cache_write INTEGER);"
+                      "CREATE TABLE lands(brief_id TEXT, ts TEXT, job_row_id TEXT);")
+    for i in range(40):
+        con.execute("INSERT INTO jobs(id, job, lane, brief_id, brief_type, started, ended, ok, success, landed, tok_in_fresh, tok_output) "
+                    "VALUES(?,?,?,?,?,?,?,1,1,1,100,50)",
+                    (str(i), f"j{i}", "fw", f"b{i}", "build", "2026-12-20T09:00Z", "2026-12-20T10:00Z"))
+    con.commit(); con.close()
+    tele = types.SimpleNamespace(ROOT=tmp_path, db_path=lambda root: pathlib.Path(root) / "telemetry.db",
+                                 open_ro=lambda path=None: sqlite3.connect(path))
+    calls = []
+    orig = R.parse_ts
+
+    def counted(value):
+        calls.append(value)
+        return orig(value)
+
+    monkeypatch.setattr(R, "parse_ts", counted)
+    now = dt.datetime(2026, 12, 20, 18, 0, tzinfo=dt.timezone.utc)
+    row = R.daily_rows(tmp_path, now=now, days=1, tz="UTC", tele=tele)[0]
+    assert row["jobs"] == 40 and row["briefs_landed"] == 40
+    assert len(calls) <= 5, calls   # two distinct timestamps, not two parses per job row

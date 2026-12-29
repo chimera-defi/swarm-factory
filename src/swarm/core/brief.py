@@ -189,6 +189,7 @@ def _parse_brief(text):
 BRIEF_CACHE_LIMIT = 1000
 _BRIEF_CACHE = {}
 _PRIVACY_SCAN_CACHE = {}
+_FINDINGS_CACHE = {}
 _BRIEF_CACHE_LOCK = threading.RLock()
 PRIVACY_SCAN = None   # hook set by brief_reason: text -> [(line, marker name)]
 
@@ -228,10 +229,21 @@ def _privacy_scan_cached(path):
         _PRIVACY_SCAN_CACHE[key] = hits; _brief_cache_trim(_PRIVACY_SCAN_CACHE)
         return list(hits)
 
+def _findings_cached(path, check_cwd=True):
+    """findings() for a brief file, kept while its (path, mtime, size) is unchanged."""
+    p = pathlib.Path(path); key = _brief_cache_key(p) + (check_cwd,)
+    with _BRIEF_CACHE_LOCK:
+        if (hit := _FINDINGS_CACHE.get(key)) is not None:
+            return list(hit)
+        text, _headers, _body = _read_brief_entry(p)
+        out = tuple(findings(text, check_cwd=check_cwd))
+        _FINDINGS_CACHE[key] = out; _brief_cache_trim(_FINDINGS_CACHE)
+        return list(out)
+
 def _invalidate_brief_cache(path):
     prefix = str(pathlib.Path(path))
     with _BRIEF_CACHE_LOCK:
-        for cache in (_BRIEF_CACHE, _PRIVACY_SCAN_CACHE):
+        for cache in (_BRIEF_CACHE, _PRIVACY_SCAN_CACHE, _FINDINGS_CACHE):
             for k in [k for k in cache if k[0] == prefix]:
                 cache.pop(k, None)
 

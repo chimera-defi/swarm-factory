@@ -71,3 +71,23 @@ def test_a_job_that_really_passed_still_holds_the_row(tmp_path):
     env = env_for(tmp_path, added, [["t", "x", "bf-1-1228", "ok", "commits=1 sha=abc"]])
     refill.run(env=env, now=NOW)
     assert not [b for b, _ in added if b.startswith("refill-1-")], added
+
+
+def test_a_row_changed_after_a_no_change_probe_is_checked_again(tmp_path):
+    import os, time
+    stamp = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(NOW - 3600))
+    status = [["05:43Z", "x", "refill-1-1228", "ok", "no-change commits=0", stamp]]
+    added = []
+    env = env_for(tmp_path / "changed", added, status)
+    env.LEDGER.mkdir(parents=True)
+    (env.LEDGER / "FLEET_TASKS.md").write_text("row 1 changed\n")
+    os.utime(env.LEDGER / "FLEET_TASKS.md", (NOW - 60, NOW - 60))
+    refill.run(env=env, now=NOW)
+    assert [b for b, _ in added if b.startswith("refill-1-")], added
+    added2 = []
+    env2 = env_for(tmp_path / "same", added2, status)
+    env2.LEDGER.mkdir(parents=True)
+    (env2.LEDGER / "FLEET_TASKS.md").write_text("row 1 unchanged\n")
+    os.utime(env2.LEDGER / "FLEET_TASKS.md", (NOW - 7200, NOW - 7200))
+    refill.run(env=env2, now=NOW)
+    assert not [b for b, _ in added2 if b.startswith("refill-1-")], added2

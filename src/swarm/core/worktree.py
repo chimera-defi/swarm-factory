@@ -116,7 +116,7 @@ def stray_shared_change(task, log):
     shared = task.get("shared")
     if not shared: return ""
     sc = stray_shared_commit(shared, task.get("shared_head"), said)
-    if sc and not task["id"].startswith("land-"): return f"commits={sc[0][:12]} n={sc[1]}"
+    if sc and not task["id"].startswith(("land-", "landhost-")): return f"commits={sc[0][:12]} n={sc[1]}"
     before = task.get("shared_state")
     if before is None: return ""
     after = shared_snapshot(shared)
@@ -146,7 +146,9 @@ def seed_cache(top, path, rel):
     if dest.exists() or dest.is_symlink() or not src.is_dir(): return
     dest.parent.mkdir(parents=True, exist_ok=True)
     try: os.symlink(src, dest, target_is_directory=True)
-    except OSError: shutil.copytree(src, dest, symlinks=True)
+    except OSError: shutil.copytree(src, dest, symlinks=True); return
+    if _git(path, "check-ignore", "-q", rel) is None:
+        dest.unlink(); shutil.copytree(src, dest, symlinks=True)
 
 
 def worktree(task):

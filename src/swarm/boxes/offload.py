@@ -1,5 +1,5 @@
 """Host load, box choice and the box job path: when a brief goes to a box, which box slot it takes, and how its job, reports and result move. The runner module arrives through configure(); the box providers and job machinery are called directly."""
-import contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.request
+import base64, contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from swarm.core import config as _config, history, pools, secrets as _secrets, settings, tools
 from swarm.core.execute import CommitError
 from swarm.core.brief import options, parse_headers, without_retry_note
@@ -46,8 +46,25 @@ def host_slot(lane, tid, only=False, floor=False):
         HOST.add(tid); return True
 def _why(kind, text="", line=1):
     return {"kind": kind, "text": str(text or "")[:200], "line": line}
+_HOST_ONLY_CACHE = {}
+HOST_ONLY_TTL = 10
+
+def _host_only_key(tid, opts, cwd, body):
+    try: ver = _run.routing.version()
+    except Exception: ver = ""
+    return (tid, cwd, body, tuple(sorted((opts or {}).items())), BOX_FAILS.get(tid, 0), ver)
+
 def host_only_reason(tid, opts, cwd="", body=""):
     """Why no box can run this brief: {kind, text, line}, or None. The one function host_only, add and show all ask."""
+    key = _host_only_key(tid, opts, cwd, body); now = time.time()
+    hit = _HOST_ONLY_CACHE.get(key)
+    if hit and 0 <= now - hit[0] < HOST_ONLY_TTL: return dict(hit[1]) if hit[1] else None
+    val = _host_only_reason(tid, opts, cwd, body)
+    if len(_HOST_ONLY_CACHE) > 2000: _HOST_ONLY_CACHE.clear()
+    _HOST_ONLY_CACHE[key] = (now, val)
+    return val
+
+def _host_only_reason(tid, opts, cwd="", body=""):
     opts = opts or {}
     line = lambda m: (body or "").count("\n", 0, m.start()) + 1 if m else 1
     if opts.get("session"):
@@ -71,6 +88,8 @@ def host_only_reason(tid, opts, cwd="", body=""):
     return None
 def host_only(tid, opts, cwd="", body=""):
     """True when no box can run this brief: the claim, the start and the status counts all ask here."""
+    hit = _HOST_ONLY_CACHE.get(_host_only_key(tid, opts, cwd, body)); now = time.time()
+    if hit and 0 <= now - hit[0] < HOST_ONLY_TTL: return hit[1] is not None
     return host_only_reason(tid, opts, cwd, body) is not None
 def host_why_line(reason):
     """One line for `swarm add` and `swarm show`: the reason, the line and the matched text."""
@@ -526,7 +545,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     def record(): _run.write_settings(lane, task, task.get("model_eff"), task.get("variant_eff", (pools.R["lanes"].get(lane) or {}).get("variant")), "agent37" if p == "ssh" else p)
     def starting(backend, did):
         def before_run():
-            if o.get("box_key"): _put_key(did, backend)
+            if o.get("box_key") and backend is not agent37: _put_key(did, backend)
             started[0] = True; task["_box_started"] = True; setup = round(time.time() - setup0, 3)
             for x in task.get("group") or (): x["setup_s"] = setup; (x.get("task") or {}).update(setup_s=setup)
             task["setup_s"] = setup; record()
@@ -559,7 +578,8 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                     if att: kw = {"attach": att}
                     else:
                         if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
-                        kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {})}
+                        keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and backend is agent37) else None
+                        kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {}), **({"key_b64": keyb64} if keyb64 else {})}
                     rc, text, patch, files = run_box(backend, did, timeout, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
                 finally:
                     BOX_DELETE.pop(did, None)

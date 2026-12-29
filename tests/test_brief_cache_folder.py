@@ -36,6 +36,7 @@ def test_cache_folder_reaches_the_worktree(swarm_stack, tmp_path):
 
     assert tree, "a git repo brief gets a worktree"
     assert (pathlib.Path(tree[1]) / ".cache" / "marker").read_text() == "cached\n"
+    assert _git(tree[1], "status", "--porcelain") == "", "the seeded cache stays ignored, not an untracked symlink"
 
 
 @pytest.mark.parametrize("cache", ["../outside", str(pathlib.Path("/tmp") / "outside")])
@@ -56,3 +57,10 @@ def test_add_rejects_a_cache_path_outside_the_repo(tmp_path, cache):
     text = f"cwd: {repo}\nlane: any\ncache: {cache}\nDo the work and run its test.\n"
     errs = brief.problems(text)
     assert any("cache" in e and "inside the repo" in e for e in errs), errs
+
+
+def test_frontmatter_brief_keeps_cache_header():
+    from swarm.core import claim
+
+    text = "---\ncwd: /tmp/repo\nlane: any\ncache: .cache\n---\nDo the work\n"
+    assert "cache: .cache\n" in claim.normalize_text(text)

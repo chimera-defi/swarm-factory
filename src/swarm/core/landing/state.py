@@ -91,7 +91,7 @@ def input_file_warnings(cwd, text):
     shas = [x for x in dict.fromkeys(re.findall(r"(?<![\w/])[0-9a-f]{7,40}(?!\w)", text or "")) if git_text(top, "cat-file", "-t", x) == "commit"]
     local = _brief.named_branches(text)
     local += [b for b in git_text(top, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
-              if b and re.search(rf"(?<![\w/.-]){re.escape(b)}(?![\w/.-])", text or "")]
+              if b and re.search(rf"(?<![\w/.-])(?:refs/heads/)?{re.escape(b)}(?![\w/-]|\.\w|\.\.)", text or "")]
     shas.extend(tip for branch in dict.fromkeys(local)
                 if (tip := git_text(top, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")))
     out = []

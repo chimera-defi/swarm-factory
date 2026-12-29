@@ -93,6 +93,17 @@ def test_bad_optional_key_is_warned_and_ignored_on_load(tmp_path, cfg_module, ca
         m.load(strict=True)
 
 
+def test_several_bad_optional_list_entries_are_all_dropped_on_load(tmp_path, cfg_module, capsys):
+    live = _example(tmp_path, edit=lambda r: r.__setitem__("landing", {"hold": [{"repo": ""}, {"repo": ""}]}))
+    m = cfg_module(SWARM_ROUTING=live)
+    cfg = m.load()
+    assert cfg["landing"]["hold"] == [], "both bad holds are dropped, never one shifted onto the next"
+    err = capsys.readouterr().err
+    assert "landing.hold[0]" in err and "landing.hold[1]" in err
+    with pytest.raises(SystemExit, match="landing.hold"):
+        m.load(strict=True)
+
+
 def test_bad_file_with_no_good_backup_raises(tmp_path, cfg_module):
     live = tmp_path / "routing.json"
     live.write_text("{ not json")

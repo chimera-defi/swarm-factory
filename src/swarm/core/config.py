@@ -13,8 +13,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.parse import urlsplit
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from . import tools
 
@@ -414,17 +416,47 @@ def _drop_key(cfg, parts, key):
     return False
 
 
+def _holder_list(cfg, parts):
+    node = cfg
+    for p in parts[:-1]:
+        if not isinstance(node, dict) or p not in node:
+            return None
+        node = node[p]
+    holder = node.get(parts[-1]) if isinstance(node, dict) else None
+    return holder if isinstance(holder, list) else None
+
+
 def _warn_optional(cfg, errors):
     """Drop bad optional keys with a warning (defaults apply); return the errors that still stop the load."""
-    remaining, dropped = [], set()
+    remaining, dropped, list_drops = [], set(), {}
+    def warn(msg):
+        print(f"routing file warning: ignoring bad optional key: {msg}", file=sys.stderr)
     for msg in errors:
         path = _optional_error_path(msg, cfg)
         ident = (tuple(path[0]), path[1]) if path else None
-        if ident and (ident in dropped or _drop_key(cfg, *path)):
-            dropped.add(ident)
-            print(f"routing file warning: ignoring bad optional key: {msg}", file=sys.stderr)
+        if not ident:
+            remaining.append(msg); continue
+        if ident in dropped:
+            dropped.add(ident); warn(msg); continue
+        parts, key = path
+        holder = _holder_list(cfg, parts) if key is not None and key.isdigit() else None
+        if holder is not None and int(key) < len(holder):
+            list_drops.setdefault(tuple(parts), []).append((int(key), msg))
+            dropped.add(ident); warn(msg); continue
+        if _drop_key(cfg, parts, key):
+            dropped.add(ident); warn(msg)
         else:
             remaining.append(msg)
+    for parts, items in list_drops.items():
+        holder = _holder_list(cfg, list(parts))
+        by_index = {}
+        for i, msg in items:
+            by_index.setdefault(i, []).append(msg)
+        for i in sorted(by_index, reverse=True):
+            if holder is None or i >= len(holder):
+                remaining.extend(by_index[i])
+            else:
+                holder.pop(i)
     return remaining
 
 
@@ -558,10 +590,35 @@ def lane_held(holds, lane, L=None, now=None):
     return hold_until(holds, lane, L) > (time.time() if now is None else now)
 
 
+_PASS_GIT_TTL = ContextVar("swarm_pass_git_ttl", default=0.0)   # >0 inside one landing pass: read-only repeats reuse the first answer
+_PASS_GIT_ID = ContextVar("swarm_pass_git_id", default=None)   # one id per outermost pass: repeats from an older pass never reuse
+
+_READONLY_MEMO = frozenset({"rev-list", "log", "for-each-ref", "merge-base", "cat-file", "cherry", "diff-tree", "reflog", "rev-parse"})
+_REV_PARSE_SKIP = ("HEAD", "@", "--show-toplevel", "--absolute-git-dir", "--git-dir", "--path-format", "--show-superproject-working-tree")
+
+
 def git_process(repo, *args, config=(), **kwargs):
     """Run git with captured output. Callers choose decoding, timeouts and failure handling."""
     cmd = ["git", *(x for c in config for x in ("-c", c)), "-C", str(repo), *args]
-    return subprocess.run(cmd, capture_output=True, **kwargs)
+    pid = _PASS_GIT_ID.get()
+    ttl = _PASS_GIT_TTL.get()
+    if pid is not None and ttl > 0 and git_writes(args):
+        GIT_CACHE.clear()   # a mutating call anywhere empties the read cache before it runs
+    memoable = pid is not None and ttl > 0 and kwargs.get("input") is None and kwargs.get("env") is None \
+        and not kwargs.get("check") and args and str(args[0]) in _READONLY_MEMO \
+        and (str(args[0]) != "reflog" or (len(args) > 1 and str(args[1]) == "show")) \
+        and not (str(args[0]) == "rev-parse" and any(str(x) in _REV_PARSE_SKIP for x in args))
+    if memoable:
+        key = ("pass", pid, str(repo), tuple(str(a) for a in args), tuple(str(c) for c in config),
+               bool(kwargs.get("text")), repr(kwargs.get("stderr")), kwargs.get("timeout"),
+               repr(kwargs.get("errors")), repr(kwargs.get("encoding")), repr(kwargs.get("stdin")), repr(kwargs.get("cwd")))
+        hit = GIT_CACHE.get(key)
+        if hit is not None and time.time() - hit[0] <= ttl:
+            return hit[1]
+    done = subprocess.run(cmd, capture_output=True, **kwargs)
+    if memoable and done.returncode != 124:
+        GIT_CACHE[key] = (time.time(), done)
+    return done
 
 
 def git_writes(args):

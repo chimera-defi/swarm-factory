@@ -162,14 +162,13 @@ def test_a_box_gets_only_its_own_lane_of_the_config(swarm_stack, tmp_path, monke
         return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
 
     _fake_group_box(monkeypatch, r, worker, agent37, lambda *a, **k: "cp $SWARM_ROUTING seen.json; echo VERDICT-one", drs=drs)
-    put = agent37.put
-    def spy_put(did, path, data):
-        if str(path).endswith(".routing"): seen.append(data)
-        return put(did, path, data)
-    monkeypatch.setattr(agent37, "put", spy_put)
     state, detail = _drive(st, r, worker, "cf-one")
     assert state == "ok", (state, detail)
-    (cfg,) = seen
+    cfg = None
+    for c in sent:
+        m = re.search(r"echo ([A-Za-z0-9+/=]{40,}) \| base64 -d > \S*\.routing", c)
+        if m: cfg = base64.b64decode(m.group(1))
+    assert cfg is not None, "the routing config never reached the run command"
     plain = "\n".join(sent) + cfg.decode() + "".join(base64.b64decode(x).decode(errors="replace") for x in re.findall(r"(?:%s|echo) '?([A-Za-z0-9+/=]{200,})", "\n".join(sent)))
     for private in ("192.0.2.", "hostkey", "boxkey", "denied-repo", "private-repo", "otherlane", "othermodel"): assert private not in plain, private
     (tmp_path / "r.json").write_bytes(cfg)

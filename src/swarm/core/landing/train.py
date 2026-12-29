@@ -317,6 +317,7 @@ class Pass:
             limit = max(self.per_tick, run.count + 1)
             if self.is_auto(repo) and len(run.untested) >= 2:   # the unreviewed of one repo share one stack test; each green member is recorded tested
                 sources = {}
+                if self.per_tick - run.count >= 2: self.tested_any = True   # the stack test is this pass's one, so no other repo runs past the budget
                 run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.untested, self.per_tick - run.count,
                                                      self.tests, run.name, deadline, run.conflicts, self._unlocked, self.opt("landing.requirements_file"), sources)
                 if run.passed: self.tested_any = True

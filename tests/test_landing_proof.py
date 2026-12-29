@@ -316,3 +316,24 @@ def test_landed_verify_removes_false_rows_and_requeues_only_on_apply(tmp_path):
     archive.scan(root, root / "telemetry.db", apply=True, repos=[repo])
     assert (root / "landed.txt").read_text().split() == ["lane/proven-swarm"]
     assert sorted(p.name for p in (root / "queue").iterdir()) == ["ahead-cont.md", "empty-cont.md"]
+
+
+def test_readonly_git_repeats_inside_one_pass_reuse_the_first_answer(tmp_path, monkeypatch):
+    """One landing pass runs an identical read-only git call once: the second lookup of the same repo and args adds no git run."""
+    repo = mkrepo(tmp_path)
+    git(repo, "checkout", "-qb", "lane/x-swarm", "main")
+    (repo / "x.txt").write_text("x"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "x")
+    git(repo, "checkout", "-q", "main")
+    runs = []
+    real = subprocess.run
+    def spy(cmd, **kw):
+        if cmd[:3] == ["git", "-C", str(repo)] and cmd[3:5] == ["reflog", "show"]:
+            runs.append(tuple(cmd))
+        return real(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", spy)
+    from swarm.core.landing import state as LS
+    from swarm.core.landing.proof import ref_pass
+    with ref_pass():
+        LS.git_output(repo, "reflog", "show", "--format=%H", "refs/heads/lane/x-swarm")
+        LS.git_output(repo, "reflog", "show", "--format=%H", "refs/heads/lane/x-swarm")
+    assert len(runs) == 1

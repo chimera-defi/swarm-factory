@@ -1,5 +1,5 @@
 """Reading finished jobs into rows: STATUS events, opencode sessions and box logs, plus the token-usage study. telemetry.py's own names are read through `_T`; parsers, views and schema SQL are imported directly."""
-import collections, datetime as dt, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile
+import collections, contextlib, datetime as dt, fcntl, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile, threading
 import time as _time
 
 from swarm.core import brief as _brief
@@ -13,6 +13,32 @@ from swarm.core.paths import CHAIN
 from swarm.core.telemetry_schema import _Median, migrate
 
 _T = None   # telemetry.py's globals, set once when it loads
+_lock_local = threading.local()
+
+@contextlib.contextmanager
+def ingest_lock(root=None):
+    """One telemetry ingest pass at a time. Reentrant inside the pass that already holds the flock; False means another pass is busy."""
+    depth = getattr(_lock_local, "depth", 0)
+    if depth:
+        _lock_local.depth = depth + 1
+        try: yield True
+        finally: _lock_local.depth = depth
+        return
+    try: lock = open(pathlib.Path(root or _T["ROOT"]) / LOCK, "a")
+    except OSError: lock = None
+    if lock is not None:
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            yield False
+            return
+    _lock_local.depth = 1
+    try: yield True
+    finally:
+        _lock_local.depth = 0
+        if lock is not None:
+            try: fcntl.flock(lock, fcntl.LOCK_UN)
+            finally: lock.close()
 
 BRANCHES_RE = re.compile(r"\bbranches=[1-9]")   # a box job that only moved lane branches did work
 APPLIED_RE = re.compile(r"\bapplied live\b")   # a host job with no branch landed its change in place
@@ -94,7 +120,7 @@ def _collect_sources(job, lane, st, en, mm, db, since, claimed, require_line=Fal
     sv = session_vals(mm, db, since)
     if mm: claimed.update(s[0] for s in mm)
     d, btps, bv = _box_sources(job, lane, st, en, require_line=require_line)
-    rec, rv = _settings_vals(job, lane, st)
+    rec, rv = _settings_vals(job, lane, st, en)
     return sv, d, btps, bv, rec, rv
 
 def status_success(row, root=None):
@@ -141,6 +167,9 @@ def _backfill_success(con):
         else: succ = int(not (btype == "build" and fc == "noop"))
         con.execute("UPDATE jobs SET success=? WHERE id=?", (succ, sid))
 
+_TOKEN_ONLY_EVENTS = ("held", "requeued", "outage")
+
+
 def _terminals(ev):
     """(job, lane, own, start, t, e, det, dur, seen, next) per terminal STATUS event; own=True if it had its own start row; next is when the same job started again, else None; other rows are seen evidence (shared by ingest and backfill)."""
     start, seen, later, nxts = {}, {}, {}, []
@@ -151,7 +180,7 @@ def _terminals(ev):
     for (t, lane, job, e, det, dur), nxt in zip(ev, reversed(nxts)):
         k = (lane, job)
         if e == "start": start[k] = t; seen[k] = []; continue
-        if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e == "quota" or e == "stopped"):
+        if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e in ("quota", "stopped", *_TOKEN_ONLY_EVENTS)):
             seen.setdefault(k, []).append(e); continue
         st = start.pop(k, None)
         yield job, lane, st is not None, st or t, t, e, det, dur, seen.get(k, []), nxt
@@ -217,7 +246,7 @@ def _failed(e, det, job):
     if e == "noop" and _T["routing"].noop_expected(_tp._base(job)): return False
     return e.startswith("fail") or e in ("quota", "bad brief", "stopped", "oom", "outage", "noop", "no_work")
 
-def ingest_failures(now=None, lanes=None, hours=72):
+def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
     """Idempotent ingest of failed STATUS rows (attempts, brief metadata, blame) into failures."""
     now = now or dt.datetime.now(dt.timezone.utc); lanes = _T["_cfg_lanes"]() if lanes is None else lanes
     root, R, btext_at = _T["ROOT"], _T["routing"], _T["brief_text_at"]
@@ -285,13 +314,24 @@ def ingest_failures(now=None, lanes=None, hours=72):
     for job, in con.execute("SELECT DISTINCT job FROM failures WHERE submitter='rv'").fetchall():   # a review filed before its base job was known
         if (who := _known_submitter(con, _rv_base(job) or "")): con.execute("UPDATE failures SET submitter=? WHERE job=? AND submitter='rv'", (who, job))
     con.commit()
+    drops = []
     for rid, bid, job, lane in con.execute("SELECT rowid, brief_id, job, lane FROM failures WHERE cause='noop'").fetchall():
-        con.commit(); bid = bid or ""
+        bid = bid or ""
         lg = _tp.oc2_plain(R.tail_bytes(root / "out" / f"{job or bid}.{lane or ''}.log", 6000)) if job and lane else ""
         if _noop_ok(bid, btext_at(root, bid), _ruling_log(root, job or "", lane or "", bid, lg)):
-            con.execute("DELETE FROM failures WHERE rowid=?", (rid,))   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
+            drops.append(rid)   # maintenance/report-only/ruled/already-done no-change is its answer, not a lane no-op
+    for rid in drops: con.execute("DELETE FROM failures WHERE rowid=?", (rid,))
     con.commit(); con.close()
     return n
+
+
+def ingest_failures(now=None, lanes=None, hours=72):
+    """Serialize the failure-ingest pass with job ingest; a busy pass is skipped, never queued behind the writer."""
+    with ingest_lock(_T["ROOT"]) as locked:
+        if not locked: return 0
+        return _ingest_failures_unlocked(now=now, lanes=lanes, hours=hours)
+
+
 def _session_tool_calls(db, ids):
     """Tool part count from opencode.db for the given session ids; None when the db/table is unavailable."""
     if not ids: return None
@@ -339,8 +379,11 @@ def _box_sources(job, lane, st, t, require_line=False):
     return d, tps, bv
 
 
-def _settings_vals(job, lane, st):
+def _settings_vals(job, lane, st, en=None):
     rec = _tp.settings_of(job, lane, st, root=_T["ROOT"])
+    if rec and not rec.get("first_edit_ts"):
+        ts = _tp.session_edit_ts(job, lane, st, en, root=_T["ROOT"])
+        if ts: rec["first_edit_ts"] = ts
     return rec, {k: rec.get(k) for k in _SETTINGS_COLS} if rec else {}
 
 def lane_tool(con, lane, L=None):
@@ -353,11 +396,18 @@ def lane_tool(con, lane, L=None):
 
 def _tool_vals(con, job, lane, tool=None, L=None, st=None, en=None, cwd=None, head=None, homes=None, files=None):
     tool = tool or lane_tool(con, lane, L)
-    if tool == "codex":
-        return _tp.codex_job_vals(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files)
-    if not _tools.of(tool).log_usage: return {}
     try: text = (_T["ROOT"] / "out" / f"{job}.{lane}.log").read_text(errors="replace")
     except OSError: text = ""
+    if tool == "codex":
+        return _tp.codex_job_vals(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files, text=text)
+    if tool == "devin":
+        vals = _tp.devin_job_vals(job, lane, st, en)
+        if str(vals.get("usage_note", "")).startswith("no-data:"):
+            logged = _tp.tool_log_vals(tool, text, lane)
+            if any(v is not None for k, v in logged.items() if k != "usage_note"):
+                return logged
+        return vals
+    if not _tools.of(tool).log_usage: return {}
     return _tp.tool_log_vals(tool, text, lane)
 
 def _apply_tool_vals(vals, tv, ti=None, to=None, tps=None):
@@ -411,7 +461,7 @@ def outcome(job, lane, e, det, t, st, seen):
     elif not ok: fail_cause = cause(e, det, seen, tail)
     elif not success: fail_cause = miss_cause(kind, btype, det or "", log_text or lg)
     else: fail_cause = None
-    aid = None if _review_job(job) else ask_id_of(job, text) or None
+    aid = (_header_ask_id(text) if _review_job(job) else ask_id_of(job, text)) or None
     return dict(text=text, cwd=cwd_s, q=q, wait=wait, btype=btype, kind=kind, ok=ok, fail_cause=fail_cause, success=success, caller=caller_of(text), ask_id=aid)
 
 def insert_job(con, sid, job, lane, L, model, o, st, t, dur, **more):
@@ -457,10 +507,15 @@ def _replay_ask(con, root, job):
     return ask_id_of(brief, text) or None
 
 
+def _header_ask_id(text):
+    """The canonical ASKS id in a brief's own campaign: header, else None."""
+    headers, _body = _brief.parse_headers(text or "")
+    return _brief.ask_id(headers.get("campaign") or "")
+
+
 def ask_id_of(tid, text):
     """Canonical numeric ASKS id of a brief: its campaign header first (when that header is an ask), then a bf-<row> job id or an ASKS mention."""
-    headers, _body = _brief.parse_headers(text or "")
-    if aid := _brief.ask_id(headers.get("campaign") or ""): return aid
+    if aid := _header_ask_id(text): return aid
     return _brief.ask_id(_ask_id_of(tid, text))
 
 
@@ -496,8 +551,8 @@ def _fill_trace(con, now=None, days=7):
             if r2 and r2 not in ("", "-", "unknown"): sets.append("repo=?"); vals.append(r2)
         if not brief:
             sets.append("brief_id=?"); vals.append(base or job)
-        if ask is None and not _review_job(job):
-            aid = _replay_ask(con, root, job) or ask_id_of(job, text) or (ask_id_of(base, text) if base != job else "")
+        if ask is None:
+            aid = (_header_ask_id(text) if _review_job(job) else _replay_ask(con, root, job) or ask_id_of(job, text) or (ask_id_of(base, text) if base != job else ""))
             if aid: sets.append("ask_id=?"); vals.append(aid)
         if sets: ups.append((rid, sets, vals))
     for rid, sets, vals in ups:
@@ -619,15 +674,25 @@ def fill_review_links(con, cut=None):
     return len(ups)
 
 
+def _stamp_start(rec):
+    try: return dt.datetime.fromtimestamp(float(rec.get("started")), dt.timezone.utc)
+    except (TypeError, ValueError, AttributeError): return None
+
 def backfill_stamps(con, cut):
     """NULL-only fill of the stage stamps from the job's own settings record when ingest missed it."""
     root = _T["ROOT"]; n = 0; reads = []
-    for rid, job, lane in con.execute("SELECT id, job, lane FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
+    for rid, job, lane, ended in con.execute("SELECT id, job, lane, ended FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
         try:
             rec = json.loads((pathlib.Path(root) / "out" / f"{job}.{lane}.json").read_text())
         except (OSError, ValueError):
             continue
         vals = {k: rec.get(k) for k in ("first_edit_ts", "tests_started", "tests_ended") if rec.get(k) is not None}
+        st0 = _stamp_start(rec)
+        try: en_r = _epoch(ended) if ended else None
+        except ValueError: en_r = None
+        if not ended or en_r is None: en_r = False   # no parsable end: the window cannot be bounded, stamp nothing
+        if not vals.get("first_edit_ts") and st0 is not None and en_r is not False and (ts := _tp.session_edit_ts(job, lane, st0, en_r, root=root)):
+            vals["first_edit_ts"] = ts
         if vals: reads.append((rid, vals))
     for rid, vals in reads:
         n += enrich(con, rid, vals, "settings file")
@@ -680,7 +745,7 @@ def fill_after_lands(con, root=None):
     return _after.fill_after_lands(con, root if root is not None else _T["ROOT"])
 
 
-def ingest(now=None, lanes=None, db=None, hours=72):
+def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
     """Idempotent: finished jobs (ok, fail*, quota rows) from STATUS joined to opencode sessions by work/<job> directory and time."""
     db = _T["OCDB"] if db is None else db; root = _T["ROOT"]; began = _time.time()
     now = now or dt.datetime.now(dt.timezone.utc); lanes = lanes if lanes is not None else _T["_cfg_lanes"]()
@@ -708,6 +773,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         claimed, used = _claimed(con), set()   # used: a row stands for one STATUS end, so a retry 2 minutes later is its own attempt
         def record(own, st, t, lane, job, e, det, dur, sn, nxt):
             mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
+            if e in _TOKEN_ONLY_EVENTS and not mm and not any((root / "out" / f"{job}.{lane}{suf}").exists() for suf in (".log", ".box.log")): return
             ts = _tp.iso(t)
             L0 = lanes.get(lane)
             near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls, ok, success, fail_cause FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
@@ -726,7 +792,9 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                     tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t,
                                     cwd=(srec or {}).get("cwd") or job_cwd.get(job),
                                     head=row[7] or (srec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
-                    if vals := _merge_vals(sv, bv, rv, tv): enrich(con, row[0], vals, "late ingest")
+                    if vals := _merge_vals(sv, bv, rv, tv):
+                        enrich(con, row[0], vals, "late ingest")
+                        con.commit()   # the outcome re-check below reads briefs/logs outside the write lock
                 if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
                     if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
                         con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
@@ -776,6 +844,7 @@ def ingest(now=None, lanes=None, db=None, hours=72):
                     if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
             sq_gen = bool(sq and sq[2] and sq[3])
             if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
+            if e in _TOKEN_ONLY_EVENTS and ti is None and to is None: return   # a held/requeued attempt without its own tokens is not a jobs row
             sub = submitter(job, text, lambda b: _known_submitter(con, b))
             tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None) or tv_tps
             tvr.setdefault("usage_note", tv_note)
@@ -788,7 +857,19 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             fill(con, lanes, [sid], rec, live=True)
             enrich(con, sid, _merge_vals(sv, bv, cv, ov)); con.commit()   # every source is read: a partial one never hides the rest
         for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
-            try: record(own, st, t, lane, job, e, det, dur, sn, nxt)
+            try:
+                for attempt in range(2):   # one busy-timeout expiry is retried; the row is not dropped for a passing writer
+                    used_before, claimed_before = set(used), set(claimed)
+                    try:
+                        record(own, st, t, lane, job, e, det, dur, sn, nxt)
+                        break
+                    except sqlite3.OperationalError as ex:
+                        try: con.rollback()
+                        except Exception: pass
+                        used.clear(); used.update(used_before)
+                        claimed.clear(); claimed.update(claimed_before)
+                        if "locked" not in str(ex).lower() or attempt: raise
+                        _time.sleep(0.2)
             except Exception as ex:   # one bad job row is reported and skipped, never stops the pass
                 try: con.rollback()
                 except Exception: pass
@@ -827,13 +908,16 @@ def ingest(now=None, lanes=None, db=None, hours=72):
             if len(p) >= 5: con.execute("INSERT OR IGNORE INTO tune (ts, lane, old, new, reason) VALUES (?,?,?,?,?)", p[:5])
         con.commit()   # git proofs take seconds: never under the write lock
         _T["credit_lands"](con, now=now, cwds=job_cwd)
+        con.commit()   # landing rows are written: the git reads in fill_live/fill_after_lands run outside the write lock
         try: fill_live(con, _T["ROOT"])
         except Exception: pass
         try: fill_after_lands(con, _T["ROOT"])
         except Exception: pass
         con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
         try:
-            if TOKEN_USAGE: rollup_day(None, con, db)   # the token-usage study's daily numbers (swarm_day)
+            if TOKEN_USAGE:
+                rollup_day(None, con, db)   # the token-usage study's daily numbers (swarm_day)
+                con.commit()   # the STATUS re-reads in box_fill do not run under the rollup's writes
         except Exception as e:   # the study's scripts live in another repo: without them swarm_day keeps its last rows and the jobs still count
             con.rollback()
             _tlog(now, "-", "-", f"swarm_day rollup skipped: {type(e).__name__}: {e}")
@@ -847,9 +931,17 @@ def ingest(now=None, lanes=None, db=None, hours=72):
         os.utime(stamp_path, (status_at, status_at))   # mark the ledger this pass read: a row appended during it stays newer than the stamp
     except OSError: pass
     return n
+
+
+def ingest(now=None, lanes=None, db=None, hours=72):
+    """Serialize every ingest caller (ops tick, report read, scorecard); a busy pass returns 0 instead of waiting or duplicating the scan."""
+    with ingest_lock(_T["ROOT"]) as locked:
+        if not locked: return 0
+        return _ingest_unlocked(now=now, lanes=lanes, db=db, hours=hours)
+
 TOKEN_USAGE = os.environ.get("TOKEN_USAGE_DIR") or _config.site_path("token_usage")   # the study's scripts; unset: no study
 STAMP = ".telemetry_ingested"   # its time is the last ingest, its text the seconds that took
-LOCK = ".telemetry_ingest.lock"   # ready() holds an exclusive flock while ingesting
+LOCK = ".telemetry_ingest.lock"   # ingest() holds this non-blocking exclusive flock; ready() uses the same guard
 LATE_INGEST_H = 6   # late figure fills retry only while the job ended this recently; older rows keep their insert-time fill
 
 def _study():
@@ -936,6 +1028,15 @@ def rollup_day(since_day=None, con=None, db=None):
         if own: con.close()
 BACKFILL_COLS = ("provider_key", "model_key", "model_res", "effort", "plan_name", "tok_in_fresh", "tok_cache_read", "tok_cache_combined", "tok_output", "gen_s", "tokens_in", "tokens_out", "cost_usd", "success", "wait_s", "base_sha", "head_sha", "git_repo", "session_ids", "attempt_no", "brief_id", "ask_id")
 
+def _attempt_has_tokens(job, lane, st, t, root=None):
+    """True when a token-only attempt's own log carries box-tokens inside its window or an OpenCode 2 usage log."""
+    root = pathlib.Path(root or _T["ROOT"])
+    if _tp.box_line(job, lane, st, t, log=False, root=root): return True
+    try: text = (root / "out" / f"{job}.{lane}.log").read_text(errors="replace")
+    except OSError: return False
+    return bool(_tp.oc2_usage(text))
+
+
 def _nulls(con):
     have = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
     n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
@@ -972,6 +1073,7 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
         if con: con.close()
         _T["ROOT"] = old
 def _backfill(con, lanes, now, ocdb):
+    root = _T["ROOT"]
     unknown, events, counts, nxts = [], {}, collections.Counter(), {}
     _T["box_fill"](con, now); _T["hamster_fill"](con)
     for job, lane, _own, st, t, e, det, dur, sn, nxt in _terminals(status_events(now, 24 * 400, unknown)):
@@ -992,6 +1094,7 @@ def _backfill(con, lanes, now, ocdb):
                 for r in near:
                     if r[2] is None: counts["success_filled"] += bool(enrich(con, r[0], dict(success=outcome(job, lane, e, det, t, st, sn)["success"]), "status backfill"))
             elif not rows or t.timestamp() < newest:
+                if e in _TOKEN_ONLY_EVENTS and not _attempt_has_tokens(job, lane, st, t): continue
                 # restore every missing attempt, including a whole lineage with no rows and undated STATUS rows dated by their out log
                 L = lanes.get(lane) or {}; ts = _tp.iso(t); sid = f"{job}|{lane}|{ts}"; o = outcome(job, lane, e, det, t, st, sn)
                 if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
@@ -1107,7 +1210,7 @@ def _repair_undated(con, now):
     raw = [r + [""] * (7 - len(r)) for r in raw if len(r) > 3 and (sr.ts_epoch(r[0]) is not None or sr.ts_minute(r[0]) is not None) and r[1] not in ("host", "go")]
     try: ages = _history.ages(raw, now)
     except Exception: ages = []
-    t0 = now.replace(second=0, microsecond=0)
+    t0, repairs, drops = now.replace(second=0, microsecond=0), [], []
     for r, age in zip(raw, ages):
         ep, _md, cells = sr.row_stamp(r)
         job = cells[2] if len(cells) > 2 else ""
@@ -1119,12 +1222,13 @@ def _repair_undated(con, now):
         if new_id != old_id and new_id:
             old_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone()
             new_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (new_id,)).fetchone()
-            if old_exists and not new_exists:
-                con.execute("UPDATE jobs SET id=? WHERE id=?", (new_id, old_id))   # preserve rows older than a 72 h ingest window
-                con.execute("UPDATE OR IGNORE job_settings SET id=? WHERE id=?", (new_id, old_id))
-                con.execute("UPDATE OR IGNORE job_submitters SET id=? WHERE id=?", (new_id, old_id))
-            elif old_exists and new_exists:
-                con.execute("DELETE FROM jobs WHERE id=?", (old_id,))
+            if old_exists and not new_exists: repairs.append((new_id, old_id))
+            elif old_exists and new_exists: drops.append(old_id)
+    for new_id, old_id in repairs:
+        con.execute("UPDATE jobs SET id=? WHERE id=?", (new_id, old_id))   # preserve rows older than a 72 h ingest window
+        con.execute("UPDATE OR IGNORE job_settings SET id=? WHERE id=?", (new_id, old_id))
+        con.execute("UPDATE OR IGNORE job_submitters SET id=? WHERE id=?", (new_id, old_id))
+    for old_id in drops: con.execute("DELETE FROM jobs WHERE id=?", (old_id,))
 
 def _dedupe_failures(con):
     """One-off collapse of existing twin failures rows: same job, lane and cause within 3 minutes, newest kept."""

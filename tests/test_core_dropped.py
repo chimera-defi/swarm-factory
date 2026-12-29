@@ -443,3 +443,60 @@ def test_a_drop_superseded_by_work_outside_the_queue_is_closed_not_lost(swarm_st
         "mid": ("closed", "successor outside-two is not a queue job"),
     }
     assert dropped_counts(rows)["LOST"] == 0
+
+
+def test_classify_dropped_scans_each_branch_landed_state_once_per_pass(swarm_stack, tmp_path, monkeypatch):
+    root, repo = _root(swarm_stack, tmp_path)
+    for tid in ("s", "a", "b", "c"):
+        _brief(root, "done", tid, repo)
+    git(repo, "checkout", "-qb", "lane/s-swarm")
+    (repo / "s").write_text("s")
+    git(repo, "add", "s"); git(repo, "commit", "-qm", "s")
+    git(repo, "checkout", "-q", "main")
+    (root / "STATUS.tsv").write_text(time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()) + "\tplain\ts\tok\tdone\n")
+    (root / "dropped.tsv").write_text("".join(f"lane/{x}-swarm\tsuperseded-by:s\ts\n" for x in ("a", "b", "c")))
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core import dropped
+    calls = {}
+    orig = dropped._landed_scan
+
+    def counted(br, snaps, cache, root):
+        calls[br] = calls.get(br, 0) + 1
+        return orig(br, snaps, cache, root)
+
+    monkeypatch.setattr(dropped, "_landed_scan", counted)
+    rows = dropped.classify_dropped(root, now=time.time(), cache={})
+    assert len(rows) == 3 and all(r["class"] == "replaced-waiting" for r in rows)
+    assert calls.get("lane/s-swarm") == 1 and max(calls.values()) == 1, calls
+
+
+def test_chain_ids_uses_bisect_over_sorted_keys_not_a_full_scan(monkeypatch):
+    from types import SimpleNamespace
+    from swarm.core import dropped
+    keys = sorted(["job", "job-cont", "job-retry", "job-rq", "job-related", "other"])
+    left, right = [], []
+    ol, or_ = dropped.bisect.bisect_left, dropped.bisect.bisect_right
+    monkeypatch.setattr(dropped.bisect, "bisect_left", lambda arr, x: (left.append(x), ol(arr, x))[1])
+    monkeypatch.setattr(dropped.bisect, "bisect_right", lambda arr, x: (right.append(x), or_(arr, x))[1])
+    ctx = SimpleNamespace(last_keys=keys)   # no ctx.last: a scan over its keys would fail
+    assert dropped._chain_ids(ctx, "job") == ["job-cont", "job-retry", "job-rq"]
+    assert left == ["job"] and right == ["job\uffff"]
+
+
+def test_equal_status_timestamps_pick_the_successor_written_first_like_main(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "old", repo)
+    git(repo, "checkout", "-qb", "lane/job-cont-swarm")
+    (repo / "cont").write_text("cont")
+    git(repo, "add", "cont"); git(repo, "commit", "-qm", "cont")
+    git(repo, "checkout", "-q", "main")
+    ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime())
+    (root / "STATUS.tsv").write_text(
+        f"{ts}\tplain\tjob\tdropped\trejected: tests failed\t\n"
+        f"{ts}\tplain\tjob-retry\tdropped\toperator: stop\t\n"
+        f"{ts}\tplain\tjob-cont\tok\tdone\n")
+    (root / "dropped.tsv").write_text("lane/old-swarm\tsuperseded-by:job\tjob\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core import dropped
+    rows = dropped.classify_dropped(root, now=time.time(), cache={})
+    assert [(r["class"], r["detail"]) for r in rows] == [("operator", "successor job-retry closed (operator: stop)")], rows

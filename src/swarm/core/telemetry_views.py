@@ -38,32 +38,36 @@ def success_sql(a="jobs"):
 def _gw(lane, L):
     g = (L or {}).get("gateway"); return f"gw-{lane}" if g is True else g
 
-def provider_of(lane, L=None, raw_provider=None):
+def _rules():
+    """Read the config-backed naming rules once: per-job loops call these helpers thousands of times."""
+    return gateway_providers(), model_key_rules(), lineage_rules()
+
+def provider_of(lane, L=None, raw_provider=None, _rules=None):
     """Who serves and bills: the lane's provider setting, else its gateway, else the provider the job recorded, else the lane's own name."""
     if name := _settings.lane(L or lane or "", "provider"): return name
     served = _gw(lane, L) or raw_provider
-    return gateway_providers().get(served, served) or (lane if lane not in (None, "", "-") else "unknown")
+    return (_rules[0] if _rules is not None else gateway_providers()).get(served, served) or (lane if lane not in (None, "", "-") else "unknown")
 
-def model_key(raw):
+def model_key(raw, _model_rules=None):
     """Canonical model name, None for an empty one; a router alias stays 'alias:auto'."""
     s = (raw or "").strip()
     if not s: return None
     low = s.rstrip("/").rsplit("/", 1)[-1].lower()
     if low == "auto" or s.lower() == "alias:auto": return "alias:auto"
-    for rx, key in model_key_rules():
+    for rx, key in (_model_rules if _model_rules is not None else model_key_rules()):
         if re.search(rx, low): return key
     return low
 
-def lineage_of(model):
+def lineage_of(model, _rules=None):
     """What is known of a model's lineage (a family, a post-training claim or 'unconfirmed'), never a guess."""
-    low = (model_key(model) or (model or "")).strip().lower()
-    for k, v in lineage_rules():
+    low = (model_key(model, _rules[1] if _rules is not None else None) or (model or "")).strip().lower()
+    for k, v in (_rules[2] if _rules is not None else lineage_rules()):
         if k in low: return v
     return "unconfirmed"
 
-def model_of(raw, lane=None, L=None):
+def model_of(raw, lane=None, L=None, _model_rules=None):
     """Canonical model for a job: its raw model, else the lane's configured one."""
-    return model_key((raw or "").strip() or (L or {}).get("model")) or "unknown"
+    return model_key((raw or "").strip() or (L or {}).get("model"), _model_rules) or "unknown"
 
 def _nochange(ok, success, brief_type, fail_cause):
     return brief_type == "build" and (fail_cause == "noop" or (ok == 1 and success == 0))
@@ -73,14 +77,19 @@ def _eff_ok(success, ok, brief_type, fail_cause):
     sx = success if success is not None else ok
     return bool(sx) and not _nochange(ok, success, brief_type, fail_cause) and fail_cause != "restart"
 
-def _job_keys(con, lanes):
+def _job_keys(con, lanes, cut=None):
     """{job: (provider, model)} from the jobs table; the first row of a job wins, lane config is the fallback."""
-    out = {}
+    out, rules, memo = {}, _rules(), {}
     try: rows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model) FROM jobs").fetchall()
     except sqlite3.Error: return out
+    def mdl(raw, lane, L):
+        key = (raw, lane)
+        if key not in memo: memo[key] = model_of(raw, lane, L, rules[1])
+        return memo[key]
     for job, lane, prov, model in rows:
-        p = prov or provider_of(lane, (lanes or {}).get(lane))
-        out.setdefault(job, (p, model_of(model, lane, (lanes or {}).get(lane))))
+        L = (lanes or {}).get(lane)
+        p = prov or provider_of(lane, L, _rules=rules)
+        out.setdefault(job, (p, mdl(model, lane, L)))
     return out
 
 def _p90(xs):
@@ -255,12 +264,17 @@ def _window_ctx(now, hours, lanes, since):
 
 def failure_rows(con, now=None, hours=168, lanes=None, since=None):
     """Failures by provider x model x cause: count, share, first/last, example, blame split (failures table, else jobs fallback)."""
-    cut, lanes = _window_ctx(now, hours, lanes, since); key_by_job = _job_keys(con, lanes)
+    cut, lanes = _window_ctx(now, hours, lanes, since); key_by_job = _job_keys(con, lanes, cut); rules = _rules(); mdl_memo = {}
     provider_base, synthetic = collections.Counter(), []
     try: jrows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model), ended, ok, success, fail_cause, brief_type FROM jobs WHERE ended>=?", (cut,)).fetchall()
     except sqlite3.Error: jrows = []
     for job, lane, prov, model, ended, ok, success, fc, bt in jrows:
-        p, m = key_by_job.get(job) or (prov or provider_of(lane, lanes.get(lane)), model_of(model, lane, lanes.get(lane)))
+        if job in key_by_job: p, m = key_by_job[job]
+        else:
+            L = lanes.get(lane); p = prov or provider_of(lane, L, _rules=rules)
+            mk = (model, lane)
+            if mk not in mdl_memo: mdl_memo[mk] = model_of(model, lane, L, rules[1])
+            m = mdl_memo[mk]
         if fc == "restart": continue
         provider_base[p] += 1
         if not _eff_ok(success, ok, bt, fc):
@@ -272,7 +286,12 @@ def failure_rows(con, now=None, hours=168, lanes=None, since=None):
     except sqlite3.Error: frows = []
     for job, lane, model, ts, cause, blame in frows:
         if blame == "restart": continue
-        p, m = key_by_job.get(job) or (provider_of(lane, lanes.get(lane)), model_of(model, lane, lanes.get(lane)))
+        if job in key_by_job: p, m = key_by_job[job]
+        else:
+            L = lanes.get(lane); p = provider_of(lane, L, _rules=rules)
+            mk = (model, lane)
+            if mk not in mdl_memo: mdl_memo[mk] = model_of(model, lane, L, rules[1])
+            m = mdl_memo[mk]
         fail_rows.append((p, m, cause or "other", blame or "other", ts, job)); seen.add((job, lane))
     fail_rows += [(p, m, cause, blame, ts, job) for job, lane, p, m, ts, cause, blame in synthetic if (job, lane) not in seen]
     grouped = {}
@@ -292,11 +311,14 @@ def failure_rows(con, now=None, hours=168, lanes=None, since=None):
 
 def model_provider_rows(con, now=None, hours=168, lanes=None, since=None):
     """Per model x provider: jobs, success%, avg/p90 run minutes, median tok/s, cost per success, lineage and comparison mark."""
-    cut, lanes = _window_ctx(now, hours, lanes, since); groups = {}
+    cut, lanes = _window_ctx(now, hours, lanes, since); groups = {}; rules = _rules(); memo = {}
     try: rows = con.execute("SELECT job, lane, provider_key, coalesce(model_key, model), dur_s, ok, success, fail_cause, brief_type, tps, cost_usd FROM jobs WHERE ended>=?", (cut,)).fetchall()
     except sqlite3.Error: rows = []
     for job, lane, prov, model, dur, ok, success, fc, bt, tps, cost in rows:
-        p = prov or provider_of(lane, lanes.get(lane)); m = model_of(model, lane, lanes.get(lane))
+        L = lanes.get(lane); p = prov or provider_of(lane, L, _rules=rules)
+        mk = (model, lane)
+        if mk not in memo: memo[mk] = model_of(model, lane, L, rules[1])
+        m = memo[mk]
         g = groups.setdefault((m, p), dict(jobs=0, real=0, succ=0, durs=[], tps=[], cost=0.0)); g["jobs"] += 1
         if fc == "restart": continue
         g["real"] += 1; g["cost"] += cost or 0.0
@@ -305,7 +327,7 @@ def model_provider_rows(con, now=None, hours=168, lanes=None, since=None):
             if dur is not None: g["durs"].append(dur / 60.0)
             if tps is not None: g["tps"].append(tps)
     by_model = collections.Counter(m for m, _p in groups)
-    return [dict(model=m, provider=p, lineage=lineage_of(m), jobs=g["jobs"], success=g["succ"], success_pct=100.0 * g["succ"] / g["real"] if g["real"] else None,
+    return [dict(model=m, provider=p, lineage=lineage_of(m, rules), jobs=g["jobs"], success=g["succ"], success_pct=100.0 * g["succ"] / g["real"] if g["real"] else None,
                  avg_run_min=(sum(g["durs"]) / len(g["durs"])) if g["durs"] else None, p90_run_min=_p90(g["durs"]),
                  med_tps=statistics.median(g["tps"]) if g["tps"] else None, cost=g["cost"], cost_per_success=(g["cost"] / g["succ"]) if g["succ"] else None,
                  comparison="apples-to-apples" if by_model[m] > 1 else "different model", providers_for_model=by_model[m]) for (m, p), g in sorted(groups.items())]

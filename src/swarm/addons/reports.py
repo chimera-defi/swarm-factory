@@ -671,12 +671,13 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         lrows = rows(con, f"SELECT l.brief_id, l.ts, l.job_row_id, {lcols} FROM lands l LEFT JOIN jobs j ON j.id=l.job_row_id", default=[])
         claude_rows = rows(con, "SELECT day, sum(coalesce(cost_usd,0)) FROM claude_usage GROUP BY day", default=[]) if columns(con, "claude_usage") else []
     by_id = {r.get("id"): r for r in jobs}; by_b = {}
+    _ts, pt = {}, lambda v: _ts[v] if v in _ts else _ts.setdefault(v, parse_ts(v))
     for r in jobs:
         if r.get("brief_id"): by_b.setdefault(r["brief_id"], []).append(r)
     A = {d: dict(day=d, jobs=0, base=0, ok=0, fresh=None, out=None, cr=None, tok_jobs=0, review=0, claude=0.0, landed=set(), shas=[], ended=set(), kind={"work": None, "review": None, "rebase": None}) for d in keep}
     for day, cost in claude_rows:
         if str(day)[:10] in A: A[str(day)[:10]]["claude"] += cost or 0.0
-    D = lambda v: (t.astimezone(zone).date().isoformat() if (t := parse_ts(v)) else None)
+    D = lambda v: (t.astimezone(zone).date().isoformat() if (t := pt(v)) else None)
     K = lambda r: ("review" if r.get("brief_type") == "review" or r.get("kind") == "rv" or str(r.get("job") or "").startswith("rv") else
                    "rebase" if str(r.get("job") or "").startswith(("rb-", "rbb-", "res-", "resb-", "land-", "prep-land-", "bundle-")) else "work")
     bstat = {}
@@ -688,7 +689,7 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         okv = r.get("success") if r.get("success") is not None else r.get("ok")
         if (r.get("fail_cause") or "") != "restart" and okv: st["ok"] = True
     for r in jobs:
-        et = parse_ts(r.get("ended")); day = D(r.get("ended"))
+        et = pt(r.get("ended")); day = D(r.get("ended"))
         if not et or day not in keep_set: continue
         a = A[day]; a["jobs"] += 1
         if (r.get("fail_cause") or "") != "restart":
@@ -706,15 +707,15 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         allb.add(brief)
         j = by_id.get(rid) or next(iter(sorted(by_b.get(brief, []), key=lambda x: (x.get("ok") if x.get("ok") is not None else x.get("success") or 0, x.get("ended") or ""), reverse=True)), None)
         if not j: continue
-        et = parse_ts(j.get("ended")); day = D(j.get("ended"))
+        et = pt(j.get("ended")); day = D(j.get("ended"))
         if not et or day not in keep_set: continue
-        if ((parse_ts(ts) or et) - (parse_ts(j.get("started")) or et)).total_seconds() / 3600 <= land_hours:
+        if ((pt(ts) or et) - (pt(j.get("started")) or et)).total_seconds() / 3600 <= land_hours:
             A[day]["landed"].add(brief)
             if repo and sha: A[day]["shas"].append((repo, sha))
     for r in jobs:
-        b = r.get("brief_id"); et = parse_ts(r.get("ended")); day = D(r.get("ended"))
+        b = r.get("brief_id"); et = pt(r.get("ended")); day = D(r.get("ended"))
         if r.get("landed") != 1 or not b or b in allb or not et or day not in keep_set: continue
-        if (et - (parse_ts(r.get("started")) or et)).total_seconds() / 3600 <= land_hours: A[day]["landed"].add(b)
+        if (et - (pt(r.get("started")) or et)).total_seconds() / 3600 <= land_hours: A[day]["landed"].add(b)
     q = lambda x, n: x / n if n and x is not None else None
     def sh(r):
         nj, nl = r["jobs"], len(r["landed"]); k = r["kind"]; cov = 100.0 * r["tok_jobs"] / nj if nj else None

@@ -1,6 +1,6 @@
 """Class every dropped.tsv row (landed, replaced, waiting, LOST, operator, closed): the table of `swarm drops` and the redo briefs for LOST work."""
 
-import concurrent.futures, datetime as dt, functools, os, pathlib, re, time
+import bisect, concurrent.futures, datetime as dt, functools, os, pathlib, re, time
 from swarm.core.requeue import (  # noqa: F401 (the audit and its hooks are one surface to callers)
     PLACES, _HOOKS, _branch_name, _status, action_lines, base, branch_names, by_base, git_text, known_ids, lp, normalize_header_order, read_briefs, repair_legacy, repo_candidates, requeue_needs, scan, source_record, status_events, successor_job)
 
@@ -105,8 +105,18 @@ def _folded(root):
     return {c[1]: c[0] for c in _HOOKS["lstate"].tsv_rows(pathlib.Path(root) / "queue-merged" / "INDEX.tsv") if len(c) >= 2}
 
 
-def _landed(br, snaps, cache, root):
-    lp, br, status = _HOOKS["lp"], _branch_name(br), _status(root)
+def _landed(br, snaps, cache, root, memo=None):
+    br = _branch_name(br)
+    if memo is not None and br in memo:
+        return memo[br]
+    ok = _landed_scan(br, snaps, cache, root)
+    if memo is not None:
+        memo[br] = ok
+    return ok
+
+
+def _landed_scan(br, snaps, cache, root):
+    lp, status = _HOOKS["lp"], _status(root)
     for rp, (main, msha, tips, merged) in snaps.items():
         name = br if br in tips else lp.ARCHIVE_REF + br.removeprefix(lp.ARCHIVE_REF)
         tip = tips.get(name)
@@ -194,12 +204,15 @@ def _family(idx, x):
 class _Ctx:
     """Shared state the drop classifiers read: parsed rows, indexes, snapshots and caches."""
 
-    def __init__(self, root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists):
+    def __init__(self, root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, landed_memo=None):
         self.root, self.lp, self.dr = root, lp, dr
         self.briefs, self.last, self.oks, self.byraw, self.folded = briefs, last, oks, byraw, folded
+        self.last_keys = sorted(last)
+        self.last_pos = {j: i for i, j in enumerate(last)}
         self.recidx, self.allidx, self.sidx = recidx, allidx, sidx
         self.snaps, self.cache, self.ready = snaps, cache, ready
         self.all_tips, self.exists = all_tips, exists
+        self.landed_memo = {} if landed_memo is None else landed_memo
 
 
 def _load_events(root, days, now):
@@ -273,6 +286,21 @@ def _queue_known(raw, ctx):
     )
 
 
+def _chain_ids(ctx, raw):
+    """Successor ids whose own branch name is raw plus a chain suffix, over the sorted STATUS keys (bisect, not a scan)."""
+    keys = ctx.last_keys
+    lo = bisect.bisect_left(keys, raw)
+    hi = bisect.bisect_right(keys, raw + "\uffff")
+    out = []
+    for j in keys[lo:hi]:
+        if j != raw and j.startswith(raw) and _CHAINX.fullmatch(j[len(raw) :]):
+            out.append(j)
+    pos = getattr(ctx, "last_pos", None)
+    if pos is not None:
+        out.sort(key=lambda j: pos[j])
+    return out
+
+
 def _evaluate(ctx, node, origin, seen, no_code):
     """judge's answer; a LOST one is checked against the successor's own rows, and a successor the queue never had is "outside"."""
     got, raw = _judge(ctx, node, origin, seen, no_code), _brief_id(node)
@@ -281,7 +309,7 @@ def _evaluate(ctx, node, origin, seen, no_code):
         return got
     if not _queue_known(raw, ctx):
         return "outside", f"successor {raw} is not a queue job"
-    chain = [j for j in ctx.last if j != raw and j.startswith(raw) and _CHAINX.fullmatch(j[len(raw) :])]
+    chain = _chain_ids(ctx, raw)
     for j in [raw, *sorted(chain, key=lambda j: ctx.last[j][2], reverse=True)[:1]]:
         state, detail, _tm = ctx.last.get(j, ("", "", 0))
         if (state.startswith("ok") or j in ctx.oks) and (no_code or ctx.exists(f"lane/{j}-swarm")):
@@ -297,7 +325,7 @@ def _evaluate(ctx, node, origin, seen, no_code):
 def _judge_ref(ctx, node, ref, sha):
     if sha and _sha_landed(sha, ctx.snaps):
         return "replaced-landed", f"{sha} on main"
-    if _landed(ref, ctx.snaps, ctx.cache, ctx.root):
+    if _landed(ref, ctx.snaps, ctx.cache, ctx.root, ctx.landed_memo):
         return "replaced-landed", f"{ref} landed"
     return ("replaced-waiting", f"successor branch {ref} exists") if ctx.exists(ref) else ("LOST", f"successor branch {node} missing")
 
@@ -353,7 +381,7 @@ def _judge(ctx, node, origin, seen, no_code):
     seen = seen | {raw}
     mrecs = [ctx.briefs[i] for i in _family(ctx.recidx, raw) if i != origin]
     brs = _branches_for(raw, mrecs)
-    if any(_landed(b, ctx.snaps, ctx.cache, ctx.root) for b in brs):
+    if any(_landed(b, ctx.snaps, ctx.cache, ctx.root, ctx.landed_memo) for b in brs):
         return "replaced-landed", f"successor {raw} landed"
     if drow := ctx.byraw.get(raw):
         return _judge_dropped(ctx, raw, origin, seen, no_code, drow)
@@ -382,7 +410,7 @@ def _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr):
 
 def _initial_class(ctx, rec, kind, target):
     br, reason, succ, raw = rec["branch"], rec["reason"], rec["successor"], rec["brief"]
-    if br and br != "-" and _landed(br, ctx.snaps, ctx.cache, ctx.root):
+    if br and br != "-" and _landed(br, ctx.snaps, ctx.cache, ctx.root, ctx.landed_memo):
         return "landed", "branch on main"
     if kind == "landed" and target and _sha_landed(target, ctx.snaps):
         return "landed", f"{target} on main"
@@ -448,10 +476,11 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
     recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
     drop_ev = _drop_events(events)
     cache = {} if cache is None else cache
-    _pooled(lambda b: _landed(b, snaps, cache, root), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
+    lmemo = {}   # _landed per branch for this pass: rows, successors and refs share one snapshot scan
+    _pooled(lambda b: _landed(b, snaps, cache, root, lmemo), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
     all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
     exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
-    ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists)
+    ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, lmemo)
     for rec in parsed:
         kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
         cls, detail = _initial_class(ctx, rec, kind, target)

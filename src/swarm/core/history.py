@@ -5,11 +5,13 @@ import calendar
 import datetime as dt
 import collections
 import fcntl
+import hashlib
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -84,10 +86,27 @@ def parse_line(line: str) -> Row | None:
                raw=raw, cells=[ts, lane, job_id, status, *cells[3:]])
 
 
-_CACHE: dict[str, tuple[tuple[int, int], list[Row]]] = {}
-# What a line says depends on its text alone, so these never go stale: after an append only the new lines are read.
-# The tick asks status_rows over a hundred times and the ledger has 48,000 rows.
+# A line's text never goes stale, so after an append only new lines are read; the tick asks status_rows over 100 times with 48,000 rows.
 _LINES: dict[str, Row | None] = {}
+_LOCK = threading.Lock()
+_CACHE: dict[str, dict] = {}; _FOLDS: dict[str, dict] = {}   # per ledger: sig, off (past the last newline), digest of the consumed prefix, val, torn
+
+def _advance(path, seen_map, fresh, fold):
+    try: fh = open(path, "rb")
+    except OSError: seen_map.pop(str(path), None); return fresh(), ""
+    with fh:
+        st = os.fstat(fh.fileno()); sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        s = seen_map.setdefault(str(path), dict(sig=None, off=0, digest=b"", val=None, torn=""))
+        if s["sig"] == sig: return s["val"], s["torn"]
+        data = fh.read()
+    old, old_off = s["sig"], s["off"]; digest = lambda b: hashlib.blake2b(b, digest_size=16).digest()
+    grow = old is not None and sig[0] == old[0] and sig[3] > old[3] and sig[1] >= old[1] and old_off <= len(data) and digest(data[:old_off]) == s["digest"]
+    start, val = (old_off, s["val"]) if grow else (0, fresh()); end = data.rfind(b"\n") + 1
+    fold(val, data[start:end].decode("utf-8", errors="replace"))
+    s.update(sig=sig, off=end, digest=digest(data[:end]), val=val, torn=data[end:].decode("utf-8", errors="replace")); return val, s["torn"]
+
+
+def _fold_rows(acc, text): acc.extend(r for r in map(_line, text.splitlines()) if r is not None)
 
 
 def _line(text):
@@ -97,26 +116,11 @@ def _line(text):
     return row
 
 
-def _stat(path):
-    try: st = os.stat(path)
-    except OSError: return None
-    return st.st_mtime_ns, st.st_size
-
-
 def rows(path, since=None) -> list[Row]:
-    """Parsed rows cached by mtime and size; since drops dated rows older than it."""
-    key, st = str(path), _stat(path)
-    if st is None: return []
-    hit = _CACHE.get(key)
-    if hit is not None and hit[0] == st: parsed = hit[1]
-    else:
-        try: text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-        except OSError: return []
-        parsed = [r for r in map(_line, text.splitlines()) if r is not None]
-        _CACHE[key] = (st, parsed)
-    if since is None: return list(parsed)
+    """Parsed rows, read incrementally; since drops dated rows older than it."""
+    with _LOCK: val, torn = _advance(path, _CACHE, list, _fold_rows); parsed = list(val); _fold_rows(parsed, torn)
     cutoff = epoch(since)
-    if cutoff is None: return list(parsed)
+    if cutoff is None: return parsed
     return [r for r in parsed if (e := epoch(r.ts)) is None or e >= cutoff]
 
 
@@ -143,23 +147,20 @@ def latest_for_ids(path, ids) -> dict[str, Row]:
     return out
 
 
+def _fold_states(out, text):
+    """Fold ledger text into {(job_id, lane): status}, with universal newlines as before."""
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        cells = line.split("\t") if line.strip() else []
+        if cells and _is_stamp(cells[-1]): cells.pop()
+        if cells and _is_clock(cells[0]): cells.pop(0)
+        if len(cells) < 3 or "-" in cells[:2]: continue
+        k = (cells[1], cells[0])
+        if cells[2] == "start" or out.get(k) not in ("ok", "reviewed"): out[k] = cells[2]
+
+
 def state_map(path):
-    """{(job_id, lane): status} for the whole ledger, streamed without Row objects: final status per (job, lane)."""
-    out = {}
-    try: fh = open(path, "r", encoding="utf-8", errors="replace")
-    except OSError: return out
-    with fh:
-        for line in fh:
-            if not line.strip(): continue
-            cells = line.rstrip("\n").split("\t")
-            if cells and _is_stamp(cells[-1]): cells.pop()
-            if cells and _is_clock(cells[0]): cells.pop(0)
-            if len(cells) < 3: continue
-            lane, job, status = cells[0], cells[1], cells[2]
-            if lane == "-" or job == "-": continue
-            k = (job, lane)
-            if status == "start" or out.get(k) not in ("ok", "reviewed"): out[k] = status
-    return out
+    """{(job_id, lane): status} for the whole ledger, folded incrementally: final status per (job, lane)."""
+    with _LOCK: val, torn = _advance(path, _FOLDS, dict, _fold_states); out = dict(val); _fold_states(out, torn); return out
 
 
 def _cell(value):
@@ -176,7 +177,6 @@ def append(path, ts, job_id, lane, status, detail, *more) -> str:
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         try: fh.write(line + "\n"); fh.flush()
         finally: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    _CACHE.pop(str(path), None)
     return line
 
 

@@ -1,4 +1,4 @@
-"""ready(): a report read takes in a job that finished after the last ingest, even when that ingest was just now."""
+"""ready(): a report read leaves a newer ledger row to the ops tick while the last ingest is fresh, and takes it in once that ingest is stale."""
 import os
 import sys
 import pathlib
@@ -23,15 +23,41 @@ def _setup(monkeypatch, root, calls):
     return root / T._ingest.STAMP
 
 
-def test_status_written_after_a_fresh_ingest_is_taken_in(tmp_path, monkeypatch):
+def test_a_fresh_ingest_leaves_a_newer_ledger_row_to_the_ops_tick(tmp_path, monkeypatch, capsys):
     calls = []
     stamp = _setup(monkeypatch, tmp_path, calls)
     now = time.time()
-    os.utime(stamp, (now - 1, now - 1))
+    stamp.write_text("90.0")
+    os.utime(stamp, (now - 60, now - 60))
     sr.status_file(tmp_path).write_text("broken\n")
     os.utime(sr.status_file(tmp_path), (now, now))
     T.ready()
-    assert calls == ["ingest", "failures"], "a job that finished after the last ingest must not wait for the next tick"
+    assert calls == [], "a recent ingest is not repeated just because the ledger moved; the ops tick takes it in"
+    assert "1 min old" in capsys.readouterr().err, "the skip names the data's age"
+
+
+def test_a_cheap_ingest_is_repeated_however_recent(tmp_path, monkeypatch):
+    calls = []
+    stamp = _setup(monkeypatch, tmp_path, calls)
+    now = time.time()
+    stamp.write_text("0.4")
+    os.utime(stamp, (now - 60, now - 60))
+    sr.status_file(tmp_path).write_text("broken\n")
+    os.utime(sr.status_file(tmp_path), (now, now))
+    T.ready()
+    assert calls == ["ingest", "failures"]
+
+
+def test_a_stale_ingest_is_repeated_for_a_newer_ledger_row(tmp_path, monkeypatch):
+    calls = []
+    stamp = _setup(monkeypatch, tmp_path, calls)
+    now = time.time()
+    old = now - T.FRESH_INGEST_S - 60
+    os.utime(stamp, (old, old))
+    sr.status_file(tmp_path).write_text("broken\n")
+    os.utime(sr.status_file(tmp_path), (now, now))
+    T.ready()
+    assert calls == ["ingest", "failures"], "an old ingest must be repeated when the ledger moved"
 
 
 def test_no_new_status_since_last_ingest_is_not_reread(tmp_path, monkeypatch):
@@ -50,7 +76,8 @@ def test_a_second_reader_does_not_ingest_while_the_lock_is_held(tmp_path, monkey
     calls = []
     stamp = _setup(monkeypatch, tmp_path, calls)
     now = time.time()
-    os.utime(stamp, (now - 1, now - 1))
+    old = now - T.FRESH_INGEST_S - 60
+    os.utime(stamp, (old, old))
     sr.status_file(tmp_path).write_text("broken\n")
     os.utime(sr.status_file(tmp_path), (now, now))
     lock = open(tmp_path / T._ingest.LOCK, "a")

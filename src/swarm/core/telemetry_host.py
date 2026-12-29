@@ -98,14 +98,16 @@ def ingest(con, root=None, now=None, sar_dir=None, host=None, runner=None):
     if not d.is_dir(): return 0
     try: max_ts = con.execute("SELECT max(ts) FROM host_meter WHERE host=?", (host,)).fetchone()[0]
     except Exception: max_ts = None
-    n = 0
+    rows = []
     for p in sorted(d.glob("sa[0-9][0-9]")):
         if not p.is_file(): continue
         day = _day_of(p, now)
         if max_ts and day and max_ts[:10] > day.isoformat(): continue
         samples = parse_sar(_run_sar(p, runner), day)
         for ts, s in sorted(samples.items()):
-            row = (host, ts, s["load1"], s["load5"], s["load15"], s["cpu_pct"], s["mem_pct"], s["disk_pct"], s["disk_io_pct"], slots_at(con, ts), "sar:" + p.name)
-            cur = con.execute(f"INSERT OR IGNORE INTO host_meter ({', '.join(COLS)}) VALUES ({','.join('?' * len(COLS))})", row)
-            n += cur.rowcount
+            rows.append((host, ts, s["load1"], s["load5"], s["load15"], s["cpu_pct"], s["mem_pct"], s["disk_pct"], s["disk_io_pct"], slots_at(con, ts), "sar:" + p.name))
+    n = 0
+    for row in rows:
+        cur = con.execute(f"INSERT OR IGNORE INTO host_meter ({', '.join(COLS)}) VALUES ({','.join('?' * len(COLS))})", row)
+        n += cur.rowcount
     return n

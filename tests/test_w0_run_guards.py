@@ -450,7 +450,9 @@ def test_host_run_guard_points_repo_paths_and_fails_on_main_checkout_edit(swarm_
         assert bool(run.stray_shared_change(task, log.name)) is mine, f"another session's edit is not this job's: {said}"
     monkeypatch.setattr(run._worktree, "stray_shared_commit", lambda *a: ("a" * 40, 1))
     clean = {**task, "shared_state": run.shared_snapshot(str(repo))}
-    assert run.stray_shared_change(clean, log.name).startswith("commits=") and not run.stray_shared_change({**clean, "id": "land-x"}, log.name), "a landing job's merge commit is its work"
+    assert run.stray_shared_change(clean, log.name).startswith("commits=")
+    assert not run.stray_shared_change({**clean, "id": "land-x"}, log.name), "a landing job's commit is its work"
+    assert not run.stray_shared_change({**clean, "id": "landhost-x"}, log.name), "a landhost job's commit is its work"
     monkeypatch.undo()
     log.write_text(f"edit {repo}/index.html\n")
     assert not run.stray_shared_change({**task, "shared_state": run.shared_snapshot(str(repo))}, log.name), "dirty before the job and unchanged since"

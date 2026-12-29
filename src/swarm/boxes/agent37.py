@@ -270,7 +270,7 @@ def _create(job_id="job", fresh=False, env=None, btype=None, repo=None, public_o
         while status != "running":
             if status == "failed": why = f"agent37 instance {did} failed"; break
             if time.time() > deadline: why = f"agent37 instance {did} not running after 120s (status {status})"; break
-            time.sleep(2)
+            time.sleep(3)
             try: status = _call("GET", f"{CONTROL}/v1/instances/{did}", {"Authorization": f"Bearer {k}"})[1].get("status", "")
             except Exception as e: why = f"agent37 instance {did} poll failed: {e}"; break
         if not why: step("create"); return did
@@ -439,12 +439,14 @@ def put(did, path, data):
 
 
 def get(did, path):
-    """Download raw bytes via chunked base64 through exec."""
+    """Download raw bytes via chunked base64 through exec; the last chunk's call also clears the box's copy."""
     got = box_reply(drs, did, f"base64 -w0 {path} > {path}.b64; n=$(wc -c < {path}.b64); printf '<<<%s:' $n; [ $n -le {CHUNK} ] && {{ cat {path}.b64; rm -f {path}.b64; }}; echo '>>>'", 120, f"download of {path}")
     size, _, first = got.partition(":")
     if (size := reply_size(size, f"download of {path}")) <= CHUNK: return base64.b64decode(first)
-    parts = [drs(did, f"printf '<<<'; tail -c +{i + 1} {path}.b64 | head -c {CHUNK}; printf '>>>'", 120)[1] for i in range(0, size, CHUNK)]
-    drs(did, f"rm -f {path}.b64; echo '<<<>>>'", 60)
+    parts = []
+    for i in range(0, size, CHUNK):
+        last = i + CHUNK >= size
+        parts.append(drs(did, f"printf '<<<'; tail -c +{i + 1} {path}.b64 | head -c {CHUNK}; printf '>>>'" + (f"; rm -f {path}.b64" if last else ""), 120)[1])
     return base64.b64decode("".join(parts))
 
 
@@ -597,7 +599,7 @@ def release(did):
     _pool_purge()
     if time.time() - BORN[did] > cfg("max_age_s") or USES[did] >= cfg("max_uses") or HALT[0] or len(POOL) >= cfg("pool_max"):
         return delete(did)
-    try: drs(did, REAP + "rm -rf /tmp/job-* /tmp/*.tgz /tmp/*.patch /tmp/*.log /tmp/*.res /tmp/*.base /tmp/*.wip /tmp/*.idx /tmp/*.bundle /tmp/*.b64 /tmp/*.routing /tmp/bg* /tmp/swarm-reports /tmp/oc-key; echo '<<<>>>'", 300)
+    try: drs(did, REAP + "rm -rf /tmp/job-* /tmp/*.tgz /tmp/*.patch /tmp/*.both.tar /tmp/*.both.tar.b64 /tmp/*.log /tmp/*.res /tmp/*.base /tmp/*.wip /tmp/*.idx /tmp/*.mt /tmp/*.setup /tmp/*.err /tmp/*.session.json /tmp/*.bundle /tmp/*.b64 /tmp/*.routing /tmp/bg* /tmp/swarm-reports /tmp/oc-key; echo '<<<>>>'", 300)
     except Exception: return delete(did)
     with _plock: POOL.append((did, time.time()))
 

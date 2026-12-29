@@ -215,7 +215,7 @@ def test_lane_burn_out_needs_three_readings(tmp_path, monkeypatch):
 
 
 def test_meter_bar_reset_out_and_sparkline(tmp_path):
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
     assert top._ts_label(now.timestamp() + 3600, now) == time.strftime("%H:%MZ", time.gmtime(now.timestamp() + 3600))
     assert top._ts_label(now.timestamp() + 40 * 86400, now) == time.strftime("%m-%d %H:%MZ", time.gmtime(now.timestamp() + 40 * 86400))
     import sqlite3

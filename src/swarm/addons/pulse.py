@@ -170,15 +170,82 @@ def running_counts(root, now=None):
     """STATUS-backed running count by lane for the briefs currently in taken/."""
     root = pathlib.Path(root); ts = now.timestamp() if hasattr(now, "timestamp") else now
     return sr.running(sr.status_rows(root, 6, at=ts), [p.stem for p in (root / "taken").glob("*.md")])
+def ready_rows(root):
+    """The READY rows of LAND_READY as (repo, branch) pairs, read once for the count and the active holds."""
+    try:
+        return [(f[0], f[1]) for l in (pathlib.Path(root) / PULSE["ready_tsv"]).read_text(errors="replace").splitlines() if len(f := l.split("\t")) > 5 and f[5] == "READY"]
+    except OSError: return []
+
 def ready_count(root):
     """LAND_READY rows whose state column is READY."""
-    try: return sum(1 for l in (pathlib.Path(root) / PULSE["ready_tsv"]).read_text(errors="replace").splitlines() if len(f := l.split("\t")) > 5 and f[5] == "READY")
-    except OSError: return 0
+    return len(ready_rows(root))
+def _provider_top_rows(con, top):
+    """The busiest 7-day v_provider rows, aggregated once over jobs in the window (the view ranks every window and key)."""
+    return con.execute("""SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM (
+      SELECT coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan, coalesce(j.model_key,'unknown') model,
+        j.lane, coalesce(j.brief_type,'') brief_type, count(*) attempts,
+        count(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END) n,
+        round(100.0*sum(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END)
+              /nullif(count(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END),0),1) success_pct,
+        round(100.0*sum(CASE WHEN j.attempt_no=1 AND coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END)
+              /nullif(count(CASE WHEN j.attempt_no=1 AND coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END),0),1) first_try_success_pct,
+        count(net_tok_s) n_tok_s, round(avg(CASE WHEN rn_tok_s IN ((cnt_tok+1)/2,(cnt_tok+2)/2) THEN net_tok_s END),2) med_tok_s
+      FROM (
+        SELECT j.provider_key, j.plan_name, j.model_key, j.lane, j.brief_type, j.attempt_no, j.fail_cause, j.success, j.ok, j.gen_s, j.speed_basis, j.gen_tokens,
+          CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s,
+          row_number() OVER (PARTITION BY coalesce(j.provider_key,'unknown'), coalesce(j.plan_name,'unknown'), coalesce(j.model_key,'unknown'), j.lane, coalesce(j.brief_type,'')
+            ORDER BY CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END IS NULL,
+                     CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END) rn_tok_s,
+          count(CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END)
+            OVER (PARTITION BY coalesce(j.provider_key,'unknown'), coalesce(j.plan_name,'unknown'), coalesce(j.model_key,'unknown'), j.lane, coalesce(j.brief_type,'')) cnt_tok
+        FROM jobs j WHERE j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days')
+      ) j GROUP BY provider, plan, model, lane, brief_type
+    ) ORDER BY attempts DESC LIMIT ?""", (top,)).fetchall()
+
+
+def _plan_use_rows(con):
+    """The v_plan_use rows, aggregating the 7-day jobs once instead of scanning them per correlated subquery."""
+    return con.execute("""WITH p AS (SELECT DISTINCT provider_key, plan_usd, plan_period,
+          provider_key||' $'||printf('%g',plan_usd)||'/'||coalesce(plan_period,'month') plan FROM lane_hist h
+          WHERE billing='plan' AND plan_usd>0 AND ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)),
+        pj AS (SELECT provider_key, plan_name,
+          count(DISTINCT CASE WHEN ended>=strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') THEN brief_id END) briefs_24h,
+          count(DISTINCT brief_id) briefs_7d, count(CASE WHEN coalesce(success,ok)=1 THEN 1 END) ok7, sum(landed) lands7
+          FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days') GROUP BY provider_key, plan_name),
+        a AS (SELECT provider, plan, round(100.0*sum(sx)/nullif(count(sx),0),1) success_pct_7d,
+          round(avg(CASE WHEN rn IN ((n+1)/2,(n+2)/2) THEN net_tok_s END),2) med_tok_s_7d FROM (
+          SELECT coalesce(provider_key,'unknown') provider, coalesce(plan_name,'unknown') plan,
+            CASE WHEN coalesce(fail_cause,'')!='restart' THEN coalesce(success,ok) END sx,
+            CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END net_tok_s,
+            row_number() OVER (PARTITION BY coalesce(provider_key,'unknown'), coalesce(plan_name,'unknown')
+              ORDER BY CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END IS NULL,
+                       CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END) rn,
+            count(CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END)
+              OVER (PARTITION BY coalesce(provider_key,'unknown'), coalesce(plan_name,'unknown')) n
+          FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days')) GROUP BY provider, plan),
+        tot AS (SELECT count(DISTINCT brief_id) n FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days'))
+      SELECT p.plan, coalesce(pj.briefs_24h,0), coalesce(pj.briefs_7d,0),
+        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('monthly','pass') ORDER BY m.ts DESC LIMIT 1),
+        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('weekly7d') ORDER BY m.ts DESC LIMIT 1),
+        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('window5h','rolling5h','session') ORDER BY m.ts DESC LIMIT 1),
+        round((p.plan_usd*7.0/CASE p.plan_period WHEN 'day' THEN 1 WHEN 'week' THEN 7 WHEN 'year' THEN 365 ELSE 30 END)/nullif(pj.ok7,0),4),
+        a.success_pct_7d, a.med_tok_s_7d, pj.lands7,
+        CASE WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan')) IS NULL THEN 'no meter'
+             WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan'))<strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') THEN 'stale >24h' END
+      FROM p LEFT JOIN pj ON pj.provider_key=p.provider_key AND pj.plan_name=p.plan
+      LEFT JOIN a ON a.provider=p.provider_key AND a.plan=p.plan ORDER BY p.plan_usd""").fetchall()
+
+
 def compare_lines(con, top=8):
     """Plans cheapest first (v_plan_use), then the busiest v_provider rows of the last 7 days; '-' is unknown, never zero."""
     f = lambda v: "-" if v is None else f"{v:g}" if isinstance(v, float) else str(v)
-    plans = con.execute("SELECT plan, briefs_24h, briefs_7d, used_month_pct, used_week_pct, used_short_pct, fee_per_success_usd, success_pct_7d, med_tok_s_7d, lands_7d, meter_note FROM v_plan_use").fetchall()
-    rows = con.execute("SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM v_provider WHERE win='7d' ORDER BY attempts DESC LIMIT ?", (top,)).fetchall()
+    try: plans = _plan_use_rows(con)
+    except Exception:
+        plans = con.execute("SELECT plan, briefs_24h, briefs_7d, used_month_pct, used_week_pct, used_short_pct, fee_per_success_usd, success_pct_7d, med_tok_s_7d, lands_7d, meter_note FROM v_plan_use").fetchall()
+    try:
+        rows = _provider_top_rows(con, top)
+    except Exception:
+        rows = con.execute("SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM v_provider WHERE win='7d' ORDER BY attempts DESC LIMIT ?", (top,)).fetchall()
     out = ["-- PLAN USE (cheapest first: briefs 24h/7d | used month/week/short % | fee per success | success % | tok/s | lands 7d) --"] if plans else []
     out += [f"{p}: {f(a)}/{f(b)} | {f(m)}/{f(w)}/{f(h)} | {f(fee)} | {f(ok)} | {f(tps)} | {f(land)}" + (f" ({note})" if note else "") for p, a, b, m, w, h, fee, ok, tps, land, note in plans]
     if rows: out.append("-- PROVIDERS 7d (success % (n) | first try % | tok/s (n)) --")
@@ -213,14 +280,14 @@ def _box_budget(cfg, provider):
     return budget
 
 
-def offload_stats(con, root, cfg, now, cores=None):
+def offload_stats(con, root, cfg, now, cores=None, costs=None):
     """Box share against tick.offload_target_pct, the top host reasons, boxes and the offload triggers; reads only."""
     root = pathlib.Path(root); tk, S = cfg.get("tick", {}), cfg.get("schedule", {}); cores = cores or os.cpu_count() or 1; share = {}
     for key, h in (("h1", 1), ("h24", 24)):
         n = dict(con.execute("SELECT where_run, count(*) FROM jobs WHERE ended>=? AND where_run IS NOT NULL AND where_run NOT IN ('', 'local') GROUP BY 1", (iso(now - dt.timedelta(hours=h)),)))
         t = sum(n.values()); share[key] = dict(jobs=t, pct=100.0 * (t - n.get("host", 0)) / t if t else None)
     reasons = [list(r) for r in con.execute("SELECT coalesce(s.host_reason,'not recorded') why, count(*) n FROM jobs j LEFT JOIN job_settings s ON s.id=j.id WHERE j.ended>=? AND j.where_run='host' GROUP BY 1 ORDER BY n DESC, why LIMIT 3", (iso(now - dt.timedelta(hours=24)),))] if "host_reason" in columns(con, "job_settings") else None
-    newest = parse_ts(con.execute("SELECT max(ended) FROM jobs").fetchone()[0]); costs = parse_costs(root)
+    newest = parse_ts(con.execute("SELECT max(ended) FROM jobs").fetchone()[0]); costs = parse_costs(root) if costs is None else costs
     provider = _box_spend_provider(cfg, costs); state = _box_state(cfg, provider) if provider else {}
     try: busy = (root / state["busy"]).read_text(errors="replace").strip() or None if state.get("busy") else None
     except OSError: busy = None
@@ -331,19 +398,14 @@ def slot_stats(con, root, cfg, now):
     except (OSError, ValueError): idle = {}
     return dict(total=total, target=float(settings.get("pulse.targets", cfg).get("slot_pct", 0)), h1=avg(run, 1380), h24=avg(run, 0), idle=idle, fill=(avg(fill, 1380)[0], avg(fill, 0)[0]),
                 lanes={l: (v.get("cap", 0), avg(per.get(l, [0] * 1441), 0)[0]) for l, v in cfg.get("lanes", {}).items() if v.get("cap")})
-def landing_holds(root, cfg, now):
+def landing_holds(root, cfg, now, ready=None):
     """Active landing holds with age, owner, reason, end and the READY branches each one keeps waiting."""
     now_ts = now.timestamp() if hasattr(now, "timestamp") else float(now)
     holds = _active_holds((cfg.get("landing") or {}).get("hold", []), now_ts)
     ap = getattr(PULSE["routing"], "active_path", None)
     try: mtime = ap().stat().st_mtime if callable(ap) else None
     except OSError: mtime = None
-    ready = []
-    try:
-        for line in (pathlib.Path(root) / PULSE["ready_tsv"]).read_text(errors="replace").splitlines():
-            f = line.split("\t")
-            if len(f) > 5 and f[5] == "READY": ready.append((f[0], f[1]))
-    except OSError: pass
+    ready = ready_rows(root) if ready is None else ready
     out = []
     for key, h in holds.items():
         rp, branch = key if isinstance(key, tuple) else (key, "")
@@ -384,10 +446,11 @@ def landing_counts(root, cfg, now):
     try: train = json.loads((root / PULSE["train_json"]).read_text(errors="replace"))
     except (OSError, ValueError): train = {}
     train = train if isinstance(train, dict) else {}; mt, brs = train.get("merged_today", {}) or {}, train.get("branches", {}) or {}
-    landing = dict(ready=ready_count(root), merged_today=len(mt.get("branches", []) or []) if mt.get("date") == now.strftime("%Y-%m-%d") else 0,
+    ready = ready_rows(root)
+    landing = dict(ready=len(ready), merged_today=len(mt.get("branches", []) or []) if mt.get("date") == now.strftime("%Y-%m-%d") else 0,
                    resolving=sum(1 for x in brs.values() if isinstance(x, dict) and x.get("state") == "resolving"),
                    needs_owner=sum(1 for x in brs.values() if isinstance(x, dict) and str(x.get("state", "")).upper() == "NEEDS-OWNER"),
-                   holds=landing_holds(root, cfg, now))
+                   holds=landing_holds(root, cfg, now, ready=ready))
     return landing
 
 
@@ -412,7 +475,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
     routing, T = PULSE["routing"], PULSE["telemetry"]; _proot = PULSE["ROOT"]
     root = pathlib.Path(root if root is not None else _proot); now = now or dt.datetime.now(UTC); cfg = cfg or routing.load(); LC = cfg.get("lanes", {}); old, T.ROOT = T.ROOT, root; con = T.open_ro(root=root)
     try:
-        wN, w1 = iso(now - dt.timedelta(hours=hours)), iso(now - dt.timedelta(hours=1)); costs = parse_costs(root); meters = {lane: lane_quota_rec(root, cfg, lane, now) for lane in LC}
+        wN, w1 = iso(now - dt.timedelta(hours=hours)), iso(now - dt.timedelta(hours=1)); costs = parse_costs(root); meters = {lane: lane_quota_rec(root, cfg, lane, now) for lane in LC}; reads = routing.quota_readings(root, cfg, now.timestamp())
         rf, rr = quota_report_rows(root, now)
         if rf:
             ats = [r["read_at"] for r in rr if r.get("read_at")]; wh = dt.datetime.fromtimestamp(max(ats), UTC) if ats else None
@@ -430,7 +493,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         for lane, v in items:
             rs = con.execute(f"SELECT {sx}, fail_cause, tps, wait_s, dur_s, ended, brief_type, {T.nochange_sql()} FROM jobs WHERE lane=? AND ended>=?", (lane, wN)).fetchall(); p = plans.get(lane, {})
             rec = dict(one_h=agg([r for r in rs if r[5] >= w1]), hours=agg(rs), cap=v.get("cap", 0), run=run.get(lane, 0), meter=meters.get(lane),
-                       plan=dict(usd=p.get("usd"), period=p.get("period"), source=p.get("source")) if p else None, burn=T.burn_block(root, cfg, lane, now, routing.quota_readings(root, cfg, now.timestamp()).get(lane)), to=T.lane_times_outcome(con, lane, now))
+                       plan=dict(usd=p.get("usd"), period=p.get("period"), source=p.get("source")) if p else None, burn=T.burn_block(root, cfg, lane, now, reads.get(lane)), to=T.lane_times_outcome(con, lane, now))
             if bl := routing.boost_line(v, now.timestamp()): rec["boost"] = bl
             lanes[lane] = rec
         bts = {bt: dict(jobs=n, avg_wait_min=w, avg_run_min=r, total_min=tot) for bt, n, w, r, tot in con.execute(f"SELECT coalesce(nullif(brief_type,''),'build'), count(*), avg(wait_s)/60.0, avg(CASE WHEN {sx}=1 THEN dur_s END)/60.0, sum(CASE WHEN {sx}=1 THEN dur_s END)/60.0 FROM jobs WHERE ended>=? GROUP BY 1", (wN,)) if bt in ("build", "review", "scan", "plan")}
@@ -488,7 +551,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         except Exception: cl = []
         try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores, costs=costs), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):

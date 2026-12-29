@@ -236,9 +236,15 @@ def _quota_source_key(root, cfg):
     def mt(p):
         try: s = p.stat(); return s.st_mtime_ns, s.st_size   # two writes can share one clock tick
         except OSError: return None
+    def mt_sec(p):
+        # the telemetry db and its write log change on nearly every write, so keying on the raw ns stamp defeated the cache;
+        # whole seconds still turn any row update into a miss at the next call, never later than a second after it
+        try: s = p.stat(); return int(s.st_mtime)
+        except OSError: return None
     reps = tuple(sorted((p.name, mt(p)) for p in (root / "reports").glob("QUOTA_CHROME_*.md")))
-    return (str(root), mt(root / _db), mt(root / (_db + "-wal")), mt(root / "METERS.md"),
-            mt(root / "meters.json"), mt(root / "POOL_USAGE.tsv"), mt(root / "pauses.json"), reps, repr(cfg.get("lanes")), repr(cfg.get("quota")))
+    return (str(root), mt(root / "METERS.md"),
+            mt(root / "meters.json"), mt(root / "POOL_USAGE.tsv"), mt(root / "pauses.json"),
+            mt_sec(root / _db), mt_sec(root / (_db + "-wal")), reps, repr(cfg.get("lanes")), repr(cfg.get("quota")))
 
 _QUOTA_CACHE = {}
 
@@ -365,13 +371,21 @@ def write_meter_state(root, data):
 def save_lane_reading(root, lane, rec):
     d = read_meter_state(root); d[lane] = rec; write_meter_state(root, d)
 
+def _cached_readings(root, cfg, now):
+    """quota_readings() within its 10 s window without calling into it again: one shared reading per window."""
+    root = pathlib.Path(root); now = _now(now)
+    src_key = _quota_source_key(root, cfg); hit = _QUOTA_CACHE.get(str(root))
+    if hit and hit[0] == src_key and 0 <= now - hit[1] < 10: return hit[2]
+    return quota_readings(root, cfg, now)
+
+
 def lane_quota(R, lane, root=None, now=None):
     """Detailed quota state for one lane from real in-window readings only: windows with used %, reset, read age,
     binding window headline, meter age, next reset, source, target and ratio used/target. No reading: used None."""
     root = pathlib.Path(root or "."); now = _now(now)
     L = (R.get("lanes") or {}).get(lane, {})
     kind, target, wins = lane_kind(L, lane), quota_target(R, lane), quota_windows(L, lane)
-    rec = quota_readings(root, R, now).get(lane)
+    rec = _cached_readings(root, R, now).get(lane)
     win_details, used_pct, bind_kind, at, src, held = [], None, None, None, None, False
     if rec:
         bind_kind, used_pct = rec["binding"]; at, held = rec["read_at"], rec["held"]

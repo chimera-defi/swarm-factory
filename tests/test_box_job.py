@@ -123,6 +123,36 @@ def test_run_job_returns_a_patch(tmp_path):
     assert rc == 0 and b"+two" in patch, (rc, log, patch)
 
 
+def test_a_reused_box_clears_the_previous_jobs_results_before_the_run(tmp_path, monkeypatch):
+    _, wt = _repo_with_worktree(tmp_path)
+    class PooledBox(FakeBox):
+        release = lambda self, did: None      # pooled box: _run_box_job skips its own cleanup
+        def __init__(self):
+            super().__init__(); self.drs_cmds, self.gets = [], []
+        def drs(self, did, cmd, timeout=60, env=None):
+            self.drs_cmds.append(cmd); return super().drs(did, cmd, timeout, env)
+        def get(self, did, path):
+            self.gets.append(path); return pathlib.Path(path).read_bytes()
+    tin = f"reuse-{os.getpid()}-{time.time_ns():x}"
+    real_boot = job._boot
+    monkeypatch.setattr(job, "_boot", lambda b, did, tid, *a, **kw: real_boot(b, did, tin, *a, **kw))
+    box, paths = PooledBox(), [f"{job.TMP}/{tin}.{x}" for x in ("patch", "files.tgz", "both.tar")]
+    try:
+        rc1, log1, patch1, _ = job.run_job("box", "bj", str(wt), "head -c 70000 /dev/urandom > big.bin; echo one >> a.txt", "big.bin", 60, backend=box)
+        assert rc1 == 0 and b"+one" in patch1, (rc1, log1, patch1)
+        assert all(pathlib.Path(p).exists() for p in paths), "the pooled box kept the first job's result files"
+        n1, gets1 = len(box.drs_cmds), list(box.gets)
+        assert gets1 == [f"{job.TMP}/{tin}.both.tar"], "patch and files still come back in one archive get"
+        check = " && ".join(f"test ! -e {p}" for p in paths)
+        rc2, log2, patch2, _ = job.run_job("box", "bj", str(wt), f"{check} && echo two >> a.txt", "", 60, backend=box)
+        assert rc2 == 0 and b"+two" in patch2, (rc2, log2, patch2)
+        assert len(box.drs_cmds) - n1 == n1, "clearing adds no remote call: each run makes the same calls"
+        assert not box.gets[1:], "a small result still rides the readback call without a get"
+    finally:
+        for p in paths: pathlib.Path(p).unlink(missing_ok=True)
+        subprocess.run(["rm", "-rf", f"{job.TMP}/job-{tin}", *[f"{job.TMP}/{tin}.{x}" for x in ("err", "base", "log", "res")]], check=False)
+
+
 def test_snapshot_cache_evicts_stale_bundles_and_temps_but_no_lock(tmp_path):
     _, wt = _repo_with_worktree(tmp_path)
     backend = type("Backend", (), {"MAX_IN": None, "CACHE_MIN": 0})()

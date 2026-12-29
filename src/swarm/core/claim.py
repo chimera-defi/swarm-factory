@@ -22,7 +22,7 @@ def normalize_text(text):
         if k in h: h[k] = re.sub(r"[ \t]+#.*$", "", h[k]).strip("\"'`")
     cwd = h.get("cwd") or ((r := re.match(r"Repo:?[ \t]+(\S+)", body)) and r[1].rstrip(".,;:").strip("\"'`"))
     if not cwd: raise ValueError(f"{_brief.NO_CWD}: no cwd: key and no 'Repo <path>' first line")
-    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "campaign_from", "after", "repo", "commit", "privacy", "media") if h.get(k))
+    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "campaign_from", "after", "repo", "commit", "privacy", "media", "cache") if h.get(k))
     return f"cwd: {os.path.expanduser(cwd)}\nlane: {h.get('lane') or 'any'}\n{keys}{body}"
 
 def normalize(f):
@@ -363,6 +363,11 @@ def _queue_files():
         except (OSError, ValueError) as e: park(f, str(e)[:200])
     return files
 
+def _brief_findings(f, text, cached=True):
+    """Header/task findings for a queued brief: cached per brief file when the read matched the file."""
+    return _run._findings_cached(f) if cached else _run.brief_reason.findings(text)
+
+
 def _reserved_briefs(files):
     """Inside the start lock, protect the last fleet slots only while demand exists."""
     left = _run.TOTAL - sum(pools.active.values())
@@ -453,7 +458,7 @@ def take(lane, sbx_only=False, box=False, floor=False):
                         with pools.lock: f.write_text(fixed)
                         os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
                         text = fixed; headers, body = _run._parse_brief(text)
-                found = _run.brief_reason.findings(text)
+                found = _brief_findings(f, text, scan_cached)
                 noncwd = [why for _ln, _line, why in found if not why.startswith(_run.brief_reason.CWD_NOT_DIR)]
                 if noncwd: park(f, noncwd[0]); continue
                 cwd, want = headers.get("cwd", ""), headers.get("lane", "any")

@@ -23,9 +23,9 @@ from swarm.core import history as H  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _clear_rows_cache():
-    H._CACHE.clear()
+    H._CACHE.clear(); H._FOLDS.clear()
     yield
-    H._CACHE.clear()
+    H._CACHE.clear(); H._FOLDS.clear()
 
 
 def _no_systemctl(monkeypatch):

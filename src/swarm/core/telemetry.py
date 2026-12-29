@@ -3,7 +3,7 @@ Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day/lane_m
 Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v<N>.bak); `swarm telemetry backfill` fills old rows NULL-only.
 ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and the runner's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
-import collections, datetime as dt, fcntl, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
+import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
 
 from swarm.core import brief as _brief
 from swarm.core import config as routing
@@ -234,8 +234,11 @@ def connect(ro=False, path=None, timeout=30):
         con.close(); raise sqlite3.OperationalError("telemetry.db not migrated (locked): retry next tick")
     return con
 
+FRESH_INGEST_S = 45 * 60   # a report read skips ingest while the last completed ingest (the stamp) is this recent; the ops tick keeps it current
+SLOW_INGEST_S = 10   # only a slow ingest is worth skipping: where it is cheap, a read still takes in the job that just finished
+
 def ready():
-    """Before a report reads: create the store on first use, and take in finished jobs whenever the status ledger has changed since the last ingest."""
+    """Before a report reads: create the store on first use, and take in finished jobs when the status ledger changed and the last ingest is stale; the ops telemetry tick ingests every pass on a live swarm."""
     if not installed():
         if db_path().exists(): return
         raise SystemExit(f"no telemetry in {ROOT} yet")
@@ -244,19 +247,15 @@ def ready():
         except (OSError, ValueError): return 0
     written, stamp = lambda p: p.stat().st_mtime, ROOT / _ingest.STAMP
     last = read(stamp, written)
-    if db_path().exists() and read(sr.status_file(ROOT), written) <= last: return
-    try: lock = open(ROOT / _ingest.LOCK, "a")
-    except OSError: lock = None
-    if lock is not None:
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError: lock.close(); return   # another reader is already ingesting: show what is recorded now
-    try:
+    ledger = read(sr.status_file(ROOT), written)
+    if db_path().exists() and ledger <= last: return
+    if db_path().exists() and last and time.time() - last < FRESH_INGEST_S and read(stamp, lambda p: float(p.read_text())) > SLOW_INGEST_S:
+        print(f"telemetry data is {int((time.time() - last) / 60)} min old; newer ledger rows wait for the ops tick", file=sys.stderr)
+        return
+    with _ingest.ingest_lock(ROOT) as locked:
+        if not locked: return   # another reader or the ops pass is already ingesting: show what is recorded now
         try: _ingest.ingest(); _ingest.ingest_failures()
         except sqlite3.OperationalError as e: print(f"telemetry is busy ({e}): showing what is already recorded", file=sys.stderr)
-    finally:
-        if lock is not None:
-            try: fcntl.flock(lock, fcntl.LOCK_UN)
-            finally: lock.close()
 
 def db_path(root=None):
     """The unified telemetry db path: root (or this module's ROOT) / telemetry.db."""
@@ -579,7 +578,7 @@ def brief_type(job, text):
     if _EDIT_ASK_RE.search(low) and (_CODE_EXT_RE.search(body) or _COMMIT_ASK_RE.search(low)): return "build"
     if re.search(r"\b(scan|survey|summari[sz]e|inventory|read-only|list every|catalog)\b", low): return "scan"
     if re.search(r"\b(plan|design|propose|outline|spec)\b", low) and not re.search(r"\b(implement|fix|add|build)\b", low): return "plan"
-    return "review" if re.search(r"\breview\b", low) else "build"
+    return "build"
 
 VERDICT_LINE = re.compile(r"(?im)^\s*(?:\*\*|__)?VERDICT(?:\*\*|__)?\s*:")
 COMMITS_RE = re.compile(r"\bcommits=(\d+)\b")

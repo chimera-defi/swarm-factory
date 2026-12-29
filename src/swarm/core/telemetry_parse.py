@@ -346,31 +346,87 @@ def _box_log(job, lane, root=None):
     return None
 
 
+def _box_log_mtime(job, lane, root=None):
+    """st_mtime of the box log _box_log reads, else None."""
+    for name in (f"{job}.{lane}.log", f"{job}.{lane}.box.log"):
+        p = pathlib.Path(root or ROOT) / "out" / name
+        try:
+            if p.read_text(errors="replace").startswith(BOX_LOG_HEADERS): return p.stat().st_mtime
+        except OSError: pass
+    return None
+
+
 def _box_window(t0, started, ended):
     s = started.timestamp() if hasattr(started, "timestamp") else float(started)
     e = (ended.timestamp() if hasattr(ended, "timestamp") else float(ended)) if ended is not None else s + 1800
     return s - 120 <= t0 <= e + 60, s, e
 
+_EPILOGUE = (re.compile(r"^/tmp/\S+: line \d+:\s+\d+ (?:Killed|Terminated)"), "box work could not be read back")
+BOX_SPEED_RE = re.compile(r"^box-speed tps=([\d.]+) t0=(\d+)\s*$", re.M)
+
+
+def _epilogue_clean(text, start):
+    """True when only the wrapper/host epilogue follows text[start:]: blank lines, the sampler's box-resources line,
+    a bash kill notice of the wrapper's own shell, or the host read-back note. Later box-tokens lines are ignored: a
+    line quoted inside the run log sits between the job output and this trailer."""
+    tail = BOX_TOKENS_RE.sub("", text[start:]).splitlines()
+    return all((not (l := ln.strip())) or BOX_RES_RE.fullmatch(l) or _EPILOGUE[0].match(l) or l.startswith(_EPILOGUE[1]) for ln in tail)
+
+
+def _speed_above(text, m):
+    """True when the wrapper's own box-speed line (same t0) sits directly above the match, epilogue lines between allowed."""
+    t0 = m.groups()[10]
+    for l in reversed(text[:m.start()].splitlines()):
+        s = l.strip()
+        if not s or BOX_RES_RE.fullmatch(s) or _EPILOGUE[0].match(s) or s.startswith(_EPILOGUE[1]): continue
+        sm = BOX_SPEED_RE.fullmatch(s)
+        return bool(sm and sm.group(2) == str(t0))
+    return False
+
+
+SAMPLER_LAG_S = 120
+
+
+def _wrapper_trailer(text, mtime=None):
+    """The box-tokens match the box wrapper itself wrote: the log's last closing line that carries the wrapper's own
+    box-speed t0 above it, else its full-field closing line tied to the sampler's t0 when the wrapper measured no speed.
+    The wrapper prints its trailer after `cat` of the job output (agent37 opencode_cmd), so its own line is the log's last
+    box-tokens line that closes the log; a line quoted inside the run log (a tool printing another job's log) sits in the
+    job output before that trailer, and one at the end of a log the wrapper's python never closed has no sampler t0 of
+    this job behind it."""
+    # The sampler starts a little before the wrapper stamps its own t0 (usually 1-2 s), so the two are compared with that
+    # lag allowed. A closing line no sampler start of this job explains is another job's copy: drop it before choosing, so
+    # it can neither be charged nor push the wrapper's own trailer out of the candidates.
+    res = {int(r[2]) for r in BOX_RES_RE.findall(text)}
+    ms = [m for m in BOX_TOKENS_RE.finditer(text) if _epilogue_clean(text, m.end()) and (not res or any(0 <= int(m.group(11)) - r <= SAMPLER_LAG_S for r in res))]
+    if not ms: return None
+    full = [i for i, m in enumerate(ms) if m.group(7) is not None]
+    head = ms[full[-1]:] if full else ms   # the wrapper always prints reason=; its trailer is the last full-field closing
+    for m in reversed(head):
+        if (m.group(7) is not None or not full) and _speed_above(text, m): return m
+    if not BOX_SPEED_RE.search(text) and mtime is not None and time.time() - mtime > 2 * 86400:
+        return head[-1]   # an old log from before the wrapper printed reason=
+    return next((m for m in reversed(head) if m.group(7) is not None), None)
+
+
 def box_line(job, lane, started=None, ended=None, log=True, root=None):
-    """Fields of the LAST box-tokens line in a box job's log (.box.log when a host rerun replaced the main log), or None.
-    Its T0 must fit the row's start/end so a rerun is not counted twice; a dropped line is noted in TELEMETRY.log."""
+    """Fields of the box wrapper's own closing box-tokens line (.box.log when a host rerun replaced the main log) whose T0 fits
+    the row's start/end, or None; quoted lines from other jobs are skipped, and a dropped line is noted in TELEMETRY.log."""
     text = _box_log(job, lane, root)
     if text is None: return None
-    ms = BOX_TOKENS_RE.findall(text)
-    if not ms: return None
+    m = _wrapper_trailer(text, _box_log_mtime(job, lane, root))
+    if m is None: return None
     keys = ("in", "out", "cache", "cr", "cw", "reason", "model", "variant", "gen_ms", "gen_tok", "t0", "tool_calls")
-    d = {k: (v if k in ("model", "variant") else int(v)) if v else None for k, v in zip(keys, ms[-1])}
-    t0 = d["t0"]
-    if started is not None:
-        ok, s, e = _box_window(t0, started, ended)
-        if not ok:
-            if not log: return None
-            try:   # never silent, and never a STATUS row: clock skew or a missing start row (the window then opens at the end) drops the line
-                with open(pathlib.Path(root or ROOT) / "TELEMETRY.log", "a") as fh:
-                    fh.write(f"{iso(dt.datetime.now(dt.timezone.utc))}\t{lane}\t{job}\tbox-tokens dropped t0={t0} outside [{s - 120:.0f},{e + 60:.0f}]\n")
-            except OSError: pass
-            return None
-    return d
+    d = {k: (v if k in ("model", "variant") else int(v)) if v else None for k, v in zip(keys, m.groups())}
+    if started is None: return d
+    if _box_window(d["t0"], started, ended)[0]: return d
+    if log:
+        t0 = d["t0"]; s, e = _box_window(t0, started, ended)[1:]
+        try:   # never silent, and never a STATUS row: clock skew or a missing start row (the window then opens at the end) drops the line
+            with open(pathlib.Path(root or ROOT) / "TELEMETRY.log", "a") as fh:
+                fh.write(f"{iso(dt.datetime.now(dt.timezone.utc))}\t{lane}\t{job}\tbox-tokens dropped t0={t0} outside [{s - 120:.0f},{e + 60:.0f}]\n")
+        except OSError: pass
+    return None
 
 def box_tokens(job, lane, started=None, ended=None, L=None, root=None):
     """(effective input, output) from the box line, or None. Cache joins input only on paid lanes, so box and host cost of one lane agree."""
@@ -777,12 +833,128 @@ def codex_match_rollout(job, lane, st, en, cwd=None, head=None, homes=None, file
     if len(keep) == 1: return keep[0][0], "ok"
     return None, "ambiguous" if len(keep) > 1 else "none"
 
-def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None, files=None):
+DEVIN_EDIT_TOOLS = frozenset(("write", "edit", "multiedit", "multi_edit", "patch", "apply_patch", "write_file", "edit_file"))
+CODEX_TOTAL_RE = re.compile(r"^tokens used[ \t]*\n?[ \t]*([\d,]+)[ \t]*$", re.M | re.I)
+
+def _devin_cli(home=None):
+    """Devin CLI's state directory (sessions.db and transcripts/); HOME is patched by tests."""
+    return pathlib.Path(home or HOME) / ".local/share/devin/cli"
+
+@functools.lru_cache(maxsize=4)
+def _devin_sessions_at(path, _mtime_ns, _size):
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try: return tuple(con.execute("SELECT id, working_directory, created_at FROM sessions").fetchall())
+        finally: con.close()
+    except (OSError, sqlite3.Error): return ()
+
+def _devin_sessions(cli=None):
+    """(id, working_directory, created_at) rows of Devin's session store; [] when it is absent or unreadable."""
+    path = pathlib.Path(cli or _devin_cli()) / "sessions.db"
+    try: st = path.stat()
+    except OSError: return ()
+    return _devin_sessions_at(str(path), st.st_mtime_ns, st.st_size)
+
+def devin_transcript(job, started=None, ended=None, cli=None):
+    """The one Devin session transcript whose worktree names this job and whose start fits the job window; else None."""
+    cli = pathlib.Path(cli or _devin_cli())
+    st = started.timestamp() if hasattr(started, "timestamp") else (float(started) if started is not None else None)
+    en = ended.timestamp() if hasattr(ended, "timestamp") else (float(ended) if ended is not None else None)
+    hits = []
+    for sid, workdir, created in _devin_sessions(cli):
+        if not sid or not workdir: continue
+        try: name = pathlib.Path(str(workdir)).name
+        except (OSError, ValueError): continue
+        if name != str(job): continue
+        if st is not None and (created is None or not (st - 120 <= float(created) <= (en + 120 if en else st + 86400))): continue
+        hits.append((float(created or 0), sid))
+    if not hits: return None
+    hits.sort(key=lambda h: abs(h[0] - (st or h[0])))   # a job retried in the same window: the session nearest its start
+    p = cli / "transcripts" / f"{hits[0][1]}.json"
+    return p if p.is_file() else None
+
+@functools.lru_cache(maxsize=4096)
+def _devin_transcript_usage_at(path, _mtime_ns, _size):
+    try: d = json.loads(pathlib.Path(path).read_text(errors="replace"))
+    except (OSError, ValueError): return None
+    steps = d.get("steps") if isinstance(d.get("steps"), list) else []
+    calls = sum(len(s.get("tool_calls") or []) for s in steps if isinstance(s, dict))
+    fm = d.get("final_metrics") if isinstance(d.get("final_metrics"), dict) else {}
+    prompt, completion, cached = fm.get("total_prompt_tokens"), fm.get("total_completion_tokens"), fm.get("total_cached_tokens")
+    write = None
+    if prompt is None and completion is None:
+        vals = [s.get("metrics") or {} for s in steps if isinstance(s, dict)]
+        if not any(vals): return None
+        prompt = sum(int(v.get("prompt_tokens") or 0) for v in vals)
+        completion = sum(int(v.get("completion_tokens") or 0) for v in vals)
+        cached = sum(int(v.get("cached_tokens") or 0) for v in vals)
+        write = sum(int((v.get("extra") or {}).get("cache_creation_input_tokens") or 0) for v in vals)
+    if write is None:
+        write = sum(int(((s.get("metrics") or {}).get("extra") or {}).get("cache_creation_input_tokens") or 0) for s in steps if isinstance(s, dict))
+    prompt, completion, cached, write = (int(x or 0) for x in (prompt, completion, cached, write))
+    if not (prompt or completion): return {}
+    out = dict(tokens_in=prompt or None, tokens_out=completion or None, tok_output=completion or None,
+               tok_in_fresh=max(0, prompt - cached - write) or None,
+               tok_cache_read=cached or None, tok_cache_write=write or None)
+    if calls: out["tool_calls"] = calls
+    return out
+
+def devin_transcript_usage(path):
+    """jobs token columns from a Devin ATIF transcript: final_metrics, else the sum of step metrics; None when it has neither."""
+    try: st = pathlib.Path(path).stat()
+    except OSError: return None
+    return _devin_transcript_usage_at(str(path), st.st_mtime_ns, st.st_size)
+
+def devin_job_vals(job, lane, st=None, en=None, cli=None):
+    """jobs columns from the Devin transcript matched to this job, with a usage_note when nothing could be recorded."""
+    path = devin_transcript(job, st, en, cli=cli)
+    if path is None:
+        return {"usage_note": "no-data: no Devin session transcript matched this job"}
+    vals = devin_transcript_usage(path)
+    if vals is None:
+        return {"usage_note": "no-data: Devin transcript exposes no token usage"}
+    if not vals:
+        return {"usage_note": "no-data: Devin transcript exposes no token usage"}
+    return vals
+
+def session_edit_ts(job, lane, started=None, ended=None, root=None):
+    """First write/edit tool start in the box's opencode export out/<job>.<lane>.session.json that fits the job window; else None."""
+    try: d = json.loads((pathlib.Path(root or ROOT) / "out" / f"{job}.{lane}.session.json").read_text(errors="replace"))
+    except (OSError, ValueError): return None
+    lo = ((started.timestamp() if hasattr(started, "timestamp") else float(started)) - 120) * 1000 if started is not None else None
+    hi = ((ended.timestamp() if hasattr(ended, "timestamp") else float(ended)) + 60) * 1000 if ended is not None else None
+    times = []
+    for m in d.get("messages") or []:
+        for part in (m.get("parts") or []) if isinstance(m, dict) else []:
+            if not isinstance(part, dict) or part.get("type") != "tool": continue
+            tool = str(part.get("tool") or "").lower()
+            if tool not in DEVIN_EDIT_TOOLS: continue
+            t = ((part.get("state") or {}).get("time") or {}).get("start")
+            if not isinstance(t, (int, float)): continue
+            if lo is not None and t < lo: continue
+            if hi is not None and t > hi: continue
+            times.append(float(t))
+    return iso(dt.datetime.fromtimestamp(min(times) / 1000, dt.timezone.utc)) if times else None
+
+def codex_log_total(text):
+    """Total token count a `codex exec` run log prints (`tokens used`), or None: a total only, never a prompt/completion split."""
+    m = CODEX_TOTAL_RE.search(text or "")
+    try: return int(m[1].replace(",", "")) if m else None
+    except ValueError: return None
+
+def codex_job_vals(job, lane, st=None, en=None, cwd=None, head=None, homes=None, files=None, text=None):
     """jobs columns from the codex rollout matched to this job, with a usage_note when nothing could be recorded."""
-    path, status = codex_match_rollout(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files)
+    # A box run records no host cwd, so only a shared base commit could tie a host rollout to it, and many jobs share one. A host
+    # retry appended to a box log does record a cwd and is matched on it as usual.
+    boxed = cwd is None and (text or "").startswith(BOX_LOG_HEADERS)
+    path, status = (None, "box") if boxed else codex_match_rollout(job, lane, st, en, cwd=cwd, head=head, homes=homes, files=files)
     if path is None:
         note = ("several rollouts match this codex job; none taken" if status == "ambiguous"
+                else "box codex job: its rollout stays on the box" if boxed
                 else "no rollout file matched this codex job")
+        total = codex_log_total(text)
+        if total is not None:
+            note += f"; log reports {total} total tokens, no input/output split"
         return {"usage_note": note}
     calls = codex_rollout_calls(path)
     u = codex_rollout_usage(path)

@@ -70,7 +70,7 @@ def fill_after_lands(con, root=None):
         part = "\n".join([l["brief_id"] or "", *job_names.get(l["brief_id"], [])]) + "\0"
         offsets.append(size); parts.append(part); size += len(part)
     offsets.append(size)
-    hay, git_cache, n = "".join(parts), {}, 0
+    hay, git_cache, updates = "".join(parts), {}, []
     for i, l in enumerate(lands):
         aid, brief, ts, merge = asks[i], l["brief_id"], l.get("ts"), l.get("merge_sha") or ""
         vals = {}
@@ -98,9 +98,11 @@ def fill_after_lands(con, root=None):
                 k = bisect.bisect_right(times, ts)
                 if k < len(times): later.append(times[k])
             if later: vals["asked_again_ts"] = min(later)
-        if vals:
-            sets = ", ".join(f"{k}=?" for k in vals)
-            n += con.execute(f"UPDATE lands SET {sets} WHERE brief_id=?", (*vals.values(), brief)).rowcount
+        if vals: updates.append((vals, brief))
+    n = 0
+    for vals, brief in updates:
+        sets = ", ".join(f"{k}=?" for k in vals)
+        n += con.execute(f"UPDATE lands SET {sets} WHERE brief_id=?", (*vals.values(), brief)).rowcount
     con.commit()
     return n
 

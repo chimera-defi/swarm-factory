@@ -1,4 +1,5 @@
 """Task store: one row per task, its attempts and the messages sent about it, in the unified SQLite db."""
+import functools
 import re
 import sqlite3
 import time
@@ -54,6 +55,18 @@ def _now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+def _retry_locked(fn):
+    """Retry a task write once after busy_timeout expires; telemetry's bulk passes can hold the database longer than one timeout."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        for attempt in range(2):
+            try: return fn(*args, **kwargs)
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() or attempt: raise
+                time.sleep(0.2)
+    return wrapped
+
+
 def _update(db_path, task_id, sets, params):
     _write(db_path, [("UPDATE task SET " + ", ".join(sets) + " WHERE id=?", [*params, task_id])])
     return True
@@ -97,6 +110,7 @@ def _exists(db_path, task_id):
         conn.close()
 
 
+@_retry_locked
 def open_task(db_path, task_id, *, project, kind="build", ask=None, owner=None, branch=None,
               step="queued"):
     """Open a task, or reopen it when it was closed; True when the row is new."""
@@ -122,6 +136,7 @@ def open_task(db_path, task_id, *, project, kind="build", ask=None, owner=None, 
     return True
 
 
+@_retry_locked
 def set_step(db_path, task_id, step, *, why=None, until=None, owner=None):
     """Move a task to another step (done and cancelled close it)."""
     task_id = canonical(task_id)
@@ -138,6 +153,7 @@ def set_step(db_path, task_id, step, *, why=None, until=None, owner=None):
     return _update(db_path, task_id, sets, params)
 
 
+@_retry_locked
 def land_task(db_path, task_id, *, source_sha, landed_sha, branch=None):
     """Land a task: state landed, step merged, source branch and both SHAs recorded in the same step."""
     task_id = canonical(task_id)
@@ -150,6 +166,7 @@ def land_task(db_path, task_id, *, source_sha, landed_sha, branch=None):
     return _update(db_path, task_id, sets, params)
 
 
+@_retry_locked
 def archive_task(db_path, task_id, *, why, replaced_by=None):
     """Archive a task with its reason (landed work stays landed)."""
     task_id = canonical(task_id)
@@ -179,6 +196,7 @@ def close_gone(db_path, alive, *, quiet_min=60, now=None):
     return lost
 
 
+@_retry_locked
 def record_attempt(db_path, task_id, number=None, *, lane=None, model=None, where_ran=None,
                    start=None, end=None, result=None, cause=None, receipt_path=None):
     """One attempt row; number defaults to the task's next attempt; returns its id."""

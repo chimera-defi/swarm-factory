@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from swarm.core import brief as _brief, history as _history, prompt as _prompt
+from swarm.core import brief as _brief, config as _config, history as _history, prompt as _prompt
 from swarm.core.landing import review as _review, after as _landed_after
 from swarm.core.paths import CHAIN
 from swarm.addons.stats_calc import MATURE_AFTER_S, _bootstrap_diff, _bootstrap_mean, _bootstrap_share, _share
@@ -246,6 +246,55 @@ def _replay_landed(root, brief, jobs, lands):
     return None
 
 
+def _rv_target(job):
+    """The reviewed job id inside an rv-/rv2- review job name, else None."""
+    m = re.match(r"rv\d*-(.+)$", job or "")
+    return _RV_NODIFF.sub("", m[1], count=1) if m else None
+
+
+def _bus_db_path():
+    """The coordination bus state db: AGENT_HOST_STATE_DB when set, else state/state.sqlite beside the configured site.bus tool; None when no bus is configured."""
+    env = os.environ.get("AGENT_HOST_STATE_DB")
+    if env: return pathlib.Path(env).expanduser()
+    bus = _config.site_path("bus")
+    return bus.parent.parent / "state" / "state.sqlite" if bus else None
+
+
+def bus_messages(ask_id):
+    """(all rows, latest 3, reason) of the ask's bus messages, read-only; reason says so when no bus is configured or the db is missing or unreadable."""
+    path = _bus_db_path()
+    if path is None:
+        return None, None, "no bus configured"
+    if not path.exists():
+        return None, None, f"no bus db at {path}"
+    cols = ("sequence", "sender", "recipient", "task_id", "kind", "summary", "created_at")
+    sql = "SELECT sequence,sender,recipient,task_id,kind,summary,created_at FROM coordination_messages WHERE task_id=? ORDER BY sequence"
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.Error as e:
+        return None, None, f"no bus db at {path} ({type(e).__name__}: {e})"
+    try:
+        rows = [dict(zip(cols, r)) for r in con.execute(sql, (f"asks-{ask_id}",))]
+        latest = [dict(zip(cols, r)) for r in con.execute(sql + " DESC LIMIT 3", (f"asks-{ask_id}",))]
+        return rows, latest, None
+    except sqlite3.Error as e:
+        return None, None, f"no bus messages at {path} ({type(e).__name__}: {e})"
+    finally:
+        con.close()
+
+
+def _brief_cost_rows(jobs, brief):
+    """Every attempt and review of one brief: its own jobs and retries, reviews of any of them, and replay jobs rb-swarm-<brief> with their reviews."""
+    own = [r for r in jobs if not r["review"] and (r.get("brief_id") == brief or _replay_brief_of(r.get("job")) == brief)]
+    reviewed = {r.get("job") for r in own}
+    revs = {}
+    for r in jobs:
+        if not r["review"]: continue
+        if _replay_brief_of(r.get("job")) == brief or r.get("review_of") == brief or _rv_target(r.get("job")) in reviewed:
+            revs[r.get("id") or r.get("job")] = r
+    return own + list(revs.values())
+
+
 def trace_data(con, ask, root=None):
     """One ask's telemetry rows, commit tips and landing rows. The join surface for bus work is explicit: jobs.ask_id plus jobs.job."""
     aid = _brief.ask_id(ask)
@@ -264,7 +313,8 @@ def trace_data(con, ask, root=None):
         r["task"] = CHAIN.sub("", r.get("job") or "")
         m = re.match(r"rv\d*-(.+)$", r.get("job") or "")
         r["review_of"] = CHAIN.sub("", _RV_NODIFF.sub("", m[1], count=1)) if m else None
-        r["review"] = bool(r["review_of"] or r.get("kind") == "rv" or r.get("brief_type") == "review" or (r.get("job") or "").startswith("rvb-"))
+        r["review"] = bool(r.get("kind") == "rv" or (r.get("job") or "").startswith(("rv", "rvb-")))
+        if not r["review"] and r.get("brief_type") == "review": r["brief_type"] = "build"   # rows stored before build names were read as builds
         r["verdict"] = _trace_verdict(root, r.get("job"), r.get("lane")) if r["review"] else None
     for r in jobs:
         ids = [i for i in (r.get("review_job_id") or "").split(",") if i]
@@ -309,12 +359,21 @@ def trace_data(con, ask, root=None):
         for key in ("reverted_sha", "repaired_brief", "repaired_ts", "asked_again_ts"):
             if land and land.get(key): row[key] = land[key]
         if state.startswith("landed"):
-            jrow = next((x for x in jobs if land and x.get("id") == land.get("job_row_id")), None) or next((x for x in rows if x.get("brief_id") == b), None)
-            if jrow:
-                if jrow.get("cost_usd") is not None: row["cost_usd"] = jrow["cost_usd"]
-                if jrow.get("tokens_in") is not None or jrow.get("tokens_out") is not None:
-                    row["tokens"] = (jrow.get("tokens_in") or 0) + (jrow.get("tokens_out") or 0)
+            cost_rows = _brief_cost_rows(jobs, b)
+            if cost_rows:
+                known = [r for r in cost_rows if r.get("cost_usd") is not None]
+                row["cost_usd"] = sum(r["cost_usd"] for r in known) if known else None
+                tok = [r for r in cost_rows if r.get("tokens_in") is not None or r.get("tokens_out") is not None]
+                row["tokens"] = sum((r.get("tokens_in") or 0) + (r.get("tokens_out") or 0) for r in tok) if tok else None
+                row["unknown"] = len([r for r in cost_rows if r.get("cost_usd") is None and r.get("tokens_in") is None and r.get("tokens_out") is None])
         land_rows.append(row)
+    landed_by_merge = {}
+    for row in land_rows:
+        if str(row.get("state") or "").startswith("landed") and row.get("merge_sha"):
+            landed_by_merge.setdefault(row["merge_sha"], set()).add(row["brief_id"])
+    land_rows = [row for row in land_rows
+                 if not (str(row.get("state") or "").startswith("landed") and row.get("merge_sha")
+                         and (replayed := _replay_brief_of(row["brief_id"])) in landed_by_merge.get(row["merge_sha"], ()))]
     commits, seen = [], set()
     for r in jobs:
         head, base = r.get("head_sha"), r.get("base_sha")
@@ -337,8 +396,10 @@ def trace_data(con, ask, root=None):
         "run_s": sum(r.get("dur_s") or 0 for r in run_known), "run_unknown": len(jobs) - len(run_known),
         "landed": sum(1 for l in land_rows if str(l.get("state")).startswith("landed")),
     }
+    msg_rows, msg_latest, msg_reason = bus_messages(aid)
     return {"ask_id": aid, "jobs": jobs, "briefs": briefs, "commits": commits, "landing": land_rows, "lands": lands,
             "totals": totals, "repos": sorted({r["repo_name"] for r in jobs if r.get("repo_name")}),
+            "messages": msg_rows, "messages_latest": msg_latest, "messages_missing": msg_reason,
             "join": {"ask_id": "jobs.ask_id", "job": "jobs.job"}}
 
 
@@ -356,10 +417,19 @@ def _short(sha):
     return (sha or "-")[:10]
 
 
+def _messages_line(data):
+    """One text line: the ask's bus message count and latest 3, or what is wrong with the bus db."""
+    reason = data.get("messages_missing")
+    if reason: return f"messages: {reason}"
+    msgs = data.get("messages_latest") or []
+    bits = [f"{str(m.get('created_at') or '')[11:16] or '?'} {m.get('sender') or '?'}>{m.get('recipient') or '?'} {(m.get('summary') or '')[:80]}" for m in msgs]
+    return "messages: " + f"{len(data.get('messages') or [])} bus messages" + (": " + " | ".join(bits) if bits else "")
+
+
 def render_trace(data, job_limit=10):
     """Compact text form of trace_data; capped so even a large campaign stays within twenty lines."""
     jobs, totals = data["jobs"], data["totals"]
-    if not jobs: return f"ask {data['ask_id']}: no jobs recorded"
+    if not jobs: return f"ask {data['ask_id']}: no jobs recorded\n" + _messages_line(data)
     kinds = collections.Counter((r.get("brief_type") or r.get("kind") or "job") for r in jobs)
     type_text = ", ".join(f"{n} {k}" for k, n in sorted(kinds.items()))
     repos = ", ".join(data["repos"]) or "unknown"
@@ -406,6 +476,7 @@ def render_trace(data, job_limit=10):
             bit = f"{l['brief_id']} {l['state']} {_short(l.get('merge_sha'))}" + (f" at {l['ts']}" if l.get("ts") else "") + (f" live={str(l.get('live_ts'))[11:16]}" if l.get("live_ts") else "")
             if not l.get("reverted_sha") and ("cost_usd" in l or "tokens" in l):
                 bit += f" cost={_money(l.get('cost_usd'))} tokens={l.get('tokens') if l.get('tokens') is not None else '?'}"
+                if l.get("unknown"): bit += f" ({l['unknown']} unknown)"
             if l.get("reverted_sha"): bit += f" reverted={_short(l['reverted_sha'])}"
             if l.get("repaired_brief"): bit += f" repaired={l['repaired_brief']}" + (f"@{str(l['repaired_ts'])[5:16]}" if l.get("repaired_ts") else "")
             if l.get("asked_again_ts"): bit += f" asked_again={str(l['asked_again_ts'])[5:16]}"
@@ -414,6 +485,7 @@ def render_trace(data, job_limit=10):
             land_bits.append(f"{l['brief_id']} {l['state']}")
     more = f" +{len(land_bits) - 6} more" if len(land_bits) > 6 else ""
     lines.append("landing: " + ((", ".join(land_bits[:6]) + more) if land_bits else "none recorded"))
+    lines.append(_messages_line(data))
     def _mn(key):
         got = [r[key] for r in jobs if r.get(key)]
         return min(got) if got else "-"

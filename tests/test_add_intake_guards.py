@@ -157,6 +157,22 @@ def test_missing_test_on_a_named_local_branch_does_not_warn(tmp_path):
     assert any(path in w for w in state.input_file_warnings(str(repo), f"Run {path}."))
 
 
+@pytest.mark.parametrize("text", [
+    "Run tests/test_mycelium.py on sm-mycelium-branch-1226.",
+    "Run tests/test_mycelium.py on refs/heads/sm-mycelium-branch-1226 now.",
+])
+def test_a_test_held_only_on_a_named_local_branch_is_not_warned_missing(tmp_path, text):
+    from swarm.core.landing import state
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "sm-mycelium-branch-1226")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_mycelium.py").write_text("def test_x():\n    assert True\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "hold the test")
+    git(repo, "checkout", "-q", "main")
+    assert state.input_file_warnings(str(repo), text) == []
+
+
 def test_add_warns_when_a_named_input_is_untracked(swarm_stack, tmp_path, capsys):
     st, sw = _cli(swarm_stack)
     repo = mkrepo(tmp_path / "repo")
@@ -343,3 +359,18 @@ def test_add_and_lint_warn_on_the_feedback_host_path_cases(swarm_stack, tmp_path
     _add(sw, tmp_path, "privhostpath", vault)
     out = capsys.readouterr().out
     assert "jailed job user" in out and "claude/projects" in out and str(repo) in out, out
+
+
+def test_add_allows_a_follow_up_review_id_on_its_own_chain_branch(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    (st.root / "done" / "jobx.md").write_text(_brief(repo, "Build the change and run the narrow test.\n", "by: alice\n"))
+    git(repo, "checkout", "-q", "-b", "lane/jobx-cont-swarm")
+    _add(sw, tmp_path, "rv-jobx", _brief(repo, "Independent review of branch lane/jobx-cont-swarm. Report the verdict.\n"))
+    assert (st.root / "queue" / "rv-jobx.md").exists()
+
+    git(repo, "checkout", "-q", "-b", "lane/other-swarm")
+    with pytest.raises(SystemExit) as e:
+        _add(sw, tmp_path, "rv-jobx-rq", _brief(repo, "Independent review of branch lane/jobx-cont-swarm again. Report the verdict.\n"))
+    assert "collides" in str(e.value)
+    assert not (st.root / "queue" / "rv-jobx-rq.md").exists()

@@ -203,11 +203,25 @@ def signed_in(tool):
     return (last if ok is None else ok) is not False
 
 
+_ALLOWED = {}   # (path, origin url, deny list) -> (read at, answer): claim asks per brief and per lane
+ALLOWED_TTL = 60
+
 def allowed(tree_path):
-    """False for a denied repo: matched on the repo's path and origin url, so worktrees of it count."""
-    out = [subprocess.run(["git", "-C", str(tree_path), *a], capture_output=True, text=True).stdout.strip() for a in (["rev-parse", "--path-format=absolute", "--git-common-dir"], ["config", "--get", "remote.origin.url"])]
+    """False for a denied repo: matched on the repo's path and origin url, so worktrees of it count.
+    The cache is keyed on the current origin url, so a repo whose origin remote changed to a denied value is never
+    answered from a cached allow: the changed origin is a different key and is re-read."""
+    deny = tuple(cfg("deny"))
+    origin = subprocess.run(["git", "-C", str(tree_path), "config", "--get", "remote.origin.url"], capture_output=True, text=True).stdout.strip()
+    key = (str(tree_path), origin, deny)
+    hit = _ALLOWED.get(key)
+    if hit and time.time() - hit[0] < ALLOWED_TTL: return hit[1]
+    common = subprocess.run(["git", "-C", str(tree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
+    out = [common, origin]
     where = " ".join(out).lower()
-    return bool(out[0]) and not any(str(d).lower() in where for d in cfg("deny"))
+    ok = bool(out[0]) and not any(str(d).lower() in where for d in deny)
+    if len(_ALLOWED) > 2000: _ALLOWED.clear()
+    _ALLOWED[key] = (time.time(), ok)
+    return ok
 
 
 def denied(path):

@@ -1,10 +1,11 @@
 """Proof that a swarm branch really landed.
 landed_proof(repo, branch, main) -> (ok, how): the tip must be an ancestor of main AND have independent evidence (a merge
 second parent, an ok status row with commits>0, or commits past its reflog creation base). `landed.txt` is never evidence."""
-import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time
+import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time, uuid
 
 from swarm.core import history, state as _state
 from swarm.core import settings
+from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as _pass_id_cv, _PASS_GIT_TTL as _pass_ttl_cv
 from swarm.core.landing import state as landing_state
 from swarm.core.paths import CODE, ROOT   # noqa: F401  (CODE kept for parity with the old flat import)
 
@@ -407,6 +408,8 @@ def ref_pass():
         return
     view = RefPass()
     token = _PASS_REFS.set(view)
+    ttl_tok = _pass_ttl_cv.set(86400.0)
+    id_tok = _pass_id_cv.set(uuid.uuid4().hex)
     try:
         yield view
     finally:
@@ -414,6 +417,11 @@ def ref_pass():
             _neg_flush(view)
         finally:
             _PASS_REFS.reset(token)
+            _pass_ttl_cv.reset(ttl_tok)
+            pid = _pass_id_cv.get()
+            _pass_id_cv.reset(id_tok)
+            for key in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
+                GIT_CACHE.pop(key, None)
 
 
 def lane_tips(repo):
@@ -715,10 +723,14 @@ def landed_add(root, branch, repo=None, main="main", *, tip=None, status_file=No
     if not repo or not main:
         log_no_landed(root, branch, missing); return False
     token = _PASS_REFS.set(None)   # a landed.txt name is permanent: judge the branch tip as it is now, never a pass snapshot
+    ttl_tok = _pass_ttl_cv.set(0.0)
+    id_tok = _pass_id_cv.set(None)
     try:
         ok, how = landed_proof(repo, branch, main, status_file=status_file)
     finally:
         _PASS_REFS.reset(token)
+        _pass_ttl_cv.reset(ttl_tok)
+        _pass_id_cv.reset(id_tok)
     if not ok:
         log_no_landed(root, branch, how); return False
     with landed_lock(root):

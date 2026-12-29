@@ -504,10 +504,23 @@ def _body_reset(body, now):
     walk(body)
     return min(found) if found else None
 
+_quota_rows = {}   # (root, lane, window, routing version) -> lane_quota row: one per lane per quota window
+
 def _quota_row(lane, now=None):
     """This lane's lane_quota decision row at now, or None when the reading itself is malformed."""
-    try: return _run.routing.lane_quota(R, lane, _run.ROOT, now or time.time())
-    except Exception: return None
+    t = time.time() if now is None else now
+    L = (R.get("lanes") or {}).get(lane)
+    key = (str(_run.ROOT), lane, int(t // 10), repr(L),
+           repr((R.get("quota_target"), R.get("target_pct"), R.get("fair"), R.get("fair_share"), R.get("quota"))))
+    hit = _quota_rows.get(key)
+    if hit is not None:
+        at = hit.get("at") if isinstance(hit, dict) else None
+        if at is None or t - at <= 10: return hit   # a reading older than 10 s is never reused after its row moved
+    try: q = _run.routing.lane_quota(R, lane, _run.ROOT, t)
+    except Exception: q = None
+    if len(_quota_rows) > 2000: _quota_rows.clear()
+    _quota_rows[key] = q
+    return q
 
 
 def plan_used(lane, now=None):

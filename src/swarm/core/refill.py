@@ -122,17 +122,33 @@ def unowned_text(text, names):
     return any(re.search(rf"(?<![\w.-]){re.escape(n)}/|/{re.escape(n)}(?![\w-])", text) for n in names)
 
 
+def _ledger_changed(env):
+    """Latest mtime of the ledger files an ask row lives in."""
+    changed = 0.0
+    for name in (_queue.asks_file(), "ASKS_OPEN.json", "FLEET_TASKS.md"):
+        if not name: continue
+        try: changed = max(changed, (pathlib.Path(env.LEDGER) / name).stat().st_mtime)
+        except OSError: pass
+    return changed
+
+
 def probe_nochange(env, rid):
-    """True when one of the swarm's own read-only probes for rid ended no-change: another read-only check would only repeat it."""
+    """True when a read-only probe for rid ended no-change since its ask row last changed: an unchanged row would only repeat it."""
     flat = re.sub(r"[^0-9A-Za-z]", "", rid)
+    newest, dated = None, False
     for r in env.sw.status_rows(14 * 24):
         if len(r) < 4 or r[3] != "ok": continue
         jid = str(r[2] or "")
         if not jid.startswith("refill-"): continue
         det = " ".join(str(x) for x in r[4:]).lower()
         if det.startswith(("no-change", "commits=0")) or "read-only" in det[:80]:
-            if jid.startswith(f"refill-{flat}-") or re.search(rf"(?<![0-9A-Za-z]){re.escape(rid)}(?![0-9A-Za-z])", jid): return True
-    return False
+            if jid.startswith(f"refill-{flat}-") or re.search(rf"(?<![0-9A-Za-z]){re.escape(rid)}(?![0-9A-Za-z])", jid):
+                ep = _queue._history.row_stamp(r)[0]
+                if ep is None: return True   # undated probe: keep the old refusal
+                dated = True
+                if newest is None or ep > newest: newest = ep
+    if not dated: return False
+    return _ledger_changed(env) <= newest + 5
 
 
 def rows(env, st, now, busy, stamp):

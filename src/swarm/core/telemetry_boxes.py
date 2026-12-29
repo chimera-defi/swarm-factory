@@ -79,7 +79,8 @@ def box_fill(con, now):
     for rid, job, lane, ended in con.execute("SELECT id, job, lane, ended FROM jobs WHERE box_provider IS NULL AND ended IS NOT NULL").fetchall():
         if (t := _a37_ts(ended)) is not None: cand.setdefault((job, lane), []).append((rid, t.timestamp()))
     n, used = 0, set()
-    for ts, lane, job, ev, det, dur in _T["status_events"](now, 24 * 400):
+    events = list(_T["status_events"](now, 24 * 400))
+    for ts, lane, job, ev, det, dur in events:
         if ev != "sandbox": continue
         prov, bid = ("devin", det) if det.startswith("devin-") else (det, dur)
         if prov not in ("agent37", "ssh", "devin"): continue
