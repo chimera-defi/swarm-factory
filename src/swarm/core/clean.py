@@ -45,7 +45,8 @@ def _tmp_kind(name, p, extra):
     return kind
 
 
-PROVEN = "tidy_proven.json"   # {repo: {branch: tip}} with landing proof
+PROVEN = "tidy_proven.json"   # {"proven": {repo: {branch: tip}}, "base": {repo: base head}} with landing proof
+PROVEN_BASE = "tidy_proven_base.json"   # {repo: base head} stamp: a cached positive holds only while it is unchanged
 ARCHIVE_DIRS = ("queue-parked", "queue-rejected")
 
 
@@ -211,11 +212,87 @@ def tidy_merged(repo, base, env=None):
     return dict(x.split(" ", 1) for x in (env.gq(repo, "for-each-ref", f"--merged={base}", "--format=%(refname:lstrip=2) %(objectname)", "refs/heads", "refs/archive/lane") or "").splitlines())
 
 
-def _landed_proof(repo, branch, base=None, statuses=None, env=None):
-    """(ok, how) from the injected landed proof only: never the landed ledger or branch --merged alone."""
-    base = base or tidy_base(repo, env)
+PROOF_NEG = "tidy_proofs.json"   # {key: {"ok": false, "how": str}} of not-landed proofs, keyed repo\tbranch\ttip\tbase head
+
+
+def _proof_neg_path(env):
+    return env.root / PROOF_NEG
+
+
+_NEG = None   # per root: {root: {key: {"ok": false, "how": str}}}
+_NEG_DIRTY = {}
+
+
+def _proof_neg(env):
+    global _NEG
+    root = os.path.realpath(str(env.root))
+    if _NEG is None or root not in _NEG:
+        try: got = json.loads(env.read(env.root / PROOF_NEG) or "{}")
+        except ValueError: got = {}
+        if _NEG is None: _NEG = {}
+        _NEG[root] = got if isinstance(got, dict) else {}
+    return _NEG[root]
+
+
+def _proof_neg_flush(env):
+    global _NEG_DIRTY
+    root = os.path.realpath(str(env.root))
+    if not _NEG_DIRTY.get(root): return
+    data = (_NEG or {}).get(root) or {}
+    p = env.root / PROOF_NEG
+    try:
+        tmp = p.with_name("." + p.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data))
+        os.replace(tmp, p)
+    except OSError: pass
+    _NEG_DIRTY[root] = False
+
+
+def _branch_tip(repo, branch, env, cache=None):
+    """The commit the branch names, heads first then its archive ref; '' when it names none."""
+    from swarm.core.landing import proof as _lp
+    ref = branch if str(branch).startswith("refs/") else (_lp.lane_ref(repo, branch) or branch)
+    tk = ("tip", repo, branch)
+    if cache is not None and tk in cache: return cache[tk]
+    tip = ""
+    view = _lp._PASS_REFS.get()
+    if view is not None:
+        got = view.rev(repo, ref)
+        if isinstance(got, str) and got: tip = got
+    if not tip and hasattr(env, "gq"):
+        tip = (env.gq(repo, "rev-parse", "--verify", "-q", ref) or "").strip()
+    if cache is not None: cache[tk] = tip
+    return tip
+
+
+def _landed_proof(repo, branch, base=None, statuses=None, env=None, cache=None):
+    """(ok, how) from the injected landed proof only: never the landed ledger or branch --merged alone.
+    A not-landed result is cached by repo, branch, tip and base head: the same heads re-prove nothing, a moved branch
+    head or base head recomputes (and overwrites) it."""
+    base = base or tidy_base(repo, env, cache)
     if not base: return False, "no base"
-    return env.landed_proof(repo, branch, base, status_file=env.status_file(env.root))
+    tip, base_head = _branch_tip(repo, branch, env, cache), ""
+    bhk = ("basehead", repo, base)
+    if cache is not None and bhk in cache: base_head = cache[bhk]
+    elif hasattr(env, "gq"):
+        base_head = (env.gq(repo, "rev-parse", base) or "").strip()
+        if cache is not None: cache[bhk] = base_head
+    if tip and base_head:
+        key = "\t".join((os.path.realpath(str(repo)), str(branch), tip, base_head))
+        neg = _proof_neg(env)
+        if key in neg:
+            got = neg[key]
+            if isinstance(got, dict) and got.get("ok") is False:
+                return False, str(got.get("how") or "")
+    ok, how = env.landed_proof(repo, branch, base, status_file=env.status_file(env.root))
+    if not ok and tip and base_head:
+        neg = _proof_neg(env)
+        if neg.get(key, {}).get("ok") is not False:
+            neg[key] = {"ok": False, "how": str(how or "")}
+            global _NEG_DIRTY
+            _NEG_DIRTY[os.path.realpath(str(env.root))] = True
+            while len(neg) > 8192: neg.pop(next(iter(neg)))
+    return ok, how
 
 
 def _tidy_candidates(repo, base, cache=None, env=None):
@@ -238,7 +315,7 @@ def _tidy_proof(repo, branch, base=None, statuses=None, cache=None, env=None):
     if not branch or not base: return False
     key = ("proof", repo, base, branch)
     if cache is not None and key in cache: return cache[key]
-    ok, how = _landed_proof(repo, branch, base, statuses if statuses is not None else _tidy_statuses(cache, env), env)
+    ok, how = _landed_proof(repo, branch, base, statuses if statuses is not None else _tidy_statuses(cache, env), env, cache)
     if cache is not None:
         cache[key] = ok
         cache[("proofhow", repo, base, branch)] = how
@@ -377,26 +454,50 @@ def tidy_repos(R=None, extra=(), env=None):
 def tidy_reconcile(c, repos, dry, env=None, cache=None):
     """Landing proof is truth: add proven lane branches to landed, drop stale READY, reconcile telemetry."""
     proven, st = {}, _tidy_statuses(cache, env)
-    try: before = json.loads(env.read(env.root / PROVEN) or "{}")   # proven by an earlier sweep: holds while the tip has not moved and is still in base
-    except ValueError: before = {}
+    try: raw = json.loads(env.read(env.root / PROVEN) or "{}")   # proven by an earlier sweep: holds while the tip has not moved and the base head is unchanged
+    except ValueError: raw = {}
+    if not isinstance(raw, dict): raw = {}
+    before, base_heads = {}, {}
+    if isinstance(raw, dict):
+        before = raw.get("proven") if isinstance(raw.get("proven"), dict) else raw
+        if isinstance(raw.get("base"), dict): base_heads = raw["base"]
     if not isinstance(before, dict): before = {}
+    try: stamp = json.loads(env.read(env.root / PROVEN_BASE) or "{}")
+    except ValueError: stamp = {}
+    if isinstance(stamp, dict) and stamp: base_heads = stamp   # the per-pass stamp outranks the outcome file's copy
+    if not isinstance(base_heads, dict): base_heads = {}
     for repo in repos:
         base = tidy_base(repo, env, cache)
         if base:
             proven[repo] = {}
+            bhk = ("basehead", repo, base)
+            if cache is not None and bhk in cache: base_head = cache[bhk]
+            else:
+                base_head = (env.gq(repo, "rev-parse", base) or "").strip()
+                if cache is not None: cache[bhk] = base_head
+            hold = base_head and base_heads.get(repo) == base_head   # a moved base head re-proves every cached positive
             for b, tip in _tidy_candidates(repo, base, cache, env).items():
                 memo = cache.get(("proof", repo, base, b)) if cache is not None else None
-                if before.get(repo, {}).get(b) == tip:
+                blessed = before.get(repo, {}).get(b) == tip if isinstance(before.get(repo), dict) else False
+                if hold and blessed:
                     ok, how = True, ""
                 elif memo is not None:
                     ok, how = memo, cache.get(("proofhow", repo, base, b), "")
                 else:
-                    ok, how = _landed_proof(repo, b, base, st, env)
+                    ok, how = _landed_proof(repo, b, base, st, env, cache)
                 if cache is not None: cache[("proof", repo, base, b)] = ok
                 if cache is not None: cache[("proofhow", repo, base, b)] = how
                 if ok: proven[repo][b] = tip
                 elif not dry: env.log_no_landed(env.root, b, how)
-    if not dry: env.put(PROVEN, json.dumps(proven))
+    heads = {}
+    for repo in repos:
+        base = tidy_base(repo, env, cache)
+        if base:
+            bhk = ("basehead", repo, base)
+            heads[repo] = cache[bhk] if cache is not None and bhk in cache else (env.gq(repo, "rev-parse", base) or "").strip()
+    if not dry:
+        env.put(PROVEN, json.dumps({"proven": proven, "base": heads}))
+        env.put(PROVEN_BASE, json.dumps(heads))
     all_proven = set().union(*proven.values()) if proven else set()
     added = []
     if not dry:
@@ -1031,6 +1132,7 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     _tidy_archive_dirs(run, ctx)
     _tidy_clean_leftovers(run, ctx)
     _tidy_sweep_tmp(run, ctx, known)
+    _proof_neg_flush(env)
     return _tidy_finish(run, ctx, sweep_repos, archived, st)
 
 

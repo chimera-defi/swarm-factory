@@ -756,3 +756,16 @@ def test_tidy_worktree_git_reads_are_memoized_per_pass(env):
     clean.tidy_committed("m", {}, c, {}, e, cache=cache)
     again = sum(1 for a in calls if a[:2] == ("rev-list", "--count"))
     assert again == 0
+
+
+def test_a_proven_branch_re_proves_when_the_base_head_moves(env):
+    root, repo, e = env
+    wt(root, repo, "job", merged=True)
+    asked, prove = [], e.landed_proof
+    e.landed_proof = lambda repo, branch, base, status_file=None: (asked.append(branch), prove(repo, branch, base))[1]
+    sweep = lambda: (asked.clear(), clean.tidy_reconcile({}, [str(repo)], False, e)[1], list(asked))[1:]
+    assert "lane/job-swarm" in sweep()[0]
+    assert sweep() == ({"main", "lane/job-swarm"}, [])   # proven once: the same heads re-prove nothing
+    commit(repo, "base moves", time.time())
+    got = sweep()
+    assert "lane/job-swarm" in got[1], "a moved base head must re-prove the cached positive"
