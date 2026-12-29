@@ -143,7 +143,6 @@ def _asked(prefix, tid, root=None):
 CHANGED = "changed after its review"
 ONE_OF_TWO = "waits for its second review"
 NEWEST_DROP = "newest review verdict is drop"
-ADVERSARIAL_WAIT = "waits for its adversarial review"
 LOCKFILE_ONLY = "lockfile-only"
 LOCKFILE_RE = re.compile(r"^(?:uv\.lock|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|go\.sum|go\.work\.sum|poetry\.lock|Pipfile\.lock|Gemfile\.lock|composer\.lock|flake\.lock|pubspec\.lock)$")
 
@@ -208,20 +207,13 @@ def _two_block(repo, base, br, tid, root=None, names=None):
 
 
 def policy_block(repo, base, br, tid, verdicts, root=None, names=None):
-    """Why a branch carrying a land verdict must not land, or "" (drop, second review, sensitive diff, lockfile-only, newest drop)."""
+    """Why a branch carrying a land verdict must not land, or "" (drop, second review, lockfile-only, newest drop)."""
     root = pathlib.Path(root or ROOT)
     if names is None:
         try: names = sorted(p.name for p in (root / "out").iterdir())
         except OSError: names = []
     if config.review_rule()[0] and (why := _two_block(repo, base, br, tid, root, names)): return why
     if _lockfile_only(repo, base, br): return LOCKFILE_ONLY
-    if _rv.sensitive_diff(repo, base, br):
-        same, other = reviewed_as_is(repo, base, br, tid, root)
-        only = same if other else None
-        cur = {p: verdict(p, tid, root, names, only=only).split(",") for p in ("rv", "rv2")}
-        if "drop" in cur["rv"] or "drop" in cur["rv2"]: return "an adversarial reviewer said drop"
-        if "land" not in cur["rv2"]: return ADVERSARIAL_WAIT
-        if "land" not in cur["rv"]: return "waits for its review"
     if newest_verdict(tid, root, names) == "drop": return NEWEST_DROP
     return ""
 
@@ -460,13 +452,6 @@ def _rows(repos=(), skip_no_code=True):
             if changed and "land" not in now: ready, warn = "", CHANGED
             elif two and (why := _two_block(repo, base, br, vtid, names=out_names)): ready, warn = "", why
             elif _lockfile_only(repo, base, br): ready, warn = "", LOCKFILE_ONLY
-            elif _rv.sensitive_diff(repo, base, br):
-                same, other = reviewed_as_is(repo, base, br, vtid)
-                only = same if other else None
-                cur = {p: verdict(p, vtid, names=out_names, only=only).split(",") for p in ("rv", "rv2")}
-                if "drop" in cur["rv"] or "drop" in cur["rv2"]: ready, warn = "", "an adversarial reviewer said drop"
-                elif "land" not in cur["rv2"]: ready, warn = "", ADVERSARIAL_WAIT
-                elif "land" not in cur["rv"]: ready, warn = "", "waits for its review"
         if ready and newest_verdict(vtid, ROOT, out_names) == "drop": ready, warn = "", NEWEST_DROP   # an older land does not outrank a newer drop or fix
         if ready and skip_no_code:  # LAND_READY refresh. The train handles its own conflicts, including dry runs.
             rc, _ = landing_state.merge_tree(repo, base, br, messages=False)

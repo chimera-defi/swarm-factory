@@ -87,13 +87,13 @@ def jobs(env):
     return set(live), live_rids - {None}, passed, done_rids - {None}, full
 
 
-def reports():
-    """Folder of the reports these briefs write."""
-    return pathlib.Path(_config.site("priv_reports")).expanduser() / "refill"
+def reports(env):
+    """Folder of the reports these briefs write: under the job's cwd so its jailed user can create the file."""
+    return pathlib.Path(env.LEDGER).expanduser() / "refill"
 
 
 def brief(env, rid, words, by, stamp):
-    out = f"{reports()}/{rid}.md"
+    out = reports(env) / f"{rid}.md"
     # Intake scans even quoted text. The worker can read the full row in ASKS.
     excerpt = f" ({words[:300]})"
     if PRIV_REPORT_REL.search(excerpt): excerpt = ""

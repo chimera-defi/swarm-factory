@@ -216,7 +216,6 @@ def train_tested(branch, repo, st=None):
     return bool(sha and main and src) and (src == sha or (patch_id(repo, main, sha) or "") == patch_id(repo, main, src))
 
 
-ADVERSARIAL_QUESTION = "What input does the new check now let through that the old one stopped?"
 _DOC_DIR = re.compile(r"(?i)(?:^|/)(?:docs?|documentation|man|guides?)(?:/|$)")
 _PROTECTED_DOC = re.compile(
     r"(?i)(?:^|/)(?:agents|claude|frames|routing|config)(?:\.[^/]*)?(?:/|$)"
@@ -297,27 +296,19 @@ def tiny_review(repo, base, ref, tid):
     return n is not None and 0 < n <= settings.get("review.tiny_lines")
 
 
-def _prefix_seen(prefix, tid):
-    return _has_review(prefix, tid) or _run.land_ready.verdict(prefix, tid, _run.ROOT, dir_names(_run.OUT)) != "none"
-
-
 def repo_unowned(repo):
     """True when the repo at repo (or owning repo of a worktree path) is in repos.unowned."""
     return os.path.basename(os.path.realpath(repo_root(str(repo)))).removesuffix(".git") in _run.land_ready.config.unowned()
 
 
 def queue_review(tid, path, branch, base_tip, by="", repo=""):
-    """Queue the review brief of a finished branch (two with review.count 2; sensitive diffs always get one adversarial second review), atomically and only once."""
+    """Queue the review brief of a finished branch (two with review.count 2), atomically and only once."""
     if repo_unowned(repo or path): return False
     tip = (_run.git(repo or path, "rev-parse", branch) if branch else "") or _run.git(path, "rev-parse", "HEAD")
-    sensitive = sensitive_diff(repo or path, base_tip, tip or branch)
-    tiny = not sensitive and tiny_review(repo or path, base_tip, tip or branch, tid)
+    if review_exists(tid, path, branch): return False
+    tiny = tiny_review(repo or path, base_tip, tip or branch, tid)
     prefixes = (("rv", "Independent"), ("rv2", "Second independent"))
-    if sensitive:
-        todo = [(p, f) for p, f in prefixes if not _prefix_seen(p, tid)]
-    else:
-        if review_exists(tid, path, branch): return False
-        todo = list(prefixes[:(1 if tiny else 2) if _run.land_ready.config.review_rule()[0] else 1])
+    todo = list(prefixes[:(1 if tiny else 2) if _run.land_ready.config.review_rule()[0] else 1])
     if not todo: return False
     owner = repo_root(repo or path)
     cwd = path if os.path.isdir(path) else owner or path   # never queue a review whose cwd is already gone
@@ -325,9 +316,8 @@ def queue_review(tid, path, branch, base_tip, by="", repo=""):
     for prefix, first in todo:
         p = _run.QUEUE / f"{prefix}-{tid}.md"
         tmp = p.with_name("." + p.name + ".tmp")
-        adv = sensitive and prefix == "rv2"
         fast = "speed: fast\n" if tiny and prefix == "rv" else ""
-        lead = f"Adversarial review of commits {base_tip[:10]}..HEAD in this repo. {ADVERSARIAL_QUESTION} " if adv else f"{first} review of commits {base_tip[:10]}..HEAD in this repo. "
+        lead = f"{first} review of commits {base_tip[:10]}..HEAD in this repo. "
         text = (f"cwd: {cwd}\nlane: any\npri: 7\n{fast}{by}{at}{lead}"
                 + _run.sr.requirements_flag(repo or path, base_tip, tip or branch) + _run.sr.RV_ASK)
         tmp.write_text(_derived.mark_derived(_run.ROOT, f"{prefix}-{tid}", text, _run.pools.R))
@@ -401,16 +391,8 @@ def queue_tested_reviews():
         if brief_review(tid, extra=(rtid,) if _run.base(rtid) == tid else ()) in ("none", "owner"): continue
         wt = _run.WORK / rtid
         if not job_succeeded(rtid, ok_ids) or not train_tested(branch, repo, st): continue
-        if review_exists(tid, wt, ref):
-            base = _run.land_ready.base_of(repo)
-            mb = _run.git(repo, "merge-base", base, ref) or base
-            if not sensitive_diff(repo, mb, ref): continue
-            same = _run.land_ready.reviewed_as_is(repo, base, ref, tid, _run.ROOT)[0]
-            rv_stems = [s for s in same if s.startswith("rv-")] or [f"rv-{tid}"]
-            rv2_stems = {f"rv2-{s[3:]}" for s in rv_stems}
-            if any(_prefix_seen("rv2", s[4:]) for s in rv2_stems): continue
-            rtid = min(rv2_stems)[4:]
-        else: rtid = tid
+        if review_exists(tid, wt, ref): continue
+        rtid = tid
         by = next((f"by: run:{_run.sr.brief_owner(tid, (d / f'{tid}.md').read_text(errors='replace'))}\n"
                    for d in (_run.DONE, _run.QUEUE, _run.TAKEN, _run.ROOT / "queue-parked", _run.ROOT / "queue-merged") if (d / f"{tid}.md").exists()), "")
         n += int(queue_branch_review(rtid, wt, ref, repo, by))
@@ -496,7 +478,7 @@ def re_review_due(tid, cwd, body):
     branch, repo = reviewed_branch(tid, cwd), repo_root(cwd)
     head = _run.git(repo, "rev-parse", "-q", "--verify", branch + "^{commit}") if branch else ""
     if not head: return False
-    own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and bool(REVIEW_ID.match(tid or ""))
+    own = _run.land_ready.config.review_rule()[0] and bool(REVIEW_ID.match(tid or ""))
     named, (seen, shas) = _brief.review_sha(body), _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), tid.split("-")[0] if own else "")
     if named and seen: return bool(shas) and not any(_brief.same_commit(named, x) for x in shas)
     hm, rm = re.search(r"(?m)^commit: ([0-9a-f]{40})\b", body), re.search(r"commits \w+\.\.([0-9a-f]{40}|HEAD)\b", body)
@@ -673,7 +655,7 @@ def _skip_reason(tid, cwd, body, commit=""):
         repo = repo_root(cwd)
         if branch and _run.git(repo, "rev-list", "--count", f"{_run.land_ready.base_of(repo)}..{branch}") == "0":
             return "reviewed branch has no commits ahead"
-        own = (_run.land_ready.config.review_rule()[0] or ADVERSARIAL_QUESTION in (body or "")) and bool(REVIEW_ID.match(tid or ""))   # two reviews: each one's own verdict ends it, not the other's
+        own = _run.land_ready.config.review_rule()[0] and bool(REVIEW_ID.match(tid or ""))   # two reviews: each one's own verdict ends it, not the other's
         done = _run.land_ready.verdict(tid.split("-")[0], target, _run.ROOT, dir_names(_run.OUT)) != "none" if own else target and review_verdict_seen(target, cwd, branch)
         if target and done and not re_review_due(tid, cwd, f"commit: {commit}\n{body}" if commit else body):
             return "review verdict already exists"

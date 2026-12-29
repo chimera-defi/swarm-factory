@@ -217,6 +217,15 @@ def test_manifest_boot_uses_the_job_uv_cache():
     assert agent37.UV_CACHE_DIR == "$HOME/.cache/uv"
 
 
+def test_a_make_run_command_boots_make_onto_the_box():
+    cmd = "uv run --frozen make test"
+    assert "make" in agent37.kinds(cmd)
+    boot = agent37.BOOTS["make"]
+    assert "command -v make" in boot and "apt-get install -y -qq make" in boot
+    from swarm.boxes import ssh as ssh_box
+    assert ssh_box.BOOTS is agent37.BOOTS and "make" in ssh_box.BOOTS
+
+
 def test_pin_only_boot_keeps_the_interpreters_site_packages(tmp_path):
     (tmp_path / ".python-version").write_text(sys._base_executable)
     boot = agent37.manifest_boot(".").replace("/tmp/manifest.log", "manifest.log")

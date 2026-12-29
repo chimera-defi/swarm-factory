@@ -62,9 +62,20 @@ def test_row_report_reference_passes_intake(tmp_path):
     env = SimpleNamespace(LEDGER=tmp_path)
     text = refill.brief(env, "7", f"Check `{brief.PRIV_REPORT.name}/old.md`", "owner-a", "1227")
     assert brief.problems(text) == []
-    assert f"Write {refill.reports()}/7.md," in text
+    assert f"Write {refill.reports(env)}/7.md," in text
     assert '"NEXT: <one concrete step, owner>"' in text and '"OPERATOR: <exact step>"' in text and '"CLOSE: <receipt' in text
     assert "check whether an owner or desk already owns the step" in text
+
+
+def test_row_report_output_is_under_cwd(tmp_path, configure):
+    from swarm.core import brief
+    configure({"site.priv_reports": "/srv/agents/.swarm/priv_reports"})
+    ledger = tmp_path / "ledger"; ledger.mkdir()
+    env = SimpleNamespace(LEDGER=ledger)
+    text = refill.brief(env, "7", "words", "owner-a", "1227")
+    out = ledger / "refill" / "7.md"
+    assert f"output: {out}\n" in text and f"Write {out}," in text
+    assert brief.problems(text) == []
 
 
 def test_run_queues_only_free_rows_once(tmp_path):

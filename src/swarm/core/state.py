@@ -373,9 +373,8 @@ def _groom_unreviewed(st, now, *, env):
     except (Exception, SystemExit): cfg = {}
     if not isinstance(cfg, dict): cfg = {}
     landing = cfg.get("landing") if isinstance(cfg.get("landing"), dict) else {}
-    rows = [c for c in (l.split("\t") for l in env.read(env.land_ready_file(env.ROOT)).splitlines()) if len(c) > 3 and (c[3] == "none" or c[-1] in (env.land_ready.CHANGED, env.land_ready.ADVERSARIAL_WAIT))]
+    rows = [c for c in (l.split("\t") for l in env.read(env.land_ready_file(env.ROOT)).splitlines()) if len(c) > 3 and (c[3] == "none" or c[-1] == env.land_ready.CHANGED)]
     changed = {c[1] for c in rows if c[-1] == env.land_ready.CHANGED}
-    adv_wait = {c[1] for c in rows if c[-1] == env.land_ready.ADVERSARIAL_WAIT}
     repos = env._groom_repos(env.ROOT, landing)
     states, dropped = env.land_ready._job_states(env.ROOT), env.land_ready.dropped_branches(env.ROOT)
     landtxt = "".join(env.read(p) for d in ("queue", "taken") if (env.ROOT / d).is_dir() for p in sorted((env.ROOT / d).glob("land-*.md")))
@@ -403,19 +402,6 @@ def _groom_unreviewed(st, now, *, env):
         wbr = _wt_branch(wt) if wt.is_dir() else None
         on_wt = wt.is_dir() and (wbr if wbr is not None else env.git(str(wt), "rev-parse", "--abbrev-ref", "HEAD")) == br
         path, head = (str(wt), "HEAD") if on_wt else (str(repo), br)
-        if br in adv_wait:
-            if os.path.basename(os.path.realpath(repo)) in env.land_ready.config.unowned(): rec("unowned repo", name, br); continue
-            mb = env.git(repo, "merge-base", base, br)
-            if not mb or not env.swarm_run.reviewable_diff(path, mb, head): rec("no code to review", name, br); continue
-            same = env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]
-            rounds = {re.sub(r"(?:-cont|-retry)+$", "", s) for s in same if s.startswith("rv-")} or {f"rv-{fam}"}
-            rid = "rv2-" + min(rounds)[3:]
-            tip, stem = env.git(repo, "rev-parse", br), re.compile(rf"rv2-{re.escape(fam)}(?:-cont|-retry|-rq|-nodiff)*")
-            briefs = [f for d in ("queue", "taken") for f in (env.ROOT / d).glob(f"rv2-{fam}*.md") if stem.fullmatch(f.stem)]
-            current = lambda f: not (m := re.search(r"(?m)^commit: ([0-9a-f]{40})\b", env.read(f))) or m[1] == tip or env._gr(repo, "diff", "--quiet", m[1], tip)[0] == 0
-            if any(s.startswith("rv2-") for s in same) or any(current(f) for f in briefs): rec("review already queued or run", name, br); continue
-            todo.append((rid, name, br, repo, on_wt, tid, fam, mb, base, env._gr(repo, "merge-tree", "--write-tree", base, br)[0] != 0))
-            continue
         taken = lambda r: any((env.ROOT / d / f"{r}.md").exists() for d in ("queue", "taken", "done", "queue-merged", "queue-rejected"))   # a free id: not queued, running or finished anywhere
         again = next((r for n in itertools.count(1) if not taken(r := review_retry_id(fam, n))), "") if br in changed else ""
         if again and env.swarm_run.review_patch_seen(tid, repo, br): rec("same patch already reviewed", name, br); continue

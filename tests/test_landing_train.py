@@ -765,11 +765,11 @@ def _seed_done(root, name, text="brief\n"):
     (root / "done" / f"{name}.md").write_text(text)
 
 
-@pytest.mark.parametrize("mode", ["drop", "newest-drop", "second-review", "sensitive", "lockfile"])
+@pytest.mark.parametrize("mode", ["drop", "newest-drop", "second-review", "lockfile"])
 def test_a_resolved_branch_the_policy_vetoes_is_not_reentered(swarm_stack, tmp_path, mode):
     routing = {"review": {"count": 2}} if mode == "second-review" else None
     M, root, repo = _train(swarm_stack, tmp_path, routing=routing)
-    edits = {"sensitive": [("f.txt", "host = 8.8.8.8\n")], "lockfile": [("uv.lock", "version = 1\n")]}.get(mode, [("f.txt", "x\n")])
+    edits = {"lockfile": [("uv.lock", "version = 1\n")]}.get(mode, [("f.txt", "x\n")])
     branch = make_branch(repo, "aa", edits)
     _seed_done(root, "res-aa")
     _seed_state(root, branch, state="resolving", res_id="res-aa", repo=str(repo), job_tid="aa", tid="aa")

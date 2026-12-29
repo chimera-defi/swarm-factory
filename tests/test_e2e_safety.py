@@ -578,10 +578,10 @@ def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tm
     assert t and t["id"] == "host-only", "the brief starts when a host job slot frees"
     checked.append("host jobs")
 
-    # repo cap: the cap holds one repo, another repo's brief still starts, and the capped brief starts once the cap frees
+    # one writer in a checkout: another repo still starts, and the waiting writer starts once the checkout frees.
+    # worktree jobs of one repo are not held by a count.
     st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
-                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)},
-                     repos={"parallel": True, "parallel_max": 1})
+                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)})
     run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
     r1, r2 = mkrepo(tmp_path / "repo-cap1"), mkrepo(tmp_path / "repo-cap2")
     _put(root / "queue", "a1", r1, "Edit a.py.\n", extra="paths: a.py\n", age=600)
@@ -589,18 +589,28 @@ def test_every_queue_gate_is_checked_and_cannot_starve_the_queue(swarm_stack, tm
     _put(root / "queue", "a2", r1, "Edit b.py.\n", extra="paths: b.py\n", age=600)
     _put(root / "queue", "other", r2, "Edit c.py.\n", extra="paths: c.py\n", age=600)
     t = run.take("two")
-    assert t and t["id"] == "other", "a repo cap must not starve another repo"
+    assert t and t["id"] == "other", "one writer in a checkout must not starve another repo"
     assert (root / "queue" / "a2.md").exists()
     run.running.clear(); run.active.clear()
     for p in (root / "taken").glob("*.md"): p.unlink()
     t = run.take("two")
-    assert t and t["id"] == "a2", "the capped brief starts once the repo cap frees"
+    assert t and t["id"] == "a2", "the waiting writer starts once the checkout frees"
+    st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
+                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)},
+                     repos={"parallel": True, "parallel_max": 1})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    rw = mkrepo(tmp_path / "repo-wt")
+    _put(root / "queue", "w1", rw, "Edit a.py.\n", extra="paths: a.py\n", age=600)
+    assert run.take("one")["id"] == "w1"
+    _put(root / "queue", "w2", rw, "Edit b.py.\n", extra="paths: b.py\n", age=600)
+    t = run.take("two")
+    assert t and t["id"] == "w2", "a worktree job is not held by a per-repo count"
     checked.append("repo cap")
 
     # write-set overlap: overlapping writes wait, a non-overlapping brief starts, and the overlapping one starts after release
     st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
                       "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)},
-                     repos={"parallel": True, "parallel_max": 4})
+                     repos={"parallel": True})
     run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
     r1 = mkrepo(tmp_path / "repo-ov")
     _put(root / "queue", "o1", r1, "Edit a.py.\n", extra="paths: a.py\n", age=600)

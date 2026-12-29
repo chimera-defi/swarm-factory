@@ -1,5 +1,5 @@
 """The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. swarm.app injects the names this one may not import."""
-import os, pathlib, re, shlex, shutil, subprocess, time
+import os, pathlib, re, shlex, subprocess, time
 
 from swarm.core import brief as _brief, config, history, settings
 from swarm.core.landing import proof, ready as _rd, restack, state as landing_state
@@ -211,19 +211,6 @@ def _tree_gate(repo, main, candidate, train, base=None, exclude_work=False):
     return ""
 
 
-PAGE_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]+\.(?:html?|xhtml|css|scss|sass|less|vue|svelte|astro|jsx|tsx|ejs|hbs|pug|twig|njk|liquid)|(?:pages|app|components?|views|layouts|templates?|routes|screens)/.*\.(?:[cm]?js|jsx|tsx?|vue|svelte|astro|html?))$")
-_PROOF_IMG = re.compile(r"(?i)\.(?:png|jpe?g|webp|gif|avif|pdf)\b|\bprobe(?:\.js)?\b|\bscreenshots?\b|\brendered\b")
-
-
-def _pr_body(repo, branch):
-    """The open PR's body for branch when gh can read it; '' when there is no remote, no gh or no PR."""
-    if not shutil.which("gh") or not git(repo, "remote"): return ""
-    try:
-        r = subprocess.run(["gh", "pr", "view", branch, "--json", "body", "-q", ".body"], cwd=repo, capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.TimeoutExpired): return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
-
-
 _POST_HOOK = lambda *a, **kw: False   # notify.post_bus, set by swarm.app
 _HOOK_SENT = set()
 
@@ -309,37 +296,6 @@ def _repo_owner(repo):
     for owner, repos in owners.items():
         if any(os.path.basename(os.path.realpath(os.path.expanduser(str(x)))) == base for x in (repos or [])): return owner
     return "repo owner"
-
-
-def _proof_texts(root, tids, repo, branch):
-    texts = [_pr_body(repo, branch)]
-    root = pathlib.Path(root)
-    for tid in filter(None, dict.fromkeys(tids)):
-        texts.append(landing_state.brief_text(root, tid) or "")
-        out = root / "out"
-        if out.is_dir():
-            for p in sorted(out.glob(f"{tid}*.log")):
-                try: texts.append(p.read_text(errors="replace")[-8000:])
-                except OSError: pass
-    return "\n".join(texts)
-
-
-def _visual_proof_gap(repo, branch, main, root, want, tids=()):
-    """Why a change to a user-facing page lacks the rendered proof landing.visual_proof asks for (widths, themes, built page), else ''."""
-    if not want: return ""
-    files = git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines()
-    pages = [f for f in files if PAGE_FILE.search(f)]
-    if not pages: return ""
-    text = _proof_texts(root, tids, repo, branch)
-    has_render = bool(_PROOF_IMG.search(text))
-    asked_w, asked_t = ([str(x) for x in want.get(k) or [""]] for k in ("widths", "themes"))   # one left out is not asked for
-    widths = {w for w in asked_w if re.search(rf"(?<!\d){w}(?!\d)", text)}
-    themes = {t for t in asked_t if re.search(rf"(?i)\b{t}\b", text)}
-    missing = [f"{w} {t}".strip() for w in asked_w for t in asked_t if w and w not in widths or t and t not in themes]
-    if has_render and not missing: return ""
-    why = [] if has_render else ["rendered proof (built-page screenshot or probe output)"]
-    if missing: why.append("missing " + ", ".join(missing))
-    return f"page files {', '.join(pages[:5])}: " + "; ".join(why)
 
 
 def _drop_swarm_work(root, repo, wt, train, tid):

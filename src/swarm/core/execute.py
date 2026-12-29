@@ -332,6 +332,10 @@ def save_wip(lane, task, tree, why, rc=None, *, resume=True):
     prio = tier_line(task); o = dict(task.get("opts", {})); rows = status_rows()
     if rc == 124 and any(len(c) > 3 and c[3] == "fail rc=124" and _run.base(c[2]) == b for c in rows): o["timeout"] = str(2 * pools.R["lanes"][lane]["time_limit_s"])
     par = f"parallel: {o['parallel']}\n" if o.get("parallel") in ("yes", "no") else ""
+    if out := o.get("output"):
+        p = os.path.realpath(os.path.expanduser(out)); wt = os.path.realpath(path) if path else ""
+        if wt and os.path.isabs(os.path.expanduser(out)) and p.startswith(wt + os.sep):
+            o["output"] = os.path.join(tree[0], os.path.relpath(p, wt))
     keep = "".join(f"{k}: {o[k]}\n" for k in ("output", "check", "review", "campaign", "campaign_from", "timeout", "media", "privacy") if o.get(k))
     if o.get("where") == "host": keep = "where: host\n" + (f"host_why: {o['host_why']}\n" if o.get("host_why") else "") + keep
     if o.get("worktree") or o.get("branch"): keep = f"worktree: {pathlib.Path(path).name}\nbranch: {branch}\n" + keep

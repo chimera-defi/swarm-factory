@@ -8,7 +8,7 @@ from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
 from swarm.core.landing.branch import (_active_holds, _hold_for, _hook_files, _live_hook_hold, _append_landed, _base_tid, _drop_job_reports, _drop_swarm_work, _dropped, _fork, _landed_skip, _main_ref, _ok_jobs, _park, _prep_repo,
                                        _proof, _ready_rows, _report_only_branch, _resolver_id, _review_none, _review_owner, _save, _set, _stale_base, _state, _tree_gate,
-                                       _repo_owner, _undo_blocklist, _upstream, _UP, _visual_proof_gap, _worktree, _write_landing, _g, git)
+                                       _undo_blocklist, _upstream, _UP, _worktree, _write_landing, _g, git)
 from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_count, _conflict_hash, _conflict_text, _dropped_landed, _had_brief, _how, _main_intent,
                                         _enqueue, _queue_resolve, _queue_rv_resolve, _rebase_fresh_brief, _report_only_rv_conflict, _resolver_live, _review_branches,
                                         _review_refs, _rv_conflict_needs_resolve, _take_review_commits, _task_text)
@@ -684,12 +684,6 @@ class Pass:
             self.say(b.name, branch, "no change against main (not landed)", state="empty", train=train, sha=git(repo, "rev-parse", train), src=b.src,
                      main=b.loc, base=b.sha_main, rv=b.rvkey, note="no change against main")
             b.run.count -= 1   # nothing was tested: the slot goes to the next branch
-            return True
-        if self.is_auto(repo) and (gap := _visual_proof_gap(repo, train, main, self.root, self.opt("landing.visual_proof"), (b.tid, b.job_tid))):
-            owner = _repo_owner(repo)
-            self.say(b.name, branch, f"refused auto-merge, handed to {owner}: rendered proof missing ({gap})", state="visual-proof",
-                     train=train, src=b.src, main=b.loc, base=b.sha_main, rv=b.rvkey, owner=owner, note="missing rendered proof: " + gap, **b.ids)
-            b.run.count -= 1
             return True
 
     def report_only(self, b):

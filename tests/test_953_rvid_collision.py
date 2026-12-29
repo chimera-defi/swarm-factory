@@ -164,3 +164,23 @@ def test_review_id_does_not_strip_rq_from_real_job_id(swarm_stack, tmp_path):
     # but a review whose target really is triage in repo_a should still collide in repo_b
     result2 = review_id_collision(st.root, "rv-triage", str(repo_b), str(repo_b))
     assert "collides with triage" in result2, result2
+
+
+def test_review_retry_tail_matches_a_family_whose_own_name_ends_in_a_retry_suffix():
+    from swarm.core import paths
+    for fam in ("job-r2", "job-rq", "job-cont", "job-retry", "job-again2", "job-nodiff"):
+        for tail in ("-rq", "-rq-rq", "-rq-retry", "-rq-cont"):
+            rid = f"rv-{fam}{tail}"
+            assert paths.review_stem_matches(rid, fam), rid
+            assert paths.review_retry_tail(rid, fam) == tail, (rid, fam)
+
+
+def test_review_retry_id_never_emits_a_double_dash_for_a_trailing_dash_family():
+    from swarm import cli as sw
+    from swarm.core import paths
+    rid = paths.review_retry_id("job-")
+    assert rid == "rv-job-rq" and "--" not in rid and not sw.id_err(rid), (rid, sw.id_err(rid))
+    for fam in ("job-", "a" * 74 + "-bb"):
+        rid = paths.review_retry_id(fam)
+        assert not sw.id_err(rid), (fam, rid)
+        assert paths.review_stem_matches(rid, fam) and paths.review_retry_tail(rid, fam) == "-rq", (fam, rid)

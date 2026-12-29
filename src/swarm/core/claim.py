@@ -106,11 +106,6 @@ def parallel_repo(cwd):
         if os.path.realpath(xp) in dirs: return True
     return False
 
-def parallel_max():
-    """Per-repo cap on concurrent worktree builds from the routing repos.parallel_max setting (default 4)."""
-    try: return max(1, int(pools.R.get("repos", {}).get("parallel_max", 4)))
-    except (TypeError, ValueError): return 4
-
 def parallel_task(task):
     """True when a build brief in this git repo runs in its own worktree by default; rv and parallel: no opt out."""
     if task["id"].startswith("rv") or task.get("opts", {}).get("parallel") == "no": return False
@@ -144,17 +139,10 @@ def repo_slot(cwd, rv, opts, stem):
     elif par: key = f"parallel#{cwd}\0{stem}"
     return par, key
 
-def _cap_reason(cwd, rv, par, key, opts, keys, rv_cap=False):
+def _cap_reason(cwd, rv, par, key, opts, keys):
+    if rv or par: return ""
     if cwd in _run.SHARED or (opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run")): return ""
-    pcount = sum(k.startswith(f"parallel#{cwd}\0") for k in keys)
-    if rv:
-        n = keys.count(key)
-        return f"repo cap {n}/2" if rv_cap and n >= 2 else ""
-    if par:
-        if keys.count(cwd) >= 1: return "repo cap 1/1"
-        pm = parallel_max()
-        return f"repo cap {pcount}/{pm}" if pcount >= pm else ""
-    n = keys.count(key) + pcount
+    n = keys.count(key)
     return f"repo cap {n}/1" if n >= 1 else ""
 
 def _overlap_reason(cwd, rv, opts, body, own, taken=None):
@@ -163,7 +151,7 @@ def _overlap_reason(cwd, rv, opts, body, own, taken=None):
     return f"overlap {hit[1]} with {hit[0]}" if hit[0] else ""
 
 def repo_block_reason(cwd, rv, par, key, opts, body, fname):
-    """Why this repo's rules stop the brief now ("" when free): repo cap (parallel_max, serial 1) or write-set overlap; a review only reads, in its own worktree."""
+    """Why this repo's rules stop the brief now ("" when free): one writer in this checkout, or a write-set overlap. A review only reads. A worktree job is not capped."""
     if not rv:
         if _cap_reason(cwd, rv, par, key, opts, _run.running): return "repo cap"
         if _overlap_reason(cwd, rv, opts, body, fname): return "write-set overlap"
@@ -346,7 +334,7 @@ def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     rv = tid.startswith("rv")
     par, key = repo_slot(cwd, rv, opts, tid)
     keys = list(_run.running) if keys is None else keys
-    if cap := _cap_reason(cwd, rv, par, key, opts, keys, rv_cap=True): return cap
+    if cap := _cap_reason(cwd, rv, par, key, opts, keys): return cap
     if ov := _overlap_reason(cwd, rv, opts, body, tid + ".md", root / "taken"): return ov
     if why := _cooling_reason(tid, base_too=True): return why
     if draining(root): return "hold"

@@ -7,7 +7,7 @@ from swarm.core import prompt as P
 
 def _setup(swarm_stack, tmp_path, monkeypatch):
     monkeypatch.setenv("SWARM_COPY_ACTS", "1")
-    st = swarm_stack({"plain": lane(), "two": lane(gateway="other")}, repos={"parallel": True, "parallel_max": 4})
+    st = swarm_stack({"plain": lane(), "two": lane(gateway="other")}, repos={"parallel": True})
     from swarm import ops_loop  # noqa: F401 (wires the groom)
     from swarm.core import groom
     (st.root / "queue-merged").mkdir(exist_ok=True)

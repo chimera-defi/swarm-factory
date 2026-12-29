@@ -676,6 +676,27 @@ def test_a_repeat_timeout_doubles_the_continuation_timeout(swarm_stack, tmp_path
     assert cont.exists() and "timeout: 120" in cont.read_text()
 
 
+def test_a_cont_brief_maps_its_worktree_output_back_to_the_repo(swarm_stack, tmp_path, fake_bin, monkeypatch):
+    from swarm.core import brief
+    stack = swarm_stack({"free": lane(time_limit_s=60)})
+    root, run = boot(stack, fake_bin)
+    repo = mkrepo(tmp_path / "repo")
+    wt = root / "work" / "t-125"
+    git(repo, "worktree", "add", "-q", "-b", "lane/t-125-swarm", str(wt))
+    (wt / "wip.txt").write_text("partial\n")
+    base = git(repo, "rev-parse", "HEAD").strip()
+    monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    task = {"id": "t-125-cont", "cwd": str(repo), "brief": "Continue t-125.", "opts": {"output": str(wt / "unlanded.md")}, "file": root / "taken" / "t-125-cont.md"}
+    run.save_wip("free", task, (str(repo), str(wt), "lane/t-125-swarm", base), "timed out, continue", rc=124)
+    text = (root / "queue" / "t-125-cont-cont.md").read_text()
+    assert f"output: {repo}/unlanded.md\n" in text and str(wt) not in text
+    new_wt = root / "work" / "t-125-cont-cont"; new_wt.mkdir()
+    (new_wt / "unlanded.md").write_text("report\n")
+    next_task = {"id": "t-125-cont-cont", "cwd": str(repo), "tree": (str(repo), str(new_wt), "lane/t-125-cont-cont-swarm", base),
+                 "opts": brief.options(brief.parse_headers(text)[0]), "t_start": time.time() - 60}
+    assert run.gates.output_gate(next_task, "ok") is None
+
+
 def test_a_job_worktree_is_never_clobbered_and_held_is_never_a_base(swarm_stack, tmp_path, fake_bin):
     stack = swarm_stack(LANES, repos={"parallel": True})
     root, run = boot(stack, fake_bin)

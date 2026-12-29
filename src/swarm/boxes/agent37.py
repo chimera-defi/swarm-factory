@@ -501,12 +501,13 @@ UV_CACHE_DIR = "$HOME/.cache/uv"
 BOOTS = {
     "node": _SU + f"command -v npm >/dev/null || ({_APT} nodejs npm) >/dev/null 2>&1; command -v ffmpeg >/dev/null || ({_APT} ffmpeg) >/dev/null 2>&1; (npx -y playwright install --with-deps chromium) >/dev/null 2>&1",
     "tests": _SU + f"command -v tmux >/dev/null || ({_APT} tmux jq shellcheck) >/dev/null 2>&1",
+    "make": _SU + f"command -v make >/dev/null || ({_APT} make) >/dev/null 2>&1",
 }
 
 
 def kinds(cmd):
     """Bootstrap kinds a run command needs: node/film (node, npx, npm, render, ffmpeg), shell tests (tests/."""
-    return [k for k, pat in (("node", r"\b(node|npx|npm|render|ffmpeg|playwright)\b"), ("tests", r"tests?/|tmux|\btest-")) if re.search(pat, cmd)]
+    return [k for k, pat in (("node", r"\b(node|npx|npm|render|ffmpeg|playwright)\b"), ("tests", r"tests?/|tmux|\btest-"), ("make", r"\bmake\b")) if re.search(pat, cmd)]
 
 
 def manifest_boot(w):

@@ -51,7 +51,7 @@ A lane is one tool plus one model plus one plan.
 | Feature | What it does | How to use it | Default |
 |---|---|---|---|
 | Own worktree per job | Git builds default to a worktree on `lane/<id>-swarm`. | header `cwd:` points at your repo | on |
-| Several builds per repo | Builds in one repo run at the same time. Jobs with overlapping declared or inferred writes wait. | `repos.parallel`, `repos.parallel_max` (4); header `parallel: no` opts out | optional |
+| Several builds per repo | Builds in one repo run at the same time, each in its own worktree. Jobs with overlapping declared or inferred writes wait. One writer at a time uses a checkout that is not a worktree. | `repos.parallel`; header `parallel: no` opts out | optional |
 | Local container sandbox | Runs jobs in a container on Docker or rootless Podman, with its own filesystem and limits. | `sandbox.provider: ["docker"]`, built `sandbox.docker.image` ([SANDBOXES.md](SANDBOXES.md)) | optional |
 | SSH sandbox | Runs jobs on a second machine. | `sandbox.ssh` (`host`, `slots`, `port`, `key`, `deny`) | optional |
 | Agent37 sandbox | Runs jobs in rented Agent37 boxes. Needs a key and a balance. | `sandbox.provider` with `"agent37"`, `agent37` section | optional |
@@ -209,7 +209,7 @@ Configure a box (`sandbox.ssh.host` for SSH; `sandbox.provider` for `docker`, `a
 ### Several build jobs per repo
 
 ```json
-"repos": {"parallel": ["/absolute/path/to/repo"], "parallel_max": 4}
+"repos": {"parallel": ["/absolute/path/to/repo"]}
 ```
 
 `parallel: true` turns it on for every repo. Keep your other `repos` keys.

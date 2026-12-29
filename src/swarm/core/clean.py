@@ -433,7 +433,7 @@ def tidy_repos(R=None, extra=(), env=None):
         if top and os.path.realpath(top.strip()) == p: out.add(p)
     if isinstance(repos, dict):
         for k, v in repos.items():
-            if k not in ("workspace", "shared_dirs", "parallel_max"):
+            if k not in ("workspace", "shared_dirs"):
                 for x in vals(v): add(x)
         if ws: add(ws)
         if not out and ws and os.path.isdir(ws) and not os.path.islink(ws):

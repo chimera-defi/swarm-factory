@@ -771,7 +771,7 @@ def configured_repos(root):
     ws = os.path.expanduser(str(repos.get("workspace", "") or "")) if isinstance(repos, dict) else ""
     if isinstance(repos, dict):
         for key, vals in repos.items():
-            if key in ("workspace", "shared_dirs", "parallel_max"): continue
+            if key in ("workspace", "shared_dirs"): continue
             for x in ([vals] if isinstance(vals, str) else vals if isinstance(vals, (list, tuple)) else []): add(x, ws)
     landing = r.get("landing") if isinstance(r, dict) else {}
     if isinstance(landing, dict):

@@ -317,42 +317,6 @@ def artifact_warning(text):
     if not m: return ""
     return f"warning: brief links {m.group(0)}: a swarm job has no Claude sign-in and cannot open it; save the page's text or a screenshot to a file and name that path"
 
-def _r45_advisor_warning(text):
-    if re.search(r"second opinion|design (?:decision|fork)|re-?architect", text or "", re.I) and "advisor" not in (text or "").lower():
-        return "warning: rule 45 design fork without a named advisor; get a second opinion before deciding"
-    return ""
-
-def _r68_redesign_warning(text):
-    if re.search(r"re-?architecture|redesign", text or "", re.I):
-        t = (text or "")
-        gains = re.search(r"module[ -]by[ -]module|gains?", t, re.I)
-        features = re.search(r"feature", t, re.I)
-        if not (gains and features):
-            return "warning: rule 68 redesign brief without module-by-module gains and feature list; present the redesign and clear pending work first"
-    return ""
-
-def _r13_fork_decider_warning(text):
-    if re.search(r"decide (?:whether|if) (?:to )?(?:use|kill|resize|park|wait)", text or "", re.I) and "decider" not in (text or "").lower():
-        return "warning: rule 13 decision fork in the brief without the decider subagent; send use/kill/size/wait forks to decider and keep your own context for briefs"
-    return ""
-
-def _r19_whole_picture_warning(text):
-    if re.search(r"OPERATOR CALL", text or ""):
-        return "warning: rule 19 no OPERATOR CALL boxes; decide, then show the whole picture"
-    if re.search(r"which (?:option|one) (?:do|would|should) (?:you|I)", text or "", re.I):
-        return "warning: rule 19 small choice handed to the operator; decide and show the whole picture together"
-    return ""
-
-def _r29_small_pass_warning(text):
-    if re.search(r"full (?:sweep|matrix|suite|fleet)", text or "", re.I) and not re.search(r"small (?:pass|first)|first pass", (text or ""), re.I):
-        return "warning: rule 29 full sweep without a small first pass; equal settings for every model and one small pass first"
-    return ""
-
-def _r38_one_hop_warning(text):
-    if re.search(r"progress note|send .{0,20}ack|relay (?:through|via) co-?orch", text or "", re.I):
-        return "warning: rule 38 one hop only; owners report straight, no relays, no progress notes or acks"
-    return ""
-
 def cwd_repo_warning(tid, h, text):
     """Warn (never refuse) when a build brief's cwd is not a git checkout and it names no output: file."""
     cwd = (h.get("cwd") or "").strip()
@@ -1282,7 +1246,7 @@ def cmd_add(a):
                     f"(cwd {held[1].get('cwd') or 'unknown'}, by {held[1].get('by') or 'unknown'}); use a new id")
     if why := _queue.review_id_collision(ROOT, tid, (h.get("cwd") or "").strip(), (h.get("repo") or "").strip()): errs.append(why)
     if tid.startswith(("rv-", "rv2-")):
-        scope = tid.split("-")[0] if (_config.review_rule()[0] or _reviews.ADVERSARIAL_QUESTION in text) else ""
+        scope = tid.split("-")[0] if _config.review_rule()[0] else ""
         seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), scope)
         sha = _brief.review_sha(text)
         if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)):
@@ -1295,9 +1259,7 @@ def cmd_add(a):
     if twin := queued_twin(h, body, tid): errs.append(f"same cwd, headers and task text as queued/taken brief {twin}; not queued")
     if dup := dup_of(h.get("cwd", ""), body, ROOT): print(f"warning: same cwd and opening lines as {dup}; queue only if this is a new task")
     warnings = (cwd_repo_warning(tid, h, text), pin_warning(h), where_host_warning(tid, h, body), artifact_warning(text), _brief.deliverable_warning(text),
-                _brief.host_data_warning(text), _brief.private_host_warning(text), ask_warning(tid, h, text),
-                _r45_advisor_warning(text), _r68_redesign_warning(text), _r13_fork_decider_warning(text),
-                _r19_whole_picture_warning(text), _r29_small_pass_warning(text), _r38_one_hop_warning(text))
+                _brief.host_data_warning(text), _brief.private_host_warning(text), ask_warning(tid, h, text))
     for w in filter(None, warnings): print(w)
     if tid.startswith(("rv", "rv2")) and _reviews._RETRY_ROUND.search(tid):
         sibs = _reviews.running_review_siblings(tid, cwd0 or "", ROOT)

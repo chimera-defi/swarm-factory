@@ -17,9 +17,10 @@ _RV_RETRY = re.compile(r"-rq(?:-rq|-retry|-cont)*$")
 
 
 def review_retry_id(fam, n=1):
-    """rv-<fam>-rq*n inside cli.py's id rule: a long family is cut only as far as the id rule needs."""
+    """rv-<fam>-rq*n inside cli.py's id rule: a long family is cut only as far as the id rule needs; a trailing dash is dropped so the id never reads '--'."""
     suffix = "-rq" * n
-    return f"rv-{fam[:max(1, MAX_ID - len('rv-') - len(suffix))]}{suffix}"
+    base = fam[:max(1, MAX_ID - len('rv-') - len(suffix))].rstrip("-")
+    return f"rv-{base or 'x'}{suffix}"
 
 
 def _review_core(stem, prefix="rv-"):
@@ -31,10 +32,15 @@ def _review_core(stem, prefix="rv-"):
 
 def review_retry_tail(stem, fam, prefix="rv-"):
     """The retry tail of a review id of fam (rv-fam-rq...), or "" when stem is not that retry; a truncated retry of a long fam matches too."""
+    if stem.startswith(prefix):
+        rest = stem[len(prefix):]
+        if rest.startswith(fam) and _RV_RETRY.fullmatch(rest[len(fam):]): return rest[len(fam):]
     core, tail = _review_core(stem, prefix)
     if core is None or not core or not _RV_RETRY.fullmatch(tail): return ""
     if core == fam: return tail
-    if fam.startswith(core) and len(core) == max(1, MAX_ID - len(prefix) - len(tail)): return tail
+    keep = max(1, MAX_ID - len(prefix) - len(tail))
+    base = fam[:keep].rstrip("-") or "x"
+    if core == base: return tail
     return ""
 
 

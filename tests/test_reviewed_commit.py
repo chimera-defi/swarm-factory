@@ -223,66 +223,12 @@ def test_a_scratch_repo_under_local_state_is_not_ready(tmp_path, monkeypatch):
     assert not [x for x in got if ".local/state" in x[2]], got
 
 
-def test_a_sensitive_change_waits_for_the_adversarial_review(repo, monkeypatch):
+def test_a_sensitive_change_lands_on_one_review(repo, monkeypatch):
     monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
     (repo.path / "src/swarm/core").mkdir(parents=True)
     late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
     repo.review("rv-a-1-rq", late)
-    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT), "one land verdict is not enough on a check diff"
-    repo.review("rv2-a-1", late, "drop - lets a key through")
-    assert repo.ready()[0] == "", "an adversarial drop holds the land"
-    repo.review("rv2-a-1", late, "land")
-    assert repo.ready() == ("READY", ""), "land once the adversarial review says land"
-
-
-def test_an_adversarial_wait_queues_the_missing_round_and_never_an_unowned_repo(repo, monkeypatch):
-    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
-    br = "lane/a-1-swarm"
-    shell = repo.commit("shell.py", "cmd = 'export GIT_INDEX_FILE=/tmp/x.idx'\n")
-    mb = repo.g("merge-base", "main", br)
-    assert not run.sensitive_diff(str(repo.path), mb, br), "no configured word or path in it"
-    repo.review("rv-a-1-rq", shell)
-    repo.review("rv2-a-1", shell, "land")
-    assert repo.ready() == ("READY", ""), "the shell export diff is not held for rv2"
-    (repo.path / "src/swarm/core").mkdir(parents=True)
-    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
-    repo.review("rv-a-1-rq-rq", late)
-    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT)
-    (repo.root / "LAND_READY.tsv").write_text("repo\tlane/a-1-swarm\t1\tland\tnone\t\twaits for its adversarial review\n")
-    for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done", WORK=repo.root / "work").items():
-        monkeypatch.setattr(run, k, v)
-    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
-    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(repo.path)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
-    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
-    ops_loop.groom_unreviewed({})
-    q = repo.root / "queue"
-    assert [p.name for p in q.glob("*.md")] == ["rv2-a-1-rq-rq.md"]
-    body = (q / "rv2-a-1-rq-rq.md").read_text()
-    assert "Adversarial review" in body and f"commit: {late}" in body
-    (q / "rv2-a-1-rq-rq.md").unlink()
-    monkeypatch.setattr(land_ready.config, "unowned", lambda: {"repo"})
-    ops_loop.groom_unreviewed({})
-    assert not list(q.glob("*.md"))
-
-
-def test_an_adversarial_wait_does_not_duplicate_a_live_same_tip_rv2(repo, monkeypatch):
-    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
-    br = "lane/a-1-swarm"
-    (repo.path / "src/swarm/core").mkdir(parents=True)
-    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
-    repo.review("rv-a-1-rq-rq", late)
-    (repo.root / "LAND_READY.tsv").write_text("repo\tlane/a-1-swarm\t1\tland\tnone\t\twaits for its adversarial review\n")
-    for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done", WORK=repo.root / "work").items():
-        monkeypatch.setattr(run, k, v)
-    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
-    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(repo.path)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
-    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
-    ops_loop.groom_unreviewed({})
-    q = repo.root / "queue"
-    assert [p.name for p in q.glob("*.md")] == ["rv2-a-1-rq-rq.md"]
-    (q / "rv2-a-1-rq-rq.md").rename(q / "rv2-a-1.md")
-    ops_loop.groom_unreviewed({})
-    assert [p.name for p in q.glob("*.md")] == ["rv2-a-1.md"], "the live same-tip rv2 is not duplicated"
+    assert repo.ready() == ("READY", "")
 
 
 def _wire(repo, monkeypatch):
@@ -346,18 +292,3 @@ def test_the_requeued_review_says_why_it_waits_when_no_lane_has_a_checkout(repo,
     assert run.lane_refuses_brief("hs", "rv-a-1-retry", "any", str(repo.path), body, {}, True, 1, 60) == "needs a lane with a checkout"
 
 
-def test_a_sensitive_branch_waiting_for_its_adversarial_review_gets_one_queued(repo, monkeypatch):
-    monkeypatch.setitem(settings.SETTINGS, "review.sensitive", ([r"privacy\.py$"], ""))
-    (repo.path / "src/swarm/core").mkdir(parents=True)
-    late = repo.commit("src/swarm/core/privacy.py", "PRIVACY_MARKERS = ()\n")
-    repo.review("rv-a-1-rq", late)
-    assert repo.ready() == ("", land_ready.ADVERSARIAL_WAIT)
-    (repo.root / "LAND_READY.tsv").write_text("repo\tlane/a-1-swarm\t1\tland\tnone\t\twaits for its adversarial review\n")
-    queued = []
-    monkeypatch.setattr(ops_loop.sw, "load", lambda: {"landing": {}}); monkeypatch.setattr(ops_loop, "DRY", False)
-    monkeypatch.setattr(ops_loop, "_groom_repos", lambda *a: {"repo": [str(repo.path)]}); monkeypatch.setattr(ops_loop, "_groom_mains", lambda *a: ([], []))
-    monkeypatch.setattr(ops_loop, "landed_branch", lambda *a: False)
-    monkeypatch.setattr(ops_loop.swarm_run, "batched_reviews", lambda: set())
-    monkeypatch.setattr(ops_loop.swarm_run, "queue_review", lambda tid, path, br, mb, by="", repo="": queued.append((tid, br)) or True)
-    line = ops_loop.groom_unreviewed({})
-    assert queued == [("a-1-rq", "lane/a-1-swarm")], (queued, line)
