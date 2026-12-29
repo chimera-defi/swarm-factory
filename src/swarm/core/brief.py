@@ -104,7 +104,7 @@ def allowed_text(text):
 
 FILE_TOKEN = re.compile(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+(?![\w/])")   # "~/.local/share/x" is no file "~/.local"
 WRITE_VERBS = re.compile(r"(?i)\b(?:edit\w*|chang\w+|modif\w*|add(?:s|ing)?(?:\s+to)?|fix(?:es|ing)?\s+in|patch\w*|writ(?:e|es|ing|ten))\b(?![._\w/])")
-READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?(?!\s+(?:in|for|that|which)\b)|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?)\b(?![._\w/])")
+READ_VERBS = re.compile(r"(?i)\b(?:read(?:s|ing)?|verif(?:y|ies|ying)|test(?:s|ing)?(?!\s+(?:in|for|that|which)\b)|see(?:s|ing)?|cit(?:e|es|ing)|check(?:s|ing)?|run(?:s|ning)?)\b(?![._\w/])")
 # a verb after a negation: up to 3 words on, or a noun ("never carry a return across a seg change") up to the next comma
 NEGATED = re.compile(r"(?i)\b(?:no|not|never|without|avoid(?:s|ing)?|don'?t|doesn'?t|mustn'?t|cannot|can'?t)\b(?:(?:\W+\w+){0,3}\W*|[^,;:]*\b(?:an?|the|any|or|each|every)\s+(?:\w+\s+)?)$")
 HAS_NOUN = re.compile(r"(?i)\b(?:has|have|had|holds?|contains?|carr(?:y|ies)|includes?)\s+(?:an?|the|this|that|its|your)\s+$")   # "main already has the change" states a fact, "make the change" is a write
@@ -113,7 +113,7 @@ def _file_tokens(text):
     files = set()
     for tok in FILE_TOKEN.findall(text or ""):
         tok = tok.strip(".,;:()[]{}\"'`"); tok = tok[2:] if tok.startswith("./") else tok
-        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$", tok): files.add(tok)   # "1.day" and "127.0.0.1" are no files
+        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$|(?:FILE|ID|NAME)\.[a-z]+$", tok): files.add(tok)   # "1.day", "127.0.0.1" and the placeholder "FILE.blood" are no files
     return files
 
 def _intent_line_tokens(line):
