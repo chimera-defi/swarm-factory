@@ -113,3 +113,19 @@ def test_swarm_full_says_why_running_can_exceed_the_total(tmp_path, monkeypatch)
     conf = {"lanes": {"a": {"tool": "opencode", "cap": 6}, "b": {"tool": "opencode", "cap": 3}}, "schedule": {"total": 5}}
     line = _line(tmp_path, monkeypatch, conf, {"a": 4, "b": 3})
     assert line == "held: host load 0, boxes 1/49 busy, swarm full 7/5 (2 over schedule.total: jobs that started before a cap/total change or reattached boxes)", line
+
+
+def test_box_work_waiting_on_after_or_full_box_lanes_is_not_blamed_on_load(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}, "h": {"tool": "opencode", "cap": 1}}, "schedule": {"total": 10}}
+    (tmp_path / "live").mkdir(); (tmp_path / "queue").mkdir()
+    (tmp_path / "queue" / "next.md").write_text("cwd: /r\nlane: any\nafter: first\nDo it.\n")
+    (tmp_path / "queue" / "plain.md").write_text("cwd: /r\nlane: any\nDo it.\n")
+    monkeypatch.setattr(cli, "runner", lambda: types.SimpleNamespace(
+        host_only=lambda *a: False, queued_block=lambda p, root=None: "", after_block=lambda tid, ids: "wait",
+        box_block_reason=lambda c: "host only" if c == "h" else ""))
+    monkeypatch.setattr(cli.offload, "boxes_configured", lambda: True)
+    monkeypatch.setattr(cli, "host_held", lambda root: True)
+    monkeypatch.setattr(cli, "running_by_lane", lambda c, root: {"a": 1})
+    monkeypatch.setattr(cli.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="/r"))
+    monkeypatch.setattr(cli.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
+    assert cli.host_hold_line(conf, tmp_path, {}).endswith(", nothing waits for load: 1 on full lanes, 1 on repo limits")

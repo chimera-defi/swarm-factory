@@ -921,8 +921,11 @@ def host_hold_line(conf, root, queued, run=None):
                 if blocked and not blocked.startswith("hold"): repo += 1; continue   # a repo cap or an overlap holds it, not a box; take() caps no review
                 cands = [want] if want in lanes_conf else lanes
                 room = [c for c in cands if c not in lanes_conf or lanes_conf[c].get("cap") is None or run.get(c, 0) < (lanes_conf[c].get("cap") or 0)]
+                if opts.get("after") and R.after_block(p.stem, opts["after"]): repo += 1; continue   # waits for its job, not for the load
+                boxed = bool(top) and not R.host_only(p.stem, opts, cwd, body)
+                if boxed and (why := getattr(R, "box_block_reason", None)): room = [c for c in room if not why(c)]   # a free host-only lane is no room for box work
                 if not room: full += 1; continue
-                if top and not R.host_only(p.stem, opts, cwd, body): box += 1
+                if boxed: box += 1
                 else: host += 1
             except Exception: continue
         if (full or repo) and not host and not box: return f"{base}, nothing waits for load: {full} on full lanes, {repo} on repo limits"
