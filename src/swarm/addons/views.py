@@ -51,6 +51,30 @@ def job_list(root):
     return out + [{"id": tid, "lane": c[1], "state": "dropped", "wait": None, "run": None, "by": None} for tid, c in rows.items() if c[3] == "dropped" and tid not in seen]
 
 
+def mine_lines(root, who, now=None):
+    """One line per queued, running or done brief whose by: header names the caller: id, state, lane, age."""
+    root, now, who = pathlib.Path(root), time.time() if now is None else now, (who or "").strip().lower()
+    if not who: return []
+    rows, out = _history.latest_rows_all(root), []
+    for d, state in (("queue", "queued"), ("taken", "running"), ("done", "done")):
+        for p in sorted((root / d).glob("*.md")) if (root / d).exists() else []:
+            try: text = p.read_text(errors="replace")
+            except OSError: continue
+            h = _brief.parse_headers(text)[0]
+            by = (h.get("by") or "").strip().lower()
+            if not by or (_history.owner_part(by) != _history.owner_part(who) and by != who): continue
+            tid = p.stem
+            lane = h.get("lane") or (rows.get(tid) or ["-", "-"])[1] or "any"
+            if state == "running":
+                try: at = float((root / "live" / f"{tid}.start").read_text().strip())
+                except (OSError, ValueError): at = p.stat().st_mtime
+            elif state == "done":
+                c = rows.get(tid); at = (_history.row_stamp(c)[0] if c else None) or p.stat().st_mtime
+            else: at = p.stat().st_mtime
+            out.append((tid, state, lane, max(0, int((now - at) / 60))))
+    return out
+
+
 def queue_counts(root, repo_of):
     """Print queued-brief counts grouped by raw by header, extracted owner, repo and lane."""
     counts, repos = collections.Counter(), {}
@@ -663,7 +687,7 @@ def _section(name, measure, entries, telemetry, flagged=None, now=None, cache=No
     merged_jobs = len(landed)
     deletions = sum(_unnamed_deletions(e) for e in landed)
     flag = (lambda e: bool(flagged(e))) if flagged else (lambda e: False)
-    return {"name": name, "measure": measure, "jobs": jobs, "merged_jobs": merged_jobs,
+    return {"name": name, "measure": measure, "jobs": jobs, "merged_jobs": merged_jobs, "flagged": sum(1 for e in entries if flag(e)),
             "flagged_share": round(sum(1 for e in entries if flag(e)) / jobs, 3) if jobs else None, "landed_share": round(len(landed) / jobs, 3) if jobs else None,
             "fix_or_revert_24h": _fix_or_revert(telemetry, landed, cache) if landed else None,
             "fresh_tokens_per_landed_job": fresh_point, "mature_jobs": len(mature), "mature_landed_share": round(_share(mvals), 3) if mvals else None,
@@ -692,9 +716,23 @@ def _job_receipts(out_dir, cutoff):
                 yield rec
 
 
-def _window_scope(window, lane):
-    ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
-    cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
+def _since_epoch(since):
+    """Unix epoch for an ISO date or timestamp (naive means UTC); '' / None means no cutoff."""
+    if not since: return None
+    t = str(since).strip()
+    if t.endswith("Z"): t = t[:-1] + "+00:00"
+    try: d = dt.datetime.fromisoformat(t)
+    except ValueError: raise ValueError(f"--since {since!r} must be YYYY-MM-DD or an ISO timestamp")
+    if d.tzinfo is None: d = d.replace(tzinfo=dt.timezone.utc)
+    return d.timestamp()
+
+
+def _window_scope(window, lane, since=None):
+    if since:
+        cutoff = _since_epoch(since)
+    else:
+        ago = {"24h": dt.timedelta(hours=24), "7d": dt.timedelta(days=7)}.get(window)
+        cutoff = (dt.datetime.now(dt.timezone.utc) - ago).timestamp() if ago else None
     lane_want = lane if lane not in (None, "any", "all", "*") else None
     return cutoff, lane_want
 
@@ -712,8 +750,8 @@ def _receipt_rows(out_dir, by_job, cutoff, lane_want, keep=None):
     return rows
 
 
-def hooks_stats(telemetry, window="24h", lane=None):
-    """Per-check and per-template-version sections read from job receipts (out/<job>.json) joined to telemetry jobs."""
+def hooks_stats(telemetry, window="24h", lane=None, since=None):
+    """Per-check and per-template-version sections read from job receipts (out/<job>.json) joined to telemetry jobs; since (ISO date/timestamp) overrides the window."""
     from swarm.hooks import load_checks
     root = pathlib.Path(telemetry.ROOT); out_dir = root / "out"
     try:
@@ -723,7 +761,7 @@ def hooks_stats(telemetry, window="24h", lane=None):
     except Exception: rows = []
     by_job = {}
     for rid, job, ln, ended, landed, tf, to in rows: by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=(tf or 0) + (to or 0))
-    cutoff, lane_want = _window_scope(window, lane)
+    cutoff, lane_want = _window_scope(window, lane, since)
     entries = []
     for rec, job, ln, row, ended in _receipt_rows(out_dir, by_job, cutoff, lane_want):
         entries.append(dict(job=job, lane=ln, rid=row.get("rid"), ended=ended, landed=bool(row.get("landed", 0)), fresh=row.get("fresh", 0), hooks=rec.get("hooks") or {},
@@ -774,8 +812,8 @@ def _preflight_base(job):
     return job
 
 
-def preflight_stats(telemetry, window="24h", lane=None):
-    """Per pre-flight arm: jobs, landed, fresh tokens per landed job (reviews and retries in the same base counted), failures by check, repairs that worked."""
+def preflight_stats(telemetry, window="24h", lane=None, since=None):
+    """Per pre-flight arm: jobs, landed, fresh tokens per landed job (reviews and retries in the same base counted), failures by check, repairs that worked; since (ISO date/timestamp) overrides the window."""
     root = pathlib.Path(telemetry.ROOT); out_dir = root / "out"
     try:
         con = telemetry.connect(ro=True)
@@ -784,7 +822,7 @@ def preflight_stats(telemetry, window="24h", lane=None):
     except Exception: rows = []
     by_job = {}
     for rid, job, ln, ended, landed, fresh in rows: by_job[(job, ln)] = dict(rid=rid, ended=ended, landed=bool(landed), fresh=fresh)
-    cutoff, lane_want = _window_scope(window, lane)
+    cutoff, lane_want = _window_scope(window, lane, since)
     entries = []
     keep = lambda rec: isinstance(rec.get("preflight"), dict) and rec["preflight"].get("arm") in ("on", "control")
     for rec, job, ln, row, ended in _receipt_rows(out_dir, by_job, cutoff, lane_want, keep=keep):
@@ -823,8 +861,8 @@ def preflight_stats(telemetry, window="24h", lane=None):
     return out
 
 
-def stats_view(telemetry, sumcols, window, lane, lever):
-    """The article numbers as one JSON object: settings_summary rows plus finished attempts split by result."""
+def stats_view(telemetry, sumcols, window, lane, lever, since=None):
+    """The article numbers as one JSON object: settings_summary rows plus finished attempts split by result; since (ISO date/timestamp) filters check receipts."""
     cond, args = [], []
     for col, v in (("win", None if window == "all" else window), ("lane", lane), ("lever", LEVERS.get(lever, lever))):
         if v: cond.append(col + "=?"); args.append(v)
@@ -842,9 +880,9 @@ def stats_view(telemetry, sumcols, window, lane, lever):
         except Exception as e: out["results"] = {"error": f"{type(e).__name__}: {e}"}
         try: out["success_by_day"] = telemetry.success_by_day(lane=lane, days=7)
         except Exception as e: out["success_by_day"] = {"error": f"{type(e).__name__}: {e}"}
-        try: out["checks"], out["templates"] = hooks_stats(telemetry, window, lane)
+        try: out["checks"], out["templates"] = hooks_stats(telemetry, window, lane, since)
         except Exception as e: out["checks"], out["templates"], out["hooks_error"] = [], [], f"{type(e).__name__}: {e}"
-        try: out["preflight"] = preflight_stats(telemetry, window, lane)
+        try: out["preflight"] = preflight_stats(telemetry, window, lane, since)
         except Exception as e: out["preflight"] = {"error": f"{type(e).__name__}: {e}"}
     print(json.dumps(out))
 

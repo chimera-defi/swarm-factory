@@ -95,8 +95,10 @@ def brief(env, rid, words, by, stamp):
             f"Move ask {rid} forward{excerpt}. Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"
-            f"Write {out}, at most 20 lines: line 1 is \"CLOSE <receipt token sha:|merge:|bus:>\", \"NEXT <one concrete step, owner>\" or "
-            "\"OPERATOR <exact step>\". If the next step is code or research a swarm job can do, add the full brief for it (cwd: line, lane: any, task). "
+            f"Write {out}, at most 20 lines: line 1 is a fixed field \"CLOSE: <receipt token sha:|merge:|bus:>\", \"NEXT: <one concrete step, owner>\" or "
+            "\"OPERATOR: <exact step>\". Before proposing OPERATOR, check whether an owner or desk already owns the step (the ask row's owner and owes columns, site owners); "
+            "if one does, write NEXT: for that owner instead of an operator step. "
+            "If the next step is code or research a swarm job can do, add the full brief for it (cwd: line, lane: any, task). "
             "Reply with line 1 only.\n")
 
 

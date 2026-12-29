@@ -19,7 +19,7 @@ A brief can ask for a box:
 
     where: sandbox            # box only; never falls back to this machine
     where: sandbox-or-local   # box first, this machine if the box fails
-    run: pytest -q            # the command to run there (needed unless lane: devin)
+    run: pytest -q            # the command to run there (needed unless the lane always runs in a sandbox)
 
 `where: host` pins a job to this machine. The pin may be dropped if nothing in the brief needs this machine.
 
@@ -184,7 +184,7 @@ Install and sign in to the `devin` CLI, then:
       "sandbox": {"provider": ["devin"], "host_repo": "your-org/your-repo", "run_timeout_s": 1800}
     }
 
-Use it with a brief for your Devin lane (`lane: devin` if you named it so) and `where: sandbox`. The swarm keeps one sandbox and reuses it
+Use it with a brief naming the Devin lane (`lane: devin`, unless the host lists it in `brief.ignored_lane_pins`, where the pin runs as `any`) and `where: sandbox`. The swarm keeps one sandbox and reuses it
 while it answers. It cannot delete sandboxes: remove them in Devin yourself. Job environment variables are not
 passed to Devin.
 

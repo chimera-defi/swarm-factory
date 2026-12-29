@@ -530,10 +530,14 @@ def _text_of(tid, base):
     return own
 
 def asker_of(tid, base, failed=False, automated=None, text=None):
-    """Who asked: by: header (dated session names map to their mailbox; -cont inherits base), recorded submitter, else source/repo owner."""
+    """Who asked: notify: header (who to wake), by: header (dated session names map to their mailbox; -cont inherits base), recorded submitter, else source/repo owner."""
     automated = is_automated(tid) if automated is None else automated
-    rec = recorded_of(tid, base)
     text = _text_of(tid, base) if text is None else text
+    if (n := notify_of(text)):
+        clean = _clean(n)
+        got = resolve(clean, "", None, None) if mailboxes() is not None else None
+        return got or clean
+    rec = recorded_of(tid, base)
     if not by_of(text) and (waiter := on_done_who(ROOT, tid, base)): text = f"by: {waiter}\n" + text
     if automated:
         names = [_config.successor(n) for n in (rec, by_of(text)) if n]
@@ -664,9 +668,9 @@ def _line(base, info):
     if info.get("log"): parts.append(f"log={info['log']}")
     if base.startswith("refill-") and info["verdict"] == "ok":   # its asker hears of the check only now
         with contextlib.suppress(OSError):
-            if m := re.search(r"(?m)^output: *(\S+)", brief_text_of(base)): parts.append(f"report={m[1]} (act on its NEXT line)")
-    for rv in (f"rv-{base}", f"rv2-{base}"):
-        if (ROOT / "reports" / f"{rv}.md").exists(): parts.append(f"verdict=reports/{rv}.md")
+            if m := re.search(r"(?m)^output: *(\S+)", brief_text_of(base)): parts.append(f"report={m[1]} (act on its NEXT: line)")
+    for rv in dict.fromkeys((f"rv-{base}", f"rv2-{base}", base if base.startswith(("rv-", "rv2-", "rvb-")) else "")):
+        if rv and (ROOT / "reports" / f"{rv}.md").exists(): parts.append(f"verdict=reports/{rv}.md")
     return " ".join(parts)
 
 DROP_QUIET_PREFIXES = ("superseded-by:", "moved-to:", "dup-of:", "landed:", "carried-by:")
@@ -1055,6 +1059,12 @@ def by_of(text):
     return (m[1].rsplit(":", 1)[-1] or None) if m else None
 
 
+def notify_of(text):
+    """The brief's notify: header (who to wake), owner component; None when absent."""
+    m = re.search(r"(?im)^notify\s*:\s*([\w.:-]+)", (text or "")[:400])
+    return (m[1].rsplit(":", 1)[-1] or None) if m else None
+
+
 def source_of(text):
     """The name on a brief's source:/submitter:/from:/by: line (first 400 characters), or None; by: tool:owner names the owner."""
     m = re.search(r"(?im)^(?:source|submitter|from|by)\s*:\s*([\w.:-]+)", (text or "")[:400])
@@ -1062,8 +1072,8 @@ def source_of(text):
 
 
 def asker(text="", env=None):
-    """Who asked at intake: by: header, else BUS_SENDER, else the crss session env (dated names map to their mailbox)."""
-    if (v := by_of(text)): return v
+    """Who asked at intake: notify: then by: header, else BUS_SENDER, else the crss session env (dated names map to their mailbox)."""
+    if (v := notify_of(text) or by_of(text)): return v
     env = os.environ if env is None else env
     for k in SESSION_ENVS:
         if (v := (env.get(k) or "").strip()): return v

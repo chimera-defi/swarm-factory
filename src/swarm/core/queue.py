@@ -465,7 +465,7 @@ def _draft(st, rows, *, env):
     listing = env.DRAFTS / f"rows-{name}.md"
     if not env.DRY:
         env.DRAFTS.mkdir(parents=True, exist_ok=True); listing.write_text("Eligible repos: " + ", ".join(eligible) + "\n\n" + "\n\n".join(f"{r[0]}: {r[1]}\ncheck: {r[2]}" for r in todo_rows))
-    text = (f"cwd: {env.ROOT}\nlane: {settings.get('refill.lane', config)}\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
+    text = (f"cwd: {env.ROOT}\nlane: {settings.effective_lane(settings.get('refill.lane', config))}\nRead {listing}: scan every open row for its repo and runnable check. For bounded code work (under 20 min) in a listed eligible repo you can "
             f"find under {env.WS} or {env.ROOT}, write {env.DRAFTS}/<row id>.md: line 1 'cwd: <absolute repo path>', line 2 'lane: any', then under 1200 bytes: "
             "the one change, the real end-to-end check command (run it once to see that it exists), and 'Last line: REPORT: sha, check, result'. "
             "Skip rows already fixed, needing a person, or only docs/review/cleanup.\nLast line: REPORT: ids written, ids skipped and why.\n")

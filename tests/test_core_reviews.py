@@ -71,6 +71,22 @@ def test_a_read_only_review_verdict_is_marked_and_still_reads_as_land(swarm_stac
         assert ready.parse_verdict((root / "reports" / "rv-ro.md").read_text()) == ready.parse_verdict(text) != "land", line
 
 
+def test_a_long_review_verdict_is_cut_at_a_word_and_names_its_report(swarm_stack, tmp_path):
+    run, root, _ = _run(swarm_stack, tmp_path)
+    body = "VERDICT: fix first — " + " ".join(f"word{i}" for i in range(60)) + "."
+    (root / "out" / "rv-long.log").write_text(body)
+    got = run.report_review({"id": "rv-long"}, "rv-long.log")
+    assert len(got) <= 201 and got.endswith("…"), got
+    assert got.split()[-2] in body.split(), "a cut verdict must not end mid-word"
+    from swarm.core import notify
+    old = notify.ROOT; notify.ROOT = root
+    try:
+        line = notify._line("rv-long", {"verdict": "reviewed", "detail": got})
+    finally:
+        notify.ROOT = old
+    assert "verdict=reports/rv-long.md" in line, line
+
+
 def test_a_continuation_starts_from_the_saved_branch_not_main(swarm_stack, tmp_path):
     run, _, repo = _run(swarm_stack, tmp_path)
     base = git(repo, "rev-parse", "HEAD").strip()
@@ -333,6 +349,9 @@ def test_superseded_first_review(swarm_stack, tmp_path, monkeypatch):
         assert skip() is None
     ledger.write_text("lane/old-swarm\tsuperseded-by:new\tnew\n")
     assert skip(fresh=False) == skip() == "review target superseded"
+    ledger.write_text("old\tsuperseded-by:new\tnew\n")   # a dropped.tsv row keyed by the job id (not the branch) counts too
+    assert skip() == "review target superseded"
+    ledger.write_text("lane/old-swarm\tsuperseded-by:new\tnew\n")
     assert skip("rv2-old") is None
     monkeypatch.setitem(run.pools.R, "tuning", {"skip_superseded_reviews": False})
     assert skip(fresh=False) is None

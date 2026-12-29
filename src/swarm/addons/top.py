@@ -66,6 +66,10 @@ def host_load(root):
     return dict(load1=load[0], load5=load[1], cores=os.cpu_count() or 1, mem_free_mb=mem, disk_used_pct=100 * disk.used / disk.total)
 
 
+
+from .pulse import cpu_procs
+
+
 def outcomes(con, since, until):
     jobs, ok, landed, tokens = con.execute("SELECT count(*), 100.0*avg(coalesce(success,ok)), coalesce(sum(landed),0), sum(coalesce(tok_in_fresh,0)+coalesce(tok_output,0)) FROM jobs WHERE ended>=? AND ended<?", (since, until)).fetchone()
     return dict(jobs=jobs, ok_pct=ok, landed=landed, fresh_tok_per_land=tokens / landed if landed and tokens else None)
@@ -341,7 +345,9 @@ def render(d, color=False, width=100, clock=None):
     for name, k in (("Slots used while work waits", "slots"), ("Work run off this host", "offload")):
         v = d[k]; low = v["h1"] is not None and v["target"] and v["h1"] < v["target"]
         line(f"  {name:38}{_n(v['h1'], '{:.0f}%'):>6}{_n(v['h24'], '{:.0f}%'):>8}{_n(v['target'] or None, '{:.0f}%'):>9}", "33" if low else None)
-    if d["offload"]["host_reasons"]: line("  ran here (24h): " + "; ".join(f"{w} {n}" for w, n in d["offload"]["host_reasons"]))
+    if d["offload"]["host_reasons"]:
+        line("  ran here (24h): " + "; ".join(f"{w} {n}" for w, n in d["offload"]["host_reasons"]))
+        line("  ids: swarm sql \"SELECT j.job, coalesce(s.host_reason,'') why FROM jobs j LEFT JOIN job_settings s ON s.id=j.id WHERE j.where_run='host' AND j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-24 hours')\"" )
     title("LANES            run/cap  queued  quota used")
     quiet = []
     try: now = dt.datetime.strptime(d["at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)

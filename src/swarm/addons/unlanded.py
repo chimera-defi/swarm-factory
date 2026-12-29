@@ -80,6 +80,17 @@ def _same_subject_and_author_every_commit(repo, main_sha, tip):
     return bool(mine) and all(m in ids for m in mine)
 
 
+def _repo_name(repo):
+    return os.path.basename(str(repo).rstrip("/"))
+
+
+def _repo_match(path, repo):
+    """True when path is the repo named by --repo (basename, or the real path for a path argument)."""
+    if not repo: return True
+    if "/" not in repo: return _repo_name(path) == repo
+    return os.path.realpath(path) == os.path.realpath(os.path.expanduser(repo))
+
+
 def _checkout(cache, cwd):
     """The git common-dir parent of cwd, i.e. the repo a worktree belongs to."""
     if cwd not in cache:
@@ -202,7 +213,7 @@ class _RepoScan:
         return None
 
 
-def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_cache=None):
+def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_cache=None, repo=None):
     """Build jobs that ended ok with a commit after_h to days ago whose work main does not hold (core.landing.proof.done_gaps).
     Git takes tens of seconds, so last (the tick state's copy of the previous answer) is reused for every_s. Rows the ledger
     marks landed, and jobs an earlier count found on main, are not re-read. Not counted: jobs that rebase, review or land another job's
@@ -237,11 +248,12 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_ca
         try: cwd = re.search(r"^cwd:\s*(\S+)", (pathlib.Path(root) / "done" / f"{job}.md").read_text(errors="replace"), re.M)[1]
         except (OSError, TypeError): unread += 1; continue
         if not_landable(cwd): continue
-        if repo := checkout(cwd): todo[job, sha] = [repo]
+        if found_repo := checkout(cwd):
+            if _repo_match(found_repo, repo): todo[job, sha] = [found_repo]
         else: gone.append((job, sha))
     if gone:
         scratch = os.path.realpath(root) + os.sep   # review clones under the swarm root are not where work lands
-        known = {r for d in archive.configured_repos(root) if (r := checkout(d)) and not os.path.realpath(r).startswith(scratch)}
+        known = {r for d in archive.configured_repos(root) if (r := checkout(d)) and not os.path.realpath(r).startswith(scratch) and _repo_match(r, repo)}
         held = {r: proof.revs(r, [sha for _, sha in gone]) for r in sorted(known)}
         for job, sha in gone:
             if hits := [r for r in held if sha in held[r]]: todo[job, sha] = hits
@@ -250,7 +262,7 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_ca
     scans, grouped = {}, {}
     for (job, sha), where in todo.items():
         for r in where:
-            if os.path.basename(r) not in unowned: grouped.setdefault(r, []).append((job, sha))
+            if os.path.basename(r) not in unowned and _repo_match(r, repo): grouped.setdefault(r, []).append((job, sha))
     for r, entries in grouped.items():
         if r not in read: read[r] = proof.done_facts(r, config.default_branch(r), root)
         f = read[r]
@@ -262,9 +274,9 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_ca
         sc.prep_same_trees(list(dict.fromkeys(sc._resolved.get(sha, "") for _, sha in entries)))
         scans[r] = sc
     for (job, sha), where in todo.items():
-        if not (where := [r for r in where if os.path.basename(r) not in unowned]): continue
-        for repo in where:
-            if repo not in read: read[repo] = proof.done_facts(repo, config.default_branch(repo), root)
+        if not (where := [r for r in where if os.path.basename(r) not in unowned and _repo_match(r, repo)]): continue
+        for pr in where:
+            if pr not in read: read[pr] = proof.done_facts(pr, config.default_branch(pr), root)
         pairs = [(r, read[r]) for r in where if read[r] is not None]
         if not pairs: unread += 1; continue
         facts = [f for _, f in pairs]
@@ -380,17 +392,18 @@ def _rv_commits(repo, f, br, build, scan=None):
     return [c for c in own if c not in proven]
 
 
-def _rv_rows(root, now, read, dropped, checkout, days=3):
+def _rv_rows(root, now, read, dropped, checkout, days=3, repo=None):
     """Reviewer branches an hour to days old whose own code commits main does not have."""
     out, unowned, dropped_branches = [], config.unowned(), sr.dropped_branches(root)
     scratch, repos = os.path.realpath(root) + os.sep, list(read)
     for d in archive.configured_repos(root):
         if (r := checkout(d)) and not os.path.realpath(r).startswith(scratch) and os.path.basename(r) not in unowned and r not in repos:
             repos.append(r)
-    for repo in sorted(repos):
-        if os.path.basename(repo) in unowned: continue
+    for found in sorted(repos):
+        if os.path.basename(found) in unowned or not _repo_match(found, repo): continue
+        rp = found
         cand = []
-        for l in landing_state.git_output(repo, "for-each-ref", "--format=%(committerdate:unix) %(refname:short)", "refs/heads/lane/rv*")[1].splitlines():
+        for l in landing_state.git_output(rp, "for-each-ref", "--format=%(committerdate:unix) %(refname:short)", "refs/heads/lane/rv*")[1].splitlines():
             ts, br = l.split(" ", 1)
             tid = br.removeprefix("lane/").removesuffix("-swarm")
             job = re.sub(r"^rv2?-|(?:-(?:cont|retry|rq|nodiff))+$", "", tid)
@@ -408,9 +421,9 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
                 con.close()
         except Exception:
             landed = {}
-        f = read[repo] if repo in read else (proof.done_facts(repo, "main", root) or proof.done_facts(repo, "master", root))
+        f = read[rp] if rp in read else (proof.done_facts(rp, "main", root) or proof.done_facts(rp, "master", root))
         if f is None: continue
-        sc = _RepoScan(root, repo, f)
+        sc = _RepoScan(root, rp, f)
         builds = {}
         names = []
         for ts, br, tid, job in cand:
@@ -422,24 +435,24 @@ def _rv_rows(root, now, read, dropped, checkout, days=3):
             sc.resolve(names)
             sc.load_graph([t for t in sc._resolved.values() if t])
         for ts, br, tid, job in cand:
-            if f.get("main") and _report_only_path(repo, br, f["main"], files=sc.branch_files(br, f["main"])): continue
+            if f.get("main") and _report_only_path(rp, br, f["main"], files=sc.branch_files(br, f["main"])): continue
             if tid in landed:
                 heads = landed[tid] - {""}
                 head = sc._resolved.get(br, "")
                 if not heads or head in heads: continue
-            if not (own := _rv_commits(repo, f, br, f"lane/{job}-swarm", scan=sc)): continue
-            out.append(dict(id=tid, repo=os.path.basename(repo), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
+            if not (own := _rv_commits(rp, f, br, f"lane/{job}-swarm", scan=sc)): continue
+            out.append(dict(id=tid, repo=os.path.basename(rp), branch=br, age=f"{(now.timestamp() - ts) / 3600:.1f}h", verdict=_verdict(root, job),
                             reason=f"reviewer's own code not on main: {len(own)} commit{'s' * (len(own) > 1)}, last {own[0][:9]}"))
     return out
 
 
-def unlanded_rows(root, now=None):
-    """Rows behind the done-unlanded count, plus reviewer branches with unmerged code commits."""
+def unlanded_rows(root, now=None, repo=None):
+    """Rows behind the done-unlanded count, plus reviewer branches with unmerged code commits; repo limits the scan to one repo."""
     now = now or dt.datetime.now(dt.timezone.utc)
     cache = {}
     with proof.ref_pass():
-        _sum, rows, read, dropped = _done_unlanded(root, now, cwd_cache=cache)
-        return sorted([*rows, *_rv_rows(root, now, read, dropped, lambda cwd: _checkout(cache, cwd))], key=lambda r: (r["repo"], r["id"]))
+        _sum, rows, read, dropped = _done_unlanded(root, now, cwd_cache=cache, repo=repo)
+        return sorted([*rows, *_rv_rows(root, now, read, dropped, lambda cwd: _checkout(cache, cwd), repo=repo)], key=lambda r: (r["repo"], r["id"]))
 
 
 def render(rows):
@@ -455,17 +468,22 @@ def _cached_rows(path, now):
     return d["rows"], max(0.0, now - at)
 
 
-def print_rows(root, fresh=False):
+def print_rows(root, fresh=False, repo=None):
     root = pathlib.Path(root)
-    state = root / ROWS_FILE
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", _repo_name(repo)) if repo else ""
+    state = root / (f"unlanded_rows-{safe}.json" if safe else ROWS_FILE)
     state.parent.mkdir(parents=True, exist_ok=True)
     with landing_state.try_lock(root / ".unlanded.lock", wait=True):
-        got = None if fresh else _cached_rows(state, time.time())
+        got = None
+        if not fresh:
+            got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
+            if got is None: got = _cached_rows(state, time.time())
         if got is not None:
             rows, age = got
+            if repo: rows = [r for r in rows if r.get("repo") == _repo_name(repo)]
             print(f"unlanded: rows from {age:.0f}s ago (use --fresh to rescan)", file=sys.stderr)
         else:
-            try: rows = unlanded_rows(root)
+            try: rows = unlanded_rows(root, repo=repo) if repo else unlanded_rows(root)
             except Exception as e:
                 print(f"unlanded: {e}", file=sys.stderr)
                 raise

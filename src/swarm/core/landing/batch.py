@@ -1,7 +1,7 @@
 """One chunking, overlap and bundle path for reviews, rebases and conflict fixes: group queued briefs, fold or publish the batch, undo it."""
 import os, pathlib, re, subprocess, tempfile, time
 from swarm.core import brief as _cbrief
-from swarm.core import history
+from swarm.core import history, settings
 from swarm.core.landing import state as lstate
 from swarm.core.paths import tool
 
@@ -176,7 +176,7 @@ def _fold_text(items, rm):
     paras = [[x.strip("\n") for x in re.split(r"\n[ \t]*\n", b) if x.strip()] for *_, b in parsed]
     shared = [x for x in paras[0] if all(x in ps for ps in paras[1:])]
     paths = [h.get("paths", "") for _, _, h, _ in parsed]
-    head = f"cwd: {h0.get('cwd', '')}\nlane: {h0.get('lane', 'any')}\n"
+    head = f"cwd: {h0.get('cwd', '')}\nlane: {settings.effective_lane(h0.get('lane', 'any'))}\n"
     head += f"by: {h0.get('by') or 'consolidate:' + _owner_value([history.brief_owner(s, b) for s, _, _, b in parsed])}\npri: {prios[0]}\n"
     head += "".join(f"{k}: {h0[k]}\n" for k in ("tier", "review", "parallel") if h0.get(k))
     if any(paths):
@@ -294,7 +294,7 @@ def _merged_text(cwd, items, rm):
     lanes = {h.get("lane", "any") for _p, _text, h, _b in items}
     pinned = sorted(x for x in lanes if x != "any")
     models = [h.get("model") for _p, _text, h, _b in items if h.get("model")]
-    hdr = f"cwd: {cwd}\nlane: {pinned[0] if len(pinned) == 1 else 'any'}\n" + (f"model: {models[0]}\n" if len(set(models)) == 1 and models else "")
+    hdr = f"cwd: {cwd}\nlane: {settings.effective_lane(pinned[0]) if len(pinned) == 1 else 'any'}\n" + (f"model: {models[0]}\n" if len(set(models)) == 1 and models else "")
     hdr += (f"tier: {tier}\n" if tier else "") + (f"review: {review}\n" if review else "")
     hdr += f"pri: {pri}\nby: groom:{_owner_value(owners)}\n" + (f"paths: {' '.join(paths)}\n" if paths else "")
     sections = "\n".join(f"\n## {i}. {p.stem}\n{body.strip()}\n" for i, (p, _text, _h, body) in enumerate(items, 1))

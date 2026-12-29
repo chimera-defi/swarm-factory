@@ -198,6 +198,35 @@ def test_stats_sections_per_check_and_template_version(tmp_path, monkeypatch, ca
     assert any(t["name"] == "job_tail@2" for t in got["templates"])
 
 
+def test_stats_check_flag_counts_and_since(tmp_path, monkeypatch, capsys):
+    from swarm.core import telemetry as T
+    from swarm.addons import views, scorecard
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"lanes": {}}))
+    monkeypatch.setattr(T, "ROOT", tmp_path)
+    monkeypatch.setattr(T.routing, "PATH", routing)
+    out = tmp_path / "out"; out.mkdir()
+    con = T.connect()
+    now = dt.datetime.now(dt.timezone.utc)
+    old = (now - dt.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh = (now - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for rid, job, ended, status in (("r1", "a-old", old, "flagged"), ("r2", "a-new", fresh, "flagged"), ("r3", "a-clean", fresh, "clean")):
+        con.execute("INSERT INTO jobs (id,job,lane,kind,brief_type,queued,started,ended,ok,success,landed) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)", (rid, job, "fireworks", "work", "build", ended, ended, ended, 1, 1, 0))
+        (out / f"{job}.json").write_text(json.dumps({"task": job, "lane": "fireworks", "end": ended,
+                                                    "hooks": {"tests_deleted_weakened": {"status": status}}}))
+    con.commit(); con.close()
+    since = (now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    checks, _ = views.hooks_stats(T, "24h", None, since=since)
+    c = {x["name"]: x for x in checks}["tests_deleted_weakened"]
+    assert c["jobs"] == 2 and c["flagged"] == 1 and c["flagged_share"] == 0.5
+    checks_all, _ = views.hooks_stats(T, "24h", None)
+    assert {x["name"]: x for x in checks_all}["tests_deleted_weakened"]["flagged"] == 2
+    views.stats_view(T, scorecard.SUMCOLS, "24h", None, None, since=since)
+    got = json.loads(capsys.readouterr().out)
+    assert {x["name"]: x for x in got["checks"]}["tests_deleted_weakened"]["flagged"] == 1
+
+
 def test_template_stats_mature_n_bootstrap_ranges_and_diff(tmp_path, monkeypatch):
     from swarm.core import telemetry as T
     from swarm.addons import views

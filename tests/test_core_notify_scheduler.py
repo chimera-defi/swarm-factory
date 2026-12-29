@@ -430,7 +430,7 @@ def test_a_job_that_ends_during_a_push_is_told_at_the_next_one(tmp_path, monkeyp
 
 def test_a_finished_refill_check_names_its_report(monkeypatch):
     monkeypatch.setattr(notify, "brief_text_of", lambda tid: "cwd: /x\nlane: any\noutput: /r/7.md\nCheck it.\n")
-    assert "report=/r/7.md (act on its NEXT line)" in notify._line("refill-7-1228", {"verdict": "ok"})
+    assert "report=/r/7.md (act on its NEXT: line)" in notify._line("refill-7-1228", {"verdict": "ok"})
     assert "report=" not in notify._line("refill-7-1228", {"verdict": "fail"}) and "report=" not in notify._line("bf-7", {"verdict": "ok"})
 
 

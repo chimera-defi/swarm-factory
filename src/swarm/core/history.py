@@ -300,37 +300,35 @@ def brief_owner(tid="", text="", by=None):
     return m[1].lower() if (m := re.match(r"([A-Za-z][A-Za-z0-9_]*)-", tid or "")) else "unknown"
 
 
-def with_by(text, value, *, option_re=None):
-    """Insert or replace by: after lane: of a cwd:/lane: brief; malformed text unchanged."""
-    rx, lines = option_re or OPTION_RE, (text or "").splitlines()
+def _with_header(text, keys, new, rx=None):
+    """Replace the keys lines in the optional header block of a cwd:/lane: brief with new, put after lane:; malformed text unchanged."""
+    rx, lines = rx or OPTION_RE, (text or "").splitlines()
     if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): return text
     rest, hdr, i = lines[2:], [], 0
     while i < len(rest) and rx.match(rest[i]):
-        if not re.match(r"by[ \t]*:", rest[i], re.I): hdr.append(rest[i])
+        if not re.match(rf"(?:{keys})[ \t]*:", rest[i], re.I): hdr.append(rest[i])
         i += 1
-    return "\n".join(lines[:2] + [f"by: {(value or '').strip()}"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+    return "\n".join(lines[:2] + new + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+
+
+def with_by(text, value, *, option_re=None):
+    """Insert or replace by: in a brief."""
+    return _with_header(text, "by", [f"by: {(value or '').strip()}"], option_re)
+
+
+def with_notify(text, value):
+    """Insert or replace notify: in a brief."""
+    return _with_header(text, "notify", [f"notify: {(value or '').strip()}"])
 
 
 def with_campaign(text, value):
-    """Insert or replace campaign: (marked campaign_from: text) in the optional header block of a cwd:/lane: brief; malformed text unchanged."""
-    lines = (text or "").splitlines()
-    if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): return text
-    rest, hdr, i = lines[2:], [], 0
-    while i < len(rest) and OPTION_RE.match(rest[i]):
-        if not re.match(r"campaign(?:_from)?[ \t]*:", rest[i], re.I): hdr.append(rest[i])
-        i += 1
-    return "\n".join(lines[:2] + [f"campaign: {(value or '').strip()}", "campaign_from: text"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+    """Insert or replace campaign: (marked campaign_from: text) in a brief."""
+    return _with_header(text, "campaign(?:_from)?", [f"campaign: {(value or '').strip()}", "campaign_from: text"])
 
 
 def with_priority(text, value):
-    """Insert or replace priority: after lane: of a cwd:/lane: brief; malformed text unchanged."""
-    lines = (text or "").splitlines()
-    if len(lines) < 2 or not lines[0].startswith("cwd:") or not lines[1].startswith("lane:"): return text
-    rest, hdr, i = lines[2:], [], 0
-    while i < len(rest) and OPTION_RE.match(rest[i]):
-        if not re.match(r"(?:priority|pri)[ \t]*:", rest[i], re.I): hdr.append(rest[i])
-        i += 1
-    return "\n".join(lines[:2] + [f"priority: {value}"] + hdr + rest[i:]) + ("\n" if (text or "").endswith("\n") else "")
+    """Insert or replace priority: in a brief."""
+    return _with_header(text, "priority|pri", [f"priority: {value}"])
 
 
 def current_session(run=None):

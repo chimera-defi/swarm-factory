@@ -96,7 +96,7 @@ One change in this repo, under about 20 minutes: what to do, the one narrow test
 |---|---|
 | `cwd: DIR` | Repo or directory to work in. Line 1; must be an absolute existing directory. |
 | `lane: any\|NAME` | Lane choice. Line 2. |
-| `where: host\|sandbox\|sandbox-or-local` | Where to run. `sandbox` needs `run: CMD` or `lane: devin`, and a sandbox set up by you. |
+| `where: host\|sandbox\|sandbox-or-local` | Where to run. `sandbox` needs `run: CMD`, or a lane in `brief.where_without_run_lanes` (`devin` by default; a lane listed in `brief.ignored_lane_pins` runs as any), and a sandbox set up by you. |
 | `host_why: TEXT` | Why a `where: host` job must stay on this machine. A pin without a reason may be dropped. |
 | `by: NAME` | Who asked. Default: the session that queued it. |
 | `run: CMD` | Command to run for a `where: sandbox` job. |
@@ -344,6 +344,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `schedule.load_resume` | `-1` | Load below which starts resume. Negative: three quarters of the cores. |
 | `brief.kind_prefixes` | `{}` | Job id prefixes you use for a kind of work, besides the ids the swarm writes itself: read_only (looks, changes nothing), scan and docs (light box), land (ends in a merge), solo (shares no box) -> list. |
 | `brief.where_without_run_lanes` | `["devin"]` | Lanes whose briefs may set where: without also setting run (for a lane that always runs in a sandbox). |
+| `brief.ignored_lane_pins` | `[]` | Lanes whose pin runs as any: a brief naming one is taken as lane: any (preferring nothing, never waiting for that lane) and brief writers queue it as any. |
 | `tick.meter_lanes` | `[]` | Lanes that need a working quota reading before they get more slots. |
 | `tick.never_park` | `[]` | Lanes whose slots are never set to zero for a used-up quota. |
 | `quota.target_pct` | `25` | Share of a plan's window its lane aims to use, in percent. |

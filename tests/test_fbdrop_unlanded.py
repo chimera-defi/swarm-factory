@@ -249,3 +249,23 @@ def test_unlanded_batches_git_reads_across_jobs_in_a_repo(swarm_stack, tmp_path,
     assert sum(1 for a in calls if a[:2] == ("rev-parse", "--verify")) <= 2, calls
     assert sum(1 for a in calls if a and a[0] == "diff") == 0, calls
     assert len(calls) <= 20, calls
+
+
+def test_unlanded_repo_cache_is_kept_apart_from_the_full_cache(tmp_path):
+    root = _ready_root(tmp_path)
+    rows = [{"id": "in-app", "repo": "app", "branch": "lane/in-app-swarm", "age": "2.0h", "verdict": "none", "reason": "x"}]
+    (root / "unlanded_rows-app.json").write_text(json.dumps({"at": time.time() - 10, "rows": rows}))
+    r = _run_swarm_unlanded(root, "--repo", "app")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "in-app" in r.stdout and "ago" in r.stderr, (r.stdout, r.stderr)
+    assert not (root / "unlanded_rows.json").exists()
+
+
+def test_unlanded_repo_filter_from_cached_rows(tmp_path):
+    root = _ready_root(tmp_path)
+    rows = [{"id": "in-app", "repo": "app", "branch": "lane/in-app-swarm", "age": "2.0h", "verdict": "none", "reason": "x"},
+            {"id": "in-other", "repo": "other", "branch": "lane/in-other-swarm", "age": "2.0h", "verdict": "none", "reason": "y"}]
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": time.time() - 10, "rows": rows}))
+    r = _run_swarm_unlanded(root, "--repo", "/repos/app")
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert "in-app" in r.stdout and "in-other" not in r.stdout, r.stdout

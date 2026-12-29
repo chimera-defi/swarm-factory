@@ -559,6 +559,91 @@ def per_repo_line(daily):
     rows = ((r, x) for r, x in daily.items() if x["today"] or x["yesterday"])
     return ", ".join(f"{r} {x['today']}|{'-' if x['yesterday'] is None else x['yesterday']}|{'-' if x['change'] is None else '%+d' % x['change']}" for r, x in sorted(rows, key=lambda kv: (-kv[1]['today'], kv[0])))
 
+def _age_min(path, now):
+    try: return max(0.0, (now.timestamp() - path.stat().st_mtime) / 60)
+    except OSError: return None
+
+
+def cpu_procs(limit=10):
+    """Host-wide top CPU consumers grouped by process name: one pass over /proc, CPU seconds since boot."""
+    clk = os.sysconf("SC_CLK_TCK")
+    agg = {}
+    try: pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError: return []
+    for d in pids:
+        try:
+            with open(f"/proc/{d}/stat") as fh: line = fh.read()
+            name = line.split(")", 1)[0].split(" ", 1)[1].strip("()") if ")" in line else "?"
+            f = line.rsplit(")", 1)[1].split()
+            cpu = sum(map(int, f[11:13]))
+        except (OSError, IndexError, ValueError): continue
+        agg[name] = agg.get(name, 0) + cpu / clk
+    return sorted(((round(c, 1), n) for n, c in agg.items()), reverse=True)[:limit]
+
+
+def snapshot_lines(root=None, cfg=None, now=None):
+    """The one status snapshot the ops tick writes every tick: queue, lanes, holds, landing backlog,
+    telemetry age, top CPU processes by name and each input's age. Cheap reads only, no dashboard of its own."""
+    from swarm.core import history as sr
+    root = pathlib.Path(root if root is not None else PULSE.get("ROOT") or pathlib.Path(".")); now = now or dt.datetime.now(UTC)
+    _r = PULSE.get("routing")
+    cfg = cfg or (_r.load() if _r else {}); LC = cfg.get("lanes", {})
+    out = []
+    def o(x=""): out.append(x)
+    snap = sr.snapshot(root, cfg, now.timestamp())
+    q = snap.get("queue") or {}
+    o(f"queue: {q.get('total', '?')} queued" + ("" if not q.get("by_lane") else " (" + ", ".join(f"{k} {v}" for k, v in sorted(q["by_lane"].items(), key=lambda kv: -kv[1])) + ")"))
+    lanes = snap.get("lanes") or {}
+    o("lanes: " + (", ".join(f"{l} {v.get('run', 0)}/{v.get('cap', 0)} ok {v.get('ok_pct', '?')}%" for l, v in sorted(lanes.items())) or "none"))
+    try:
+        holds = landing_holds(root, cfg, now)
+        o("holds: " + ("; ".join(f"{h['repo']}{' ' + h['branch'] if h['branch'] else ''} by {h['owner']}: {h['why']}" + (f" (age {h['age_h']:.1f}h)" if h.get('age_h') is not None else "") for h in holds) or "none"))
+    except Exception as e: o(f"holds: unreadable ({e})")
+    try:
+        b = PULSE.get("archive_land").backlog(root, R=cfg)
+        if b is None: o("landing backlog: no repo reads")
+        else:
+            by = b.get("by_repo") or {}
+            o(f"landing backlog: {b.get('unmerged', '?')} unmerged, oldest {b.get('oldest_days', '?')}d, {b.get('superseded', '?')} superseded" + ("; top repos " + ", ".join(f"{r} {n}" for r, n in sorted(by.items(), key=lambda kv: -kv[1])[:5]) if by else ""))
+    except Exception as e: o(f"landing backlog: unreadable ({e})")
+    try:
+        from swarm.core import telemetry as T
+        con = T.open_ro(root=root)
+        try:
+            newest = con.execute("SELECT max(ended) FROM jobs").fetchone()[0]
+        finally: con.close()
+        age = (now - parse_ts(newest)).total_seconds() / 60 if newest else None
+        stamp = root / ".telemetry_ingested"
+        sa = _age_min(stamp, now)
+        took = ""
+        try: took = f", last ingest took {float(stamp.read_text().strip() or 0):.0f}s" if stamp.exists() else ""
+        except (OSError, ValueError): pass
+        o("telemetry age: " + ("newest job " + (f"{age:.0f} min old" if age is not None else "?") + ", ingest " + (f"{sa:.0f} min ago" if sa is not None else "never") + took if (age is not None or sa is not None) else "no telemetry yet"))
+    except Exception as e: o(f"telemetry age: unreadable ({e})")
+    procs = cpu_procs(10)
+    o("top CPU processes by name: " + (", ".join(f"{n} {c:.0f}s" for c, n in procs) or "none"))
+    inputs = [("METERS.md", root / "METERS.md"), ("PULSE.md", root / "PULSE.md"),
+              ("provider_costs.tsv", root / "provider_costs.tsv")]
+    try:
+        rep = quota_report_rows(root, now)[0]
+        if rep: inputs.append(("quota report " + rep.name, rep))
+    except Exception: pass
+    ages = ", ".join(f"{l} {a:.0f}m" for l, p in inputs if p and (a := _age_min(p, now)) is not None)
+    o("input ages (min): " + (ages or "none readable"))
+    o(f"snapshot {now.strftime('%Y-%m-%dT%H:%MZ')}")
+    return out
+
+def status_snap(st, *, env):
+    """Write the one status snapshot file atomically every tick; swarm pulse prints it in under 2 s (--fresh keeps the live path)."""
+    if env.DRY: return "dry: would write PULSE_SNAPSHOT.md"
+    try:
+        now = dt.datetime.now(dt.timezone.utc)
+        lines = snapshot_lines(root=env.ROOT, cfg=env.sw.load(), now=now)
+        env.put("PULSE_SNAPSHOT.md", "\n".join(lines) + "\n")
+    except Exception as e:
+        return f"status snapshot failed: {e!r}"
+    return ""
+
 def render(d):
     T = PULSE["telemetry"]; out = []; o = out.append
     bp = d.get("box_provider")

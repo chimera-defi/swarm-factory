@@ -216,7 +216,7 @@ def add(tid, cwd, lane, text):
     if kind.lower() in ("sec", "supply"):
         ran = finished(base)
         if ran: note = repeat_note(cwd, max(ran))
-    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {lane}\n{text}{note}{TAIL}"
+    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {settings.effective_lane(lane, CONF)}\n{text}{note}{TAIL}"
     if sw.dup_of(cwd, sw.header(brief)[1], ROOT, dirs=("queue", "taken")): return _ref("dup", tid)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{tid}.md"; f.write_text(brief)

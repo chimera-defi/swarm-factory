@@ -217,7 +217,19 @@ def report_review(task, log):
         if [_run.land_ready.review_outcome(x)[0] for x in (vs[0], marked)] == ["land", "land"]: vs[0] = marked
     if vs and _run.land_ready.review_outcome(vs[0])[0] == "land" and _note_only(task, log): vs[0] = re.sub(r"(?i)(\bland\b)", r"\1 (note only, no checkout)", vs[0], count=1)
     if vs: (_run.ROOT / "reports").mkdir(exist_ok=True); (_run.ROOT / "reports" / f"{task['id']}.md").write_text(vs[0] + "\n\n" + "\n".join(text.splitlines()[-20:]) + "\n")
-    return re.sub(r"(?i)^.*?\bVERDICT:\s*", "", vs[0])[:200] if vs else None
+    return _short_verdict(re.sub(r"(?i)^.*?\bVERDICT:\s*", "", vs[0])) if vs else None
+
+
+def _short_verdict(text, limit=200):
+    """A verdict reason fit for a STATUS row: cut at a sentence end when one falls inside the limit, else at a word boundary; ellipsis marks a cut."""
+    text = (text or "").strip()
+    if len(text) <= limit: return text
+    head = text[:limit]
+    ends = [head.rfind(p) for p in (". ", "; ", "? ", "! ", "\n")]
+    cut = max(ends)
+    if cut > 0: return head[:cut + 1]
+    sp = head.rfind(" ")
+    return (head[:sp].rstrip() + " …") if sp > 0 else head + "…"
 
 
 def frame_context(cwd, tree):

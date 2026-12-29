@@ -435,6 +435,9 @@ def pulse_snapshot(st, *, env):
     return "dry: would refresh PULSE.md" if env.DRY else ""
 
 
+
+
+
 def lane_bench(st, now=None, *, env):
     """Once per UTC day, on the first tick: rewrite out/LANE_BENCH.md, LANE_BENCH.tsv and TOKEN_STUDY.md from telemetry (windowed lane_day rows, the study text); no model calls."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -712,7 +715,7 @@ def review_fixes(st, now=None, *, env):
             try: parts.append(part.read_text(errors="replace"))
             except OSError: pass
         pins = [parse_headers(t)[0] for t in parts]
-        lane_line = next((p["lane"] for p in pins if p.get("lane") not in (None, "", "any")), "any")
+        lane_line = settings.effective_lane(next((p["lane"] for p in pins if p.get("lane") not in (None, "", "any")), "any"))
         model_line = f"model: {next((p['model'] for p in pins if p.get('model')), '')}\n" if any(p.get("model") for p in pins) else ""
         repo = next((top for d in (head.get("repo"), head.get("cwd")) if d and pathlib.Path(d).is_dir()
                      and (top := env.land_ready.git(d, "rev-parse", "--git-common-dir"))), "")

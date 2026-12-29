@@ -251,3 +251,18 @@ def test_regressions_block_follows_stops_and_reads_stored_rows_only(tmp_path, mo
     d["regressions"] = []
     titles = [l.split()[0] for l in top.render(d, width=100).splitlines() if l[:1].isupper()]
     assert "REGRESSIONS" not in titles
+
+
+def test_top_host_reasons_give_the_job_id_query():
+    d = dict(at="2026-12-29T00:00:00Z", running=0, total=1, queued=0, jobs_24h=0, stops=[], regressions=[],
+             running_jobs=[], slots=dict(target=None, h1=None, h24=None),
+             offload=dict(target=0, h1=None, h24=None, host_reasons=[["pinned where:host", 261]]),
+             lanes={}, servers=dict(host=dict(load1=0, load5=0, cores=1, mem_free_mb=None, disk_used_pct=1), job_server=None,
+                                    job_server_expected=False, boxes=dict(provider=None, busy=None, alive=None, month=None, budget=None, balance=None, jobs={})),
+             landing=dict(ready=0, merged_today=0, resolving=0, needs_owner=0, in_6h=None, in_6h_prior=None, unmerged=None, holds=[]),
+             backfill=dict(refill_on=False, refill_low=1, drafted=0, last_drafted_h=None, fill_result=None),
+             queued_by_lane={}, evals=dict(now=dict(ok_pct=None, landed=0, fresh_tok_per_land=None),
+                                           prior=dict(ok_pct=None, landed=0, fresh_tok_per_land=None), research=[], degraded={}))
+    text = top.render(d, width=300)
+    assert "ran here (24h): pinned where:host 261" in text
+    assert "swarm sql" in text and "host_reason" in text and "where_run='host'" in text

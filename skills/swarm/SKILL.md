@@ -28,7 +28,7 @@ One change, about 20 minutes. What to do, what is known, how to tell it is done,
 Assume the worker sees only the brief and the committed repo: it may run in a rented box or another sandbox. Name every file and branch it needs. Say if it must not edit. A Hamster delivery sandbox build needs a public repo and brief; do not mark private work public.
 
 ## What wastes quota, and what to do instead
-1. **Pinning a lane.** Pinned jobs skip balancing: one plan runs dry while others sit idle. Write `lane: any`. Pin only when that lane is the point, for example the one with a browser; `swarm status` lists the lanes you have.
+1. **Pinning a lane.** Pinned jobs skip balancing: one plan runs dry while others sit idle. Write `lane: any`. Pin only when that lane is the point; browser work runs on non-Devin lanes too (`brief.ignored_lane_pins` makes a Devin pin run as any), and `swarm status` lists the lanes you have.
 2. **Work that never lands.** Tokens spent on a finished branch nobody merges are wasted. Land or drop what you have before queueing more. When `swarm status ID` shows `rv=land`, `swarm train` merges approved branches (or leave a timer for it).
 3. **Waiting in a session.** Each poll is a paid model turn. Queue the job and do something else. `swarm wait ID --timeout 1800` blocks in one call; run it in the background if your tool can. `swarm add` says whether a message will wake you: that needs a session tool in the config.
 4. **Repeating what the queue does.** Finished branches get their review, rebase and retry without you. Check `swarm status ID` before you add another.

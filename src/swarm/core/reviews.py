@@ -608,7 +608,7 @@ def _superseded_review(tid, target, branch):
         return False
     rows = _run.land_ready.landing_state.tsv_rows(pathlib.Path(_run.ROOT) / "dropped.tsv")
     for row in reversed(rows):
-        if row[0] != branch: continue
+        if row[0] not in (branch, target): continue
         if len(row) < 2 or not row[1].startswith(("superseded-by:", "carried-by:")): return False
         successor = _history.successor_id(row[1]).split("@")[0]
         if successor.startswith("lane/"):

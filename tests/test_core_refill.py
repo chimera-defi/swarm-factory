@@ -63,6 +63,8 @@ def test_row_report_reference_passes_intake(tmp_path):
     text = refill.brief(env, "7", f"Check `{brief.PRIV_REPORT.name}/old.md`", "owner-a", "1227")
     assert brief.problems(text) == []
     assert f"Write {refill.reports()}/7.md," in text
+    assert '"NEXT: <one concrete step, owner>"' in text and '"OPERATOR: <exact step>"' in text and '"CLOSE: <receipt' in text
+    assert "check whether an owner or desk already owns the step" in text
 
 
 def test_run_queues_only_free_rows_once(tmp_path):

@@ -179,7 +179,7 @@ def split_brief(text, tid, limit, root=None):
     """Numbered parts that each fit the lane limit plus a final merge job; [] when it cannot split."""
     root = pathlib.Path(root or ROOT)
     h, body = header(text)
-    head = (f"cwd: {h.get('cwd', '')}\nlane: {h.get('lane', 'any')}\n"
+    head = (f"cwd: {h.get('cwd', '')}\nlane: {_settings.effective_lane(h.get('lane', 'any'), load())}\n"
             + "".join(f"{k}: {h[k]}\n" for k in h if k not in ("cwd", "lane")))   # every option (where/run/collect/tier/priority) must reach each part
     budget = max(200, limit - len(head.encode()) - 120)
     parts, cur = [], []
@@ -223,6 +223,8 @@ def brief_fix(text, tid, root=None, lanes=None):
     fixed = _brief.with_deliverable_line(text, kind)
     if fixed != text:
         notes.append("added default Deliverable line"); text = fixed
+    ignored = _settings.get("brief.ignored_lane_pins") or []
+    if lane in ignored: lane = "any"   # an ignored pin runs as any: its lane's brief limit and routing do not apply, and cmd_add queues it as any
     lim, size = brief_limit(lane, lanes), len(text.encode())
     if lim and size > lim and h.get("where") not in ("sandbox", "sandbox-or-local") and tools.of(lanes.get(lane) or {}).checkout:   # a box or a tool without the repo cannot read a work/ path
         text, sn = splice_context(text, tid, root)
@@ -242,7 +244,7 @@ def brief_fix(text, tid, root=None, lanes=None):
                     pub = runner().public(str(cwd))
                 except Exception: pub = False
             return pub
-        fits = sorted((n for n in lanes if n != lane and (brief_limit(n, lanes) == 0 or brief_limit(n, lanes) >= size) and usable(n)),
+        fits = sorted((n for n in lanes if n != lane and n not in ignored and (brief_limit(n, lanes) == 0 or brief_limit(n, lanes) >= size) and usable(n)),
                       key=lambda n: brief_limit(n, lanes) or size)
         if fits:
             text = re.sub(r"(?m)^lane:.*$", f"lane: {fits[0]}", text, count=1)
@@ -293,9 +295,9 @@ def overlap_warnings(text, tid, root=None):
     return out
 
 def pin_warning(h):
-    """A pinned lane skips load balancing and can use up one plan; a Devin lane is pinned for what it is (a browser)."""
+    """A pinned lane skips load balancing and can use up one plan; an ignored pin (brief.ignored_lane_pins) runs as any, so it warns about nothing."""
     lane = (h.get("lane") or "any").strip()
-    if lane == "any" or (load()["lanes"].get(lane) or {}).get("tool") == "devin": return ""
+    if lane == "any" or lane in (_settings.get("brief.ignored_lane_pins") or []): return ""
     return f"warning: pinned to {lane}, so it skips balancing between plans; use lane: any unless this lane is the point"
 
 def artifact_warning(text):
@@ -611,14 +613,24 @@ def restart_timers_stop():
     for kind in ("later", "retry"): subprocess.run(["systemctl", "--user", "stop", f"{restart_unit(kind)}.timer"], capture_output=True)
 
 def restart(a):
-    """One graceful restart, coalesced. Plain call waits quietly: no DRAIN, starts keep going until it fires; jobs from before the wait finish up to drain_limit (10 min), else the restart lands with WIP saved and leftovers requeued; --now keeps the old kill-and-requeue restart."""
+    """One graceful restart, coalesced. Plain call returns at once: a detached waiter prints/writes the pending flag, waits quietly for running jobs (drain_limit, default 10 min) and restarts with WIP saved; --now keeps the old synchronous kill-and-requeue restart."""
     if a.no_restart: print(f"{_config.ROUTING_NAME} saved; takes effect at the next graceful restart (batch edits, then `swarm restart`)"); return
     pend = ROOT / ".restart_pending"   # coalesce: every request touches this; the first caller waits for 30 s of quiet, then ONE restart serves all edits saved before it
     now = getattr(a, "now", False)
-    mode, pid, exp = pend_parse(pend) if pend.exists() else ("", None, None)
-    pending = pend.exists() and pend_alive(pend)
-    if pending and (not now or mode == "now"): pend.touch(); print("a restart is already pending; your edits go live with it"); return
-    pend.write_text(("now\n" if now else "\n") + f"{os.getpid()} {int(time.time() + PEND_TTL)}\n")
+    bg = os.environ.get("SWARM_RESTART_BG") == "1"
+    if bg:
+        pend.write_text(f"\n{os.getpid()} {int(time.time() + PEND_TTL)}\n")
+    else:
+        mode, pid, exp = pend_parse(pend) if pend.exists() else ("", None, None)
+        pending = pend.exists() and pend_alive(pend)
+        if pending and (not now or mode == "now"): pend.touch(); print("a restart is already pending; your edits go live with it"); return
+        if not now and os.environ.get("SWARM_RESTART_FOREGROUND") != "1":
+            child = subprocess.Popen([str(tool("swarm", ROOT)), "restart"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True, env={**os.environ, "SWARM_RESTART_BG": "1"})
+            pend.write_text(f"\n{child.pid} {int(time.time() + PEND_TTL)}\n")
+            print("restart waiting in the background: it waits for running jobs to finish, then restarts (swarm status shows it)")
+            return
+        pend.write_text(("now\n" if now else "\n") + f"{os.getpid()} {int(time.time() + PEND_TTL)}\n")
     try:
         while time.time() - pend.stat().st_mtime < 30: time.sleep(5)
     except FileNotFoundError: print("another restart just served this one"); return
@@ -894,7 +906,9 @@ def host_hold_line(conf, root, queued, run=None):
         base = f"held: host load {os.getloadavg()[0]:.0f}" + (f", boxes {busy or '?'} busy" if boxes else f" (schedule.load_stop {_settings.load_stop(conf):g})")
         if run is None: run = running_by_lane(conf, root)
         total, running = int((conf.get("schedule") or {}).get("total") or 0), sum(run.values())
-        if total and running >= total: return f"{base}, swarm full {running}/{total}"
+        if total and running >= total:
+            over = f" ({running - total} over schedule.total: jobs that started before a cap/total change or reattached boxes)" if running > total else ""
+            return f"{base}, swarm full {running}/{total}{over}"
         caps = {k: v.get("cap") or 0 for k, v in lanes_conf.items() if (v.get("cap") or 0) > 0}
         if caps and all(run.get(k, 0) >= cap for k, cap in caps.items()): return f"{base}, lanes full"
         if not boxes: return base
@@ -1025,6 +1039,12 @@ def free_pool_line(conf, run=None, rows=None):
 
 def cmd_status(a):
     conf = load(); R = conf["lanes"]; ids = getattr(a, "ids", None)
+    if getattr(a, "mine", False) and not ids:
+        who = recipient.asker(env=os.environ)
+        if not who: _fail("status --mine: no caller name (set BUS_SENDER or CRSS_SESSION)")
+        print("id\tstate\tlane\tage")
+        for tid, state, lane, age in views.mine_lines(ROOT, who): print(f"{tid}\t{state}\t{lane}\t{age}m")
+        return
     if getattr(a, "providers", False) and not ids and not getattr(a, "json", False):
         print("\n".join(provider_table(conf, running_by_lane(conf)))); return
     try: out = _history.status_extra(ROOT, conf, a)
@@ -1199,6 +1219,9 @@ def cmd_add(a):
         if val := (getattr(a, "by", None) or "").strip():
             if not re.fullmatch(r"[\w.:-]+", val): errs.append(f"add: --by {val!r} must match [A-Za-z0-9_.:-]+")
             else: text = sr.with_by(text, val)
+        if val := (getattr(a, "notify", None) or "").strip():
+            if not re.fullmatch(r"[\w.:-]+", val): errs.append(f"add: --notify {val!r} must match [A-Za-z0-9_.:-]+")
+            else: text = sr.with_notify(text, val)
     if norm_err is None:
         h, body = header(text)
         if not h.get("by"):
@@ -1263,6 +1286,7 @@ def cmd_add(a):
         if sibs:
             errs.append(f"review still running: {', '.join(sibs[:3])}; one review per change, never paired")
     if errs: print(bounce(tid, errs, text), file=sys.stderr); sys.exit("add rejected:\n  " + "\n  ".join(errs))
+    if (unpinned := _settings.unpinned_text(text)) != text: print(f"fixed: lane {h.get('lane')} pin ignored (brief.ignored_lane_pins); queued as lane: any"); text = unpinned; h, body = header(text)
     if getattr(a, "replace", None):
         try: cmd_cancel(argparse.Namespace(id=a.replace, why=f"replaced by {tid}"))
         except SystemExit as e: print(f"warning: {a.replace} not stopped ({e}); queueing {tid} anyway")
@@ -1337,7 +1361,7 @@ def cmd_spawn(a):
     try:
         ns = argparse.Namespace(file=f, repo=repo, task=task, lane=getattr(a, "lane", "any"), where=getattr(a, "where", None),
                                 run=getattr(a, "run", None), model=getattr(a, "model", None), id=tid, by=getattr(a, "by", None),
-                                replace=getattr(a, "replace", None), priority=getattr(a, "priority", None))
+                                notify=getattr(a, "notify", None), replace=getattr(a, "replace", None), priority=getattr(a, "priority", None))
         buf = io.StringIO()
         try:
             with contextlib.redirect_stdout(buf):
@@ -1645,7 +1669,19 @@ def cmd_notify(a):
     if changed: notify_save(changed)
 
 def cmd_pulse(a):
-    """One-screen swarm picture from the telemetry DB, meters, provider_costs and newest QUOTA_CHROME report."""
+    """One-screen swarm picture from the telemetry DB, meters, provider_costs and newest QUOTA_CHROME report.
+    Without --fresh (and without a live-path flag) print the tick's status snapshot file: under 2 s."""
+    live = getattr(a, "fresh", False) or getattr(a, "lane", None) or getattr(a, "json", False) or getattr(a, "hours", 24) not in (None, 24)
+    if not live:
+        snap = ROOT / "PULSE_SNAPSHOT.md"
+        try:
+            text = snap.read_text()
+        except OSError:
+            pass   # no snapshot yet: fall through to the live picture
+        else:
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+            sys.stdout.write(f"snapshot age {max(0, int((time.time() - snap.stat().st_mtime) / 60))} min\n")
+            return
     args = ["--json"] if getattr(a, "json", False) else []
     if getattr(a, "lane", None): args += ["--lane", a.lane]
     if getattr(a, "hours", None): args += ["--hours", str(a.hours)]
@@ -1741,10 +1777,12 @@ def cmd_regress(a):
 
 def cmd_stats(a):
     """The article numbers as one JSON object, read-only, for the MCP server: settings_summary rows (provider/lane, model and each lever)
-    plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--lane L] [--lever X].
+    plus `results`, every finished attempt split complete / waiting / replaced / not done. swarm stats [--window 7d] [--since DATE] [--lane L] [--lever X].
     --usage prints command and duty step counts from the telemetry store instead."""
     if getattr(a, "usage", False): return _usage_report()
-    print(scorecard.merged_rate()) if a.merged else views.stats_view(_telemetry, scorecard.SUMCOLS, a.window, a.lane, a.lever)
+    if a.merged: return print(scorecard.merged_rate())
+    try: views.stats_view(_telemetry, scorecard.SUMCOLS, a.window, a.lane, a.lever, getattr(a, "since", None))
+    except ValueError as e: _fail(f"stats: {e}")
 
 def cmd_fails(a):
     """Recent failures from the telemetry DB with cause, blame, detail and brief_head; filters --submitter and --cause."""
@@ -1807,8 +1845,10 @@ def cmd_queue(a):
 
 def cmd_unlanded(a):
     fresh = bool(getattr(a, "fresh", False))
-    if fresh or unlanded._cached_rows(ROOT / unlanded.ROWS_FILE, time.time()) is None: _telemetry.ready()
-    unlanded.print_rows(ROOT, fresh=fresh)
+    repo = getattr(a, "repo", None) or None
+    state = ROOT / (f"unlanded_rows-{re.sub(r'[^A-Za-z0-9_.-]+', '_', os.path.basename(repo.rstrip('/')))}.json" if repo else unlanded.ROWS_FILE)
+    if fresh or unlanded._cached_rows(state, time.time()) is None: _telemetry.ready()
+    unlanded.print_rows(ROOT, fresh=fresh, repo=repo)
 
 def cmd_unlanded_rv(_):
     """Dry run of the reviewer-branch land rule: what the train would take, changed by nothing."""
@@ -2105,7 +2145,11 @@ def _main():
     a = p.parse_args(argv or None)
     if sys.argv[1:2] == ["help"]: p.error("expected help [COMMAND [SUBCOMMAND]]")
     if acts(a): only_installed(f"swarm {a.cmd}")
-    if a.cmd in READS_TELEMETRY: _telemetry.ready()
+    need_ready = a.cmd in READS_TELEMETRY
+    if need_ready and a.cmd in ("pulse", "now") and not (getattr(a, "fresh", False) or getattr(a, "lane", None) or getattr(a, "json", False) or getattr(a, "hours", 24) not in (None, 24)):
+        try: (ROOT / "PULSE_SNAPSHOT.md").read_text(); need_ready = False
+        except OSError: pass
+    if need_ready: _telemetry.ready()
     a.f(a)
 
 

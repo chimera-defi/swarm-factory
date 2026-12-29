@@ -765,7 +765,7 @@ class _Groom:
         repo = next((h.get("repo") for _p, _t, h, _b, _f, _base, _tip in items if h.get("repo")), cwd)
         by = _owner_value([_owner_full(p.stem, text, body) for p, text, _h, body, *_ in items])
         pri = max(_prio(p, self.rm) for p, *_ in items)
-        lane = items[0][2].get("lane", "any") if all(x[2].get("lane", "any") == items[0][2].get("lane", "any") for x in items) else "any"
+        lane = settings.effective_lane(items[0][2].get("lane", "any")) if all(x[2].get("lane", "any") == items[0][2].get("lane", "any") for x in items) else "any"
         head = f"cwd: {cwd}\nlane: {lane}\npri: {pri}\nby: groom:{by}\nrepo: {repo}\n"
         intro = (f"Review {len(items)} branches in {repo}, one section each. Each section is an independent review; "
                  "end it with exactly: VERDICT <member-id>: land | fix | drop, one reason, and the commands you ran.\n")

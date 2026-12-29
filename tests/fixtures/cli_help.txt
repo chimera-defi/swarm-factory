@@ -17,10 +17,12 @@ positional arguments:
                         ledger events
     costbench           read provider usage and balances into
                         provider_costs.tsv and SPEED.tsv (hourly)
-    pulse               one-screen swarm picture (alias: now); --json | --lane
-                        X | --hours N
-    now                 one-screen swarm picture (alias: now); --json | --lane
-                        X | --hours N
+    pulse               one-screen swarm picture (alias: now); default prints
+                        the tick's status snapshot file in under 2 s; --fresh
+                        keeps the live path; --json | --lane X | --hours N
+    now                 one-screen swarm picture (alias: now); default prints
+                        the tick's status snapshot file in under 2 s; --fresh
+                        keeps the live path; --json | --lane X | --hours N
     top                 the whole swarm on one screen, stops first: the read a
                         managing agent starts from; --json | --watch [SECONDS]
     quota-pulse         quota pulse: each lane's windows, used %, target, next
@@ -82,10 +84,11 @@ positional arguments:
     ab                  on vs off for one lane lever, last 24 h: swarm ab LANE
                         boost
     stats               settings and their results as JSON (read-only): swarm
-                        stats [--window 7d] [--lane L] [--lever boost];
-                        --merged: share of finished builds merged within 6 h,
-                        per day; --usage: command and duty step counts,
-                        slowest totals and commands never used in 30 days
+                        stats [--window 7d] [--since YYYY-MM-DD] [--lane L]
+                        [--lever boost]; --merged: share of finished builds
+                        merged within 6 h, per day; --usage: command and duty
+                        step counts, slowest totals and commands never used in
+                        30 days
     fails               recent failures with cause, blame, detail and
                         brief_head
     bench               daily per-lane bench and charts from the telemetry
@@ -135,7 +138,7 @@ positional arguments:
     queue               queued-brief counts: swarm queue --by
     unlanded            list done-but-not-landed work (id, repo, branch, age,
                         verdict, reason), including reviewer branches holding
-                        code
+                        code; --repo NAME limits the scan
     unlanded-rv         dry run: reviewer branches with a land verdict the
                         train would land (fix/drop never), changes nothing
     ls                  jobs across queue, taken and done: swarm ls [--json]

@@ -385,6 +385,31 @@ def test_add_priority_flag_sets_or_replaces_the_header(swarm_stack, tmp_path, ca
     assert not (st.root / "queue" / "pri3.md").exists()
 
 
+def test_add_notify_flag_sets_who_is_woken(swarm_stack, tmp_path, capsys):
+    import argparse
+    from swarm import cli as swarm_cli
+    from swarm.core import notify
+    st = swarm_stack({"free": lane()})
+    sw = swarm_cli
+    sw.ROOT = st.root
+    repo = tmp_path / "repo"; repo.mkdir()
+    ns = lambda **kw: argparse.Namespace(**{"file": None, "id": None, "repo": None, "task": None, "lane": None,
+                                            "where": None, "run": None, "model": None, "by": None, "notify": None,
+                                            "replace": None, "priority": None, **kw})
+    f = tmp_path / "n1.md"
+    f.write_text(f"cwd: {repo}\nlane: free\nby: caller\nEdit a.py and run the narrow test.\n")
+    sw.cmd_add(ns(file=str(f), id="note-1", notify="new-desk"))
+    text = (st.root / "queue" / "note-1.md").read_text()
+    h = B.parse_headers(text)[0]
+    assert h.get("notify") == "new-desk" and h.get("by") == "caller"
+    assert notify.asker(text) == "new-desk"
+    assert notify.asker_of("note-1", "note-1", text=text) == "new-desk"
+    bad = tmp_path / "n2.md"; bad.write_text(f"cwd: {repo}\nlane: free\nEdit b.py and run the narrow test.\n")
+    with pytest.raises(SystemExit) as e:
+        sw.cmd_add(ns(file=str(bad), id="note-2", notify="has space"))
+    assert "--notify" in str(e.value) and not (st.root / "queue" / "note-2.md").exists()
+
+
 def test_brief_bounces_posts_once_per_brief(tmp_path):
     import sqlite3, types
     from swarm.core import state as S

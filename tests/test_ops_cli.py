@@ -136,6 +136,8 @@ def _load_swarm_cli(tmp_path, monkeypatch, live=(), mailboxes=("alice", "desk-b"
     r["schedule"]["restart_min_gap_s"] = GAP
     (tmp_path / "gap.json").write_text(json.dumps(r))
     monkeypatch.setenv("SWARM_ROUTING", str(tmp_path / "gap.json"))
+    monkeypatch.setenv("SWARM_RESTART_FOREGROUND", "1")
+    monkeypatch.delenv("SWARM_RESTART_BG", raising=False)
     return sw
 
 
@@ -207,6 +209,22 @@ def test_restart_defers_within_min_gap_and_drains_on_plain_restart(tmp_path, mon
     sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
     assert drained == [True]
     assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
+
+
+def test_plain_restart_returns_and_waits_in_the_background(tmp_path, monkeypatch, capsys):
+    import argparse
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    monkeypatch.delenv("SWARM_RESTART_FOREGROUND", raising=False)
+    spawned = []
+    class Child:
+        pid = 4242
+    monkeypatch.setattr(sw.subprocess, "Popen", lambda argv, **kw: spawned.append((argv, kw)) or Child())
+    monkeypatch.setattr(sw.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("foreground must not wait or restart")))
+    sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
+    assert "waiting in the background" in capsys.readouterr().out
+    assert spawned and spawned[0][0][-1] == "restart"
+    assert spawned[0][1]["env"]["SWARM_RESTART_BG"] == "1" and spawned[0][1]["start_new_session"] is True
+    assert "4242" in (tmp_path / ".restart_pending").read_text()
 
 
 def test_a_long_job_cannot_hold_dispatch_past_one_drain_limit(tmp_path, monkeypatch, capsys):

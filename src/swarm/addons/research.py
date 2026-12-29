@@ -182,7 +182,7 @@ def plateau_referee(scores: Iterable, *, direction: str = "max", patience: int =
 
 
 def _header(cwd: str, lane: str, extra: list[tuple[str, str]] | None = None) -> str:
-    lines = [f"cwd: {cwd}", f"lane: {lane or 'any'}"]
+    lines = [f"cwd: {cwd}", f"lane: {settings.effective_lane(lane or 'any')}"]
     for k, v in extra or []:
         if v not in (None, ""):
             lines.append(f"{k}: {v}")

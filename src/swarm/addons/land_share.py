@@ -255,7 +255,7 @@ def brief_prep(r, main):
     swarm = config.role("swarm")
     if not swarm: return ""
     listing = "\n".join(f"- {u['info']}" for u in r["wait"][:25])
-    return (f"cwd: {r['repo']}\nlane: {settings.get('landing.lane')}\npri: {land_priority(len(r['wait']))}\nreview: none\nby: {swarm}\n"
+    return (f"cwd: {r['repo']}\nlane: {settings.effective_lane(settings.get('landing.lane'))}\npri: {land_priority(len(r['wait']))}\nreview: none\nby: {swarm}\n"
             f"Land prep: rebase each branch below onto {main} and test it in this checkout, so a later job can land it. The rebase of the named branches is the whole job: nothing is pushed, nothing is merged into {main}, no PR is opened and no branch is dropped or deleted.\n"
             f"Branches, oldest first:\n{listing}\n"
             f"For each branch: `git checkout -q BRANCH`, then `git rebase {main}`. If a conflict stops it, resolve it keeping both sides' intent, `git add` the files and `git rebase --continue`; a conflict you cannot resolve means `git rebase --abort` and listing the branch as conflicted. Do not rewrite commit messages or trailers.\n"
@@ -283,7 +283,7 @@ def brief(r, main, prep=None):
     trigger = "; the merge train has tested owner-PR work ready now" if any(u.get("tested") for u in r["wait"]) else f" and nothing has landed for {STALL_H}h or more"
     hooks = ", ".join(_hook_paths(r["repo"])) or "none"
     return (f"cwd: {r['repo']}\n"
-            f"lane: {settings.get('landing.lane')}\npri: {land_priority(len(r['wait']))}\nwhere: host\nhost_why: merging into this repo's local main, gh push/PR host tools, branch archive refs and the worktree/checkout cleanup all live on this host\nreview: none\nby: {swarm}\n"
+            f"lane: {settings.effective_lane(settings.get('landing.lane'))}\npri: {land_priority(len(r['wait']))}\nwhere: host\nhost_why: merging into this repo's local main, gh push/PR host tools, branch archive refs and the worktree/checkout cleanup all live on this host\nreview: none\nby: {swarm}\n"
             f"You own landing for this repo now; follow its AGENTS.md / CLAUDE.md. {len(r['wait'])} finished branches wait{trigger}. Oldest first:\n{listing}\n{pr_rule}{leak_rule}\n"
             "Branches that change a live hook file are already held off this list for their owner: do not add one back by combining.\n"
             f"Live hook files: {hooks}. Leave changes to safety guard hook files unmerged and report ‘live hook file: owner lands’.\n"

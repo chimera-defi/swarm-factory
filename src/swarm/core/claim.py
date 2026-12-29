@@ -22,8 +22,8 @@ def normalize_text(text):
         if k in h: h[k] = re.sub(r"[ \t]+#.*$", "", h[k]).strip("\"'`")
     cwd = h.get("cwd") or ((r := re.match(r"Repo:?[ \t]+(\S+)", body)) and r[1].rstrip(".,;:").strip("\"'`"))
     if not cwd: raise ValueError(f"{_brief.NO_CWD}: no cwd: key and no 'Repo <path>' first line")
-    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "campaign_from", "after", "repo", "commit", "privacy", "media", "cache") if h.get(k))
-    return f"cwd: {os.path.expanduser(cwd)}\nlane: {h.get('lane') or 'any'}\n{keys}{body}"
+    keys = "".join(f"{k}: {h[k]}\n" for k in ("by", "notify", "where", "host_why", "run", "collect", "paths", "model", "tier", "priority", "pri", "session", "keep", "parallel", "frame", "consumes", "scratch", "check", "output", "review", "worktree", "branch", "campaign", "campaign_from", "after", "repo", "commit", "privacy", "media", "cache") if h.get(k))
+    return f"cwd: {os.path.expanduser(cwd)}\nlane: {settings.effective_lane(h.get('lane') or 'any')}\n{keys}{body}"
 
 def normalize(f):
     """Rewrite a ---frontmatter brief to the cwd:/lane: header form that every reader of a brief file expects (mtime kept: FIFO)."""
@@ -42,8 +42,14 @@ def diff_limit(tool):
     """Longest diff a tool without a checkout is sent, in bytes: its own number, or the name of a runner limit."""
     return tool.diff_max if isinstance(tool.diff_max, int) else getattr(_run, tool.diff_max or "SUBQ_MAX")
 
+def _want(want):
+    """Want with an ignored pin (brief.ignored_lane_pins in the routing config) read as any."""
+    return "any" if want in (settings.get("brief.ignored_lane_pins", pools.R) or []) else want
+
+
 def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
     """(mine, the diff a tool without a checkout would get): whether lane's family may claim this brief, owned here for both the scan and the waiting answer."""
+    want = _want(want)
     M = pools.R["lanes"].get(lane, {}); tool, diff = tools.of(M), None
     same_pool = want != "free" and want in pools.R["lanes"] and _run.pooled(lane) and pools.R["lanes"][want].get("pool") == M.get("pool")
     open_to_all = want == "any" and settings.lane(M, "any")
@@ -59,15 +65,18 @@ def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only
 
 def kept_pin(want, lane):
     """A brief pinned to a lane with keep_pins goes to no other lane."""
-    return want != lane and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") == "wait"
+    want = _want(want)
+    return want != "any" and want != lane and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") == "wait"
 
 def box_may_take(want, lane, sbxbrief):
     """A brief pinned to a lane with keep_pins: always goes elsewhere only as a sandbox command that a lane with boxes can run."""
-    if want == lane or settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always": return True
+    want = _want(want)
+    if want == "any" or want == lane or settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always": return True
     return bool(sbxbrief and pools.LANES[lane][0] and _run.box_available())
 
 def left_to_pool(L, tid, want, cwd, body, opts, rv, tier, age):
     """A public brief that waited wait_s is left to the pool named in the lane's defer_to while a member there can really start it, for its first 30 minutes. A free lane never defers."""
+    want = _want(want)
     if _run.routing.is_free_lane(L): return False
     pool = settings.lane(L, "defer_to")
     return bool(pool and want == "any" and settings.lane(L, "wait_s") < age < 1800 and _run.public_brief(cwd, body, opts, tid)
@@ -193,6 +202,7 @@ def wrong_type(L, tid, body="", opts=None, pinned=False):
     return _run.telemetry.brief_type(tid, "".join(f"{k}: {v}\n" for k, v in (opts or {}).items()) + body) not in settings.only_types(only)
 
 def _own_skip(f, lane, want, own, mine, pinned_only, sbxbrief, opts=None, body=""):
+    want = _want(want)
     if kept_pin(want, lane): return "pinned", ""
     if want == "free" and not _run.routing.is_free_lane(pools.R["lanes"].get(lane, {}), lane): return "pinned", ""
     if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return "tried", "tried"
@@ -465,6 +475,8 @@ def take(lane, sbx_only=False, box=False, floor=False):
                 opts = _brief.options(headers)
                 if priv_hit: opts["privacy"] = "private"
                 if (why := _run.brief_reason.unreadable_host_error(text)): park(f, why); continue
+                if _want(want) == "any" and want != "any":
+                    at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", f"pinned to ignored lane {want}: any"); want = "any"
                 if (mp := opts.get("model")) and not _pin_family_may_take(mp, f.stem, cwd, body, opts):
                     old = f.stat()
                     fixed = re.sub(r"(?m)^model: .*$\n?", "", text, count=1)
@@ -615,11 +627,13 @@ def queue_brief(f, text, hold_running=True):
     text = _derived.mark_derived(_run.ROOT, pathlib.Path(f).stem, text, pools.R)
     if _run.routing.privacy_scan(text):
         text = _run.routing.mark_private(text)
+    text = settings.unpinned_text(text, pools.R)
     f.write_text(text)
     return True
 
 def _box_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     """A lane whose tool only takes the overflow leaves lane:any work to a lane that can use a box; it takes the job itself when no such lane may take this brief."""
+    want = _want(want)
     if want != "any" or not tools.of(pools.R["lanes"].get(lane, {})).box_overflow: return ""
     if opts.get("session") or opts.get("where") == "host" or _run.BOX_FAILS.get(tid, 0) >= 2 or not repo_path(cwd, "--show-toplevel"): return ""
     if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane) or not _run.boxes_configured(): return ""
@@ -635,6 +649,7 @@ def _api_review_retry(lane_conf, tid, want):
 
 def delivery_brief(lane, tid, want, cwd, body, opts, rv):
     """True when lane's tool may build this public brief in its own remote sandbox: a brief pinned to it, or lane:any work in a repo connected there."""
+    want = _want(want)
     M = pools.R["lanes"].get(lane, {}); tool = tools.of(M)
     if not tool.delivers or not M.get("sandbox") or lane not in pools.LANES: return False
     if want not in ("any", lane) or rv or str(tid).startswith("rv") or opts.get("session"): return False
@@ -664,6 +679,7 @@ def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
 
 
 def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=True, as_pool_member=False, potential=False, box_nested=False):
+    want = _want(want)
     if k not in pools.LANES: return "unknown lane"
     M = pools.R["lanes"].get(k, {}); Lk = pools.LANES[k]; tool = tools.of(M); now = time.time()
     if (opts or {}).get("model") and not _model_family_ok(k, opts.get("model")): return "model family"

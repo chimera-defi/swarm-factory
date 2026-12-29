@@ -18,6 +18,8 @@ from swarm.addons import operator as _operator
 from swarm.core import history as sr, settings
 from swarm.addons import pulse, reports, scorecard
 from swarm.addons import feedback as fb
+def status_snap(st):
+    return pulse.status_snap(st, env=_flat._Env(None, globals(), _ENV))
 from swarm.core import notify as recipient
 from swarm.core import telemetry
 from swarm.core import claim as _claim, dropped as drops_audit, groom as _groom, history as _history, requeue as _requeue
@@ -200,6 +202,8 @@ _flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, _o
 _guard = guard_duty
 SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
+TICK_BUDGET_S = float(os.environ.get("SWARM_OPS_TICK_BUDGET_S", "540") or 0)   # one tick's soft wall budget; slow duties resume next tick
+TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest"))
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     def streaks():
@@ -265,7 +269,7 @@ def jsave(p, data):
     json_save(p, data)
 
 ADDON_DUTIES = {   # these run only when ops.addons names their group
-    "operator": ("credit_todo_clear", "deps_merge", "upgrades", "self_improve", "due", "drops_duty", "pulse_snapshot", "lane_bench", "digest"),
+    "operator": ("credit_todo_clear", "deps_merge", "upgrades", "self_improve", "due", "drops_duty", "pulse_snapshot", "status_snap", "lane_bench", "digest"),
     "feedback": ("feedback", "failures_digest", "lane_silent")}
 
 def duties():
@@ -275,7 +279,7 @@ def duties():
     grooming/landing/tidy/drops steps, so a long step cannot leave them stale."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
-    return [d for d in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, pulse_snapshot, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
+    return [d for d in (paid_guard, credit_todo_clear, config_check, health, telemetry_tick, pulse_snapshot, status_snap, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
             if d.__name__ not in off]
 
 def config_check(st):
@@ -288,6 +292,30 @@ def regress(st):
     from swarm.addons import regress as _reg
     return _reg.run(root=ROOT, dry=DRY)
 
+def run_duties(st, ds=None, budget=None, day=None):
+    """Run one tick's duties: refresh and core duties always run first, then the rest up to the soft wall budget.
+    A tick that runs out of budget logs which duty comes next and resumes there on the next tick, so one long pass
+    cannot starve the duties behind it and telemetry/PULSE stay fresh."""
+    ds = list(duties() if ds is None else ds)
+    budget = TICK_BUDGET_S if budget is None else budget
+    day = day or time.strftime("%F", time.gmtime())
+    always = [d for d in ds if d.__name__ in TICK_ALWAYS]
+    rest = [d for d in ds if d.__name__ not in TICK_ALWAYS]
+    idx = (int(st.pop("_tick_next", 0) or 0) % len(rest)) if rest else 0
+    ordered = always + rest[idx:] + rest[:idx]
+    started, rest_done = time.monotonic(), 0
+    for i, duty in enumerate(ordered):
+        if budget and i >= len(always) and rest_done and time.monotonic() - started > budget:
+            st["_tick_next"] = (idx + rest_done) % len(rest)
+            log_line("tick", f"budget {budget:g}s reached; {len(ordered) - i} duties deferred, next {duty.__name__}")
+            return
+        line = guard_duty(st, duty, day)
+        if i >= len(always): rest_done += 1
+        already_logged = st.pop("_tidy_logged", False) if duty is tidy else False
+        if line and not already_logged: log_line(duty.__name__, line)
+        put("ops_state.json", json.dumps(st))
+    st.pop("_tick_next", None)
+
 def main():
     with open(ROOT / ".ops_loop.lock", "w") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -295,12 +323,7 @@ def main():
         st = jload(ROOT / "ops_state.json", {})
         if (ROOT / "tune_state.json").exists(): st = {k: v for k, v in st.items() if k not in TUNE_KEYS}   # they live there now
         st["exceptions"] = []
-        day = time.strftime("%F", time.gmtime())
-        for duty in duties():
-            line = guard_duty(st, duty, day)
-            already_logged = st.pop("_tidy_logged", False) if duty is tidy else False
-            if line and not already_logged: log_line(duty.__name__, line)
-            put("ops_state.json", json.dumps(st))
+        run_duties(st)
         st["recent"] = st.get("recent", {}) | jload(ROOT / "train_state.json", {}).get("recent", {})
         keep_recent(st, jload(ROOT / "tune_state.json", {}).get("exceptions", []))
         put("OPS_EXCEPTIONS.md", "".join(f"- {x}\n" for x in st["recent"])); put("ops_state.json", json.dumps(st))

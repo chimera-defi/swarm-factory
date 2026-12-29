@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 
 from . import config
 
@@ -141,6 +142,7 @@ SETTINGS = {
     "schedule.load_resume": (-1, "Load below which starts resume. Negative: three quarters of the cores."),
     "brief.kind_prefixes": ({}, "Job id prefixes you use for a kind of work, besides the ids the swarm writes itself: read_only (looks, changes nothing), scan and docs (light box), land (ends in a merge), solo (shares no box) -> list."),
     "brief.where_without_run_lanes": (["devin"], "Lanes whose briefs may set where: without also setting run (for a lane that always runs in a sandbox)."),
+    "brief.ignored_lane_pins": ([], "Lanes whose pin runs as any: a brief naming one is taken as lane: any (preferring nothing, never waiting for that lane) and brief writers queue it as any."),
     "tick.meter_lanes": ([], "Lanes that need a working quota reading before they get more slots."),
     "tick.never_park": ([], "Lanes whose slots are never set to zero for a used-up quota."),
     "quota.target_pct": (25, "Share of a plan's window its lane aims to use, in percent."),
@@ -447,6 +449,18 @@ def lane(name, key, cfg=None):
     if not isinstance(name, dict): row = row.get(name)
     value = row.get(key) if isinstance(row, dict) else None
     return default if value is None else value
+
+
+def effective_lane(want, cfg=None):
+    """The lane a brief pin runs on: any for a lane in brief.ignored_lane_pins, else the pin itself."""
+    return "any" if want in (get("brief.ignored_lane_pins", cfg) or []) else want
+
+
+def unpinned_text(text, cfg=None):
+    """Brief text with an ignored lane pin queued as lane: any; unchanged otherwise."""
+    m = re.search(r"(?m)^lane:[ \t]*(\S+)", text or "")
+    if not m or effective_lane(m[1], cfg) == m[1]: return text
+    return text[:m.start(1)] + "any" + text[m.end(1):]
 
 
 def lanes_with(key, cfg=None, value=None):

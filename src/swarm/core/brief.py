@@ -448,9 +448,12 @@ def problems(text: str, *, check_cwd: bool = True) -> list[str]:
     if headers.get("where") not in (None, "host", "sandbox", "sandbox-or-local"):
         err.append("where must be host, sandbox or sandbox-or-local")
     if why := unreadable_host_error(text): err.append(why)
-    try: where_lanes = settings.get("brief.where_without_run_lanes", _config.load())
-    except (Exception, SystemExit): where_lanes = settings.SETTINGS["brief.where_without_run_lanes"][0]
-    if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") not in where_lanes:
+    try:
+        where_lanes = settings.get("brief.where_without_run_lanes", _config.load())
+        ignored = settings.get("brief.ignored_lane_pins", _config.load()) or []
+    except (Exception, SystemExit):
+        where_lanes, ignored = settings.SETTINGS["brief.where_without_run_lanes"][0], []
+    if headers.get("where") not in (None, "host") and not headers.get("run") and headers.get("lane") not in where_lanes and headers.get("lane") not in ignored:
         err.append("where needs run: CMD (any lane) or a lane in brief.where_without_run_lanes")
     if headers.get("parallel") not in (None, "yes", "no"):
         err.append("parallel must be yes or no")

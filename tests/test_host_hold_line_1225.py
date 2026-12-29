@@ -107,3 +107,9 @@ def test_no_box_configured_names_the_load_limit_only(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.offload, "_own_providers", lambda: [])
     conf = {"lanes": {"a": {"tool": "opencode", "cap": 1}}, "schedule": {"total": 10, "load_stop": 24}, "sandbox": {"provider": []}}
     assert _line(tmp_path, monkeypatch, conf, {"a": 0}, busy="0/4") == "held: host load 0 (schedule.load_stop 24)"
+
+
+def test_swarm_full_says_why_running_can_exceed_the_total(tmp_path, monkeypatch):
+    conf = {"lanes": {"a": {"tool": "opencode", "cap": 6}, "b": {"tool": "opencode", "cap": 3}}, "schedule": {"total": 5}}
+    line = _line(tmp_path, monkeypatch, conf, {"a": 4, "b": 3})
+    assert line == "held: host load 0, boxes 1/49 busy, swarm full 7/5 (2 over schedule.total: jobs that started before a cap/total change or reattached boxes)", line
