@@ -254,12 +254,13 @@ def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
     root, R, btext_at = _T["ROOT"], _T["routing"], _T["brief_text_at"]
     try: ev = list(status_events(now, hours))
     except OSError: return 0
-    con, att, recs, last_sha, carry = _T["connect"](), {}, {}, {}, set()   # carry: bases a restart stopped; their resumed start is one attempt
+    con, att, starts, recs, last_sha, carry = _T["connect"](), {}, {}, {}, {}, set()   # carry: bases a restart stopped; their resumed start is one attempt
     for t, lane, job, e, det, _dur in ev:
         det = det or ""
         b = _tp._base(job); sha_m = re.search(r"sha=([0-9a-f]+)", det); prior_sha = last_sha.get(b)
         if sha_m: last_sha[b] = sha_m[1]
         if e == "start":
+            starts[(lane, job)] = t
             if b not in carry: att[b] = att.get(b, 0) + 1
             carry.discard(b); continue
         text = btext_at(root, job) or (btext_at(root, b) if b != job else "")
@@ -271,7 +272,8 @@ def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
         cwd = re.match(r"cwd:\s*(\S+)", text); lm = re.search(r"^lane:\s*(\S+)", text, re.M)
         ltext = _ruling_log(root, job, lane, b, lg)   # the rulings may sit far above the log's end
         if e in ("noop", "no_work") and _noop_ok(b, text, ltext, expect_noop=(e == "noop")): continue   # its answer, not a lane no-op
-        ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext)
+        ask_start, ask_changed = _ask_row_written(job, lane, det, starts.get((lane, job)) or t, root)
+        ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext, start=ask_start, changed=ask_changed)
         if not _failed(e, det, job) and not ok_noop: continue
         model, nbytes = _model_of(det, lanes.get(lane)), len(text.encode())
         bhead = _tp.scrub(text)[:400] if text and not _tp.KEY_RE.search(text) else ""
@@ -451,7 +453,8 @@ def outcome(job, lane, e, det, t, st, seen):
     tail = _tp.oc2_plain(_T["routing"].tail_bytes(logp, 1500)) if not ok else ""
     cwd = re.match(r"cwd:\s*(\S+)", text); cwd_s = cwd[1] if cwd else None; btype = _T["brief_type"](job, text)
     accepted = e == "ok" and (det or "").startswith("no-change") and nochange_accepted(root, job, lane)
-    ok_noop = ok and (det or "").startswith("no-change") and not accepted and ok_noop_row(job, text, cwd_s, ltext)
+    ask_start, ask_changed = _ask_row_written(job, lane, det or "", st, root)
+    ok_noop = ok and (det or "").startswith("no-change") and not accepted and ok_noop_row(job, text, cwd_s, ltext, start=ask_start, changed=ask_changed)
     if ok_noop: ok = 0
     kind = "rv" if job.startswith("rv") else "work"
     log_text = _log_text(root, job, lane) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
@@ -1306,8 +1309,22 @@ def report_present(root, job, text, cwd=None):
     cands = [np] if np.is_absolute() else [root / "work" / job / name, root / "out" / f"{job}.files" / name] + ([pathlib.Path(cwd) / name] if cwd else [])
     return any(p.exists() for p in cands)
 
-def ok_noop_row(job, text, cwd=None, log_text=""):
+def _ask_row_written(job, lane, det, st, root):
+    """(start, changed) for a legacy ask- job row: its recorded run start and whether it committed anything."""
+    if not (job or "").startswith("ask-"): return None, ()
+    try:
+        rec = _tp.settings_of(job, lane, st, root=root) or {}
+    except Exception:
+        rec = {}
+    start = rec.get("started")
+    if start is None:
+        start = st.timestamp() if hasattr(st, "timestamp") else st
+    changed = ("commit",) if _changed(det) or (rec.get("base_sha") and rec.get("head_sha") and rec["base_sha"] != rec["head_sha"]) else ()
+    return start, changed
+
+def ok_noop_row(job, text, cwd=None, log_text="", start=None, changed=()):
     """Legacy 'ok no-change' row: a build brief, or a brief naming a report file that did not appear, is a lane no-op; residue-*/rnl-* with complete rulings is done."""
     if _noop_ok(job, text, log_text): return False
+    if _config.ask_report_written(job, cwd or "", start, changed): return False
     if _T["report_name"](text): return not report_present(_T["ROOT"], job, text, cwd)
     return _T["brief_type"](job, text) == "build"

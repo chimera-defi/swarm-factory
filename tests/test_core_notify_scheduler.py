@@ -765,3 +765,78 @@ def test_a_failed_member_after_quiet_drops_still_wakes(tmp_path, monkeypatch):
     finish("a2", "dropped", "landed:abc by=carol", push=False)
     finish("a3", "fail rc=1", "-")
     assert msgs and "a3 fail" in msgs[-1], msgs
+
+
+def _camp_live_push(tmp_path, monkeypatch, briefs, live=("alice",)):
+    """_camp_push with live sessions: returns (finish, msgs, wakes, posts)."""
+    import json, time, types
+    from swarm.core import history, state
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}]}))
+    for k, v in (("REGISTRY", tmp_path / "owners.json"), ("_cache", (None, None)), ("_live_cache", (0.0, None, None)), ("ROOT", tmp_path)): monkeypatch.setattr(notify, k, v)
+    for d in ("queue", "taken", "done"): (tmp_path / d).mkdir()
+    msgs, wakes, posts, clock = [], [], [], [time.time() - 3600]
+    camp = lambda tid, root=None: briefs.get(notify._base(tid))
+    env = types.SimpleNamespace(ROOT=tmp_path, _has_successor=lambda tid: False)
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: set(live))
+    monkeypatch.setattr(notify, "live_sessions", lambda ttl=30: frozenset(live))
+    monkeypatch.setattr(notify, "send_crss", lambda session, msg, **kw: wakes.append(session) or True)
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: posts.append(kw["to"]) or msgs.append(summary) or True)
+    monkeypatch.setattr(notify, "HOOKS", {
+        "history": history,
+        "campaign": types.SimpleNamespace(brief_campaign=camp, scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: sorted({notify._base(p.stem) for p in (tmp_path / "done").glob("*.md") if camp(p.stem) == cid})),
+        "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
+        "nudge": types.SimpleNamespace(_LIVE=[None], CRSS="", wake_failures=lambda *a, **k: ""),
+        "landed_info": lambda tid, cells: state._landed_info(tid, cells, env=env),
+        "note": lambda *a: None, "db_path": lambda root: tmp_path / "none.db"})
+
+    def finish(tid, status="ok", detail="commits=1 sha=abc", push=True):
+        clock[0] += 300
+        ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(clock[0]))
+        with open(tmp_path / "STATUS.tsv", "a") as f: f.write(f"{ts}\tfree\t{tid}\t{status}\t{detail}\t2s\t{tid}.free.log\n")
+        (tmp_path / "done" / f"{tid}.md").write_text("cwd: /tmp\nlane: any\nby: alice\nDo it.\n")
+        for _ in range(3 * push):
+            monkeypatch.setattr(notify.time, "time", lambda: clock[0] + 60)
+            notify.completion_push(now=clock[0] + 60)
+    return finish, msgs, wakes, posts
+
+
+def test_all_ok_campaign_posts_bus_row_and_does_not_wake(tmp_path, monkeypatch):
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c"})
+    finish("a1")
+    assert wakes == [], wakes
+    assert posts == ["alice"], posts   # bus row only
+    assert msgs and "campaign c done" in msgs[-1] and "a1 ok" in msgs[-1], msgs
+
+
+def test_one_failed_member_still_wakes(tmp_path, monkeypatch):
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a1", push=False)
+    finish("a2", "fail rc=1", "-")
+    assert wakes == ["alice"], wakes
+    assert posts == ["alice"], posts
+
+
+def test_a_waits_on_member_still_wakes(tmp_path, monkeypatch):
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c"})
+    (tmp_path / "queue" / "next.md").write_text("cwd: /tmp\nlane: any\nafter: a1\nDo it.\n")
+    finish("a1")
+    assert wakes == ["alice"], wakes
+
+
+def test_an_on_done_member_still_wakes(tmp_path, monkeypatch):
+    import json
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c"})
+    (tmp_path / notify.ONDONE_F).write_text(json.dumps({"a1": {"who": "alice", "at": 1}}))
+    finish("a1")
+    assert wakes == ["alice"], wakes
+
+
+def test_no_mailbox_campaign_target_is_unchanged(tmp_path, monkeypatch):
+    import json
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c"}, live=())
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": []}))
+    monkeypatch.setattr(notify, "_cache", (None, None))
+    finish("a1", push=False)
+    out = notify.completion_push(now=notify.time.time() + 60)
+    assert wakes == [] and posts == [], (wakes, posts)
+    assert "no mailbox" in out, out

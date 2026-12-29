@@ -766,13 +766,14 @@ def ask_run_lane(lane, prompt, scratch):
 
 def ask_queue_fallback(prompt):
     """No lane free: queue the text as a lane-any brief and return its job id."""
-    home = pathlib.Path.home() / ".cache" / "swarm-ask"
-    home.mkdir(parents=True, exist_ok=True)
+    base = pathlib.Path.home() / ".cache" / "swarm-ask"
     stamp = time.strftime("%Y%m%d%H%M%S")
     tid = f"ask-{stamp}"
-    while any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")):
+    while any((ROOT / d / f"{tid}.md").exists() for d in ("queue", "taken", "done")) or (base / tid).exists():
         stamp = stamp + "x"
         tid = f"ask-{stamp}"
+    home = base / tid
+    home.mkdir(parents=True, exist_ok=True)
     asker = recipient.asker(env=os.environ)
     by = f"by: {asker}\n" if asker and re.fullmatch(r"[\w.:-]+", asker) else ""   # so done_push wakes whoever ran `swarm ask`
     text = f"cwd: {home}\nlane: any\n{by}\n{prompt.strip()}\n"

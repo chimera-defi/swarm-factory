@@ -822,6 +822,16 @@ def _completion_push(ids=None, now=None):
                 except FileNotFoundError: tgt = None
                 if tgt and all(tgt["who"] != t["who"] for t in targets): targets.append(tgt)
             if len(new) > 18: lines_out.append(f"... and {len(new) - 18} more: {', '.join(new[18:])}")
+            refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
+            def _member_quiet(mid):
+                mi, t = infos.get(mid), runs.get(mid, mid)
+                if not mi or mi["verdict"] not in GOOD: return False
+                cells = rows.get(t) or []
+                if refill_camp and mi["verdict"] == "ok": return True
+                return batch.quiet(mi["verdict"], _rv(_base(t)), " ".join(str(c) for c in cells[4:]))
+            quiet_camp = bool(new) and all(_member_quiet(m) for m in new) and not waits_on(ROOT, tid, base) and not any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
+            if quiet_camp:
+                targets = [{**t, "live_s": None} if t.get("bus_to") else t for t in targets]
             if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
                 targets.append({"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None})
             if not targets: skipped.append(f"{tid} (no mailbox)"); continue

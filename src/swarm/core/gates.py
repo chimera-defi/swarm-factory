@@ -523,9 +523,18 @@ def empty_ok(tid):
     return _run.base_all(tid).startswith(("hunt-", "sec-", "res-", "resb-", *settings.get("site.noop_ok_prefixes")))
 
 
+def ask_report_written(task):
+    """True when a queued `swarm ask` job wrote its report (committed or in its own cwd): a read-only answer, not a lane no-op."""
+    tree = task.get("tree")
+    changed = (_run.git(tree[1], "diff", "--name-only", f"{task.get('start') or tree[3]}..HEAD") or "").splitlines() if tree else []
+    where = tree[1] if tree else task.get("cwd") or ""
+    return _config.ask_report_written(task.get("id", ""), where, task.get("t_start"), changed)
+
+
 def noop_task(task):
     """A brief that asked for edits, files or a report and left nothing (not a review, resolved conflict, satisfied output or read-only sweep)."""
     if task["id"].startswith(("rv", "split-")) or _run.noop_expected(_run.base(task["id"])) or empty_ok(task["id"]) or named_output(task): return False
+    if ask_report_written(task): return False   # an ask job's report is its answer, never a lane no-op
     if _run.routing.report_only(_run.base_all(task["id"]), task.get("brief", "")): return False   # report-only/read-only brief: no-change is its answer
     if _run.NOCHANGE_OK.search(task.get("brief", "")): return False
     if named_report_file(task): return True   # named report file absent: a silent ok no-change, even on a scan/plan brief

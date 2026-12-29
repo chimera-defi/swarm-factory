@@ -712,6 +712,20 @@ def noop_expected(jid):
     return bool(jid) and jid.startswith(noop_ids())
 
 
+ASK_REPORT_SUFFIXES = (".md", ".markdown", ".txt", ".rst")
+
+
+def ask_report_written(jid, cwd="", start=None, changed=()):
+    """True when a queued `ask-` job wrote a report: a changed/committed file, or a report file written in its own directory since start."""
+    if not (jid or "").startswith("ask-"): return False
+    if any(changed): return True
+    if not cwd or start is None: return False
+    try:
+        return any(p.is_file() and p.stat().st_mtime >= start and p.suffix.lower() in ASK_REPORT_SUFFIXES
+                   for p in pathlib.Path(cwd).iterdir())
+    except OSError: return False
+
+
 def report_only(jid="", text=""):
     """True for landing/read-only/report-only and conflict/rebase briefs whose no-change ending is the requested answer, never a lane no-op."""
     return bool((jid and jid.startswith(tuple(p for p in noop_ids() if p.startswith("land")))) or (text and (REPORT_ONLY_TEXT.search(text) or CONFLICT_OR_REBASE.search(text) or re.search(r"(?m)^run:", text))))
