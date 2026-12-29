@@ -85,7 +85,7 @@ def _need_reason(r):
 def host_need(tid, cwd, body, opts, lane=None):
     body = without_retry_note(body or "")
     a37 = bool(getattr(_run, "sandbox_a37", None) and _run.sandbox_a37.key())
-    key, now = (tid, hash(body), cwd, opts.get("host_why"), opts.get("session"), opts.get("privacy"), opts.get("output"), lane, a37, id(mirror.manifest), mirror.manifest_epoch()), time.time()
+    key, now = (tid, hash(body), cwd, opts.get("where"), opts.get("host_why"), opts.get("session"), opts.get("privacy"), opts.get("output"), lane, a37, id(mirror.manifest), mirror.manifest_epoch()), time.time()
     if key in _needs and now - _needs[key][1] <= 300: return _needs[key][0]
     if len(_needs) > 2000: _needs.clear()
     hw = re.search(r"(?im)^host_why:\s*(.*)$", body or "")
@@ -99,6 +99,7 @@ def host_need(tid, cwd, body, opts, lane=None):
             r = host_pin({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane)
             if r: why = _need_reason(r)
         has_tree = bool(_run.repo_path(cwd, "--show-toplevel")) if cwd else False
+        if not why and not has_tree and opts.get("where") == "host": why = "no git tree"
         if not why and (opts.get("privacy") == "private" or PRIVACY_HEADER.search(body or "") or _run.brief_private(body or "", opts, tid)): why = "private brief"
         elif not why and has_tree and not _run.sandbox_ssh.allowed(cwd): why = "repo denied on box"
         can_box = True
@@ -442,7 +443,7 @@ def _folder_pin(task, cwd, body, home, opts):
         if p:
             count += 1
             if p.exists() or not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
-    return None if count else _why("no git tree", body, cwd)
+    return None
 def _paths_uncached(task, tree, home):
     body = task.get("brief") or ""
     opts = task.get("opts") or {}

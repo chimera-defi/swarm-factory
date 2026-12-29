@@ -83,12 +83,6 @@ def _host_only_reason(tid, opts, cwd="", body="", lane=None):
     if r is not None:
         if opts.get("where") in ("sandbox", "sandbox-or-local") and r.get("kind") == "brief names a live file": return None   # an explicit box ask clears a live-file pin only: other host-only reasons still hold
         return r
-    try: has_tree = bool(_run.repo_path(cwd, "--show-toplevel")) if cwd else False
-    except Exception: has_tree = False
-    if not has_tree:
-        mentions = list(named_mentions(allowed_text(pin_text(body or "")))) if body else []
-        rel = _live_words(cwd, body, True) if cwd and body else ()
-        if not mentions and not rel and not opts.get("output"): return _why("no git tree", cwd)
     return None
 def host_only(tid, opts, cwd="", body="", lane=None):
     """True when no box can run this brief: the claim, the start and the status counts all ask here."""
@@ -703,6 +697,10 @@ def _left_running(tid):
 def sandbox_run(lane, task, tree, cwd):
     o = task.get("opts", {}); where = o.get("where")
     if where not in ("sandbox", "sandbox-or-local") or not o.get("run") or not tree: return None
+    if blocked := box_block_reason(lane):
+        _run.note(lane, task["id"], "sandbox skipped, running local", blocked)
+        task["host_reason"] = "box fallback"
+        return None
     log = _run.OUT / f"{task['id']}.{lane}.log"; err = ""
     for fresh in (False, True):
         try:
@@ -799,6 +797,20 @@ def _scratch_tree(task):
     task["_scan_tree"] = True
     head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     return (str(root), str(root), "main", head)
+def _bring_scratch_back(task, tree, head):
+    """Return self-contained scratch results to the job directory before cleanup."""
+    cwd, scratch = task.get("cwd") or "", tree[1] if tree else ""
+    if not cwd or not scratch: return
+    names = subprocess.run(["git", "-C", scratch, "diff", "--name-only", "-z", f"{head}..HEAD"], capture_output=True, check=True).stdout
+    for raw in names.split(b"\0"):
+        name = os.fsdecode(raw)
+        rel = pathlib.Path(name)
+        if not name or rel.is_absolute() or ".." in rel.parts: continue
+        dst = pathlib.Path(cwd) / rel
+        if dst.exists() or not dst.resolve().is_relative_to(pathlib.Path(cwd).resolve()): continue
+        data = subprocess.run(["git", "-C", scratch, "show", f"HEAD:{name}"], capture_output=True, check=True).stdout
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with dst.open("xb") as f: f.write(data)
 def _drop_scratch(task):
     """Remove this task's scratch scan repo when its offload call ends, and forget box-only flags a host fallback must not keep."""
     if not task.pop("_scan_tree", False): return
@@ -1024,6 +1036,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         answered = not changed and (bool(verdict) or _run.rulings_done(task, log.name) or _run.routing.no_change_answer(box_text, _run.base_all(task["id"]), task.get("brief", "")) or _run.routing.verdict_answer(task.get("brief", ""), final) or _run.routing.output_answer(task.get("brief", ""), final) or _run.report_noop(log.name, rf"(?i)\b({_run.NO_CHANGE})\b") and not _run.report_noop(log.name, rf"(?i)\b({_run.NOT_FOUND}|BLOCKED|NO HOST DATA)\b"))
         answered = answered or (not changed and full_report(task.get("brief", ""), final, tree[1]))
         if answered: task["reported_nochange"] = True; task.update({"review_verdict": verdict} if verdict else {})
+        if scan_tree and (task["id"].startswith("ask-") or not (reports or writes)):
+            _bring_scratch_back(task, tree, head)
         if not changed and _run.noop_task(task) and not _run.base(task["id"]).startswith(tuple(settings.get("site.noop_ok_prefixes"))) and not answered:
             return failed("offload gave no work, fresh box retry", "offload gave no work, needs host", r[0], n=2)
         return (r[0], _run.receipt(task, tree, lane, r[0]), r[2]) if r[1] == "kept" else r

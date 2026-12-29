@@ -831,7 +831,7 @@ def test_host_wait_leaves_host_only_brief_queued_while_busy(swarm_stack, monkeyp
     assert r.host_wait("hostfile", {}, str(cwd), f"write {home}/reference.py"), "a brief that writes a host file waits for a host slot instead of being taken and given back"
     assert not r.host_wait("shippable", {}, str(cwd), f"read {home}/reference.py"), "a file a box may be sent does not wait"
     assert not r.host_wait("quick", {}, str(cwd), "do the thing"), "an ordinary brief does not wait"
-    assert r.host_wait("quick", {}, str(plain), "do the thing"), "no box can take a folder that is not a git repo"
+    assert not r.host_wait("quick", {}, str(plain), "do the thing"), "a box runs a no-git folder from an empty scratch repo"
     monkeypatch.setitem(r.pools.R["lanes"], "subq", {"tool": "subq"})
     assert not r.host_wait("quick", {}, str(plain), "do the thing", "subq"), "an API lane takes no host slot"
     r.busy[0] = False
@@ -2242,3 +2242,28 @@ def test_a_where_sandbox_brief_is_not_host_only_and_add_names_the_way_out_for_a_
     monkeypatch.setattr(cli, "runner", lambda: types.SimpleNamespace(host_only_reason=r.host_only_reason))
     line = cli.host_only_line("fix-live", {"cwd": str(repo)}, body)
     assert "brief names a live file" in line and "where: sandbox" in line, line
+
+
+def test_a_self_contained_no_git_ask_runs_on_a_box_and_brings_its_report_back(boxed, monkeypatch, tmp_path):
+    import pathlib
+    from swarm.boxes import offload
+    run, _tree = boxed
+    home = tmp_path / "ask-home"; home.mkdir(); monkeypatch.setenv("HOME", str(home))
+    d = home / ".cache" / "swarm-ask" / "ask-20261229150211"; d.mkdir(parents=True)
+    brief = "How should geometry choice sit? Answer in a short report.\n"
+    task = {"id": "ask-20261229150211", "cwd": str(d), "brief": brief, "opts": {}, "t_start": 0}
+    assert run.host_only_reason(task["id"], task["opts"], str(d), brief) is None
+    assert run.host_file_brief(task) is False
+    seen = {}
+
+    def fake_once(lane, t, tree, log, fresh, **kw):
+        seen["tree"] = tree
+        assert git(tree[1], "ls-files") == ""
+        (pathlib.Path(tree[1]) / "report.md").write_text("answer\n")
+        git(tree[1], "add", "report.md"); git(tree[1], "commit", "-q", "-m", "report")
+        return "ok", "commits=1", "log"
+    monkeypatch.setattr(offload, "sandbox_once", fake_once)
+    got = run.offload("free", task, None, brief, 60)
+    assert got and got[0] == "ok", task.get("host_reason")
+    assert seen["tree"][1] != str(d)
+    assert (d / "report.md").read_text() == "answer\n"

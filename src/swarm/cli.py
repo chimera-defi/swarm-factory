@@ -2114,7 +2114,9 @@ def main():
             failed = True; raise
     finally:
         verb = (sys.argv[1:2] or [""])[0]   # a mistyped word may be a path or a name: keep known commands only
-        _telemetry.record_usage("command", verb if verb in _command_names() else "other", time.monotonic() - started, failed)
+        help_only = any(w in ("-h", "--help") for w in sys.argv[1:]) or sys.argv[1:2] == ["help"]
+        if not help_only:
+            _telemetry.record_usage("command", verb if verb in _command_names() else "other", time.monotonic() - started, failed)
 
 def cmd_run(_=None):
     """The queue runner, what the service unit starts."""

@@ -1074,3 +1074,32 @@ def test_union_merges_keep_one_requirements_row_from_the_incoming_branch(swarm_s
     assert "lane/aa-swarm: merged" in out and "lane/bb-swarm: merged" in out, out
     rows = [l for l in (repo / "REQUIREMENTS.md").read_text().splitlines() if l.startswith("| keep")]
     assert rows == ["| keep | bb |"], out
+
+
+def test_owner_review_branch_takes_its_review_code_fixes_and_waits_for_owner(swarm_stack, tmp_path):
+    """A review: owner branch whose review branch carries a land-verdict code fix is tested with it, not blocked as rv-conflict."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    (root / "done" / "owrv.md").write_text(f"cwd: {repo}\nreview: owner\nDo the work.\n")
+    _branch(root, repo, "owrv", [("f.txt", "build\n")])
+    git(repo, "checkout", "-q", "-b", "lane/rv-owrv-swarm", "lane/owrv-swarm")
+    (repo / "f.txt").write_text("fixed\n"); git(repo, "commit", "-qam", "review fix")
+    git(repo, "checkout", "-q", "main")
+    ready(root, "owrv")
+    out = M.run_tick(root=root, cfg=land_cfg(repo, "grep -q fixed f.txt"), now=time.time())
+    assert "waits for its owner" in out, out
+    assert train_state(root, "lane/owrv-swarm")["state"] == "tested", out
+
+
+def test_dated_root_report_files_are_reports_not_leaks(swarm_stack, tmp_path):
+    """A dated root report (12290317.md, unlanded-20261229.md) is a job report: report-only, not a code leak."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    from swarm.core import config
+    cfg = json.loads(config.active_path().read_text())
+    cfg["repos"]["private"] = ["~/code/secret-shop"]
+    config.active_path().write_text(json.dumps(cfg))
+    for tid, name in (("d8", "12290317.md"), ("u8", "unlanded-20261229.md")):
+        _branch(root, repo, tid, [(name, "secret-shop\n")])
+    out = M.run_tick(root=root, cfg=land_cfg(repo) | {"scan_repos": ["repo"]}, now=time.time())
+    for tid in ("d8", "u8"):
+        assert train_state(root, f"lane/{tid}-swarm")["state"] == "report-only", (tid, out)
+    assert not (repo / "12290317.md").exists() and not (repo / "unlanded-20261229.md").exists()

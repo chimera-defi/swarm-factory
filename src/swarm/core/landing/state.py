@@ -32,14 +32,14 @@ __all__ = [
 
 OPERATIONAL = re.compile(r"(rv\d?|rvb|res|resb|rb|rbb|req|land|prep-land|train)-")   # jobs that review, rebase or land another job's work
 
-REPORT_PATTERN = r"(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT-[^/]*|[^/]*AUDIT(?:[_-]\d[\d_-]*)?)\.md$|(^|/)review\.notes(\.md)?$|^reports/[^/]*\.md$|(^|/)docs/audit/FINDINGS[^/]*\.md$|(^|/)[^/]*audit[^/]*/.*\.(?:png|jpe?g|webp|gif|bmp|avif)$|^out/(log|[^/]*report[^/]*|rv\d?[-_][^/]*\.log|review[^/]*\.log)$|(^|/)priv_reports/"
+REPORT_PATTERN = r"(^|/)(RV\d?[-_][^/]*|REVIEW(?:[-_][^/]*)?|(?:LAND[-_])?REPORT[^/]*|AUDIT-[^/]*|[^/]*AUDIT(?:[_-]\d[\d_-]*)?)\.md$|^\d{8}\.md$|^unlanded-\d{8}\.md$|(^|/)review\.notes(\.md)?$|^reports/[^/]*\.md$|(^|/)docs/audit/FINDINGS[^/]*\.md$|(^|/)[^/]*audit[^/]*/.*\.(?:png|jpe?g|webp|gif|bmp|avif)$|^out/(log|[^/]*report[^/]*|rv\d?[-_][^/]*\.log|review[^/]*\.log)$|(^|/)priv_reports/"
 REPORT_FILE = re.compile(REPORT_PATTERN, re.I)   # a report unless the build changed the file
 REPORT_DIFF = re.compile(r"^(?:reports|out)/|^[^/]+\.(?:md|tsv|png|jpe?g|webp|gif|bmp|avif)$", re.I)   # where a report-only brief leaves its report; docs/ holds real pages
 _REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier
 
 # A job's own report at the repo root or in a dated folder: NAME_MMDD.md, REPORT.md, name-MMDD/ screenshots.
 # Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
-JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif))$"
+JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|\d{8}\.md|unlanded-\d{8}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif))$"
 JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
 
 

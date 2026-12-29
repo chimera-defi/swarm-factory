@@ -58,7 +58,7 @@ def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only
     if not tool.checkout:
         if rv and (tool.any_review or open_to_all or free_pool or want == lane and not tool.builds): diff = _run.subq_diff(cwd, body, diff_limit(tool))
         mine = (want == lane and tool.builds) or (free_pool and (tool.builds or tool.any_review)) or diff is not None or delivery_brief(lane, tid, want, cwd, body, opts, rv)
-    else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or free_pool or (rv and tool.any_review))
+    else: mine = (rv or tool.builds) and (want == lane or same_pool or want in settings.lane(M, "also_takes") or open_to_all or free_pool or (rv and tool.any_review and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always"))
     if settings.lane(M, "reserve") and want != lane: mine = tier == 0 and not rv and (long_wait or age > 1800)
     if prefer_delivery and mine and want != lane and delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age): mine = False
     if pinned_only: mine = mine and want == lane
@@ -70,10 +70,12 @@ def kept_pin(want, lane):
     return want != "any" and want != lane and settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") == "wait"
 
 def box_may_take(want, lane, sbxbrief):
-    """A brief pinned to a lane with keep_pins: always goes elsewhere only as a sandbox command that a lane with boxes can run."""
+    """A brief pinned to a lane with keep_pins: always goes elsewhere only as a sandbox command that the pinned lane itself cannot run: a boxes-only lane with no box support cannot run it anywhere, any other pinned lane can still run it on this host."""
     want = _want(want)
     if want == "any" or want == lane or settings.lane(pools.R["lanes"].get(want) or {}, "keep_pins") != "always": return True
-    return bool(sbxbrief and pools.LANES[lane][0] and _run.box_available())
+    if not (sbxbrief and pools.LANES[lane][0] and _run.box_available()): return False
+    W = pools.R["lanes"].get(want) or {}
+    return bool(W.get("boxes_only") and _run.box_block_reason(want))
 
 def left_to_pool(L, tid, want, cwd, body, opts, rv, tier, age):
     """A public brief that waited wait_s is left to the pool named in the lane's defer_to while a member there can really start it, for its first 30 minutes. A free lane never defers."""

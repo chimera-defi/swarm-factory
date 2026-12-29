@@ -483,7 +483,7 @@ class Pass:
     def skip_unchanged(self, b):
         """Nothing to do when the branch, main and reviews are as last time, or a park or stale-base answer still holds."""
         st, repo, branch, brst, main = self.st, b.repo, b.branch, b.brst, b.main
-        b.reviews = _review_branches(repo, self.root, b.job_tid) if b.approved and not (b.rv_resolve and b.from_resolver) and not branch.startswith(("lane/rv-", "lane/rv2-")) else []
+        b.reviews = _review_branches(repo, self.root, b.job_tid) if not (b.rv_resolve and b.from_resolver) and not branch.startswith(("lane/rv-", "lane/rv2-")) else []
         b.rvkey = brst.get("rv", "") if b.rv_resolve and b.from_resolver else ",".join(sha for _, sha in b.reviews)
         b.sha_main = git(repo, "rev-parse", main)
         b.cand_sha = git(repo, "rev-parse", b.candidate)

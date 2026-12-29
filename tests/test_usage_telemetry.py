@@ -120,3 +120,17 @@ def test_a_known_verb_is_recorded_and_a_traceback_has_no_extra_cli_frame(isolate
     with pytest.raises(ValueError) as e:
         cli.main()
     assert [f.name for f in traceback.extract_tb(e.value.__traceback__)] == ["test_a_known_verb_is_recorded_and_a_traceback_has_no_extra_cli_frame", "main", "boom"]
+
+def test_help_screens_are_not_recorded(isolated_root, monkeypatch):
+    T.connect().close()
+    from swarm import cli
+    seen = []
+    monkeypatch.setattr(cli, "_own_command", lambda *a: None)
+    monkeypatch.setattr(cli, "_main", lambda: None)
+    monkeypatch.setattr(T, "record_usage", lambda *a: seen.append(a))
+    for argv in (["swarm", "--help"], ["swarm", "-h"], ["swarm", "help"], ["swarm", "status", "--help"]):
+        monkeypatch.setattr(sys, "argv", argv)
+        cli.main()
+    monkeypatch.setattr(sys, "argv", ["swarm", "status"])
+    cli.main()
+    assert len(seen) == 1 and seen[0][1] == "status"

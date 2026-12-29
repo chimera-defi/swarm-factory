@@ -84,7 +84,7 @@ def test_show_hold_names_host_only_or_box_eligible(tmp_path, monkeypatch):
     monkeypatch.setattr(claim, "draining", lambda root=None: "")
     monkeypatch.setattr(claim, "_host_held", lambda root=None: True)
     assert claim.blocked_detail("/r", {"where": "host"}, "Do it.", "pinned-1", root=tmp_path) == "hold (host only)"
-    assert claim.blocked_detail("/tmp", {}, "Do it.", "nogit-1", root=tmp_path) == "hold (host only)"
+    assert claim.blocked_detail("/tmp", {}, "Do it.", "nogit-1", root=tmp_path) == "hold (box eligible)"
     assert claim.blocked_detail("/r", {}, "Do it.", "plain-1", root=tmp_path) == "hold (box eligible)"
 
 def test_box_eligible_briefs_counted_box_even_when_no_box_slot_is_free(tmp_path, monkeypatch):
