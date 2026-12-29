@@ -290,8 +290,17 @@ def test_fw_meter_parse_handle_and_main(tmp_path):
         rc4 = probe.handle_reply("no planUsage: every connected browser is signed out", root=tmp_path, now=1700000090)
     assert rc4 == 1 and buf.getvalue().strip() == "fw_meter: signed out", (rc4, buf.getvalue())
     assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows
-    assert probe.handle_reply("no json here", root=tmp_path, now=1700000120) == 1
-    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        rc5 = probe.handle_reply("no json here", root=tmp_path, now=1700000120)
+    assert rc5 == 0 and buf2.getvalue() == "fw_meter skip: no json\n", (rc5, buf2.getvalue())
+    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines() == rows, "no-json skip must append nothing"
+    (tmp_path / "POOL_USAGE.tsv").write_text(f"{int(1700000120 - 25 * 3600)}\tfireworks\t0\tmonthly=0.4353 session=0.2166\n")
+    buf3 = io.StringIO()
+    with contextlib.redirect_stdout(buf3):
+        rc6 = probe.handle_reply("no json here", root=tmp_path, now=1700000120)
+    assert rc6 == 1 and "fw_meter:" in buf3.getvalue() and "no json" in buf3.getvalue(), (rc6, buf3.getvalue())
+    assert (tmp_path / "POOL_USAGE.tsv").read_text().splitlines()[-1].split("\t")[0] == str(int(1700000120 - 25 * 3600))
 
     class R:
         stdout = '{"monthly":10,"session":5,"monthly_reset_ms":1,"session_reset_ms":2}'

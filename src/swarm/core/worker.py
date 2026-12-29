@@ -53,6 +53,15 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
 
 def _write_json(p, rec):
     tmp = p.with_name(p.name + ".tmp"); tmp.write_text(json.dumps(rec)); os.replace(tmp, p)
+def _scrub_files(tid):
+    """Scrub every text file a finished job left in OUT: log, session export, record, receipt, patch and outputs."""
+    for top in (f for f in OUT.iterdir() if f.name.startswith(f"{tid}.")):
+        for p in (top.rglob("*") if top.is_dir() else [top]):
+            try:
+                if not p.is_file() or p.is_symlink(): continue
+                raw = p.read_text(errors="strict")
+            except (OSError, UnicodeDecodeError): continue
+            if (clean := pools.scrub(raw)) != raw: p.write_text(clean)
 def _patch_settings(tid, lane, **fields):
     p = OUT / f"{tid}.{lane}.json"; rec = json.loads(p.read_text()); rec.update(fields); _write_json(p, rec)
 def note_shas(tid, lane, base, head):
@@ -875,8 +884,10 @@ def worker(lane):
                 cooling[task["id"]] = time.time() + min(1800, 300 * holds[task["id"]]); note(lane, task["id"], "held: disk", "work/ below the free-space floor")
             continue
         start = _launch(lane, task); state, got, log = _observe(lane, task); _run.HOST.discard(task["id"])
-        if pools.STOPPING[0]: return
-        _run.BOXED.pop(task["id"], None); _finish(lane, task, state, got, log, start)
+        try:
+            if pools.STOPPING[0]: return
+            _run.BOXED.pop(task["id"], None); _finish(lane, task, state, got, log, start)
+        finally: _scrub_files(task["id"])
 RATE = re.compile(r"rate.?limit|too many requests", re.I)
 OUTAGE = re.compile(r"model_unavailable|model not found|(?:http|status(?:[ _]?code)?|error)\W{0,8}5\d\d\b|(?<![\w=])5\d\d\b|overloaded|Service Unavailable", re.I)
 CREDITS = re.compile(r"CREDIT_DEPLETED|(?:HTTP|status(?:[ _]?code)?|error)\W{0,8}402\b|payment required|insufficient[ _](credit|balance)|insufficient (credit|balance|funds)|balance (is )?(empty|exhausted)|credit balance is too low|out of credits|quota exceeded", re.I)

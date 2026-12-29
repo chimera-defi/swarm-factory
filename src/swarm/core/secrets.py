@@ -7,6 +7,7 @@ import re
 from swarm.core.paths import ROOT
 
 BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.S)
+GH_TOKEN = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")
 _KEYS = {}
 
 
@@ -14,6 +15,7 @@ def file_value(text):
     """Value from a secrets file: the whole raw token (it may carry base64 '=' padding) or NAME=value.
     Only NAME=value with a real value is unwrapped, so padding at the end of a token is kept."""
     text = text.strip()
+    if text.startswith("-----BEGIN"): return text.strip("\"'")
     name, sep, val = text.partition("=")
     val = val.strip()
     if sep and val and not re.fullmatch(r"=+", val):
@@ -25,6 +27,21 @@ def file_value(text):
 
 def _secrets_dir():
     return pathlib.Path(os.environ.get("SWARM_SECRETS_DIR") or (ROOT / "secrets"))
+
+
+def dir_values():
+    """Every key file in the secrets dir, loaded or not: one-line values and PEM keys, never printed.
+    Notes, logs and other multi-line files are not keys; short values are left out, as in pools.key_forms."""
+    out = []
+    try: paths = list(_secrets_dir().iterdir())
+    except OSError: return out
+    for p in paths:
+        try:
+            if not p.is_file() or p.name.startswith(".") or p.stat().st_size > 4096: continue
+            v = file_value(p.read_text())
+        except (OSError, UnicodeDecodeError): continue
+        if len(v) > 11 and ("\n" not in v or v.startswith("-----BEGIN")): out.append(v)
+    return out
 
 
 def get(ref):
@@ -79,17 +96,18 @@ def _all_variants(values):
 
 
 def scrub(text, refs=None, values=None):
-    """Remove every known key from text: plain, base64-wrapped and whole PEM blocks that carry one."""
-    values = ([get(r) for r in refs] if refs is not None else _known()) + list(values or ())
+    """Remove every known key from text: plain, base64-wrapped and whole PEM blocks that carry one; GitHub tokens by shape."""
+    values = ([get(r) for r in refs] if refs is not None else _known() + dir_values()) + list(values or ())
     values = [v for v in dict.fromkeys(values) if v]
-    if not values or not text:
+    if not text:
         return text
-    variants = _all_variants(values)
-    for block in BLOCK.findall(text):
-        if any(v in block for v in values) or any(x in block for x in variants):
-            text = text.replace(block, "")
-    for v in values:
-        text = text.replace(v, "[redacted]")
-        for variant in _variants(v):
-            text = text.replace(variant, "[redacted]")
-    return text
+    if values:
+        variants = _all_variants(values)
+        for block in BLOCK.findall(text):
+            if any(v in block for v in values) or any(x in block for x in variants):
+                text = text.replace(block, "")
+        for v in values:
+            text = text.replace(v, "[redacted]")
+            for variant in _variants(v):
+                text = text.replace(variant, "[redacted]")
+    return GH_TOKEN.sub("[redacted]", text)

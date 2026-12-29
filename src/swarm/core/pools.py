@@ -4,7 +4,7 @@ active, paused, starts, METER*, lock, ...); the runner reads and writes it only 
 module itself (routing, feed, its callbacks and paths) arrives through configure(), never imported."""
 import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
-from swarm.core import config as _config, quota as _quota, settings, tools
+from swarm.core import config as _config, quota as _quota, secrets as _secrets, settings, tools
 from swarm.core.config import _tier_entries
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -70,6 +70,7 @@ def key_forms(lanes=None):
         if "key" in (L := R["lanes"].get(n, {})):
             try: keys.append(pool_key(L))
             except Exception: pass
+    keys += _secrets.dir_values()   # every key file in the secrets dir, not only the ones a lane names
     keys = [k for k in dict.fromkeys(keys) if k and len(k) > 11]   # a placeholder key ("local") is a plain word, not a secret
     return keys + [base64.b64encode(k.encode()).decode().rstrip("=") for k in keys]
 
