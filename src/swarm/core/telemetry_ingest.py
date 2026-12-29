@@ -180,9 +180,10 @@ def _terminals(ev):
     for (t, lane, job, e, det, dur), nxt in zip(ev, reversed(nxts)):
         k = (lane, job)
         if e == "start": start[k] = t; seen[k] = []; continue
+        tok = e in _TOKEN_ONLY_EVENTS
         if not (e in ("ok", "reviewed") or e in ("noop", "no_work") or e.startswith("fail") or e in ("quota", "stopped", *_TOKEN_ONLY_EVENTS)):
             seen.setdefault(k, []).append(e); continue
-        st = start.pop(k, None)
+        st = (start.pop(k, None) if nxt is not None else start.get(k)) if tok else start.pop(k, None)   # a pause row keeps its start when no restart follows, so the later terminal still pairs with it
         yield job, lane, st is not None, st or t, t, e, det, dur, seen.get(k, []), nxt
 
 def cause(ev, det, seen, tail):

@@ -26,18 +26,24 @@ def need(queued, running, total, load, load_stop):
     return False, f"no need: {state}"
 
 
+def _due(cells, now):
+    """The epoch of the row's dated next check, or None when it has no valid date."""
+    m = re.match(r"\s*(\d\d)-(\d\d)(?: (\d\d):(\d\d))? ?(Z|[+-]\d\d)?", cells[-1]) if len(cells) > 7 else None
+    if not m: return None
+    zone = 0 if m[5] in (None, "Z") else int(m[5])
+    try: due = calendar.timegm((time.gmtime(now).tm_year, int(m[1]), int(m[2]), int(m[3] or 0), int(m[4] or 0), 0)) - zone * 3600
+    except ValueError: return None
+    if now - due > 180 * 86400: due += 365 * 86400   # a January date written in December
+    return due
+
+
 def parked(cells, now):
     """Why an ask row must not be queued: operator-owed, parked, or its next check is more than a week off."""
     if len(cells) < 6: return "malformed"
     if BLOCKED_OWED.match(cells[4]): return "operator"
     if PARKED.search(cells[5][:160]): return "parked"
-    m = re.match(r"\s*(\d\d)-(\d\d)(?: (\d\d):(\d\d))? ?(Z|[+-]\d\d)?", cells[-1]) if len(cells) > 7 else None
-    if m:
-        zone = 0 if m[5] in (None, "Z") else int(m[5])
-        try: due = calendar.timegm((time.gmtime(now).tm_year, int(m[1]), int(m[2]), int(m[3] or 0), int(m[4] or 0), 0)) - zone * 3600
-        except ValueError: return ""
-        if now - due > 180 * 86400: due += 365 * 86400   # a January date written in December
-        if due - now > 7 * 86400: return "deferred"   # a dated next look is not parking; a week or more out is
+    due = _due(cells, now)
+    if due is not None and due - now > 7 * 86400: return "deferred"   # a dated next look is not parking; a week or more out is
     return ""
 
 
@@ -102,8 +108,10 @@ def brief(env, rid, words, by, stamp):
             "Reply with line 1 only.\n")
 
 
-def spent(rec, now, tries):
-    return bool(rec) and (rec["n"] >= tries or now - rec["ts"] < RETRY_S)
+def spent(rec, now, tries, text=None, due=None):
+    if not rec: return False
+    if text is not None and rec.get("text") == text and (due is None or due > now): return True   # checked, row text unchanged, next check not due
+    return rec["n"] >= tries or now - rec["ts"] < RETRY_S
 
 
 def mark(book, key, now, **extra):
@@ -169,9 +177,10 @@ def rows(env, st, now, busy, stamp):
         rid, cells, words = str(rid), line.split(" | "), str(words or "")
         res = stamps.get(rid)
         probe = res is True or (isinstance(res, (int, float)) and ledger_changed <= res + 5)
+        due = _due(cells, now)
         why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
                or (probe and "probe no-change")
-               or (spent(book.get(rid), now, MAX_TRIES) and "tried") or "")
+               or (spent(book.get(rid), now, MAX_TRIES, text=words, due=due) and "tried") or "")
         if not why and len(ids) >= cap: why = "over cap"
         if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"
         if why:
@@ -181,7 +190,7 @@ def rows(env, st, now, busy, stamp):
         by = owner if owner in sessions else boss
         bid = f"refill-{re.sub(r'[^0-9A-Za-z]', '', rid)}-{stamp}"
         ok = env.add_brief(bid, brief(env, rid, words, by or "swarm-refill", stamp))
-        if not env.DRY: mark(book, rid, now, id=bid)
+        if not env.DRY: mark(book, rid, now, id=bid, text=words)
         if ok:
             ids.append(bid)
         else:

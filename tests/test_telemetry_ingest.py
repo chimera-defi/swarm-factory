@@ -499,3 +499,15 @@ def test_backfill_counts_trace_fill_writes_and_reports_them(tmp_path, monkeypatc
     rep = T.backfill(dry=False, root=root, db=root / "telemetry.db", ocdb=root / "oc.db", lanes=LANES, now=NOW)
     assert rep["trace_filled"] > 0
     assert rep["rows_changed"] >= rep["trace_filled"]
+
+
+def test_a_token_only_pause_row_keeps_the_start_for_the_next_terminal():
+    t0 = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+    rows = list(telemetry_ingest._terminals([
+        (t0, "L", "j", "start", "", 0),
+        (t0 + dt.timedelta(minutes=1), "L", "j", "held", "offload blocked, needs host", 0),
+        (t0 + dt.timedelta(minutes=2), "L", "j", "ok", "", 0),
+    ]))
+    held, ok = rows
+    assert held[4] == t0 + dt.timedelta(minutes=1) and held[8] == [], "a pause row is not its own evidence"
+    assert ok[2] and ok[3] == t0, "the later terminal still pairs with the held attempt's start"

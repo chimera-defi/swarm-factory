@@ -125,3 +125,16 @@ def test_main_runs_telemetry_ready_when_snapshot_absent(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.sys, "argv", ["swarm", "pulse"])
     cli._main()
     assert ready == [1]
+
+
+def test_cpu_procs_keeps_parentheses_in_a_process_name(monkeypatch):
+    import io
+    from swarm.addons import pulse as P
+    from swarm.core.jobproc import CLK_TCK
+    fields = [0] * 15
+    fields[0] = "S"
+    fields[11] = 100
+    line = "42 ((sd-pam)) " + " ".join(map(str, fields))
+    monkeypatch.setattr(P.os, "listdir", lambda p: ["42"])
+    monkeypatch.setattr(P, "open", lambda p: io.StringIO(line), raising=False)
+    assert P.cpu_procs(10) == [(round(100 / CLK_TCK, 1), "(sd-pam)")]

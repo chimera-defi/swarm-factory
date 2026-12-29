@@ -80,8 +80,41 @@ def test_run_queues_only_free_rows_once(tmp_path):
     line = refill.run(env=env, now=NOW + 1200)
     assert added == [] and "leftovers 0" in line, line   # tried within 6 h
     for n in range(1, 5):
+        env.open_rows = lambda n=n: iter([(r, f"words of {r} v{n}" if r == "1" else f"words of {r}", "",
+                                           cells(r, owed="op" if r == "4" else "us")) for r in ("1", "2", "3", "4")])
         refill.run(env=env, now=NOW + n * 7 * 3600)
     assert json.loads(env.state["refill.json"])["rows"]["1"]["n"] == refill.MAX_TRIES
+
+
+def test_a_checked_unchanged_row_waits_for_a_change_or_its_dated_check(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    row = lambda words, check="12-31 09:00": [("1", words, "", cells("1", check=check))]
+    env.open_rows = lambda: iter(row("same ask"))
+    refill.run(env=env, now=NOW)
+    assert len([b for b, _ in added if b.startswith("refill-1-")]) == 1
+    added.clear()
+    refill.run(env=env, now=NOW + 7 * 3600)
+    assert not [b for b, _ in added if b.startswith("refill-1-")]   # checked, same text, next check still future
+    env.open_rows = lambda: iter(row("same ask changed"))
+    refill.run(env=env, now=NOW + 8 * 3600)
+    assert len([b for b, _ in added if b.startswith("refill-1-")]) == 1   # text changed -> queued again
+    added.clear()
+    env.open_rows = lambda: iter(row("same ask changed", check="12-26 12:00"))
+    refill.run(env=env, now=NOW + 16 * 3600)
+    assert len([b for b, _ in added if b.startswith("refill-1-")]) == 1   # dated next check came due
+
+
+def test_refill_still_queues_never_checked_and_changed_rows(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    env.open_rows = lambda: iter([("5", "same", "", cells("5")), ("6", "same", "", cells("6"))])
+    refill.run(env=env, now=NOW)
+    assert sorted(b.split("-")[1] for b, _ in added if b.startswith("refill-") and b.split("-")[1].isdigit()) == ["5", "6"]
+    added.clear()
+    env.open_rows = lambda: iter([("5", "same", "", cells("5")), ("6", "changed", "", cells("6")), ("7", "new", "", cells("7"))])
+    refill.run(env=env, now=NOW + 7 * 3600)
+    assert sorted(b.split("-")[1] for b, _ in added if b.startswith("refill-") and b.split("-")[1].isdigit()) == ["6", "7"]
 
 
 def test_an_installation_that_did_not_ask_for_it_gets_no_briefs(tmp_path):

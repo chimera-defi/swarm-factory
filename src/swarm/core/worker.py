@@ -1041,6 +1041,7 @@ def _changed_names(tree):
     base_ = _tree_base(tree)
     if base_ is None: return []
     names = [n for n in (git(tree[1], "diff", "--name-only", "--diff-filter=d", "-z", f"{base_}..HEAD") or "").split("\0") if n]   # d: removing a report leaks nothing
+    names += [n for n in (git(tree[1], "diff", "--cached", "--name-only", "--diff-filter=d", "-z", base_) or "").split("\0") if n]
     names += [n for n in (git(tree[1], "diff", "--name-only", "--diff-filter=d", "-z", base_) or "").split("\0") if n]
     names += [n for n in (git(tree[1], "ls-files", "--others", "--exclude-standard", "-z") or "").split("\0") if n]
     return names
@@ -1061,17 +1062,22 @@ def drop_report(tree, tid, output, start):
         for n in names:
             rel = n[PRIV_REPORT_PATH.search(n).start():].lstrip("/")
             named = out.is_absolute() and str(out).endswith("/" + rel)
-            if named and out.is_file() and out.stat().st_mtime >= start: continue
             src = path / n
             if src.is_file() and not src.is_symlink() and src.resolve().is_relative_to(path.resolve()): data = src.read_bytes()
+            elif s("ls-files", "--stage", "--", n): data = g("cat-file", "blob", f":{n}")
             elif (last := s("log", "-1", "--format=%H", "--diff-filter=AM", f"{base_}..HEAD", "--", n)): data = g("cat-file", "blob", f"{last}:{n}")
             else: continue
             dest = out if named else pathlib.Path(_config.site_path("priv_reports")) / (rel.partition("/")[2] or rel)
-            if dest.exists() and not (dest.is_file() and dest.read_bytes() == data):
-                name, i = dest.name, 1; dest = dest.with_name(f"{tid}-{name}")
-                while dest.exists() and not (dest.is_file() and dest.read_bytes() == data):
-                    i += 1; dest = dest.with_name(f"{tid}-{i}-{name}")
-            dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            name, i = dest.name, 0
+            while True:
+                try:
+                    with dest.open("xb") as saved: saved.write(data)
+                    break
+                except FileExistsError:
+                    if not dest.is_symlink() and dest.is_file() and dest.read_bytes() == data: break
+                    i += 1
+                    dest = dest.with_name(f"{tid}-{name}" if i == 1 else f"{tid}-{i}-{name}")
         head, new = s("rev-parse", "HEAD"), {}
         index = {"GIT_INDEX_FILE": s("rev-parse", "--path-format=absolute", "--git-path", "index.drop-report")}
         index_file = pathlib.Path(index["GIT_INDEX_FILE"])
@@ -1085,10 +1091,12 @@ def drop_report(tree, tid, output, start):
             an, ae, ad, msg = s("log", "-1", "--format=%an%x00%ae%x00%aI%x00%B", c).split("\0", 3)
             new[c] = s("commit-tree", made, *(x for p in parents for x in ("-p", p)), "-m", msg,
                        env={"GIT_AUTHOR_NAME": an, "GIT_AUTHOR_EMAIL": ae, "GIT_AUTHOR_DATE": ad})
-        g("reset", "-q", new.get(head, head))
+        g("update-ref", "HEAD", new.get(head, head), head)
         for n, entry in kept.items():
             if entry: g("checkout", "-q", base_, "--", n)
-            elif (path / n).parent.resolve().is_relative_to(path.resolve()): (path / n).unlink(missing_ok=True)
+            else:
+                g("update-index", "--force-remove", "--", n)
+                if (path / n).parent.resolve().is_relative_to(path.resolve()): (path / n).unlink(missing_ok=True)
         return not priv_report_in_tree(tree)
     except (OSError, ValueError, subprocess.CalledProcessError): return False
     finally:

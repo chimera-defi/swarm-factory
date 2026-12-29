@@ -573,8 +573,9 @@ def cpu_procs(limit=10):
     for d in pids:
         try:
             with open(f"/proc/{d}/stat") as fh: line = fh.read()
-            name = line.split(")", 1)[0].split(" ", 1)[1].strip("()") if ")" in line else "?"
-            f = line.rsplit(")", 1)[1].split()
+            prefix, fields = line.rsplit(")", 1)
+            name = prefix.split("(", 1)[1]
+            f = fields.split()
             cpu = sum(map(int, f[11:13]))
         except (OSError, IndexError, ValueError): continue
         agg[name] = agg.get(name, 0) + cpu / clk

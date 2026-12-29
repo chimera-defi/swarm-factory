@@ -610,3 +610,41 @@ def test_shared_snapshot_does_not_read_untracked_file_contents(swarm_stack, tmp_
     task["shared_state"] = run.shared_snapshot(str(repo)); (repo / "gone.txt").unlink()
     log.write_text(f"rm {repo}/gone.txt\n")
     assert run.stray_shared_change(task, log.name) == "untracked=gone.txt", "deleting an untracked file stays a warning"
+
+
+def test_an_index_only_private_report_is_saved_and_dropped(swarm_stack, tmp_path, monkeypatch):
+    run = swarm_stack(LANES).load("run")
+    from swarm.core import worker
+    monkeypatch.setattr(worker._config, "site_path", lambda key: tmp_path / "ledger" / "priv_reports")
+    repo = mkrepo(tmp_path / "repo")
+    tree = (str(repo), str(repo), None, git(repo, "rev-parse", "HEAD").strip())
+    (repo / "priv_reports" / "B").mkdir(parents=True); (repo / "priv_reports" / "B" / "x.md").write_text("staged\n")
+    git(repo, "add", "-f", "priv_reports/B/x.md")
+    (repo / "priv_reports" / "B" / "x.md").unlink()
+    assert run.drop_report(tree, "j3", None, 0)
+    assert (tmp_path / "ledger" / "priv_reports" / "B" / "x.md").read_text() == "staged\n"
+    assert not git(repo, "diff", "--cached", "--name-only").strip()
+    assert not (repo / "priv_reports" / "B" / "x.md").exists()
+
+
+def test_a_fresh_named_output_does_not_swallow_a_distinct_report(swarm_stack, tmp_path, monkeypatch):
+    run = swarm_stack(LANES).load("run")
+    repo = mkrepo(tmp_path / "repo")
+    tree = (str(repo), str(repo), None, git(repo, "rev-parse", "HEAD").strip())
+    out = tmp_path / "ledger" / "priv_reports" / "x.md"
+    out.parent.mkdir(parents=True); out.write_text("older\n")
+    (repo / "priv_reports").mkdir(); (repo / "priv_reports" / "x.md").write_text("new\n")
+    assert run.drop_report(tree, "j4", str(out), 0)
+    assert out.read_text() == "older\n" and (out.parent / "j4-x.md").read_text() == "new\n"
+
+
+def test_dropping_a_report_keeps_unrelated_staged_work(swarm_stack, tmp_path):
+    run = swarm_stack(LANES).load("run")
+    repo = mkrepo(tmp_path / "repo")
+    tree = (str(repo), str(repo), None, git(repo, "rev-parse", "HEAD").strip())
+    (repo / "priv_reports").mkdir(); (repo / "priv_reports" / "x.md").write_text("report\n")
+    (repo / "wip.py").write_text("y = 2\n")
+    git(repo, "add", "-f", "priv_reports/x.md", "wip.py")
+    assert run.drop_report(tree, "j5", None, 0)
+    assert "wip.py" in git(repo, "diff", "--cached", "--name-only").split()
+    assert (repo / "wip.py").read_text() == "y = 2\n"
