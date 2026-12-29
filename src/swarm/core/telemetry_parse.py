@@ -536,6 +536,7 @@ _PROVIDER_RULES = (
     (r"at most 32,?000 bytes|message (?:is )?too (?:long|large)|payload too large|prompt too long", "brief_too_large", "brief"),
     (r"invalidresponsedata|invalid response data|stream error", "server_5xx", "provider"),
     (r"\bended cancelled\b|request (?:was )?cancelled|operation cancelled", "cancelled", "provider"),
+    (r"\bbox (?:lost|reboot(?:ed)?|was rebooted|restarted)\b|\bsandbox (?:lost|reboot(?:ed)?)\b|\binstance \S* ?not found\b", "sandbox_error", "swarm"),
 )
 _LATE_RULES = (
     (r"gateway timeout|timed out|request timeout", "gateway_timeout", "provider"),
@@ -544,7 +545,7 @@ _LATE_RULES = (
 _SANDBOX_LOG_RULES = (
     (r"(?m)^hamster: (?:sandbox )?ask \S+ ended input_required:", "input_required", "swarm"),
     (r"(?m)^hamster: sandbox ", "sandbox_error", "swarm"),
-    (r"\A(?:[ \t]*sandbox \S+ \S+ rc=[1-9]\d*[ \t]*\n*)+\Z", "sandbox_error", "swarm"),
+    (r"\A(?:[ \t]*sandbox \S+ \S+ rc=-?[1-9]\d*[ \t]*\n*)+\Z", "sandbox_error", "swarm"),
 )
 
 def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
@@ -561,7 +562,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if e == "fail blocked": return "blocked", "brief"   # a blocked gate verdict, not a tool failure quoted in its report
     if e.startswith("fail preflight:"): return e.removeprefix("fail ").split()[0], "brief"
     if e == "fail shared-checkout": return "shared_checkout", "swarm"   # before the text rules: the log's prose would blame a provider
-    if e == "fail priv-report-in-diff": return "priv_report_in_diff", "swarm"
+    if e == "fail priv-report-in-diff": return "priv_report_in_diff", "brief"   # the job committed a private report itself; swarm no longer asks for it and drops a committed one
     if e == "stopped" and d.startswith("cancelled"): return "cancelled", "self"   # someone stopped it on purpose
     if e == "stopped":
         if d.startswith("provider-retry"): return "provider_retry", "provider"
@@ -571,7 +572,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
         if d.split(" saved")[0].strip() in ("requeued", "cont queued", "parked cont cap"): return "restart_stopped", "restart"
         return "stopped_requeued", "restart"
     if re.search(causes.KEY_IN_DIFF.pattern, f"{e} {d}"): return "key_in_diff", "swarm"
-    if e in ("oom", "fail rc=-9", "fail rc=137") or causes.OOM.search(both): return "oom", "host"
+    if causes.OPERATOR_STOP.search(both): return "cancelled", "self"   # a kill/hang the text says the operator stopped
     if e == "fail rc=-15": return "killed_sigterm", "self" if sigterm_self else "host"
     if hit := _match_rules(both, _HOST_RULES): return hit
     if e == "outage": return "provider_outage", "provider"
@@ -583,6 +584,7 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if hit := _match_rules(both, _LATE_RULES): return hit
     if e == "quota": return "billing_402", "provider"
     if hit := _match_rules(lt, _SANDBOX_LOG_RULES): return hit   # header-only box/hamster delivery failures are not worker crashes
+    if e in ("oom", "fail rc=-9", "fail rc=137") or causes.OOM_TEXT.search(both) or causes.OOM.search(both): return "oom", "host"   # bare SIGKILL/rc=137 only after the text rules: a timeout, stop or box reboot keeps its own cause
     if re.search(r"rc=(2|127)\b|command not found|no such file|jsondecode|json decode|invalid json|expecting value|"
                  r"\b(?:error|failed|failure|invalid|missing|bad|cannot|can't|unable to|unexpected)\b[^\n]{0,40}(?:config(?:uration)?|serializ\w*|snapshot|bootstrap)\b|"
                  r"\bnot\b[^\n]{0,30}serializ|"

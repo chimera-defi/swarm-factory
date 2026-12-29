@@ -559,11 +559,22 @@ def committed_only_md(task):
     return bool(names) and all(n.lower().endswith((".md", ".markdown")) for n in names)
 
 
+CHECK_NOT_RUN = re.compile(r"(?i)could not (?:run|be run)|cannot run|unable to run|check (?:did not|could not|was not) run")
+
+
+def ask_answered(task, log_text):
+    """True when a queued `swarm ask` job answered in text: its final message is there and does not say the check could not run."""
+    if not task["id"].startswith("ask-"): return False
+    answer = _run.land_ready.final_message(log_text or "")
+    return bool(answer) and not CHECK_NOT_RUN.search(answer)
+
+
 def build_noop(task, got, log):
     """True when a build job really changed nothing: a committed result is work, unless a brief that names code files got only markdown."""
     if task.get("reported_nochange") or task.get("box_refs") or not noop_task(task) or rulings_done(task, log): return False   # an accepted no-change report or a full set of rulings is the answer; moved branches are work
     try: log_text = _tp.oc2_plain((_run.OUT / log).read_text(errors="replace"))
     except (OSError, TypeError): log_text = ""
+    if ask_answered(task, log_text): return False   # an ask job's text answer is its answer, not a lane no-op
     if _run.routing.no_change_answer(log_text, _run.base_all(task["id"]), task.get("brief", "")): return False   # work already present (main/existing PR/worktree) is the answer, not a lane no-op
     if _run.routing.verdict_answer(task.get("brief", ""), log_text) and not named_report_file(task): return False   # the verdict a receipt audit asked for
     if _run.routing.output_answer(task.get("brief", ""), log_text): return False   # the bounded report/output/verdict answer the brief asked for

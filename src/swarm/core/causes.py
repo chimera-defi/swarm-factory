@@ -54,11 +54,25 @@ TOOL_ERROR = re.compile(
     r"already checked out|worktree add failed|cannot lock|lock timeout|lock held",
     re.I,
 )
-OOM = re.compile(
-    r"out of memory|cannot allocate memory|memoryerror|\boom\b|rc=-9\b|rc=137\b|"
-    r"agent exited \(signal:\s*9\s*\(sigkill\)\)",
+OOM_TEXT = re.compile(
+    r"out of memory|cannot allocate memory|memoryerror|\boom[-_ ]?kill(?:er|ed)?\b|"
+    r"\boom\b[^\n]{0,30}(?:kill|killed|killer|exit|signal|memory|cap)\b|"
+    r"\b(?:kill|killed|exit|signal|memory|cap)\b[^\n]{0,30}\boom\b|"
+    r"killed at the [^\n]{0,40}memory cap",
     re.I,
 )
+OOM = re.compile(
+    OOM_TEXT.pattern + r"|rc=-9\b|rc=137\b|agent exited \(signal:\s*9\s*\(sigkill\)\)",
+    re.I,
+)
+OPERATOR_STOP = re.compile(
+    r"\bcancelled: (?:operator|user|by hand)\b|\bcanceled: (?:operator|user|by hand)\b|"
+    r"\bcancelled by (?:the )?(?:operator|user|hand)\b|\bcanceled by (?:the )?(?:operator|user|hand)\b|"
+    r"\bstopped by (?:the )?(?:operator|user|hand)\b|"
+    r"\boperator (?:stop|cancel|kill)\b|\bcancel requested\b",
+    re.I,
+)
+REBOOT = re.compile(r"\breboot(?:ed|ing)?\b|\bbox (?:was )?(?:lost|reset|restarted)\b", re.I)
 PREFLIGHT = re.compile(r"\bpreflight:([a-z0-9_]+)\b", re.I)
 
 
@@ -73,7 +87,7 @@ def classify_error(text, rc=0) -> str:
         (NO_RECEIPT, "no_receipt"), (STALE_OUTPUT, "stale_output"), (MISSING_OUTPUT, "missing_output"),
         (CHECK_FAILED, "check_failed"), (BOX_ERROR, "box_error"), (STALL, "stall"), (NO_CHANGE, "no_change"),
         (KEY_IN_DIFF, "key_in_diff"), (RATE_LIMIT, "rate_limit_429"), (AUTH, "auth_401"),
-        (FORBIDDEN, "forbidden_403"), (QUOTA, "quota"),
+        (FORBIDDEN, "forbidden_403"), (QUOTA, "quota"), (OPERATOR_STOP, "cancelled"), (REBOOT, "box_error"),
     ):
         if rx.search(t):
             return cause

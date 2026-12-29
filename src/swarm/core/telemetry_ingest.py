@@ -44,19 +44,19 @@ BRANCHES_RE = re.compile(r"\bbranches=[1-9]")   # a box job that only moved lane
 APPLIED_RE = re.compile(r"\bapplied live\b")   # a host job with no branch landed its change in place
 READONLY_RE = re.compile(r"\bno branch, read-only\b")   # a no-worktree read-only/scan/plan/review job changed nothing
 
-def _verdict(detail, log):   # review/scan success: a written VERDICT line, in the row or the log
-    return bool((detail or "").startswith("verdict=") or _T["has_verdict"](detail) or _T["has_verdict"](log))
+def _verdict(detail, log, patch=""):   # review/scan success: a written verdict, in the row, the log or the committed report patch
+    return bool((detail or "").startswith("verdict=") or _T["has_verdict"](detail) or _T["has_verdict"](log) or _T["has_verdict"](patch))
 
 def _changed(detail):   # a build that really changed something: a commit, a moved branch or an applied-live patch
     m = _T["COMMITS_RE"].search(detail or "")
     return bool((m and int(m.group(1)) > 0) or BRANCHES_RE.search(detail or "") or APPLIED_RE.search(detail or "") or READONLY_RE.search(detail or ""))
 
-def success_of(kind, btype, ok, detail="", text="", log="", report=False, expected=False):
-    """Build success = a real change (commit, moved branch, applied live, report present); review/scan = written VERDICT, or a scan's named report; no-change counts only when the report is there or no change was the expected answer."""
+def success_of(kind, btype, ok, detail="", text="", log="", report=False, expected=False, patch=""):
+    """Build success = a real change (commit, moved branch, applied live, report present); review/scan = written verdict, or a scan's named report; no-change counts only when the report is there or no change was the expected answer."""
     if not ok: return False
     detail = detail or ""
-    if kind == "rv": return _verdict(detail, log)
-    if btype in ("review", "scan"): return _verdict(detail, log) or (btype == "scan" and report) or _changed(detail) or (kind != "rv" and detail.startswith("no-change") and expected)
+    if kind == "rv": return _verdict(detail, log, patch)
+    if btype in ("review", "scan"): return _verdict(detail, log, patch) or (btype == "scan" and report) or _changed(detail) or (kind != "rv" and detail.startswith("no-change") and expected)
     if detail.startswith("no-change"): return report or expected
     return (_changed(detail) or report or not detail) if btype == "build" else True   # legacy ok rows with no detail stand
 
@@ -134,7 +134,8 @@ def status_success(row, root=None):
     btype = _T["brief_type"](job, text) if text else ("review" if kind == "rv" else "build")
     if kind != "rv" and btype not in ("build", "review", "scan"): return True
     rep = bool(_T["report_name"](text) and report_present(root, job, text))
-    return success_of(kind, btype, True, det, text, log, rep, (nochange_accepted(root, job, lane) or _noop_ok(job, text, log)) if btype == "build" or (kind != "rv" and btype in ("review", "scan") and det.startswith("no-change")) else False)
+    patch = _report_patch_text(root, job) if (kind == "rv" or btype in ("review", "scan")) else ""
+    return success_of(kind, btype, True, det, text, log, rep, (nochange_accepted(root, job, lane) or _noop_ok(job, text, log)) if btype == "build" or (kind != "rv" and btype in ("review", "scan") and det.startswith("no-change")) else False, patch)
 
 def nochange_accepted(root, job, lane):
     """True when the runner itself took this run's no-change as the answer (worker._finish stamps the run's settings file)."""
@@ -163,7 +164,7 @@ def _backfill_success(con):
         elif row is not None:
             succ = int(status_success(row, root) and not (btype == "build" and status_nochange(row, root)))
         elif kind == "rv" or btype in ("review", "scan"):
-            succ = int(_T["has_verdict"](_log_text(root, job, lane)))
+            succ = int(_T["has_verdict"](_log_text(root, job, lane)) or _T["has_verdict"](_report_patch_text(root, job)))
         else: succ = int(not (btype == "build" and fc == "noop"))
         con.execute("UPDATE jobs SET success=? WHERE id=?", (succ, sid))
 
@@ -458,8 +459,9 @@ def outcome(job, lane, e, det, t, st, seen):
     if ok_noop: ok = 0
     kind = "rv" if job.startswith("rv") else "work"
     log_text = _log_text(root, job, lane) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
+    patch_text = _report_patch_text(root, job) if ok and (kind == "rv" or btype in ("review", "scan")) else ""
     rep = bool(_T["report_name"](text) and report_present(root, job, text, cwd_s))
-    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, (accepted or _noop_ok(base, text, ltext)) if btype == "build" or (kind != "rv" and btype in ("review", "scan")) else False) or e == "reviewed")
+    success = int(success_of(kind, btype, ok, det or "", text, log_text, rep, (accepted or _noop_ok(base, text, ltext)) if btype == "build" or (kind != "rv" and btype in ("review", "scan")) else False, patch_text) or e == "reviewed")
     if expected_noop: fail_cause = None
     elif ok_noop: fail_cause = "noop"
     elif e in ("held", "requeued"): fail_cause = e   # requeued/host-held attempts are a wait, not an unexplained failure
@@ -1292,6 +1294,24 @@ def _log_ts(job, lane):
         try: return (_T["ROOT"] / "out" / n).stat().st_mtime
         except OSError: pass
     return None
+
+_REPORT_PATCH_EXT = (".md", ".markdown", ".txt", ".rst", ".org", ".text")
+
+def _report_patch_text(root, job):
+    """Added lines of report files in out/<job>.patch: the job's committed report, where some reviewers leave their only verdict."""
+    try: lines = (pathlib.Path(root or _T["ROOT"]) / "out" / f"{job}.patch").read_text(errors="replace").splitlines()
+    except OSError: return ""
+    out, keep = [], False
+    for ln in lines:
+        if ln.startswith("diff --git "):
+            keep = False; continue
+        if ln.startswith("+++ "):
+            name = ln[4:].strip()
+            if name.startswith("b/"): name = name[2:]
+            keep = name.lower().endswith(_REPORT_PATCH_EXT)
+        elif keep and ln.startswith("+") and not ln.startswith("+++"):
+            out.append(ln[1:])
+    return "\n".join(out)
 
 def _log_text(root, job, lane, filename=None):
     root = pathlib.Path(root or _T["ROOT"])

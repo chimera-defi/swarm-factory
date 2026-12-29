@@ -63,6 +63,21 @@ def test_an_expected_no_change_is_a_success_and_a_refused_report_has_its_own_cau
     assert T.cause("fail priv-report-in-diff", "", [], "quota exceeded, no such file") == "priv_report_in_diff"
 
 
+def test_an_ask_job_that_answered_in_text_is_not_a_noop(swarm_stack):
+    from conftest import lane, point_root
+    stack = swarm_stack({"free": lane(cap=3)})
+    run = stack.load("run")
+    point_root(stack.root, run)
+    brief = "Where should geometry choice sit? See Object3D.html and return the opinion inline.\n"
+    logs = {"ask-20261229150531": "The geometry choice belongs in the pose layer, since LOD is per object.\n",
+            "ask-20261229142714": "",
+            "ask-20261229160000": "The check could not run: Object3D.html is missing.\n"}
+    for jid, log in logs.items():
+        (stack.root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+        assert run.build_noop(task, "no-change", f"{jid}.free.log") is (jid != "ask-20261229150531"), jid
+
+
 def test_status_reads_the_size_the_tidy_step_saved(tmp_path):
     from swarm.core import history
     assert "not measured" in history.saved_work_disk(tmp_path)

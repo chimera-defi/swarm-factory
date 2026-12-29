@@ -590,13 +590,36 @@ def brief_type(job, text):
     return "build"
 
 VERDICT_LINE = re.compile(r"(?im)^\s*(?:\*\*|__)?VERDICT(?:\*\*|__)?\s*:")
+_VERDICT_TEMPLATE = re.compile(r"(?i)\b(?:land|fix|drop)\s*[|/]\s*(?:land|fix|drop)\b")
+_VERDICT_INLINE = re.compile(r"""(?i)(?<![\w'"`])(?:\*\*|__)?verdict(?:\*\*|__)?\s*:\s*[\s*_`]*(?:\*\*|__)?(land|fix|drop)\b""")
+_VERDICT_BARE_UP = re.compile(r"(?m)^[\s*_`#>\-]*(?:\*\*|__)?(?:LAND|FIX)(?:\*\*|__)?\b(?:\s*[—–:.,!\-]|\s+`?[0-9a-f]{7,40}\b|\s*$)")
+_VERDICT_BARE_LOW = re.compile(r"(?m)^[\s*_`#>\-]*(?:land|fix)\b\s*(?:[—–]|\s+`?[0-9a-f]{7,40}\b)")
+_VERDICT_PASS = re.compile(r"(?mi)^[\s*_`#>\-]*(?:\*\*)?PASS(?:\*\*)?\b[\s:,\-]*`?[0-9a-f]{7,40}\b")
+_VERDICT_MERGE = re.compile(r"(?mi)^[\s*_`#>\-]*(?:\*\*)?MERGE OK\b")
+_VERDICT_ASK = re.compile(r"(?i)^\s*(?:[-*]\s*)?(?:verdict|report)\b.*\b(?:max|under|at most|~|lines?|starting|first line|within)\b")
 COMMITS_RE = re.compile(r"\bcommits=(\d+)\b")
 REPORT_LINE = re.compile(r"(?im)^(?![ \t]{2,}).*?(?<![\w/-])(?:output|outputs|artifact|report):\s*[`'\"]?([\w./-]+\.[A-Za-z0-9]+)")
 
+_VERDICT_HEADING = re.compile(r"(?i)^\s*[*_`#>\-]*\s*(?:(?:final|review|overall)\s+)?verdict\b\s+\S")
+
+def _verdict_template_line(line):
+    """A brief's own verdict instruction, alternation template or a prose heading ('Verdict per commit...'), never a reviewer's verdict."""
+    if _VERDICT_TEMPLATE.search(line) or (_VERDICT_ASK.match(line) and not _VERDICT_INLINE.search(line)): return True
+    return bool(_VERDICT_HEADING.match(line) and not re.match(r"(?i)^\s*[*_`#>\-]*\s*(?:(?:final|review|overall)\s+)?verdict\s+(?:land|fix|drop)\b", line))
+
 def has_verdict(text):
-    """True when the answer carries a VERDICT line (the review success definition), in any form the landing parser accepts."""
+    """True when the answer carries a verdict: a VERDICT line the landing parser accepts, an inline Verdict: land/fix/drop, LAND/FIX/land/fix <sha> at line start, PASS <sha>, or MERGE OK (not brief templates, code, quotes or diff removals)."""
     plain = _tp.ANSI_RE.sub("", _tp.worker_text(text))
-    return bool(VERDICT_LINE.search(plain)) or bool(_lr.review_outcome(plain)[0])
+    lines = plain.splitlines()
+    own = [ln for ln in lines if not _verdict_template_line(ln)]
+    body = "\n".join(own)
+    if VERDICT_LINE.search(body) or _lr.review_outcome(body)[0]: return True
+    for line in own:
+        if re.match(r"^\s*[+-](?=\S)", line) or re.match(r"^\s*>", line): continue
+        if (_VERDICT_INLINE.search(line) or _VERDICT_BARE_UP.search(line) or _VERDICT_BARE_LOW.search(line)
+                or _VERDICT_PASS.search(line) or _VERDICT_MERGE.search(line)):
+            return True
+    return False
 
 def report_name(text):
     """The named report file a brief asks for (output:/report: line), or None."""
