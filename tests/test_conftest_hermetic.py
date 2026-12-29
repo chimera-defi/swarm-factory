@@ -112,7 +112,12 @@ def test_host_home_and_routing_are_isolated():
         "assert getattr(sys, '_swarm_testguard', False)\n"
         "print('isolated')\n"
     )
+    import site
+
+    py_paths = [p for p in (site.getusersitepackages(), os.environ.get("PYTHONPATH", "")) if p and (p == os.environ.get("PYTHONPATH", "") or pathlib.Path(p).is_dir())]
     env = {**os.environ, "HOME": "/nonexistent/host-home", "SWARM_ROUTING": "/nonexistent/host-routing.json"}
+    if py_paths:
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
     r = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert "isolated" in r.stdout

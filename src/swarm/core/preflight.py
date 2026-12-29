@@ -247,10 +247,10 @@ def _secret_findings(wt, base_sha, timeout):
         hits = privacy.privacy_unsafe(text)
         if hits:
             marker = hits[0][1]
-            msg = f"{marker} in {path}:{n}"
+            msg = f"secret/private value: {marker} in {path}:{n}"
             if msg not in seen:
                 seen.add(msg)
-                out.append(PreflightFinding("secrets", f"secret/private value: {msg}", path=path, line=n))
+                out.append(PreflightFinding("secrets", msg, path=path, line=n))
     return out
 
 

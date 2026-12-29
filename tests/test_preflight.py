@@ -67,6 +67,19 @@ def test_leaked_secret_is_flagged_without_repeating_value(tmp_path):
     assert "secrets" in prompt and value not in prompt
 
 
+def test_secret_findings_deduplicate_same_hit_across_scanners(tmp_path, monkeypatch):
+    from swarm.core import preflight
+
+    repo, base = _repo(tmp_path)
+    _commit(repo, {"dup.txt": "placeholder\n"})
+    monkeypatch.setattr(preflight.leaks, "found_in_lines", lambda lines: ["tok-marker in dup.txt:1"])
+    monkeypatch.setattr(preflight.privacy, "privacy_unsafe", lambda text: [(1, "tok-marker")] if "placeholder" in text else [])
+    res = run_preflight(repo, base, "cwd: %s\nlane: any\n" % repo)
+    secret_hits = [f for f in res.findings if f.check == "secrets"]
+    assert len(secret_hits) == 1
+    assert secret_hits[0].message == "secret/private value: tok-marker in dup.txt:1"
+
+
 def test_private_host_value_is_flagged_reusing_leaks(tmp_path):
     repo, base = _repo(tmp_path)
     host = ".".join(map(str, (8, 8, 4, 4)))

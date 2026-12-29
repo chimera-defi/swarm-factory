@@ -139,20 +139,12 @@ def _pick(run_mod: Any, names: tuple[str, ...]) -> Any:
     raise AttributeError(f"legacy run module has none of {names!r}")
 
 
-def _exec_of(value: Any) -> ExecProto:
-    if callable(value) and not hasattr(value, "run"):
-        return value
-    return value
-
-
 def from_run_module(run_mod: Any) -> RunnerContext:
     """Adapt a legacy `_run` module or namespace into a RunnerContext.
 
-    Missing helpers become small forwarding callables so a partially wired legacy module is
-    readable through the same typed surface while callers migrate.
+    Raises AttributeError when any required helper alias is missing or None.
     """
     picked = {name: _pick(run_mod, aliases) for name, aliases in _ALIASES.items()}
-    picked["exec"] = _exec_of(picked["exec"])
     return RunnerContext(
         routing=picked["routing"],
         boxes=picked["boxes"],

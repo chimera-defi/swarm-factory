@@ -125,6 +125,8 @@ One change in this repo, under about 20 minutes: what to do, the one narrow test
 | `repo: DIR`, `commit: SHA` | For `rv-*` briefs only: review that commit in that repo when the worktree is gone. |
 | `privacy: private` | Keep the brief off public and safe lanes and off boxes. |
 | `media: music\|video PROMPT` | Make a media file as part of the job; `media.*` settings set the budget and prices. |
+| `notify: NAME` | Mailbox or session to wake when the job finishes, overriding `by:` and the submitter. |
+| `cache: PATH` | Repo-relative folder to symlink (or copy when not git-ignored) from the main checkout into the job worktree. |
 | `preflight: off\|shadow\|enforce` | Override `verify.preflight` for this brief. |
 
 ## Files
