@@ -193,6 +193,24 @@ def test_opencode_watchdog_kills_a_live_but_idle_child(monkeypatch, tmp_path):
     assert dt < 15, f"waited {dt:.1f}s instead of killing the idle-child stall"
 
 
+def test_opencode_watchdog_spares_small_but_growing_output(monkeypatch, tmp_path):
+    """Output that stays under 400 bytes while it keeps growing is progress: the watchdog must not count it as a stall, or a quiet run is killed with rc=124 and filed job_timeout."""
+    home = tmp_path / "home"
+    (home / ".local" / "bin").mkdir(parents=True)
+    fake = home / ".local" / "bin" / "opencode"
+    fake.write_text('#!/bin/sh\necho "> quiet"\ni=0\nwhile [ $i -lt 8 ]; do echo "tick $i"; i=$((i+1)); sleep 1; done\nexit 0\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(agent37, "OC_TMP", str(tmp_path))
+    monkeypatch.setattr(agent37, "POLL_S", 1)
+    cmd = agent37.opencode_cmd("opencode/fake", "Do it.\n", stall=2, keyed=True)
+    t0 = time.time()
+    r = subprocess.run(["bash", "-c", cmd], env=dict(os.environ, HOME=str(home)), capture_output=True, text=True, timeout=30)
+    dt = time.time() - t0
+    assert r.returncode == 0, (r.returncode, r.stdout[-300:], r.stderr[-300:])
+    assert "tick 7" in r.stdout and "stalled-no-output" not in r.stdout, (r.stdout, r.stderr)
+    assert dt < 25, f"waited {dt:.1f}s"
+
+
 def test_manifest_boot_uses_the_job_uv_cache():
     boot = agent37.manifest_boot(".")
     assert f"UV_CACHE_DIR={agent37.UV_CACHE_DIR}" in boot
