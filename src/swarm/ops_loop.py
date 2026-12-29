@@ -245,7 +245,8 @@ def _gr(repo, *a, timeout=60):
 
 def gq(d, *a):
     """One read-only git call (no index refresh, no optional locks); stdout, or None on failure."""
-    r = subprocess.run(["git", "--no-optional-locks", "-C", str(d), *a], capture_output=True, text=True, errors="surrogateescape", stdin=subprocess.DEVNULL)
+    from swarm.core.config import git_process
+    r = git_process(d, "--no-optional-locks", *a, text=True, errors="surrogateescape", stdin=subprocess.DEVNULL)
     return r.stdout if r.returncode == 0 else None
 def du(p):
     """Disk bytes under p; du does not follow symlinks."""

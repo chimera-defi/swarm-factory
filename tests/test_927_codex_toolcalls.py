@@ -41,3 +41,14 @@ def test_codex_rollout_tool_calls_fill(tmp_path, monkeypatch):
     assert nodata == {"usage_note": "no-data: codex rollout exposes no token usage"}, nodata
     # a rollout that matched nothing stays a note only
     assert TP.codex_job_vals("j3", "codex", st, en, cwd="/other").get("tool_calls") is None
+
+
+def test_non_dict_response_item_payload_is_not_counted_or_raised(tmp_path):
+    import pytest
+    p = tmp_path / "rollout-2026-12-27T12-00-00-abc.jsonl"
+    p.write_text("\n".join(json.dumps(x) for x in [
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "id": "x"}},
+        {"type": "response_item", "payload": "not-a-dict"},
+        {"type": "response_item", "payload": ["also", "not", "a", "dict"]},
+    ]) + "\n")
+    assert TP.codex_rollout_calls(p) == 1

@@ -337,3 +337,57 @@ def test_readonly_git_repeats_inside_one_pass_reuse_the_first_answer(tmp_path, m
         LS.git_output(repo, "reflog", "show", "--format=%H", "refs/heads/lane/x-swarm")
         LS.git_output(repo, "reflog", "show", "--format=%H", "refs/heads/lane/x-swarm")
     assert len(runs) == 1
+
+
+def test_creation_base_reads_the_reflog_file_without_a_git_process(tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path)
+    base = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-qb", "lane/x-swarm")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "x")
+    tip = git(repo, "rev-parse", "HEAD")
+    git(repo, "branch", "lane/empty-swarm", "HEAD")
+    assert P._creation_base(str(repo), "refs/heads/lane/x-swarm") == base
+    assert P._creation_base(str(repo), "refs/heads/lane/empty-swarm") == tip
+    runs = []
+    real = subprocess.run
+    def spy(cmd, **kw):
+        if "reflog" in [str(x) for x in cmd]: runs.append(tuple(cmd))
+        return real(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", spy)
+    assert P._creation_base(str(repo), "refs/heads/lane/x-swarm") == base
+    assert P._creation_base(str(repo), "refs/heads/lane/empty-swarm") == tip
+    assert runs == []
+
+
+def test_gq_reads_are_memoized_inside_a_pass(tmp_path, monkeypatch):
+    from swarm.ops_loop import gq
+    repo = mkrepo(tmp_path)
+    runs = []
+    real = subprocess.run
+    def spy(cmd, **kw):
+        if "--no-optional-locks" in [str(x) for x in cmd]: runs.append(tuple(cmd))
+        return real(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", spy)
+    expected = git(repo, "rev-parse", "main") + "\n"
+    with P.ref_pass():
+        assert gq(repo, "rev-parse", "--verify", "-q", "main") == expected
+        assert gq(repo, "rev-parse", "--verify", "-q", "main") == expected
+    assert len(runs) == 1
+
+
+def test_archived_lane_lookup_does_not_scan_every_ref_per_lane(tmp_path, monkeypatch):
+    """A pass resolving many archived lanes must not fnmatch every archive ref for each lane (quadratic tidy CPU)."""
+    repo = mkrepo(tmp_path)
+    sha = git(repo, "rev-parse", "HEAD")
+    n = 60
+    for i in range(n):
+        git(repo, "update-ref", f"refs/archive/lane/a{i}-swarm", sha)
+    calls = []
+    real = P.fnmatch.fnmatchcase
+    def spy(name, pat):
+        calls.append((name, pat)); return real(name, pat)
+    monkeypatch.setattr(P.fnmatch, "fnmatchcase", spy)
+    with P.ref_pass():
+        got = [P.lane_ref(repo, f"lane/a{i}-swarm") for i in range(n)]
+    assert got == [f"refs/archive/lane/a{i}-swarm" for i in range(n)]
+    assert len(calls) <= n, f"{len(calls)} fnmatch calls for {n} lanes"

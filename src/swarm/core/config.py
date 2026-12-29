@@ -597,6 +597,17 @@ _READONLY_MEMO = frozenset({"rev-list", "log", "for-each-ref", "merge-base", "ca
 _REV_PARSE_SKIP = ("HEAD", "@", "--show-toplevel", "--absolute-git-dir", "--git-dir", "--path-format", "--show-superproject-working-tree")
 
 
+def _git_cmd(args):
+    """The git subcommand and its arguments after leading global options (including --no-optional-locks)."""
+    toks = [str(x) for x in args]
+    if toks and toks[0] == "git": toks = toks[1:]
+    it = iter(toks)
+    for x in it:
+        if x in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"): next(it, None); continue
+        if not x.startswith("-"): return x, list(it)
+    return "", []
+
+
 def git_process(repo, *args, config=(), **kwargs):
     """Run git with captured output. Callers choose decoding, timeouts and failure handling."""
     cmd = ["git", *(x for c in config for x in ("-c", c)), "-C", str(repo), *args]
@@ -604,10 +615,11 @@ def git_process(repo, *args, config=(), **kwargs):
     ttl = _PASS_GIT_TTL.get()
     if pid is not None and ttl > 0 and git_writes(args):
         GIT_CACHE.clear()   # a mutating call anywhere empties the read cache before it runs
+    sub, rest = _git_cmd(args)
     memoable = pid is not None and ttl > 0 and kwargs.get("input") is None and kwargs.get("env") is None \
-        and not kwargs.get("check") and args and str(args[0]) in _READONLY_MEMO \
-        and (str(args[0]) != "reflog" or (len(args) > 1 and str(args[1]) == "show")) \
-        and not (str(args[0]) == "rev-parse" and any(str(x) in _REV_PARSE_SKIP for x in args))
+        and not kwargs.get("check") and sub in _READONLY_MEMO \
+        and (sub != "reflog" or (rest and rest[0] == "show")) \
+        and not (sub == "rev-parse" and any(str(x) in _REV_PARSE_SKIP for x in rest))
     if memoable:
         key = ("pass", pid, str(repo), tuple(str(a) for a in args), tuple(str(c) for c in config),
                bool(kwargs.get("text")), repr(kwargs.get("stderr")), kwargs.get("timeout"),
@@ -623,12 +635,7 @@ def git_process(repo, *args, config=(), **kwargs):
 
 def git_writes(args):
     """True when this git argv mutates refs or worktrees: the subcommand after git and its options, branch flags included."""
-    toks = [str(x) for x in args]
-    if toks and toks[0] == "git": toks = toks[1:]
-    it, cmd = iter(toks), ""
-    for x in it:
-        if x in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"): next(it, None); continue
-        if not x.startswith("-"): cmd = x; break
+    cmd, _ = _git_cmd(args)
     return cmd in _GIT_WRITE_CMDS or (cmd == "branch" and any(f in args for f in _BRANCH_WRITE_FLAGS))
 
 

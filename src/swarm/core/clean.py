@@ -274,13 +274,16 @@ def tidy_changes(d, env=None):
 
 def tidy_wt(d, cache=None, env=None):
     p = os.path.realpath(d)
+    if cache is not None and ("wt", p) in cache: return cache[("wt", p)]
     ck = ("common", p)
     if cache is not None and ck in cache: common = cache[ck]
     else:
         common = env.gq(d, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if cache is not None: cache[ck] = common
     top = env.gq(d, "rev-parse", "--show-toplevel")
-    if not top or not common or os.path.realpath(top.strip()) != p: return None
+    if not top or not common or os.path.realpath(top.strip()) != p:
+        if cache is not None: cache[("wt", p)] = None
+        return None
     repo, branch = os.path.dirname(common.strip()), (env.gq(d, "symbolic-ref", "-q", "--short", "HEAD") or "").strip()
     gitdir = (env.gq(d, "rev-parse", "--absolute-git-dir") or "").strip()
     busy = bool(gitdir) and any(os.path.exists(os.path.join(gitdir, f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
@@ -296,8 +299,10 @@ def tidy_wt(d, cache=None, env=None):
     bad, ignored, regen = tidy_changes(d, env)
     ref_sha = (env.gq(d, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") or "").strip() if branch else ""
     merged = bool(branch and base and branch in _tidy_candidates(repo, base, cache, env) and _tidy_proof(repo, branch, base, None, cache, env))
-    return {"repo": repo, "branch": branch, "dirty": bad, "ignored": ignored, "regen": regen, "busy": busy,
+    info = {"repo": repo, "branch": branch, "dirty": bad, "ignored": ignored, "regen": regen, "busy": busy,
             "base": base, "ahead": ahead, "merged": merged, "head": head, "ref_sha": ref_sha}
+    if cache is not None: cache[("wt", p)] = info
+    return info
 
 
 AGENT_ARGV0 = {"opencode", "claude", "codex", "grok", "devin", "subq", "hamster", "droid", "gemini", "cursor-agent", "agent", "aider", "goose", "omp"}
@@ -781,21 +786,23 @@ def _tidy_sweep_scratch(run, ctx, briefs, roots, known):
     for key, decls in sorted(by_path.items()):
         ap, err = tidy_safe(key, roots, known, env)
         if err: run.keep("refused: " + err, key); continue
+        if not os.path.lexists(ap): continue
+        p = pathlib.Path(key)
         consumers = {bid for bid, kind in decls if kind == "consumes"}
         prods = {bid for bid, kind in decls if kind == "scratch"} | scratch_prod.get(key, set())
-        for bid in briefs:
-            if bid in pathlib.Path(key).parts or pathlib.Path(key).name.startswith((bid + ".", bid + "-")): prods.add(bid)
+        prods |= set(p.parts) & briefs.keys()
+        name = p.name
+        for i, ch in enumerate(name):
+            if ch in ".-" and name[:i] in briefs: prods.add(name[:i])
+        size = env.du(ap) if os.path.isdir(ap) and not os.path.islink(ap) else os.lstat(ap).st_size
         trigger = ""
         if any((row := ctx.statuses.get(bid)) and row[3] == "ok" for bid in consumers): trigger = "consumer ok"
         if not trigger:
             for bid in prods:
                 if tidy_committed(bid, briefs.get(bid, {}), ctx.c, ctx.statuses, env, cache=ctx.cache): trigger = "producer merged/report committed"; break
-        exists = os.path.lexists(ap)
-        size = (env.du(ap) if os.path.isdir(ap) and not os.path.islink(ap) else (os.lstat(ap).st_size if exists else 0))
         if not trigger:
-            if exists: run.keep("scratch waiting", ap, size)
+            run.keep("scratch waiting", ap, size)
             continue
-        if not exists: continue
         if ctx.dry: run.gone(ap, "scratch: " + trigger, size); continue
         try:
             if os.path.islink(ap): os.unlink(ap)
@@ -1017,8 +1024,9 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
         _tidy_prune_repos(run, ctx)
     archived = ""
     if not dry: archived = env.archive_hook(env.root)
-    roots, known = _tidy_known_paths(briefs, run, conf, env)
-    _tidy_sweep_scratch(run, ctx, briefs, roots, known)
+    with ref_pass():
+        roots, known = _tidy_known_paths(briefs, run, conf, env)
+        _tidy_sweep_scratch(run, ctx, briefs, roots, known)
     _tidy_sweep_out(run, ctx)
     _tidy_archive_dirs(run, ctx)
     _tidy_clean_leftovers(run, ctx)

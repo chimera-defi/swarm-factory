@@ -267,6 +267,17 @@ def test_old_dirty_worktree_goes_only_with_everything_pinned(ops):
     assert git(repo, "show", "refs/swarm-pin/dk^2:a.txt") == "staged only"
 
 
+def test_missing_scratch_path_costs_no_landing_proof(env):
+    """A declared scratch path that no longer exists is skipped before proving its producer, so stale briefs spawn no git."""
+    root, repo, e = env
+    asked, prove = [], e.landed_proof
+    e.landed_proof = lambda repo, branch, base, status_file=None: (asked.append(branch), prove(repo, branch, base))[1]
+    missing = root / "out" / "gone-scratch"
+    (root / "done" / "p1.md").write_text(f"cwd: {repo}\nlane: any\nscratch: {missing}\nx\n")
+    clean.tidy({}, dry=True, conf=CONF, env=e)
+    assert "lane/p1-swarm" not in asked
+
+
 def test_scratch_is_deleted_only_inside_tidy_roots_after_its_consumer_ok(ops, tmp_path):
     o, root, repo = ops
     outside, probe = tmp_path / "outside", root / "out" / "probe"

@@ -1,7 +1,7 @@
 """Proof that a swarm branch really landed.
 landed_proof(repo, branch, main) -> (ok, how): the tip must be an ancestor of main AND have independent evidence (a merge
 second parent, an ok status row with commits>0, or commits past its reflog creation base). `landed.txt` is never evidence."""
-import collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time, uuid
+import bisect, collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time, uuid
 
 from swarm.core import history, state as _state
 from swarm.core import settings
@@ -297,7 +297,24 @@ def done_found(rows, status_file):
     return out
 
 
+@functools.lru_cache(maxsize=256)
+def _git_common(repo):
+    rc, out = _run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return out if rc == 0 and out else ""
+
+
 def _creation_base(repo, branch_ref):
+    ref = str(branch_ref)
+    gitdir = _git_common(str(repo))
+    if gitdir and ref.startswith("refs/") and ".." not in ref.split("/") and "\\" not in ref:
+        try:
+            with open(os.path.join(gitdir, "logs", *ref.split("/")), encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{40,64}", parts[1]): return parts[1]
+                return ""
+        except OSError:
+            pass
     rc, out = _run(repo, "reflog", "show", "--format=%H", branch_ref)
     return out.splitlines()[-1].strip() if rc == 0 and out.splitlines() else ""
 
@@ -326,6 +343,8 @@ class RefPass:
     """Refs read once per repo (one for-each-ref each) for the life of one landing pass only."""
     def __init__(self):
         self._refs, self._arch, self._arch_rows = {}, {}, {}
+        self._arch_map, self._arch_sorted, self._arch_pos = {}, {}, {}
+        self._arch_cache = {}
         self.neg_pending, self.repo_keys = {}, {}
 
     def _load(self, repo):
@@ -348,6 +367,9 @@ class RefPass:
         self._refs[repo] = refs
         self._arch_rows[repo] = arch
         self._arch[repo] = {lane_name(r): (r, s) for r, s in arch}
+        self._arch_map[repo] = dict(arch)
+        self._arch_sorted[repo] = sorted(self._arch_map[repo])
+        self._arch_pos[repo] = {r: i for i, (r, _) in enumerate(arch)}
         return refs
 
     def rev(self, repo, ref):
@@ -380,9 +402,30 @@ class RefPass:
         if pattern == "refs/archive/lane/":
             return dict(self._arch.get(repo, {}))
         pats = [pattern] if isinstance(pattern, str) else list(pattern)
-        def match(ref, p):
-            return fnmatch.fnmatchcase(ref, p) if any(c in p for c in "*?[") else ref.startswith(p)
-        return {lane_name(r): (r, s) for r, s in self._arch_rows.get(repo, ()) if any(match(r, p) for p in pats)}
+        key = (repo, tuple(pats))
+        if (cached := self._arch_cache.get(key)) is not None:
+            return dict(cached)
+        rows, amap, refs = self._arch_rows.get(repo, ()), self._arch_map.get(repo, {}), self._arch_sorted.get(repo, ())
+        pos = self._arch_pos.get(repo, {})
+        hits = {}
+
+        def add(ref, sha):
+            hits[pos.get(ref, 0)] = (ref, sha)
+        for p in pats:
+            wild = any(c in p for c in "*?[")
+            if not wild or (p.endswith("*") and not any(c in p[:-1] for c in "*?[")):
+                prefix = p[:-1] if wild else p
+                i = bisect.bisect_left(refs, prefix)
+                while i < len(refs) and refs[i].startswith(prefix):
+                    add(refs[i], amap[refs[i]])
+                    i += 1
+                continue
+            for ref, sha in rows:
+                if fnmatch.fnmatchcase(ref, p):
+                    add(ref, sha)
+        got = {lane_name(r): (r, s) for _, (r, s) in sorted(hits.items())}
+        self._arch_cache[key] = got
+        return dict(got)
 
 
 def _pass_rev(repo, ref):

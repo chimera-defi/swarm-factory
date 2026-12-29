@@ -742,9 +742,9 @@ def codex_rollout_calls(path):
     items = calls = 0
     for d in lines:
         if d.get("type") != "response_item": continue
-        pl = d.get("payload") or {}
+        pl = d.get("payload")
         items += 1
-        if pl.get("type") in ("custom_tool_call", "function_call"): calls += 1
+        if isinstance(pl, dict) and pl.get("type") in ("custom_tool_call", "function_call"): calls += 1
     return calls if items else None
 
 
