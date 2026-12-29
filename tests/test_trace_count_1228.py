@@ -1,25 +1,11 @@
 """ASKS 1228 trace count: merge-train replays inherit the ask they replay, and a landed replay credits the briefs whose work it contains."""
 import datetime as dt
-import json
 import sqlite3
-
-import pytest
 
 from swarm.addons import views
 from swarm.core import telemetry as T, telemetry_ingest as ingest
 
-
-@pytest.fixture
-def trace_db(tmp_path, monkeypatch):
-    routing = tmp_path / "routing.json"
-    routing.write_text(json.dumps({"lanes": {}}))
-    monkeypatch.setattr(T.routing, "PATH", routing)
-    monkeypatch.setattr(T, "ROOT", tmp_path)
-    con = T.connect()
-    try:
-        yield con, tmp_path
-    finally:
-        con.close()
+from fixtures_trace import trace_db
 
 
 def _job(con, rid, job, *, brief_id, ended, ask=None, head=None, base=None, landed=0, kind="work", brief_type="build"):

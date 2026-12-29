@@ -1,7 +1,6 @@
 """Box branch bring-back keeps committed branch work when a rebase job ends on a lane branch or an exclude is missing."""
 import pathlib, subprocess, sys
 
-import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 for p in (str(ROOT), str(ROOT / "src")):

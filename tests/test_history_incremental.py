@@ -20,7 +20,7 @@ LINE = "2026-12-28T10:00Z\t{lane}\t{job}\t{status}\tdetail"
 
 
 @pytest.fixture(autouse=True)
-def _clear():
+def clear_history_caches():
     H._CACHE.clear(); H._FOLDS.clear()
     yield
     H._CACHE.clear(); H._FOLDS.clear()

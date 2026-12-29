@@ -1,6 +1,5 @@
 """Regression alarms: baseline vs drop, noise, missing data, over budget, one message per 24h."""
 import datetime as dt
-import pathlib
 
 import pytest
 

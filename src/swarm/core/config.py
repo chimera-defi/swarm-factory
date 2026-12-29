@@ -13,7 +13,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from urllib.parse import urlsplit
 from contextlib import contextmanager
 from contextvars import ContextVar

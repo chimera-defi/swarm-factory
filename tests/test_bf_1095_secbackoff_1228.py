@@ -1,5 +1,5 @@
 """ASKS 1095: sec repeats back off by finished passes since the last outside commit (6 h, 24 h, weekly), and a repeat sec/supply brief names the files changed since the previous pass."""
-import importlib.util, os, pathlib, re, subprocess, time, types
+import importlib.util, os, pathlib, re, subprocess, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

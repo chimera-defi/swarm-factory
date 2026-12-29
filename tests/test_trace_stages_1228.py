@@ -1,21 +1,12 @@
 """ASKS stage slices: stage stamps per job and per ask are hand-countable in swarm trace."""
 import datetime as dt
 import json
-import sqlite3
 
-import swarm.cli as cli  # noqa: F401
 from swarm.addons import views
 from swarm.core import telemetry as T
 from swarm.core import telemetry_ingest as ingest
 
-
-def _mkdb(tmp_path, monkeypatch):
-    routing = tmp_path / "routing.json"
-    routing.write_text(json.dumps({"lanes": {}}))
-    monkeypatch.setattr(T.routing, "PATH", routing)
-    monkeypatch.setattr(T, "ROOT", tmp_path)
-    con = T.connect()
-    return con, tmp_path
+from fixtures_trace import mkdb as _mkdb
 
 
 def test_stage_stamps_render_a_hand_counted_stages_line(tmp_path, monkeypatch, capsys):

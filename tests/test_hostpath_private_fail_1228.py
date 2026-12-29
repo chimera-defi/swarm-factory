@@ -1,7 +1,6 @@
 """A where: host privacy: private brief naming host paths its jailed job user cannot read fails before start."""
 import argparse
 import os
-import pathlib
 import time
 
 import pytest

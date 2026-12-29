@@ -5,17 +5,7 @@ import os
 import subprocess
 import sys
 
-from conftest import REPO, commit, git, lane, mkrepo
-
-
-def _commit_file(repo, rel, text, msg, when):
-    p = repo / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text)
-    git(repo, "add", rel)
-    e = {"GIT_AUTHOR_DATE": f"@{int(when)} +0000", "GIT_COMMITTER_DATE": f"@{int(when)} +0000"}
-    git(repo, "commit", "-qm", msg, env=e)
-    return git(repo, "rev-parse", "HEAD").strip()
+from conftest import REPO, commit, commit_file as _commit_file, git, lane, mkrepo
 
 
 def test_finished_branches_marked_rejected_or_carried_by_leave_the_ready_count_with_their_branches_kept(swarm_stack, tmp_path, monkeypatch):

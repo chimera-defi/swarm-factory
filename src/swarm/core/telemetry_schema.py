@@ -395,13 +395,17 @@ def _m14(con, T=None):
     """Add jobs.tool_calls, the OpenCode 2 JSONL tool_use count."""
     _add_cols(con, "jobs", dict(tool_calls="INTEGER"))
 
-def _m15(con, T=None):
-    """Cover every token column in v_coverage: cache write and reasoning rows join the projection and the alarm set."""
+def _all_views(con):
+    """Drop and recreate every view from the current SQL: the shared sets, the model/hour views and v_step."""
     _drop_views(con); _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS, LANDED_VIEWS))
     con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW)
     con.execute("DROP VIEW IF EXISTS v_step")
     con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
                 f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
+
+def _m15(con, T=None):
+    """Cover every token column in v_coverage: cache write and reasoning rows join the projection and the alarm set."""
+    _all_views(con)
 
 def _m16(con, T=None):
     """Add the thinking level as a settings_summary lever."""
@@ -447,11 +451,7 @@ def _m25(con, T=None):
 
 def _m26(con, T=None):
     """Daily cost per job and per landed job per provider: v_cost_day, v_landed_cost_day, v_plan_cost_day (derived from jobs, lands and lane_hist; no rows copied)."""
-    _drop_views(con); _create_views(con, (VIEW, VIEWS, SETTINGS_VIEW, STUDY_VIEWS, LANDED_VIEWS))
-    con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW)
-    con.execute("DROP VIEW IF EXISTS v_step")
-    con.execute(f"CREATE VIEW v_step AS SELECT win, step, count(*) n, round(avg(wall_s),1) avg_wall_s, round(max(wall_s),1) max_wall_s, "
-                f"round(sum(wall_s)) wall_s, round(sum(cpu_s)) cpu_s FROM step JOIN {_WIN} ON ts>=cut GROUP BY win, step")
+    _all_views(con)
 
 def _m27(con, T=None):
     """Rebuild v_coverage now that codex reports usage; existing databases keep the old view until this migration."""

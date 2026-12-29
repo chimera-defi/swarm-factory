@@ -1,7 +1,6 @@
 """A brief that asks for a bounded report/output/verdict answer is answered by that output, not a lane no-op:
 a markdown report commit on a brief naming code paths, and a verdict-only answer to a "Verdict under N lines"
 brief, count as work on both the runner and telemetry. A plain build brief that changed nothing stays a no-op."""
-import pytest
 from conftest import git, lane, mkrepo, point_root
 
 REPORT = ("Cut tidy CPU when main has moved.\nsrc/swarm/ops_loop.py is slow; profile and fix that one only.\n"

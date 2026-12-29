@@ -112,8 +112,7 @@ class Env:
         return clean._tidy_run(st, dry, conf, now, self)
 
 
-@pytest.fixture
-def env(tmp_path):
+def make_clean_env(tmp_path, cls=Env):
     root, repo = tmp_path / "swarm", tmp_path / "repo"
     for d in ("queue", "taken", "done", "work", "out"): (root / d).mkdir(parents=True)
     repo.mkdir()
@@ -121,7 +120,12 @@ def env(tmp_path):
     (repo / "README").write_text("x")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "init", env={**os.environ, "GIT_AUTHOR_DATE": "@1577836800 +0000", "GIT_COMMITTER_DATE": "@1577836800 +0000"})
-    return root, repo, Env(root, repo)
+    return root, repo, cls(root, repo)
+
+
+@pytest.fixture
+def env(tmp_path):
+    return make_clean_env(tmp_path)
 
 
 def wt(root, repo, name, *, merged=False, dirty=False, when=None):

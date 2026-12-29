@@ -1,5 +1,5 @@
 """ASKS 920 follow-up (12-27): below the queue floor a stale sweep on a repo nothing changed since its last pass must still fill the empty queue."""
-import importlib.util, os, pathlib, re, subprocess, time, types
+import importlib.util, os, re, subprocess, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

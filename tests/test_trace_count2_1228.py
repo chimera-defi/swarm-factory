@@ -8,18 +8,7 @@ from swarm.addons import views
 from swarm.core import telemetry as T, telemetry_ingest as ingest
 from swarm.core import telemetry_parse as P
 
-
-@pytest.fixture
-def trace_db(tmp_path, monkeypatch):
-    routing = tmp_path / "routing.json"
-    routing.write_text(json.dumps({"lanes": {}}))
-    monkeypatch.setattr(T.routing, "PATH", routing)
-    monkeypatch.setattr(T, "ROOT", tmp_path)
-    con = T.connect()
-    try:
-        yield con, tmp_path
-    finally:
-        con.close()
+from fixtures_trace import trace_db
 
 
 def _job(con, rid, job, *, brief_id=None, ended, ask="1080", kind="work", brief_type="build", head=None, base=None):

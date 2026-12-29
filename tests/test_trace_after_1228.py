@@ -1,19 +1,11 @@
 """ASKS 1228 slice (b): after landing outcomes on lands and cost/tokens per held result in swarm trace."""
-import json
 import subprocess
 
-import swarm.cli as cli  # noqa: F401
 from swarm.addons import views
 from swarm.core import telemetry as T
 from swarm.core import telemetry_ingest as ingest
 
-
-def _mkdb(tmp_path, monkeypatch):
-    routing = tmp_path / "routing.json"
-    routing.write_text(json.dumps({"lanes": {}}))
-    monkeypatch.setattr(T.routing, "PATH", routing)
-    monkeypatch.setattr(T, "ROOT", tmp_path)
-    return T.connect(), tmp_path
+from fixtures_trace import mkdb as _mkdb
 
 
 def _git(cwd, *args):

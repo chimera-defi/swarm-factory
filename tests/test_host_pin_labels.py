@@ -1,9 +1,7 @@
 """The host pin a no-git brief earns is its real reason, not the catch-all no-git-tree label."""
-import pathlib
 import subprocess
 
 from conftest import lane
-import pytest
 
 from swarm.boxes import offload as off
 

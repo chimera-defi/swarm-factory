@@ -222,6 +222,16 @@ def commit(path, name, when, env=None):
     return git(path, "rev-parse", "HEAD").strip()
 
 
+def commit_file(repo, rel, text, msg, when):
+    p = pathlib.Path(repo) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    git(repo, "add", rel)
+    e = {"GIT_AUTHOR_DATE": f"@{int(when)} +0000", "GIT_COMMITTER_DATE": f"@{int(when)} +0000"}
+    git(repo, "commit", "-qm", msg, env=e)
+    return git(repo, "rev-parse", "HEAD").strip()
+
+
 def age_tree(root, when):
     for dp, ds, fs in os.walk(root):
         for x in ds + fs:
