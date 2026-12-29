@@ -434,8 +434,12 @@ def _rv_rows(root, now, read, dropped, checkout, days=3, repo=None):
         if names:
             sc.resolve(names)
             sc.load_graph([t for t in sc._resolved.values() if t])
+            sc.prep_same_trees([sc._resolved.get(br, "") for _, br, _, _ in cand])
         for ts, br, tid, job in cand:
             if f.get("main") and _report_only_path(rp, br, f["main"], files=sc.branch_files(br, f["main"])): continue
+            if f.get("main"):
+                st = sc.same_tree(sc._resolved.get(br, ""))
+                if proof.same_tree(rp, f["main"], br) if st is None else st: continue
             if tid in landed:
                 heads = landed[tid] - {""}
                 head = sc._resolved.get(br, "")
@@ -460,12 +464,72 @@ def render(rows):
     for r in rows: print("\t".join(str(r[k]) for k in HEADER))
 
 
-def _cached_rows(path, now):
+def _stored_rows(path, now):
     d = landing_state.json_read(path, None)
     if not isinstance(d, dict) or not isinstance(d.get("rows"), list) or not all(isinstance(r, dict) for r in d["rows"]): return None
     at = d.get("at")
-    if not isinstance(at, (int, float)) or not 0 <= now - at < ROWS_TTL: return None
+    if not isinstance(at, (int, float)) or at < 0 or at > now + 5: return None
     return d["rows"], max(0.0, now - at)
+
+
+def _cached_rows(path, now):
+    got = _stored_rows(path, now)
+    if got is None or got[1] >= ROWS_TTL: return None
+    return got
+
+
+def _scan_store(root, state, repo):
+    try: rows = unlanded_rows(root, repo=repo) if repo else unlanded_rows(root)
+    except Exception as e:
+        try: landing_state.json_write(pathlib.Path(state).with_name(".unlanded_error.json"), {"at": time.time(), "error": str(e)})
+        except OSError: pass
+        raise
+    landing_state.json_write(state, {"at": time.time(), "rows": rows})
+    try: pathlib.Path(state).with_name(".unlanded_error.json").unlink(missing_ok=True)
+    except OSError: pass
+    return rows
+
+
+def _scan_in_background(root, state, repo):
+    """Detach one scan so callers return at once; the cache lock keeps two callers from scanning twice."""
+    lock_path = pathlib.Path(root) / ".unlanded.lock"
+    held = landing_state.try_lock(lock_path)
+    if held is None: return False
+    held.close()
+    try: pid = os.fork()
+    except OSError: return False
+    if pid == 0:
+        try:
+            os.setsid()
+            if os.fork() > 0: os._exit(0)
+            fd = os.open(os.devnull, os.O_RDWR)
+            for target in (0, 1, 2): os.dup2(fd, target)
+            lock = landing_state.try_lock(lock_path)
+            if lock is not None:
+                try: _scan_store(root, state, repo)
+                except Exception: pass
+                finally: lock.close()
+        finally: os._exit(0)
+    try: os.waitpid(pid, 0)
+    except OSError: pass
+    return True
+
+
+def _print_cached(root, state, repo, fresh, started=True):
+    got = None
+    if not fresh:
+        got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
+        if got is None: got = _cached_rows(state, time.time())
+    else:
+        got = _stored_rows(root / ROWS_FILE, time.time()) if repo else None
+        if got is None: got = _stored_rows(state, time.time())
+    if got is None: return False
+    rows, age = got
+    if repo: rows = [r for r in rows if r.get("repo") == _repo_name(repo)]
+    note = ("fresh scan started in background" if started else "fresh scan already running in background") if fresh else "use --fresh to rescan"
+    print(f"unlanded: rows from {age:.0f}s ago" + ("; " + note if fresh else " (" + note + ")"), file=sys.stderr)
+    render(rows)
+    return True
 
 
 def print_rows(root, fresh=False, repo=None):
@@ -473,19 +537,23 @@ def print_rows(root, fresh=False, repo=None):
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", _repo_name(repo)) if repo else ""
     state = root / (f"unlanded_rows-{safe}.json" if safe else ROWS_FILE)
     state.parent.mkdir(parents=True, exist_ok=True)
+    if fresh:
+        started = _scan_in_background(root, state, repo)
+        if not _print_cached(root, state, repo, fresh=True, started=started):
+            print("unlanded: " + ("fresh scan started in background" if started else "scan already running in background"), file=sys.stderr)
+            render([])
+        return
+    if _print_cached(root, state, repo, fresh=False): return
     with landing_state.try_lock(root / ".unlanded.lock", wait=True):
-        got = None
-        if not fresh:
-            got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
-            if got is None: got = _cached_rows(state, time.time())
+        got = _cached_rows(root / ROWS_FILE, time.time()) if repo else None
+        if got is None: got = _cached_rows(state, time.time())
         if got is not None:
             rows, age = got
             if repo: rows = [r for r in rows if r.get("repo") == _repo_name(repo)]
             print(f"unlanded: rows from {age:.0f}s ago (use --fresh to rescan)", file=sys.stderr)
         else:
-            try: rows = unlanded_rows(root, repo=repo) if repo else unlanded_rows(root)
+            try: rows = _scan_store(root, state, repo)
             except Exception as e:
                 print(f"unlanded: {e}", file=sys.stderr)
                 raise
-            landing_state.json_write(state, {"at": time.time(), "rows": rows})
         render(rows)

@@ -120,28 +120,68 @@ def test_unlanded_old_rows_rescan_and_broken_state_rescans(tmp_path):
     assert json.loads((root / "unlanded_rows.json").read_text())["rows"] == []
 
 
-def test_unlanded_fresh_scans_again(tmp_path):
+def _wait_for_state(root, pred, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try: state = json.loads((root / "unlanded_rows.json").read_text())
+        except (OSError, ValueError): state = None
+        if state is not None and pred(state): return state
+        time.sleep(0.05)
+    raise AssertionError(f"background scan did not finish: {state!r}")
+
+
+def test_unlanded_fresh_returns_cached_rows_and_scans_in_background(tmp_path):
     root = _ready_root(tmp_path)
     rows = [{"id": "stale", "repo": "r", "branch": "lane/stale-swarm", "age": "2.0h", "verdict": "none", "reason": "fresh cache"}]
     old_at = time.time() - 5
     (root / "unlanded_rows.json").write_text(json.dumps({"at": old_at, "rows": rows}))
+    t0 = time.monotonic()
     r = _run_swarm_unlanded(root, "--fresh")
+    assert time.monotonic() - t0 < 4, "fresh scan waited in the foreground"
     assert r.returncode == 0, (r.stdout, r.stderr)
-    assert "stale" not in r.stdout and r.stderr == ""
-    state = json.loads((root / "unlanded_rows.json").read_text())
-    assert state["rows"] == [] and state["at"] > old_at
+    assert "stale" in r.stdout and "background" in r.stderr, (r.stdout, r.stderr)
+    state = _wait_for_state(root, lambda s: s["at"] > old_at)
+    assert state["rows"] == []
+
+
+def test_unlanded_fresh_background_scan_is_one_shared_scan(tmp_path):
+    root = tmp_path / "swarm"; root.mkdir()
+    counter = tmp_path / "scans.txt"
+    script = """
+import pathlib, sys, time
+from swarm.addons import unlanded
+root, counter = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+row = {"id": "shared", "repo": "r", "branch": "lane/shared-swarm", "age": "1.0h", "verdict": "none", "reason": "test"}
+def scan(r, now=None):
+    with open(counter, "a") as fh: fh.write("scan")
+    time.sleep(0.5)
+    return [row]
+unlanded.unlanded_rows = scan
+unlanded.print_rows(root, fresh=True)
+"""
+    env = {**os.environ, "SWARM_ROOT": str(root), "PYTHONPATH": str(REPO / "src")}
+    t0 = time.monotonic()
+    first = subprocess.run([sys.executable, "-c", script, str(root), str(counter)], capture_output=True, text=True, env=env, timeout=15)
+    second = subprocess.run([sys.executable, "-c", script, str(root), str(counter)], capture_output=True, text=True, env=env, timeout=15)
+    assert time.monotonic() - t0 < 3, "fresh callers waited for the scan"
+    assert first.returncode == 0 and second.returncode == 0, (first.stderr, second.stderr)
+    assert "background" in first.stderr and "background" in second.stderr
+    _wait_for_state(root, lambda s: [r["id"] for r in s["rows"]] == ["shared"])
+    assert counter.read_text().splitlines() == ["scan"], "one background scan for both callers"
 
 
 def test_unlanded_failed_scan_keeps_old_state_and_shows_error(tmp_path, monkeypatch, capsys):
     from swarm.addons import unlanded
     root = tmp_path / "swarm"; root.mkdir()
-    old = json.dumps({"at": time.time() - 100, "rows": [{"id": "keep", "repo": "r", "branch": "lane/keep-swarm", "age": "1.0h", "verdict": "none", "reason": "old"}]})
+    old = json.dumps({"at": time.time() - 700, "rows": [{"id": "keep", "repo": "r", "branch": "lane/keep-swarm", "age": "1.0h", "verdict": "none", "reason": "old"}]})
     (root / "unlanded_rows.json").write_text(old)
     monkeypatch.setattr(unlanded, "unlanded_rows", lambda root, now=None: (_ for _ in ()).throw(RuntimeError("scan boom")))
     with pytest.raises(RuntimeError, match="scan boom"):
-        unlanded.print_rows(root, fresh=True)
+        unlanded.print_rows(root)
     assert "scan boom" in capsys.readouterr().err
     assert (root / "unlanded_rows.json").read_text() == old
+    err = json.loads((root / ".unlanded_error.json").read_text())
+    assert "scan boom" in err["error"]
 
 
 def test_done_but_not_landed_reads_the_status_sha_when_telemetry_has_no_head(swarm_stack, tmp_path, monkeypatch):
@@ -259,3 +299,42 @@ def test_unlanded_repo_filter_from_cached_rows(tmp_path):
     r = _run_swarm_unlanded(root, "--repo", "/repos/app")
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert "in-app" in r.stdout and "in-other" not in r.stdout, r.stdout
+
+
+def test_ten_known_landed_branches_are_not_listed(swarm_stack, tmp_path, monkeypatch):
+    swarm_stack({"a": lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setitem(rep.PULSE, "ROOT", root)
+    monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
+    repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
+    when = now.timestamp() - 8 * 3600
+    jobs = [f"landed-{i}" for i in range(10)]
+    for i, job in enumerate(jobs):
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        _commit_file(repo, f"mod_{i}.py", f"value = {i}\n", job, when)
+        git(repo, "checkout", "-q", "main")
+    for i, job in enumerate(jobs):   # same content on main under different commits/time/subjects: content, not ancestry
+        _commit_file(repo, f"mod_{i}.py", f"value = {i}\n", f"port {i}", when + 60 + i)
+    (root / "done").mkdir()
+    con = T.connect()
+    ended = pulse.iso_minute(now - dt.timedelta(hours=8))
+    for job in jobs:
+        (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\nDo {job}\n")
+        sha = git(repo, "rev-parse", f"lane/{job}-swarm").strip()
+        con.execute("INSERT INTO jobs (job, lane, brief_type, ok, head_sha, base_sha, ended) VALUES (?, 'a', 'build', 1, ?, '', ?)", (job, sha, ended))
+    con.commit(); con.close()
+    t0 = time.monotonic()
+    rows = unlanded_rows_for_ten(root, now)
+    took = time.monotonic() - t0
+    assert rows == [], rows
+    assert len(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/lane/").splitlines()) == 10
+    assert took < 10, took
+
+
+def unlanded_rows_for_ten(root, now):
+    from swarm.addons import unlanded
+    return unlanded.unlanded_rows(root, now)

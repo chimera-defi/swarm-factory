@@ -4,6 +4,7 @@ import datetime as dt
 import os
 import subprocess
 import sys
+import time
 
 from conftest import REPO, commit, commit_file as _commit_file, git, lane, mkrepo
 
@@ -41,7 +42,16 @@ def test_finished_branches_marked_rejected_or_carried_by_leave_the_ready_count_w
     con.commit(); con.close()
     env = {**os.environ, "SWARM_ROOT": str(root)}
     def unlanded():
+        state = root / "unlanded_rows.json"
+        before = state.stat().st_mtime_ns if state.exists() else 0
         r = subprocess.run([sys.executable, str(REPO / "swarm"), "unlanded", "--fresh"],
+                           capture_output=True, text=True, env=env)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if state.exists() and state.stat().st_mtime_ns > before: break
+            time.sleep(0.05)
+        r = subprocess.run([sys.executable, str(REPO / "swarm"), "unlanded"],
                            capture_output=True, text=True, env=env)
         assert r.returncode == 0, (r.stdout, r.stderr)
         return r.stdout

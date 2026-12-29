@@ -117,3 +117,28 @@ def test_rv_commit_ported_onto_the_build_lane_is_not_unlanded(swarm_stack, tmp_p
 
     f = proof.done_facts(repo, "main", root)
     assert unlanded._rv_commits(repo, f, "lane/rv-hold-swarm", "lane/hold-swarm") == []
+
+
+def test_rv_branch_whose_net_content_main_holds_under_another_commit_is_not_listed(swarm_stack, tmp_path):
+    repo = mkrepo(tmp_path / "repos" / "netcontent")
+    swarm_stack({"a": lane()}, repos={"work": str(repo)})
+    root = tmp_path / "swarm"
+    root.mkdir(exist_ok=True)
+    (root / "STATUS.tsv").write_text("")
+    from swarm.addons import unlanded
+    now = dt.datetime.now(dt.timezone.utc)
+    old = now.timestamp() - 2 * 3600
+    for i in range(5):
+        job = f"rv-net-{i}"
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        (pathlib.Path(repo) / f"f{i}.py").write_text("one\n")
+        git(repo, "add", f"f{i}.py")
+        git(repo, "commit", "-qm", "step one", env={"GIT_AUTHOR_DATE": f"@{old} +0000", "GIT_COMMITTER_DATE": f"@{old} +0000"})
+        (pathlib.Path(repo) / f"f{i}.py").write_text("one\ntwo\n")
+        git(repo, "add", f"f{i}.py")
+        git(repo, "commit", "-qm", "step two", env={"GIT_AUTHOR_DATE": f"@{old + 60} +0000", "GIT_COMMITTER_DATE": f"@{old + 60} +0000"})
+        git(repo, "checkout", "-q", "main")
+        (pathlib.Path(repo) / f"f{i}.py").write_text("one\ntwo\n")
+        git(repo, "add", f"f{i}.py")
+        git(repo, "commit", "-qm", f"squashed port {i}", env={"GIT_AUTHOR_DATE": f"@{old + 120} +0000", "GIT_COMMITTER_DATE": f"@{old + 120} +0000"})
+    assert _rows(root, repo, now) == []
