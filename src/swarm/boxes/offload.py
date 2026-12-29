@@ -758,6 +758,7 @@ def box_block_reason(lane):
     if "key" in L and not _run.offload_key(lane): return "lane cannot run on box: lane key stays on host"
     if not model:
         tool = tools.of(L)
+        if tool.sign_in and not tool.box_login: return f"lane runs on the host only: {tool.name or '?'} CLI stays on this host"
         if _run.sandbox_ssh.signed_in(tool.name): return ""
         return f"lane cannot run on box: {tool.name or '?'} " + ("CLI needs sign-in" if tool.sign_in else "has no box support")
     return ""
@@ -1167,8 +1168,8 @@ def host_mem_ok(mem, more=0):
 def host_hold(lane):
     L = pools.R["lanes"].get(lane) or {}; tool = tools.of(L)
     if not host_busy() or (settings.lane(L, "reserve") and _run.stuck_s() > 30 and mem_ok()): return False
-    if tool.box_overflow and not tool.own_boxes(L) and box_block_reason(lane):
-        return box_slot_free()   # a box-denied lane waits for a free box on box-eligible work; it may take host work when no box slot is free
+    if tool.box_overflow and not box_block_reason(lane) and box_slot_free():
+        return True   # box-capable work of an overflow lane waits for a free box; a lane that can only run here keeps its host floor
     return not devin_floor(lane)
 
 def host_floor():

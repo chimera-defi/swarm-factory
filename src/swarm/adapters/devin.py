@@ -32,7 +32,8 @@ def printed(text):
 
 
 class Devin(Tool):
-    sign_in = box_login = needs_repo = box_overflow = silent = rate_wait = plan_stop = log_usage = effort_in_model = True
+    sign_in = needs_repo = box_overflow = silent = rate_wait = plan_stop = log_usage = effort_in_model = True
+    box_login = False   # Devin stays on this host: never copy its sign-in to a box
 
     def command(self, job):
         """Its models are those of the lane's trailer_by_model: a brief may pick one; a review takes light_model."""

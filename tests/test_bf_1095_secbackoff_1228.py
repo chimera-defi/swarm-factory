@@ -96,7 +96,7 @@ def test_swarm_only_commit_inside_the_window_is_refused(tmp_path):
 
 def test_repeat_backs_off_by_passes_since_the_last_outside_commit(tmp_path):
     d20 = "2026-12-08T00:00:00Z"
-    cases = ((1, 5.9, 6.1), (2, 23.0, 25.0), (3, 6.9 * 24, 7.1 * 24))
+    cases = ((1, 1.9, 2.1), (2, 11.0, 13.0), (3, 23.0, 25.0))
     for k, inside, outside in cases:
         repo = _mkrepo(tmp_path / f"r{k}")
         root = _root(tmp_path / f"rt{k}")

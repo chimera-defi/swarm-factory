@@ -22,7 +22,7 @@ admin_user=${ADMIN_USER:-swarm}
 admin_home=${ADMIN_HOME:-/home/$admin_user}
 login_path() {
   case "$1" in
-    devin) rel=.local/share/devin/credentials.toml ;;
+    devin) return 2 ;;   # Devin stays on the host: never copy its sign-in to a box
     codex) rel=.codex/auth.json ;;
     claude) rel=.claude/.credentials.json ;;
     *) return 2 ;;

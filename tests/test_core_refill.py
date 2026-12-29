@@ -83,7 +83,7 @@ def test_run_queues_only_free_rows_once(tmp_path):
     env = env_for(tmp_path, added)
     line = refill.run(env=env, now=NOW)
     ids = [b for b, _ in added]
-    assert [i.split("-")[1] for i in ids] == ["1", "unlanded"], line   # 2 live, 3 passed, 4 operator
+    assert sorted(i.split("-")[1] for i in ids) == ["1", "3", "unlanded"], line   # 2 live, 3 passed without receipt requeues, 4 operator
     assert "by: owner-a" in added[0][1] and "privacy: private" in added[0][1]
     assert all("\nwhere: host\n" in text for _, text in added)   # a box has no live ledger and keeps the report it writes
     assert env.woke == [] and "lost-job-cont" in line and "asknext-3-cont" not in line
@@ -158,8 +158,8 @@ def test_a_passed_check_review_or_no_work_job_does_not_poison_an_open_row(tmp_pa
     line = refill.run(env=env, now=NOW)
     ids = [b for b, _ in added if b.startswith("refill-") and b.split("-")[1].isdigit()]
     queued = sorted(i.split("-")[1] for i in ids)
-    assert queued == list("6789"), line
-    assert "1 passed job" in line and "refill-10-" not in " ".join(ids), line
+    assert queued == sorted(list("6789") + ["10"]), line
+    assert "passed job" not in line and "refill-10-" in " ".join(ids), line   # a passed job without a receipt requeues the remaining part
 
 
 def test_a_row_naming_unowned_code_anywhere_is_skipped(tmp_path):

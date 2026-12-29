@@ -10,6 +10,7 @@ from swarm.core import config as _config, queue as _queue, settings
 HELD_MIN = 10   # queued briefs from which a load hold means "not empty"
 ROW_CAP, LEFT_CAP = 10, 10
 MAX_TRIES, LEFT_TRIES, RETRY_S = 3, 2, 6 * 3600
+PROOF = re.compile(r"\bCLOSE:\s*(?:receipt\s+)?(?:(?:sha|merge):[0-9a-f]{7,40}\b|bus:\d+|hash:[0-9a-f]{8,64}\b|keys:\d+)", re.I)
 BLOCKED_OWED = re.compile(r"\s*(operator\b|op\b)", re.I)
 PARKED = re.compile(r"BLOCKED-OP|\bPARKED\b|\bSTANDING\b|\bHOLD\b|persistent|operator-blocked|waits? (for|on) (the )?operator", re.I)
 
@@ -90,6 +91,17 @@ def jobs(env):
 def reports(env):
     """Folder of the reports these briefs write: under the job's cwd so its jailed user can create the file."""
     return pathlib.Path(env.LEDGER).expanduser() / "refill"
+
+
+def proof_receipt(env, rid):
+    """The CLOSE receipt token of this row's refill report, or "" when none proves the row done."""
+    try: text = env.read(reports(env) / f"{rid}.md")
+    except OSError: text = ""
+    for line in text.splitlines():
+        if line.startswith("CLOSE:") and PROOF.search(line):
+            m = re.search(r"(?:(?:sha|merge):[0-9a-f]{7,40}\b|bus:\d+|hash:[0-9a-f]{8,64}\b|keys:\d+)", line, re.I)
+            return m[0] if m else "receipt"
+    return ""
 
 
 def brief(env, rid, words, by, stamp):
@@ -178,7 +190,8 @@ def rows(env, st, now, busy, stamp):
         res = stamps.get(rid)
         probe = res is True or (isinstance(res, (int, float)) and ledger_changed <= res + 5)
         due = _due(cells, now)
-        why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (names(rid, passed, done_rids) and "passed job")
+        done_proof = names(rid, passed, done_rids) and bool(proof_receipt(env, rid))
+        why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (done_proof and "receipt")
                or (probe and "probe no-change")
                or (spent(book.get(rid), now, MAX_TRIES, text=words, due=due) and "tried") or "")
         if not why and len(ids) >= cap: why = "over cap"
@@ -234,6 +247,16 @@ def unlanded(env, st, now, stamp):
     return [bid] if ok else []
 
 
+def reviews(env, st, now):
+    """Queue reviews for unmerged branches with no review yet (reuses the groom_unreviewed duty)."""
+    groom = getattr(env, "groom_unreviewed", None)
+    if not groom: return 0
+    try: line = groom({}, now, env=env) or ""
+    except Exception: return 0
+    m = re.search(r"groom_unreviewed: rv (\d+)", line)
+    return int(m[1]) if m else 0
+
+
 def run(*, env, now=None):
     """One pass; returns the log line."""
     now = time.time() if now is None else now
@@ -249,7 +272,8 @@ def run(*, env, now=None):
     ids, skips = rows(env, st, now, busy, stamp)
     left = leftovers(env, st, now, busy)
     extra = unlanded(env, st, now, stamp)
+    rev = reviews(env, st, now)
     st.pop("wake", None)   # nobody is woken at queue time: the done notice names the report (core/notify._line)
     env.put("refill.json", json.dumps(st))
     return (f"{why}; rows {len(ids)}: {' '.join(ids) or '-'}; leftovers {len(left)}: {' '.join(left) or '-'}; "
-            f"unlanded {' '.join(extra) or '-'}; skipped " + (", ".join(f"{n} {k}" for k, n in sorted(skips.items())) or "none"))
+            f"unlanded {' '.join(extra) or '-'}; skipped " + (", ".join(f"{n} {k}" for k, n in sorted(skips.items())) or "none") + f"; reviews {rev}")

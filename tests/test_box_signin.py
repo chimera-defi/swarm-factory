@@ -49,8 +49,7 @@ claude() { echo "{\"loggedIn\": ${CLAUDE_IN:-true}}"; }
 
 
 def test_status_is_silent_and_rejects_signed_out_even_on_zero_exit(box):
-    box("signed-in", "devin", STATUS="Not logged in.", rc=1)
-    box("signed-in", "devin")
+    box("signed-in", "devin", rc=1)   # Devin stays on the host: no sign-in transfer to boxes
     box("signed-in", "codex", RC="1", rc=1)
     box("signed-in", "codex")
     box("signed-in", "claude", CLAUDE_IN="false", rc=1)
@@ -74,10 +73,8 @@ def test_release_refreshes_once_and_wipes_before_reuse(box, tmp_path):
     (tmp_path / "jobs" / "job2" / "home" / ".codex" / "auth.json").write_text("stale")
     box("release", "job2", "bb")
     assert (tmp_path / "home" / "swarm" / ".codex/auth.json").read_text() == "refreshed"
-    box("acquire", "swarm", "0", "cc", "mirror", "devin")
-    assert other.exists() and not auth.exists()
-    other.unlink()
-    other.symlink_to(tmp_path / "jobctl.conf")
+    box("acquire", "swarm", "0", "cc", "mirror", "devin", rc=2)   # Devin sign-in is never copied to a box
+    assert not other.exists()
     box("reap")
     assert (tmp_path / "home" / "swarm" / ".local/share/devin/credentials.toml").read_text() == "fixture"
     box("wipe", "job1")
@@ -98,14 +95,14 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
     monkeypatch.setattr(ssh, "_signin_read", {})
     monkeypatch.setattr(subprocess, "run", probe)
     import time
-    assert ssh.signed_in("codex") and ssh.signed_in("devin")
+    assert ssh.signed_in("codex") and not ssh.signed_in("devin")   # Devin is host-only: never probed on a box
     for _ in range(100):
         if all(until != float("inf") for until, _ in ssh._logins.values()): break
         time.sleep(0.01)
     for _ in range(2):
         assert ssh.signed_in("codex") and not ssh.signed_in("devin")
         assert not ssh.signed_in("grok")
-    assert sorted(calls) == ["codex", "devin"]
+    assert sorted(calls) == ["codex"]
 
 
 def test_unread_or_expired_sign_in_does_not_pin_to_host(swarm_stack, monkeypatch):
@@ -129,7 +126,7 @@ def test_unread_or_expired_sign_in_does_not_pin_to_host(swarm_stack, monkeypatch
     assert r.box_block_reason("cli") == "lane cannot run on box: codex CLI needs sign-in"
 
 
-@pytest.mark.parametrize("tool", ["codex", "devin", "claude"])
+@pytest.mark.parametrize("tool", ["codex", "claude"])
 def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, monkeypatch):
     cfg = lane(tool=tool, model="full", light_model="light", trailer_by_model={"full": "Full"})
     st = swarm_stack({"cli": cfg})
@@ -166,8 +163,13 @@ def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, mo
     assert calls[0][-2:] == ("mirror", tool) and calls[1] == ("release", "job1", calls[0][3])
     argv, = commands
     assert task["brief"] in argv[-1]
-    if tool == "devin":
-        assert task["model_eff"] == "light"
     adapter = tools.of(tool)
-    if tool == "devin": assert argv.pop(0) == "DEVIN_DELEGATE_TIMEOUT=60"
     assert argv == [tool, *adapter.command(tools.Job(adapter, cfg, argv[-1], review=True, on_box=True))[1:]]
+
+
+def test_devin_lane_is_host_only_and_never_asks_a_box_for_sign_in(swarm_stack, monkeypatch):
+    r = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="devin", cap=1)}).load("run")
+    ssh = r.sandbox_ssh
+    monkeypatch.setattr(ssh, "signed_in", lambda name: pytest.fail("devin must not probe a box sign-in"))
+    assert r.box_block_reason("dev") == "lane runs on the host only: devin CLI stays on this host"
+    assert not r.box_guards("dev")

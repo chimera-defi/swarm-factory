@@ -751,20 +751,11 @@ def test_a_box_denied_devin_lane_under_a_load_hold_leaves_box_work_and_takes_hos
     _put(r.QUEUE, "box-work", repo, "Do box work and commit.", age=120)
     _put(r.QUEUE, "host-only", repo, "Do host work.", extra="where: host\nprivacy: private\n", age=60)
     r.active.update(devinhaiku=0, boxer=0); r.look_after.clear(); r.start_due.clear(); r.HOST.clear()
-    assert r.host_hold("devinhaiku") is True, "a load hold with a free box slot holds the box-denied devin lane"
+    assert r.host_hold("devinhaiku") is False, "a host-only lane under its floor keeps starting under load"
     t = worker._claim("devinhaiku", "devinhaiku")
-    assert t and t["id"] == "host-only" and t["host_floor"], "host-only work still starts under the floor"
-    assert (r.QUEUE / "box-work.md").exists(), "box-eligible work is left for a box lane"
-    r.running.clear(); r.active["devinhaiku"] = 0; r.look_after.clear(); r.start_due.clear()
-    t = worker._claim("boxer", "g")
-    assert t and t["id"] == "box-work" and t["box_only"], "the brief left behind is claimable by a box lane"
-    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: False)
-    assert r.host_hold("devinhaiku") is False, "with no box slot free the lane may take box-eligible work on the host"
-    _put(r.QUEUE, "box-work-2", repo, "Do more box work and commit.", age=120)
-    r.running.clear(); r.active.update(devinhaiku=0, boxer=0); r.look_after.clear(); r.start_due.clear()
-    t = worker._claim("devinhaiku", "devinhaiku")
-    assert t and t["id"] == "box-work-2", "no box slot free: the devin lane starts the waiting brief"
-    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    assert t, "the host-only lane takes a waiting brief under the floor"
+    r.active.update(devinhaiku=2, devin=0)
+    assert r.host_hold("devinhaiku") is True, "at the floor a high load holds it, so starts stay bounded"
     r.active.update(devinhaiku=0, devin=0)
     assert r.host_hold("devin") is False, "the devin lane keeps its floor unchanged"
     r.active["devin"] = 2

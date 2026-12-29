@@ -35,7 +35,7 @@ class Tool:
     needs_model = True             # the lane must name a model
     privacy = ("any", "safe", "public")   # values of a lane's `privacy` it may be used with
     sign_in = False                # its program needs a signed-in account on the machine it runs on
-    box_login = False              # that sign-in may be done on the user's own SSH box, so it can run there
+    box_login = False              # that sign-in may be done on the user's own SSH box, so it can run there (False: the CLI stays on this host)
     # which jobs it takes
     builds = True                  # False: reviews only
     any_review = False             # may take a review that is pinned to another lane

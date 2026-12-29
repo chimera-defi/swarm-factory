@@ -66,11 +66,22 @@ def test_a_review_passed_nothing_for_the_row(tmp_path):
     assert [b for b, _ in added if b.startswith("refill-1-")], added
 
 
-def test_a_job_that_really_passed_still_holds_the_row(tmp_path):
+def test_a_job_that_really_passed_requeues_the_unproven_remaining_part(tmp_path):
     added = []
     env = env_for(tmp_path, added, [["t", "x", "bf-1-1228", "ok", "commits=1 sha=abc"]])
-    refill.run(env=env, now=NOW)
-    assert not [b for b, _ in added if b.startswith("refill-1-")], added
+    line = refill.run(env=env, now=NOW)
+    assert [b for b, _ in added if b.startswith("refill-1-")], line   # no receipt proves the whole ask done: check what is left
+
+
+def test_a_passed_job_with_a_close_receipt_is_not_requeued(tmp_path):
+    added = []
+    env = env_for(tmp_path, added, [["t", "x", "bf-1-1228", "ok", "commits=1 sha=abc"]])
+    env.LEDGER.mkdir(parents=True)
+    (env.LEDGER / "refill").mkdir()
+    (env.LEDGER / "refill" / "1.md").write_text("CLOSE: sha:abc1234\n")
+    line = refill.run(env=env, now=NOW)
+    assert not [b for b, _ in added if b.startswith("refill-1-")], line
+    assert "1 receipt" in line, line
 
 
 def test_a_row_changed_after_a_no_change_probe_is_checked_again(tmp_path):

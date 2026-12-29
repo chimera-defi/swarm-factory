@@ -713,6 +713,19 @@ def test_devin_load_floor(swarm_stack, monkeypatch):
     assert r.host_hold("devin") is True, "low memory still holds"
 
 
+def test_a_devin_gateway_lane_keeps_its_host_floor_when_a_box_slot_is_free(swarm_stack, monkeypatch):
+    st = swarm_stack({"devinhaiku": lane(tool="devin", model="haiku", gateway="devinclaude", cap=2)},
+                     tick={"offload_load": 1e9, "offload_jobs": 99, "daily_usd": 10, "devin_floor": 3})
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_busy", lambda: True)
+    monkeypatch.setattr(r, "mem_avail", lambda: 8_000_000)
+    monkeypatch.setattr(r, "box_slot_free", lambda *a, **k: True)
+    r.active.update(devinhaiku=0)
+    assert r.host_hold("devinhaiku") is False, "a host-only devin lane must not wait for a box slot"
+    r.active["devinhaiku"] = 3
+    assert r.host_hold("devinhaiku") is True
+
+
 def test_haiku_pin_takes_at_once_and_other_lanes_leave_it_alone(swarm_stack, monkeypatch):
     st = swarm_stack({"haiku": lane(tool="claude", model="haiku", gateway="claude", cap=1, reserve=True, keep_pins="wait"),
                       "deepseek": lane(tool="opencode", model="ds/m", gateway="ds", cap=1)})
@@ -1390,7 +1403,7 @@ def test_box_block_reason_names_the_cli_or_key_that_blocks_the_box(swarm_stack):
                       "sub": lane(tool="subq", model=None), "keyed": lane(key="/nonexistent", base_url="https://api.example.test", offload_key=False),
                       "gw": lane(via_gateway=True), "ok": lane(model="f/m")})
     r = st.load("run")
-    assert r.box_block_reason("dev") == "lane cannot run on box: devin CLI needs sign-in"
+    assert r.box_block_reason("dev") == "lane runs on the host only: devin CLI stays on this host"
     assert r.box_block_reason("cl") == "lane cannot run on box: claude CLI needs sign-in"
     assert r.box_block_reason("sub") == "lane cannot run on box: subq has no box support"
     assert r.box_block_reason("keyed") == "lane cannot run on box: lane key stays on host"

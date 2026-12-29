@@ -86,6 +86,8 @@ def repeat_window(stem, cwd):
     passes = sum(1 for t in ran if t > t_out)
     base = float(settings.get("fill.swarm_repeat_h", CONF)) * 3600
     steps = (base, 24 * 3600, 7 * 86400)
+    if stem.startswith(("hunt-", "sec-")):
+        steps = (min(base, 2 * 3600), 12 * 3600, 24 * 3600)   # hunt/sec targets come due again sooner under the floor
     return steps[min(passes, 3) - 1] if passes else base
 
 

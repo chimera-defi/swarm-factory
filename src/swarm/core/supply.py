@@ -10,7 +10,7 @@ SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third
 SUPPLY_VENDOR_HEAD = r"copyright \(c\)|@license|sha256 of the original|vendored (from|unchanged)|@generated|do not edit"
 SUPPLY_DAYS, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts
 SUPPLY_BRANCH_DAYS, SUPPLY_RETAKE_DAYS = 2, 3   # unmerged lanes hold a module for 2 days; a pass older than 3 days blocks only until the module changes again
-SUPPLY_FLOOR_RETAKE_S = 6 * 3600   # below the queue floor a finished pass may be retaken after 6 h, not 3 days
+SUPPLY_FLOOR_RETAKE_S = 2 * 3600   # below the queue floor a finished pass may be retaken after 2 h, not 3 days
 SUPPLY_GATES = {}
 
 
