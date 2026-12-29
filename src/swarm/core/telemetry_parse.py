@@ -53,6 +53,14 @@ def oc2_plain(text):
             if isinstance(msg, str) and msg: parts.append(msg)
     return "\n".join(parts + stream_errors)
 
+_TOOL_BLOCK = re.compile(r"(?s)\x1b\[[0-9;]*m[$←→✱✗#] \x1b\[[0-9;]*m.*?(?=\x1b\[0m|\Z)")
+
+def worker_text(text):
+    """The worker's own text from a log: assistant messages, never tool calls or their output."""
+    if oc2_events(text): return oc2_plain(text)
+    s = text or ""
+    return _TOOL_BLOCK.sub("", s) if _TOOL_BLOCK.search(s) else s
+
 def oc2_usage(text):
     """Token totals, tool calls and reported cost from an OpenCode 2 JSONL log's events, else None."""
     ev = oc2_events(text)

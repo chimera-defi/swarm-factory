@@ -204,7 +204,7 @@ def report_review(task, log):
     """Write reports/<id>.md (last VERDICT: line + log tail) for a finished rv job and return the verdict, else None.
     A review that could not read its diff has no verdict, never a 'fix first' against the branch; one that ran nothing is marked read only.
     A batched rvb review also writes one log per member verdict so ready.verdict sticks per member."""
-    try: text = _tp.oc2_plain((_run.OUT / log).read_text(errors="replace"))
+    try: text = _tp.worker_text((_run.OUT / log).read_text(errors="replace"))
     except OSError: return None
     if task["id"].startswith("rvb-") and not task["id"].startswith("rvb-land-"):
         if review_unreadable(text, True): return None

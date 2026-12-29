@@ -305,6 +305,17 @@ def refill(st):
     """Queue work from open ASKS rows and dropped jobs when the queue runs low (core/refill)."""
     return _refill.run(env=refill_env())
 
+def refill_tune(st):
+    """Refill from the 5-min tune pass, so a queue under its floor refills in minutes, not at the next 30-min tick.
+
+    Same duty and gates as refill; only the receipt is quieter: a pass that queued nothing logs
+    nothing here (the long pass still logs every line), so six passes an hour add no full-queue noise."""
+    line = refill(st)
+    if "; rows " not in line: return ""
+    m = re.search(r"; rows (\d+): .*?; leftovers (\d+): .*?; unlanded (.*?); skipped ", line)
+    if m and int(m[1]) == 0 and int(m[2]) == 0 and m[3] == "-": return ""   # nothing queued at all
+    return line
+
 def refill_env():
     """The live view of this module plus _ENV's hooks that core/refill takes as env."""
     return _flat._Env(sys.modules[__name__], globals(), _ENV)

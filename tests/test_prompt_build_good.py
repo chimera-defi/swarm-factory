@@ -64,3 +64,11 @@ def test_build_good_config_switch_off_and_off_lanes(monkeypatch):
     assert name is None and out == "Fix it."
     out, name = P.wrap(on, "Fix it.", "build", "prime", {"model": "intellect-4-free"}, opts={"frame": "none"})
     assert name is None and out == "Fix it."
+
+
+def test_off_lanes_lane_slash_kind_turns_off_one_kind_only(monkeypatch):
+    _defaults(monkeypatch, {"frames": {"ab": 1, "off_lanes": ["opendesign/rv"]}})
+    on, _ = _ids()
+    assert P.wrap(on, "Check it.", "review", "opendesign", {"model": "glm"})[1] is None
+    assert P.wrap(on, "Check it.", "review", "fireworks", {"model": "glm"})[1] == "rv-frame"
+    assert P.wrap(on, "Fix it.", "build", "opendesign", {"model": "glm"})[1] == "build-good-frame"

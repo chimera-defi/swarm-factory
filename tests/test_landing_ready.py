@@ -34,6 +34,25 @@ def test_parse_verdict_and_review_outcome():
     assert ready.review_outcome("> VERDICT: land")[0] == "land"   # some models quote their only verdict line
 
 
+def test_a_verdict_in_tool_output_is_never_the_workers_verdict():
+    ready = _ready()
+    old_report = (
+        "\x1b[0m$ \x1b[0mgit show main:research/review_rv-pp-gaps-0325.md | head -20; ls research | grep -i review\n"
+        "# Independent review: lane/pp-gaps-0325-swarm\n"
+        "VERDICT: hold — remove the false top2_guard allowance, then re-review.\n"
+        "reviews_1223\nshortfund_review_1222.md\n\x1b[0m\n"
+        "\x1b[0m← \x1b[0mWrite research/review_rv-916d-perp-1229-swarm.md\n"
+        "Wrote file successfully.\n\x1b[0m\n"
+        "\x1b[0m$ \x1b[0mgit add -f research/review_rv-916d-perp-1229-swarm.md && git commit -q -m 'already on main'\n"
+        "3abb6c76 review: af45fcae fb7e1759 2f8f5a47 already on main\n\x1b[0m\n"
+    )
+    log = old_report + "Verdict: all three already on main.\n\n- af45fcae: **already there**\n- fb7e1759: **already there**\n- 2f8f5a47: **already there**\n"
+    assert ready.review_outcome(log) == (None, "")
+    assert ready.parse_verdict(log) is None
+    assert ready.review_outcome(old_report + "VERDICT: land — already on main.\n")[0] == "land"
+    assert ready.review_outcome(old_report + "VERDICT: drop — re-review needed.\n")[0] == "drop"
+
+
 def test_wants_fix_is_not_a_drop():
     ready = _ready()
     assert ready.wants_fix("VERDICT: needs changes before land") is True

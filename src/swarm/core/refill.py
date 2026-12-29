@@ -200,7 +200,7 @@ def leftovers(env, st, now, busy):
 def unlanded(env, st, now, stamp):
     """Once a day: one job that says what blocks each done-but-not-landed branch (a re-run would only duplicate the work)."""
     day, boss = time.strftime("%Y%m%d", time.gmtime(now)), fallback(env)
-    out = reports() / f"unlanded-{day}.md"
+    out = env.ROOT / f"unlanded-{day}.md"   # under the job's cwd: the jailed job user can write it here
     if out.exists(): return []
     live = {f.stem for d in ("queue", "taken") for f in (env.ROOT / d).glob("*.md")}
     if any(i.startswith("refill-unlanded-") for i in live): return []

@@ -41,7 +41,7 @@ def _absent_ep(text: str) -> bool:
 
 def review_outcome(text):
     """(land|fix|drop|None, deciding line) of a review log; a negated 'do not land' is drop, and templates/absent-tip drops are no verdict."""
-    text = _log.oc2_plain(text)
+    text = _log.worker_text(text)
     val, hit = None, ""
     lines = _ANSI.sub("", text or "").splitlines()
     words, own_line = _own_words()

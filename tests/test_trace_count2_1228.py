@@ -89,11 +89,12 @@ def test_a_held_attempt_that_used_its_own_tokens_has_a_jobs_row_and_quoted_lines
         f"sandbox ssh job15.bf-lane-autocap2-1228 rc=0\nbox-speed tps=66.57 t0={t0}\n"
         f"box-tokens in=184523 out=53112 cache=4373760 cr=4373760 cw=0 reason=37572 model=commandcode/deepseek/deepseek-v4.1-flash "
         f"variant=default gen_ms=772518 gen_tok=53112 t0={t0} tool_calls=62\n"
+        f"box-tokens in=777 out=666 cache=0 t0={t0 + 30}\n"
         "box-tokens in=999 out=888 cache=0 t0=1700000000\n"
         f"box-resources mem_kb=1423764 cpu_s=208.74 t0={t0}\n")
     (root / "out" / "bf-quoted-held-1228.commandcode.log").write_text(
         "sandbox ssh job16.bf-quoted-held-1228 rc=0\n"
-        "the report quoted:\nbox-tokens in=111 out=222 cache=0 t0=1798438633\n")
+        "the report quoted:\nbox-tokens in=111 out=222 cache=0 t0=1798441230\n")
     (root / "STATUS.tsv").write_text("\n".join([
         "2026-12-28T06:17Z\tcommandcode\tbf-lane-autocap2-1228\tstart",
         "2026-12-28T06:30Z\tcommandcode\tbf-lane-autocap2-1228\theld\toffload blocked, needs host",

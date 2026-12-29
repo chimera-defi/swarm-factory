@@ -592,7 +592,7 @@ REPORT_LINE = re.compile(r"(?im)^(?![ \t]{2,}).*?(?<![\w/-])(?:output|outputs|ar
 
 def has_verdict(text):
     """True when the answer carries a VERDICT line (the review success definition), in any form the landing parser accepts."""
-    plain = _tp.ANSI_RE.sub("", _tp.oc2_plain(text))
+    plain = _tp.ANSI_RE.sub("", _tp.worker_text(text))
     return bool(VERDICT_LINE.search(plain)) or bool(_lr.review_outcome(plain)[0])
 
 def report_name(text):

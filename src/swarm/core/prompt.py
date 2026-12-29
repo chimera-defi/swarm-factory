@@ -574,7 +574,8 @@ def wrap_version(task_id, brief, kind, lane, L=None, opts=None, cwd=None):
     if not c.get("enabled", True) or over == "none":
         return _with_notes(brief, brief, kind, cwd), None, None
     out, name, used = brief, None, None
-    fr = None if (not over and lane in c["off_lanes"]) else (frame_of(kind, over) if over else frame_of(kind))
+    off = not over and {lane, f"{lane}/{KIND_OF.get(kind, kind)}"} & set(c["off_lanes"])   # "lane" or "lane/kind" (rv, build, ...)
+    fr = None if off else (frame_of(kind, over) if over else frame_of(kind))
     if fr:
         k = KIND_OF.get(kind, kind)
         if not over and k == "build" and c.get("build_good"):

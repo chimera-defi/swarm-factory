@@ -430,7 +430,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `research.id_prefix` | `"resq-"` | Prefix for research brief IDs and their relay, arm and referee templates. |
 | `frames.enabled` | `true` | Wrap a brief in the frame of its type. |
 | `frames.ab` | `1` | Share of the jobs that get a frame, 0 to 1. Below 1 is a trial that compares the two groups. |
-| `frames.off_lanes` | `[]` | Lanes that never get a frame. |
+| `frames.off_lanes` | `[]` | Lanes that never get a frame; `lane/kind` (rv, build, scan, plan) turns off one kind only. |
 | `frames.build_good` | `false` | Trial: add the line that says what a good build looks like. |
 | `frames.context_pack` | `false` | Trial: add a short pack of the files a build will need. |
 | `frames.eval_gate` | `false` | Use a prompt text only when `frame_evals.json` has a result for exactly that text. |

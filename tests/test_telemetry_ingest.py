@@ -315,6 +315,8 @@ def test_has_verdict_accepts_the_forms_the_review_parser_accepts():
     assert T.has_verdict("\x1b[0mVERDICT: drop\n")
     assert T.has_verdict("## VERDICT: land\n")
     assert not T.has_verdict("x = 'verdict: land'\n")
+    assert not T.has_verdict("\x1b[0m$ \x1b[0mcat old.md\nVERDICT: hold — then re-review.\n\x1b[0m\nAll three already on main.\n")
+    assert T.has_verdict("\x1b[0m$ \x1b[0mcat old.md\nVERDICT: hold — then re-review.\n\x1b[0m\nVERDICT: land\n")
 
 
 def test_ingest_survives_a_missing_study_checkout(tmp_path, monkeypatch):

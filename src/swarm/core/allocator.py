@@ -653,7 +653,10 @@ def lift_holds(st, now=None, *, env):
 
 
 def tune(*, env):
-    """`swarm ops --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour."""
+    """`swarm ops --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour.
+
+    Refill rides every pass (the 5-min timer), not only the full one: at the live drain rate a full
+    queue empties in minutes, long before the 30-min tick's refill would run again."""
     with open(env.ROOT / ".tune.lock", "w") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return
@@ -661,7 +664,7 @@ def tune(*, env):
         st = env.jload(env.ROOT / f, None) or {k: ops[k] for k in TUNE_KEYS if k in ops}
         full = time.time() - st.get("pool_tune", 0) >= (1800 if env.queue_wait_min() > 30 else 3600)
         if full: st["exceptions"] = []   # kept between full passes, so the slower long tick reports them
-        for duty in (env.paid_guard, env.heartbeat, env.provider_park) + ((env.lift_holds,) if full else ()) + (env.rebalance,):
+        for duty in (env.paid_guard, env.heartbeat, env.provider_park, env.refill_tune) + ((env.lift_holds,) if full else ()) + (env.rebalance,):
             if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
             st["exceptions"] = list(dict.fromkeys(st.get("exceptions", [])))   # kept over many passes: each once
             env.put(f, json.dumps(st))

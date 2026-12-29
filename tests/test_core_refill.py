@@ -137,8 +137,7 @@ def test_requeue_refuses_unowned_code(swarm_stack, monkeypatch, tmp_path):
     assert seen[0](o.ROOT, brief, "x-cont") == (1, "unowned repo")
 
 
-def test_unlanded_day_is_done_only_with_its_report(tmp_path, monkeypatch):
-    monkeypatch.setattr(refill, "reports", lambda: tmp_path / "ledger" / "priv_reports" / "refill")
+def test_unlanded_day_is_done_only_with_its_report(tmp_path):
     added = []
     env = env_for(tmp_path, added)
     start = calendar.timegm((2026, 12, 26, 0, 0, 0))
@@ -158,16 +157,56 @@ def test_unlanded_day_is_done_only_with_its_report(tmp_path, monkeypatch):
         added.clear()
     refill.run(env=env, now=start + 3 * step)
     assert unlanded() == []   # at most 3 tries a day with no report
-    reports = env.LEDGER / "priv_reports" / "refill"
-    reports.mkdir(parents=True)
-    (reports / "unlanded-20261226.md").write_text("done\n")
+    (env.ROOT / "unlanded-20261226.md").write_text("done\n")
     nxt = calendar.timegm((2026, 12, 27, 1, 0, 0))
     refill.run(env=env, now=nxt)
     assert len(unlanded()) == 1   # next day queues; the old report is not for it
     added.clear()
-    (reports / "unlanded-20261227.md").write_text("done\n")
+    (env.ROOT / "unlanded-20261227.md").write_text("done\n")
     refill.run(env=env, now=nxt + 7 * 3600)
     assert unlanded() == []   # report exists -> day done
+
+
+def test_the_tune_pass_refills_a_queue_under_its_floor_between_long_ticks(tmp_path, monkeypatch):
+    """The 5-min tune pass runs refill (not only its full pass), so a queue that drains to 1 refills
+    within minutes; a pass that queued nothing stays silent (the 30-min pass logs every line)."""
+    from swarm import ops_loop
+    from swarm.core import allocator
+
+    quiet = lambda st: ""
+    logged = []
+    env = SimpleNamespace(
+        ROOT=tmp_path, jload=lambda p, d: d, put=lambda *a: None,
+        queue_wait_min=lambda: 0, guard_duty=lambda st, duty: duty(st),
+        log_line=lambda name, line: logged.append((name, line)),
+        paid_guard=quiet, heartbeat=quiet, provider_park=quiet, lift_holds=quiet, rebalance=quiet,
+        refill_tune=ops_loop.refill_tune)
+
+    monkeypatch.setattr(ops_loop, "refill", lambda st: "queue 1/10, running 9/30, load 2; rows 1: refill-1-0101; leftovers 0: -; unlanded -; skipped none")
+    allocator.tune(env=env)
+    assert [line for name, line in logged if name == "refill_tune"] and "rows 1:" in logged[-1][1], logged
+
+    logged.clear()
+    monkeypatch.setattr(ops_loop, "refill", lambda st: "full: queue 10/10, running 9/30, load 2")
+    allocator.tune(env=env)
+    assert logged == [], logged
+
+
+def test_unlanded_output_is_under_cwd(tmp_path):
+    from swarm.core import brief
+    added = []
+    env = env_for(tmp_path, added)
+    root = tmp_path / "swarm"   # a cwd path with no /root, /home, ... segment host-path scanning splits on
+    for d in ("queue", "taken", "done"):
+        (root / d).mkdir(parents=True, exist_ok=True)
+    env.ROOT = root
+    start = calendar.timegm((2026, 12, 26, 0, 0, 0))
+    refill.run(env=env, now=start)
+    _bid, text = next((b, t) for b, t in added if b.startswith("refill-unlanded-"))
+    out = root / "unlanded-20261226.md"
+    assert f"cwd: {root}\n" in text
+    assert f"output: {out}\n" in text            # the reader finds it through the brief's output line
+    assert brief.problems(text) == []            # output under cwd -> no cwd_missing bounce
 
 
 def test_an_unmerged_job_holds_the_loop_for_a_day_only(tmp_path):
