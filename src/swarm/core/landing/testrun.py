@@ -21,7 +21,7 @@ _STALE_BASE = lambda *a, **k: None                                    # branch._
 _SET = lambda st, branch, **kw: st.setdefault("branches", {}).setdefault(branch, {}).update(kw)   # branch._set
 _BASE_TID = lambda tid: tid or ""                                     # branch._base_tid
 
-_HOST_LOCK = threading.Lock()   # parallel passes still run one test at a time on this host
+_HOST_SLOTS = None   # lazy: how many landing tests may run on this host at once; the lock serialized every host fallback
 GRACE_S = 300   # seconds beyond landing.test_timeout_s that a box may go without progress (a slow upload/boot/test keeps beating): then free the box, not tested
 _TOOL_DIRS = ("~/.local/bin",)   # every install's per-user tool dir; the others are the ~/.../bin folders that site.usual_places names
 
@@ -187,10 +187,18 @@ def _run_tests_sandbox(cmd, wt):
         except Exception: pass
     return _box_verdict(rc, text)
 
+def _host_slots():
+    """How many landing tests may run on this host at once; boxes run apart, so the lock only ever serialized the fallback."""
+    global _HOST_SLOTS
+    if _HOST_SLOTS is None:
+        n = int(settings.get("landing.host_parallel") or 1) or 1
+        _HOST_SLOTS = threading.Semaphore(max(1, n))
+    return _HOST_SLOTS
+
 def _run_tests_host(cmd, wt):
     limit = _limit()
     try:
-        with _HOST_LOCK: r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit, env=_tool_env())
+        with _host_slots(): r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit, env=_tool_env())
     except subprocess.TimeoutExpired: return False, f"timeout {limit} s"
     lines = (r.stdout + r.stderr).strip().splitlines()
     tail = lines[-1][-200:] if lines else f"rc={r.returncode}"

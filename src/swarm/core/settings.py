@@ -160,6 +160,7 @@ SETTINGS = {
     "landing.no_merge": ([], "Parts of a remote URL whose repos are never merged by the swarm."),
     "landing.lane": ("any", "Lane for landing jobs."),
     "landing.parallel_tests": (1, "Repos whose landing tests run at the same time."),
+    "landing.host_parallel": (2, "Landing tests that may run on this host at once when boxes are down; the pass already serves repos side by side."),
     "landing.per_tick": (15, "Branches of one repo tested in one landing pass."),
     "landing.wait_s": (600, "Seconds swarm-land waits for another landing pass to end."),
     "landing.undo_file": ("reports/UNDO_BRANCHES.txt", "List of branches that must never merge, one a line, under the swarm folder or the repo."),
