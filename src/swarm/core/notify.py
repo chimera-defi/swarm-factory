@@ -841,8 +841,11 @@ def _completion_push(ids=None, now=None):
                 if nk in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True
                 continue   # not delivered: left unmarked, so the retry still names it
             prev = seen_all.get(ck) if isinstance(seen_all.get(ck), dict) else next((v for k, v in seen_all.items() if isinstance(k, str) and k.startswith("campaign:") and re.sub(r"(?i)^asks?[-_ #]*", "", k[9:].strip()).lower() == nk and isinstance(v, dict)), {})
-            since = (prev.get("at") or 0) - 60 if prev.get("verdict") == "campaign-done" else None   # rows are stamped to the minute
-            if since and ep < since: continue   # the campaign was announced after this job ended
+            since = (prev.get("at") or 0) - 60 if prev.get("verdict") in ("campaign-done", "campaign-part") else None   # rows are stamped to the minute; a part delivery still announced its list to the targets it reached
+            prev_to = {k: dict(v) for k, v in prev["to"].items() if isinstance(v, dict)} if isinstance(prev.get("to"), dict) else {}
+            def _prev_delivered(rec):
+                return bool(rec.get("wake") or rec.get("gave_up") or (rec.get("bus") and not rec.get("tries")))   # bus with wake tries left is not delivered yet
+            if since and ep < since and all(_prev_delivered(r) for r in prev_to.values()): continue   # the campaign was announced after this job ended (a failed target still retries its missed list)
             if nk not in waiting:
                 try: scan = scan or campaign.scan(ROOT); waiting[nk] = campaign.pending(cid, ROOT, *scan)   # read once per push: it took 113 s with a read per campaign
                 except FileNotFoundError: skipped.append(tid); continue
@@ -867,31 +870,53 @@ def _completion_push(ids=None, now=None):
             prev_fin = set(prev.get("finals", prev_mem))
             new = mem if not since else [m for m, t in runs.items()
                 if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
-            if since and not new:
+            unsent_prev = [w for w, r in prev_to.items() if not _prev_delivered(r)]
+            retry_mem = [m for m in mem if m in prev_mem]
+            if since and not new and not unsent_prev:
                 seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
             quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
                         asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]
-            if new and len(quiet) == len(new):
+            if new and len(quiet) == len(new) and not unsent_prev:
                 for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
                 seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
                                 "finals": sorted(m for m in mem if infos.get(m))}
                 chain_skipped = True; continue
-            lines_out, targets, bad = [f"campaign {cid} done: {len(mem)} job(s)" + (f", {len(new)} new" if since else "")], [], False
-            for mid in new[:18]:
+            member_line, member_tgt, bad = {}, {}, False
+            for mid in dict.fromkeys([*new, *retry_mem] if unsent_prev else new):
                 mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
                 if mi:
                     mb = "" if not mi.get("branch") or "no branch" in " ".join(mc[4:]) else f"lane/{runs.get(mid, mid)}-swarm"
-                    lines_out.append(_line(mid, {**mi, "branch": mb}))
-                else: lines_out.append(f"{mid} state={mc[3] if len(mc) > 3 else '?'}")
+                    member_line[mid] = _line(mid, {**mi, "branch": mb})
+                else: member_line[mid] = f"{mid} state={mc[3] if len(mc) > 3 else '?'}"
                 auto, failed_m = is_automated(mid), bool(mi and mi["verdict"] not in GOOD)
                 if failed_m:
                     s_m = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
                     if s_m and failscript_quiet(ROOT, s_m, now): auto = True
                 bad = bad or bool(mi and not auto and failed_m)
-                try: tgt = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
+                try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
+                except FileNotFoundError: member_tgt[mid] = None
+            targets, seen_who = [], set()   # (who key in the seen record, target) per recipient
+            for mid in new[:18]:
+                tgt = member_tgt.get(mid)
+                if tgt and tgt["who"] not in seen_who:
+                    seen_who.add(tgt["who"]); targets.append((tgt["who"], tgt))
+            for who in unsent_prev:   # a target the last notice never reached is retried here, whatever it asks for now
+                if who in seen_who: continue
+                try: tgt = _target(who, live)
                 except FileNotFoundError: tgt = None
-                if tgt and all(tgt["who"] != t["who"] for t in targets): targets.append(tgt)
-            if len(new) > 18: lines_out.append(f"... and {len(new) - 18} more: {', '.join(new[18:])}")
+                if not tgt: tgt = {"who": who, "bus_to": who, "live_s": None} if mailboxes() is None or is_mailbox(who) else {"who": who, "bus_to": None, "live_s": who}
+                seen_who.add(who); targets.append((who, {**tgt, "who": who}))
+            def _listed(who):
+                """Jobs this notice still owes who: only the new ones when the last list reached them, the missed list plus the new ones when it did not."""
+                if who in prev_to:
+                    if _prev_delivered(prev_to[who]): return list(new)
+                    keep = set(retry_mem) | set(new); return [m for m in mem if m in keep]
+                return list(new) or list(retry_mem)
+            def _summary(listed):
+                out = [f"campaign {cid} done: {len(mem)} job(s)" + (f", {len(listed)} new" if since else "")]
+                out += [member_line[m] for m in listed[:18] if m in member_line]
+                if len(listed) > 18: out.append(f"... and {len(listed) - 18} more: {', '.join(listed[18:])}")
+                return "\n".join(out[:20])
             refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
             def _member_quiet(mid):
                 mi, t = infos.get(mid), runs.get(mid, mid)
@@ -899,23 +924,34 @@ def _completion_push(ids=None, now=None):
                 cells = rows.get(t) or []
                 if refill_camp and mi["verdict"] == "ok": return True
                 return batch.quiet(mi["verdict"], _rv(_base(t)), " ".join(str(c) for c in cells[4:]))
-            quiet_camp = bool(new) and all(_member_quiet(m) for m in new) and not waits_on(ROOT, tid, base) and not any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
-            if quiet_camp:
-                targets = [{**t, "live_s": None} if t.get("bus_to") else t for t in targets]
+            waits = waits_on(ROOT, tid, base) or any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
+            def _quiet_for(listed):
+                return bool(listed) and all(_member_quiet(m) for m in listed) and not waits
             if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
-                targets.append({"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None})
+                targets.append((INTAKE_FALLBACK, {"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None}))
             if not targets: skipped.append(f"{tid} (no mailbox)"); continue
-            done = dict(prev["to"]) if prev.get("jobs") == (jobs := sorted(runs.values())) and not since else {}   # who already got this very list
-            todo = [t for t in targets if not sent(t, done.get(t["who"], {}))]
-            if not todo: continue
+            jobs = sorted(runs.values())
             stamp = max((HOOKS["history"].row_stamp(rows[t])[0] or 0 for t in jobs if t in rows), default=0)
-            key = batch.safe_key("campaign", nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16], stamp)
-            if not _deliver("\n".join(lines_out[:20]), key, todo, done, now):
-                if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in done.values()):
-                    seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": done,
+            base_key = nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16]
+            record_done = {k: dict(v) for k, v in prev_to.items()}
+            ok_all, attempted = True, False
+            for who, tgt in targets:
+                listed = _listed(who)
+                if not listed: continue
+                if _quiet_for(listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
+                # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
+                key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
+                td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
+                ok_all = _deliver(_summary(listed), key, [tgt], td, now) and ok_all
+                attempted = True
+                record_done[who] = td.get(tgt["who"], td.get(who, {}))
+            if not attempted: continue
+            if not ok_all:
+                if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in record_done.values()):
+                    seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": record_done,
                                     "members": mem, "finals": sorted(m for m in mem if infos.get(m))}; save_seen()
                 campaign_posted.add(nk); failed.append(tid); continue
-            seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": done,
+            seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": record_done,
                             "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
             for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked
             save_seen(); campaign_posted.add(nk); posted.append(nk); continue

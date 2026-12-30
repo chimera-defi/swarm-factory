@@ -419,6 +419,45 @@ def test_a_job_added_after_an_old_mark_or_a_half_delivery_is_told_to_everyone(tm
     assert {to for to, m in got if "a3 ok" in m} == {"alice", "bob"}, got
 
 
+def test_a_campaign_part_renotice_lists_only_new_jobs_to_a_delivered_target_and_retries_the_failed_one(tmp_path, monkeypatch):
+    import json
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "b2": "c", "a3": "c"})
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}, {"mailbox": "bob"}]}))
+    monkeypatch.setattr(notify, "_cache", (None, None))
+    monkeypatch.setattr(notify, "asker_of", lambda tid, *a, **k: "bob" if tid == "a2" else "alice")
+    got, down = [], [True]
+    def post(summary, key, **kw):
+        to = kw.get("recipient") or kw.get("to")
+        if to == "bob" and down[0]: return False
+        got.append((to, key, summary)); return True
+    monkeypatch.setattr(notify, "POST", post)
+    finish("a1", push=False); finish("a2", push=False); finish("b2")
+    assert [(to, "a2 ok" in m) for to, _k, m in got] == [("alice", True)], got   # bob's delivery failed: campaign-part
+    down[0] = False
+    finish("a3")
+    alice = [m for to, _k, m in got if to == "alice"][-1]
+    bob = [m for to, _k, m in got if to == "bob"][-1]
+    assert "a3 ok" in alice and "a2 ok" not in alice and "b2 ok" not in alice and ", 1 new" in alice, alice   # only the job not already delivered to alice
+    assert "a3 ok" in bob and "a2 ok" in bob, bob   # the failed target is retried and also gets the new job
+
+
+def test_a_campaign_notice_to_two_targets_uses_a_distinct_bus_key_per_recipient(tmp_path, monkeypatch):
+    import json
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}, {"mailbox": "bob"}]}))
+    monkeypatch.setattr(notify, "_cache", (None, None))
+    monkeypatch.setattr(notify, "asker_of", lambda tid, *a, **k: "bob" if tid == "a2" else "alice")
+    got, bus = [], {}
+    def post(summary, key, **kw):
+        to = kw.get("recipient") or kw.get("to")
+        if key in bus and bus[key] != (to, summary): return False   # the bus: one key, one (recipient, summary), else IDEMPOTENCY_CONFLICT
+        bus[key] = (to, summary); got.append((to, key, summary)); return True
+    monkeypatch.setattr(notify, "POST", post)
+    finish("a1", push=False); finish("a2")
+    assert {to for to, _k, _m in got} == {"alice", "bob"}, got
+    assert len({k for _to, k, _m in got}) == len(got), got
+
+
 def test_a_job_that_ends_during_a_push_is_told_at_the_next_one(tmp_path, monkeypatch):
     finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
     finish("a2", "start", push=False)   # its brief is done, its end row was not there when the rows were read

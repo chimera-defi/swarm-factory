@@ -539,3 +539,20 @@ def test_repair_undated_keeps_a_duplicate_old_row(tmp_path, monkeypatch):
     finally:
         con.close()
     assert sorted(x[0] for x in left) == sorted([old_id, new_id]), left
+
+
+def test_trace_campaign_uses_each_attempts_own_headers(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    briefs = {"b1": "campaign: original", "b1-retry": "campaign: retry",
+              "b2": "Example only\ncampaign: quoted", "f1": "campaign: inferred\ncampaign_from: text"}
+    for job, header in briefs.items():
+        (root / "done" / f"{job}.md").write_text(f"cwd: /w\nlane: fw\n{header}\nfix it\n")
+    with (root / "STATUS.tsv").open("a") as status:
+        status.write("2026-12-20T11:55Z\tfw\tb1-retry\tok\tcommits=1\t60s\n")
+    T.ingest(NOW, LANES, db=root / "oc.db")
+    with sqlite3.connect(root / "telemetry.db") as con:
+        campaigns = dict(con.execute("SELECT job, json_extract(prov, '$.campaign') FROM jobs"))
+    assert {job: campaigns[job] for job in briefs} == {
+        "b1": "original", "b1-retry": "retry", "b2": None, "f1": None}
