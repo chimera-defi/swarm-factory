@@ -327,7 +327,7 @@ def due(st, now=None, *, env):
         elif fired.get(key) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
             if when == "*": fired[key] = slot
             idle_dup = key in hourly and bool(re.search(r"no starts in last 12 ?h", text or "")) and not re.search(r"(?i)not updated|missing|disabled|is not active|unreadable|\brc=|stuck|fix first|operator:|\bfail|\bdisk\b", text or "")   # the queue condition alone: the queue-low wake already tells it once
-            woke = key in hourly and not idle_dup and env.wake(who, f"ops-loop due {key}: {text}"[:900])   # into the session: a mailbox nobody reads wakes nobody
+            woke = key in hourly and not idle_dup and env.wake(who, f"ops-loop due {key}: {text}"[:900], no_bus_mirror=True)
             if woke and when == "*":
                 h = min(24, 2 * gaps[key][1]) if key in gaps else 1
                 gaps[key] = [(datetime.datetime.strptime(now, "%Y-%m-%dT%H:%MZ") + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%MZ"), h]

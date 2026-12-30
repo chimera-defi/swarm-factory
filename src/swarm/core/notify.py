@@ -132,11 +132,11 @@ def _call_wake(wake, session, summary, key=None, no_bus_mirror=False, send_now=N
         try: return wake(session, summary, no_bus_mirror=no_bus_mirror, **extra)
         except TypeError: return wake(session, summary)
 
-def _call_send(fn, to, msg, key=None, send_now=None):
+def _call_send(fn, to, msg, key=None, send_now=None, no_bus_mirror=False):
     extra = {} if send_now is None else {"send_now": send_now}
-    try: return fn(to, msg, key=key, **extra)
+    try: return fn(to, msg, key=key, no_bus_mirror=no_bus_mirror, **extra)
     except TypeError:
-        try: return fn(to, msg, **extra)
+        try: return fn(to, msg, no_bus_mirror=no_bus_mirror, **extra)
         except TypeError: return fn(to, msg)
 
 def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm", loud=False):
@@ -168,6 +168,7 @@ def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm", lou
                     res = post(summary, key, to=t.get("bus_to") or t["who"], sender=sender)
                     if _post_ok(res):
                         rec["gave_up"] = True; rec.pop("tries", None); ok = before
+                        if t.get("bus_to"): rec["bus"] = True
                         rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
                     else: ok = False; continue
         if rec.get("bus") or rec.get("wake") or rec.get("gave_up"): rec["at"] = now
@@ -375,7 +376,7 @@ def wake_failures(live, parked, now, ctx):
         n = int(tries.get(key) or 0)
         ok = False
         if n < MAX_WAKE_TRIES:
-            ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key, send_now=True))
+            ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key, send_now=True, no_bus_mirror=True))
             if not ok: tries[key] = n + 1
         if ok or (n >= MAX_WAKE_TRIES or tries.get(key, 0) >= MAX_WAKE_TRIES):
             if not ok:
@@ -450,7 +451,7 @@ def nudge_main(ctx):
             n = int(st.get("wake_tries") or 0)
             ok = False
             if n < MAX_WAKE_TRIES:
-                ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key))
+                ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key, no_bus_mirror=True))
                 if not ok: st["wake_tries"] = n + 1
             if ok or (n >= MAX_WAKE_TRIES or st.get("wake_tries", 0) >= MAX_WAKE_TRIES):
                 if not ok: ok = _post_ok(POST(msg, key, to=owner))
@@ -487,8 +488,8 @@ def post_command(summary, key, to, kind="report"):
     except (OSError, subprocess.TimeoutExpired): return False
 
 def post_bus(summary, key, to="", sender=""):
-    if not BUS: return post_command(summary, key, bus_recipient(to or _config.site("coordinator")))
-    to, sender = bus_recipient(to or _config.site("coordinator")), sender or _config.site("status")
+    if not BUS: return post_command(summary, key, _config.successor(bus_recipient(to or _config.site("coordinator"))))
+    to, sender = _config.successor(bus_recipient(to or _config.site("coordinator"))), _config.successor(sender or _config.site("status"))
     try:
         r = run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
@@ -655,7 +656,7 @@ def _same_person(a, b):
 
 def _target(who, live):
     if not who or who in BAD: return None
-    names = mailboxes(); m = mailbox_of(who, names) if names is not None else bus_recipient(who)
+    names = mailboxes(); m = mailbox_of(who, names) if names is not None else _config.successor(bus_recipient(who))
     bus_to = m if names is None or m in names else None
     clean = _clean(m if bus_to else who); live_s = (live_match(clean, live) or live_match(m, live)) if live else None
     if not live_s and live is None and clean and clean not in BAD: live_s = clean   # crss liveness unknown: try the queuing session, never a session known to be gone
@@ -911,7 +912,9 @@ def _completion_push(ids=None, now=None):
                 if who in seen_who: continue
                 try: tgt = _target(who, live)
                 except FileNotFoundError: tgt = None
-                if not tgt: tgt = {"who": who, "bus_to": who, "live_s": None} if mailboxes() is None or is_mailbox(who) else {"who": who, "bus_to": None, "live_s": who}
+                if not tgt:
+                    fwd = _config.successor(who)
+                    tgt = {"who": fwd, "bus_to": fwd, "live_s": None} if mailboxes() is None or is_mailbox(fwd) else {"who": fwd, "bus_to": None, "live_s": fwd}
                 seen_who.add(who); targets.append((who, {**tgt, "who": who}))
             def _listed(who):
                 """Jobs this notice still owes who: only the new ones when the last list reached them, the missed list plus the new ones when it did not."""
@@ -1238,6 +1241,7 @@ def mailbox_of(name, names=None):
     """Map a dated session name (desk-1221) to its registered mailbox (desk); exact names win."""
     names = mailboxes() if names is None else names
     name = bus_recipient(name)
+    name = _config.successor(name)
     if not name or not names or name in names: return name
     if (clean := _clean(name)) in names: return clean
     base = re.sub(r"(?:-\d{2,8})+$", "", clean)

@@ -72,7 +72,7 @@ def put(name, text):
 
 def post(st, to, text, key=None, limit=900):
     """One bus row per distinct message; True when posted or already posted."""
-    to = recipient.bus_recipient(to)
+    to = recipient.bus_recipient(recipient._config.successor(to))
     key = key or "ops-loop-" + hashlib.sha1((to + text).encode()).hexdigest()[:16]
     if key in st.setdefault("posted", []): return True
     if DRY: return False
@@ -137,7 +137,7 @@ class _Hooks:
     # hooks of core/refill
     def load1(self): return os.getloadavg()[0]
     def live_sessions(self): return recipient.crss_live(crss=str(CRSS), run_notice=recipient.run_notice, timeout=20)[0] or set()
-    def wake(self, session, msg): return recipient.crss_send(str(CRSS), recipient.run_notice, session, msg, timeout=20)
+    def wake(self, session, msg, no_bus_mirror=False): return recipient.crss_send(str(CRSS), recipient.run_notice, session, msg, timeout=20, no_bus_mirror=no_bus_mirror)
     def unowned_names(self): return _queue.unowned(sw.load())
     def repo_name(self, cwd): return _queue.repo_name(cwd, env=self)
     def base(self, tid): return _queue.base(tid)

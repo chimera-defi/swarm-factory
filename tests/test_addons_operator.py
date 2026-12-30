@@ -1201,7 +1201,7 @@ def _hourly(says, woke=True):
     calls = []
     return SimpleNamespace(ROOT=Path("."), DRY=False, sw=SimpleNamespace(load=lambda: {"ops": {"due_duties": ["queue-low"], "due_hourly": ["queue-low"]}}),
                            read=lambda path: "*\tdesk-a\tqueue-low\tcheck", run=lambda *a, **kw: (0, says[0]),
-                           wake=lambda who, msg: calls.append("wake") or woke, post=lambda st, who, msg: calls.append("post")), calls
+                           wake=lambda who, msg, **k: calls.append("wake") or woke, post=lambda st, who, msg: calls.append("post")), calls
 
 
 def test_a_standing_hourly_finding_wakes_once_and_backs_off():

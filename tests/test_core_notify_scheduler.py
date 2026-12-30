@@ -900,3 +900,65 @@ def test_a_campaign_refire_within_the_hold_reaches_the_asker_once(tmp_path, monk
     assert len(msgs) == 1, msgs
     notify.completion_push(now=later)   # past the hold: the later notice carries the current totals
     assert len(msgs) == 2 and "a2 ok" in msgs[1] and "2 job(s)" in msgs[1], msgs
+
+
+def test_deliver_retry_never_reposts_the_bus_row_nor_wakes_past_gave_up(tmp_path, monkeypatch):
+    posts, wakes = [], []
+
+    def post(summary, key, **kw):
+        posts.append(kw.get("to")); return {"message_id": "msg-9"}
+
+    def wake(session, summary, **kw):
+        wakes.append((session, kw.get("no_bus_mirror"))); return False
+
+    target = [{"who": "bob", "bus_to": "bob", "live_s": "bob-1221"}]
+    done = {}
+    for _ in range(3):
+        notify.deliver("s", "k", target, done, 10.0, post=post, wake=wake)
+    assert len(posts) == 1 and len(wakes) == 3 and all(m for _, m in wakes), (posts, wakes)
+    notify.deliver("s", "k", target, done, 20.0, post=post, wake=wake)
+    assert len(posts) == 1 and len(wakes) == 3, "a retry never reposts the bus row nor wakes again past gave_up"
+
+
+def test_call_send_carries_no_bus_mirror_through():
+    seen = {}
+
+    def fn(to, msg, key=None, send_now=None, no_bus_mirror=False):
+        seen.update(to=to, msg=msg, key=key, send_now=send_now, no_bus_mirror=no_bus_mirror); return True
+
+    assert notify._call_send(fn, "ann", "m", key="k", send_now=True, no_bus_mirror=True)
+    assert seen == {"to": "ann", "msg": "m", "key": "k", "send_now": True, "no_bus_mirror": True}
+
+
+def test_mailbox_of_forwards_a_retired_seat_to_its_successor(tmp_path, monkeypatch):
+    import json
+    from swarm.core import config
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"site": {"retired": {"swarm-oldseat": "swarm-newseat"}}}))
+    monkeypatch.setattr(config, "PATH", routing)
+    monkeypatch.setattr(notify, "mailboxes", lambda: frozenset({"swarm-oldseat", "swarm-newseat"}))
+    assert notify.mailbox_of("swarm-oldseat") == "swarm-newseat"
+    assert notify.mailbox_of("swarm-newseat") == "swarm-newseat"
+    t = notify._target("swarm-oldseat", {"swarm-newseat-1221"})
+    assert t["who"] == "swarm-newseat" and t["bus_to"] == "swarm-newseat" and t["live_s"] == "swarm-newseat-1221"
+
+
+def test_post_bus_forwards_a_retired_recipient_and_sender(tmp_path, monkeypatch):
+    import json
+    from swarm.core import config
+
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"site": {"retired": {"swarm-oldseat": "swarm-newseat"}, "status": "swarm-oldseat"}}))
+    monkeypatch.setattr(config, "PATH", routing)
+    argv = []
+    cp = notify.subprocess.CompletedProcess
+
+    def fake_run(cmd, **kw):
+        argv.append(list(cmd)); return cp(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(notify, "run_notice", fake_run)
+    monkeypatch.setattr(notify, "BUS", pathlib.Path("/tmp/bus-cli.py"))
+    notify.post_bus("s", "k", to="swarm-oldseat", sender="swarm-oldseat")
+    flat = " ".join(str(x) for x in argv[-1])
+    i = flat.index("--recipient"); assert flat[i:].split()[1] == "swarm-newseat"
+    j = flat.index("--sender"); assert flat[j:].split()[1] == "swarm-newseat"

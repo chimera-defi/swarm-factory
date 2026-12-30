@@ -54,8 +54,8 @@ def wire(api):
         try: return {os.path.basename(x.rstrip("/")) for x in (_config.load().get("landing") or {}).get("hold", [])}
         except BaseException: return set()
 
-    def nudge_send(s, m, key=None, send_now=False):
-        return recipient.crss_send(api["nudge"].CRSS, recipient.run_notice, s, m, timeout=120, key=key, send_now=send_now)
+    def nudge_send(s, m, key=None, send_now=False, no_bus_mirror=False):
+        return recipient.crss_send(api["nudge"].CRSS, recipient.run_notice, s, m, timeout=120, key=key, send_now=send_now, no_bus_mirror=no_bus_mirror)
 
     def nudge_ctx():
         r = api["nudge"].ROOT

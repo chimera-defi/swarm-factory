@@ -48,7 +48,7 @@ PRIVACY_MARKERS = (
     # NAME = VALUE with a literal value: OPENAI_API_KEY=…, "password": "…". A path, a call, a dotted or upper-case name is where a key is, not a key.
     ("key-assign", re.compile(r"(?:(?i:(?:api[_-]?key|secret(?:[_-]access[_-]key)?|passphrase|private[_-]?key|access[_-]?key(?:[_-]?id)?|token|password|passwd))[\"'`]?\s{0,3}(?:[:=]|=>)\s{0,3}|\b(?i:api[_ -]?key|secret(?:[_ -]?key)?|passphrase|private[_ -]?key|access[_ -]?token|auth[_ -]?token|password)\b[^\n:=]{0,30}[:=]\s{0,3})[\"'`]?(?=[A-Za-z0-9_\-+/=]*\d)(?=[\d_\-+/=]*[A-Za-z])(?![~/.$]|[A-Z][A-Z0-9_]*\b(?![\-+/=])|[\w-]*(?:/[\w-]+)*\.\w|\w+\()[A-Za-z0-9_\-+/=]{12,}")),
     ("jwt", re.compile(r"(?i)\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")),
-    ("secret-path", re.compile(r"(?:~|/(?:home|Users)/[^/\s]+)/(?:\.config/swarm/)?secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/" + "".join("|" + p for p in _config.site("private_paths")))),
+    ("secret-path", re.compile(r"(?:~|/(?:home|Users)/[^/\s]+)/(?:\.config/swarm/)?secrets\b|(?:~|/home/[^/\s]+)/(?:[\w.-]+/)*priv_reports\b|(?<![\w./-])(?:\./)?priv_reports/" + "".join("|" + re.escape(str(p)) for p in _config.site("private_paths")))),
 )
 PRIVACY_UNSAFE = {"key-token", "key-assign", "jwt"}   # a literal key/token cannot be made safe by marking private
 
@@ -151,7 +151,17 @@ def _privacy_scan(text, marks, coauthor_rule=False):
                 coauthor = False
                 if name == "email" and coauthor_rule and (ca := re.search(r"(?i)co-authored-by:", line)) and m.start() > ca.end():
                     between = line[ca.end():m.start()]
-                    coauthor = ">" not in between and "@" not in between
+                    opened = between.rfind("<")
+                    closed = between.find(">", opened + 1) if opened >= 0 else -1
+                    after = line[m.end():]
+                    if opened >= 0:
+                        close_at = after.find(">")
+                        coauthor = (closed < 0 and "@" not in between[opened:] and close_at >= 0
+                                    and "<" not in after[:close_at] and "," not in after[:close_at])
+                    else:
+                        coauthor = ("<" not in between and ">" not in between and "@" not in between
+                                    and re.fullmatch(r"[\sA-Za-z0-9._'\"-]*", between)
+                                    and not after.lstrip().startswith("<"))
                 tok = (m2[0][2:] if m2[0].startswith("./") else m2[0]) if name == "secret-path" and (m2 := _brief.FILE_TOKEN.match(line[m.start():])) else ""
                 raw = re.match(r"[^\s,;()\[\]{}\"'`]+", line[m.start():])
                 path_tok = raw[0] if raw else ""
