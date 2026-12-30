@@ -26,6 +26,20 @@ MARK = {".venv": ("pyvenv.cfg",), "target": ("CACHEDIR.TAG", ".rustc_info.json")
 REGEN = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"} | set(MARK)
 GIB = 1024 ** 3
 ARCHIVE_MAX = 50 * 1024 * 1024
+STEP_LOG_S = 5   # a tidy step over this many seconds (wall or CPU) logs its time in OPS_LOOP.log
+
+
+@contextlib.contextmanager
+def _step_log(env, name):
+    """Time one tidy step wall and CPU seconds (self plus waited children) and log it when over STEP_LOG_S."""
+    wall, cpu = time.monotonic(), sum(os.times()[:4])
+    try:
+        yield
+    finally:
+        took, cpu_s = time.monotonic() - wall, sum(os.times()[:4]) - cpu
+        if took > STEP_LOG_S or cpu_s > STEP_LOG_S:
+            try: env.log_line("tidy", f"tidy step {name} took {took:.1f}s cpu {cpu_s:.1f}s")
+            except Exception: pass
 # ---- 8a tidy: worktrees, declared scratch paths, old out logs and leftovers; disk guard halves age limits
 SWEEP_EVERY, TIDY_PRESSURE_MIN = 3600, 20 * 60
 TMP = os.path.realpath("/tmp")
@@ -1245,38 +1259,54 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     if dry is None: dry = bool(env.DRY) if env is not None else False
     held_pressure = conf.get("_pressure") if isinstance(conf, dict) else None
     conf = dict(tidy_conf(conf, env))
-    c, (statuses, fail_ids), briefs = env.gather_live(), tidy_statuses(env), tidy_briefs(env)
-    free_pct, work_gb, guard = held_pressure if held_pressure is not None else _tidy_pressure(conf, env)
-    half = 2 if guard else 1
-    job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
-    work_over = work_gb > float(conf["work_max_gb"])
-    cache = {"statuses": statuses}
-    run = _TidyRun(env, dry)
-    ctx = _TidyContext(env=env, dry=dry, now=now, conf=conf, c=c, statuses=statuses, fail_ids=fail_ids, cache=cache,
-                       job_age=job_age, out_cut=out_cut, old_cut=old_cut, work_gb=work_gb,
-                       work_over=work_over, guard=guard, free_pct=free_pct)
-    wts = _tidy_worktrees_under(env.root / "work")
-    discovered = _tidy_discover_repos(wts, cache, env)
-    sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
+    with _step_log(env, "prelude"):
+        c, (statuses, fail_ids), briefs = env.gather_live(), tidy_statuses(env), tidy_briefs(env)
+        free_pct, work_gb, guard = held_pressure if held_pressure is not None else _tidy_pressure(conf, env)
+        half = 2 if guard else 1
+        job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
+        work_over = work_gb > float(conf["work_max_gb"])
+        cache = {"statuses": statuses}
+        run = _TidyRun(env, dry)
+        ctx = _TidyContext(env=env, dry=dry, now=now, conf=conf, c=c, statuses=statuses, fail_ids=fail_ids, cache=cache,
+                           job_age=job_age, out_cut=out_cut, old_cut=old_cut, work_gb=work_gb,
+                           work_over=work_over, guard=guard, free_pct=free_pct)
+        wts = _tidy_worktrees_under(env.root / "work")
+        discovered = _tidy_discover_repos(wts, cache, env)
+        sweep_repos = env.tidy_repos(env.tidy_routing(), discovered)
     from swarm.core.landing.proof import ref_pass
     with ref_pass():   # refs stay stable until the archive hook moves them below
-        tidy_reconcile(c, sweep_repos, dry, env, cache)
-        seen_paths = _tidy_sweep_worktrees(run, ctx, wts)
-        _tidy_sweep_deferred(run, ctx)
-        _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths)
-        _tidy_prune_repos(run, ctx)
+        with _step_log(env, "reconcile"):
+            tidy_reconcile(c, sweep_repos, dry, env, cache)
+        with _step_log(env, "sweep_worktrees"):
+            seen_paths = _tidy_sweep_worktrees(run, ctx, wts)
+        with _step_log(env, "deferred"):
+            _tidy_sweep_deferred(run, ctx)
+        with _step_log(env, "other_worktrees"):
+            _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths)
+        with _step_log(env, "prune_repos"):
+            _tidy_prune_repos(run, ctx)
     archived = ""
-    if not dry: archived = env.archive_hook(env.root)
+    if not dry:
+        with _step_log(env, "archive_hook"):
+            archived = env.archive_hook(env.root)
     with ref_pass():
-        roots, known = _tidy_known_paths(briefs, run, conf, env)
-        _tidy_sweep_scratch(run, ctx, briefs, roots, known)
-    _tidy_sweep_out(run, ctx)
-    _tidy_archive_dirs(run, ctx)
-    _tidy_clean_leftovers(run, ctx)
-    _tidy_sweep_tmp(run, ctx, known)
-    _proof_neg_flush(env)
-    _facts_flush(env)
-    return _tidy_finish(run, ctx, sweep_repos, archived, st)
+        with _step_log(env, "known_paths"):
+            roots, known = _tidy_known_paths(briefs, run, conf, env)
+        with _step_log(env, "scratch"):
+            _tidy_sweep_scratch(run, ctx, briefs, roots, known)
+    with _step_log(env, "out"):
+        _tidy_sweep_out(run, ctx)
+    with _step_log(env, "archive_dirs"):
+        _tidy_archive_dirs(run, ctx)
+    with _step_log(env, "leftovers"):
+        _tidy_clean_leftovers(run, ctx)
+    with _step_log(env, "tmp"):
+        _tidy_sweep_tmp(run, ctx, known)
+    with _step_log(env, "finish"):
+        _proof_neg_flush(env)
+        _facts_flush(env)
+        line = _tidy_finish(run, ctx, sweep_repos, archived, st)
+    return line
 
 
 def tidy(st, dry=None, conf=None, now=None, env=None):
@@ -1286,18 +1316,19 @@ def tidy(st, dry=None, conf=None, now=None, env=None):
     conf = tidy_conf(conf, env)
     lock_f = None
     if not dry:
-        pr = _tidy_pressure(conf, env)   # one disk read for the gate checks below, not one per check
-        if st.get("swept") is not None and now - float(st["swept"]) < SWEEP_EVERY:
-            if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not pr[2]: return "not due"
-        try: load5 = float(os.getloadavg()[1])
-        except (OSError, AttributeError): load5 = 0.0
-        load_max = float(conf.get("load_max") or 0.7 * (os.cpu_count() or 1))
-        if load5 >= load_max and not pr[2]:
-            return f"skipped: 5m load {load5:.1f} >= {load_max:g}, retry next tick"
-        lock_f = open(env.root / ".tidy.lock", "a+")
-        try: fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            lock_f.close(); return "skipped: tidy sweep already running"
+        with _step_log(env, "gate"):
+            pr = _tidy_pressure(conf, env)   # one disk read for the gate checks below, not one per check
+            if st.get("swept") is not None and now - float(st["swept"]) < SWEEP_EVERY:
+                if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not pr[2]: return "not due"
+            try: load5 = float(os.getloadavg()[1])
+            except (OSError, AttributeError): load5 = 0.0
+            load_max = float(conf.get("load_max") or 0.7 * (os.cpu_count() or 1))
+            if load5 >= load_max and not pr[2]:
+                return f"skipped: 5m load {load5:.1f} >= {load_max:g}, retry next tick"
+            lock_f = open(env.root / ".tidy.lock", "a+")
+            try: fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock_f.close(); return "skipped: tidy sweep already running"
     run_conf = dict(conf)
     if not dry: run_conf["_pressure"] = pr
     try: line = env._tidy_run(st, dry=dry, conf=run_conf, now=now)
