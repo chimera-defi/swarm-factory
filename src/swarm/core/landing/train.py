@@ -83,6 +83,17 @@ class Pass:
         p = os.path.realpath(repo)
         return p in self.auto or p in self.pr_only or p.startswith(self.local)
 
+    def _stackable(self, repo):   # PR-only repos stack their READY branches too: one suite run per stack instead of one per branch
+        return self.is_auto(repo) or os.path.realpath(repo) in self.pr_only
+
+    def _stable_tested(self, run, item):
+        """Already tested green on this main: skip_unchanged will skip it, so no stack re-run either."""
+        branch = item[0]
+        v = self.st["branches"].get(branch, {}) or {}
+        if v.get("state") != "tested": return False
+        ref = _candidate(run.repo, v, branch)
+        return v.get("src") == git(run.repo, "rev-parse", ref) and v.get("base") == git(run.repo, "rev-parse", run.base_ref)
+
     def say(self, name, branch, msg, **kw):
         """The one place a branch's outcome lands: set its state and record its result line."""
         if kw: _set(self.st, branch, **kw)
@@ -268,7 +279,7 @@ class Pass:
         """Approved, and its present tip was tested green on the present main: merging it waits for no test."""
         branch, job_tid, _, approved = item
         v = self.st["branches"].get(branch, {})
-        if not (approved and v.get("tested") and self.is_auto(repo)): return False
+        if not (approved and v.get("tested") and self._stackable(repo)): return False
         ref = _candidate(repo, v, branch)
         reviews = [] if branch.startswith(("lane/rv-", "lane/rv2-")) else _review_branches(repo, self.root, job_tid)
         rvkey = ",".join(sha for _, sha in reviews)
@@ -297,8 +308,9 @@ class Pass:
             run = self._repo(repo) if any(x[3] for x in self.by_repo[repo]) else None
             if not run or not run.approved: return
             conflicts = run.conflicts
-            if self.is_auto(repo):
-                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.approved, self.per_tick - run.count, self.tests, run.name, deadline, conflicts, self._unlocked, self.opt("landing.requirements_file"))
+            stack_ready = [it for it in run.approved if not self._stable_tested(run, it)]   # a tested branch on this main is skipped by skip_unchanged: no stack re-run either
+            if self._stackable(repo):
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, stack_ready, self.per_tick - run.count, self.tests, run.name, deadline, conflicts, self._unlocked, self.opt("landing.requirements_file"))
             # Stack probing skips known conflicts. Keep them ahead of newly discovered ones.
             conflicts.update(x[0] for x in run.approved if self.st["branches"].get(x[0], {}).get("state") == "waiting-resolver")
             # stack order, so each merge gives a tree already tested; the stack's conflicts next: they need no test slot, so a full stack cannot starve a resolver
@@ -327,10 +339,11 @@ class Pass:
             run = self._repo(repo) if any(not x[3] for x in self.by_repo[repo]) else None
             if not run: return
             limit = max(self.per_tick, run.count + 1)
-            if self.is_auto(repo) and len(run.untested) >= 2:   # the unreviewed of one repo share one stack test; each green member is recorded tested
+            fresh = [it for it in run.untested if not self._stable_tested(run, it)]   # a tested branch on this main needs no stack re-run
+            if self._stackable(repo) and len(fresh) >= 2:   # the unreviewed of one repo share one stack test; each green member is recorded tested
                 sources = {}
                 if self.per_tick - run.count >= 2: self.tested_any = True   # the stack test is this pass's one, so no other repo runs past the budget
-                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, run.untested, self.per_tick - run.count,
+                run.passed, run.green = _batch_green(self.root, repo, run.wt, run.base_ref, self.st, fresh, self.per_tick - run.count,
                                                      self.tests, run.name, deadline, run.conflicts, self._unlocked, self.opt("landing.requirements_file"), sources)
                 if run.passed: self.tested_any = True
                 tested = next((t for t, ok in run.green.items() if ok), "")
@@ -739,8 +752,8 @@ class Pass:
         tree = git(repo, "rev-parse", f"{b.sha}^{{tree}}")
         proven = (brst.get("tested") == b.src and brst.get("base") == b.sha_main
                   and git(repo, "rev-parse", f"{brst.get('sha')}^{{tree}}") == tree)
-        b.certain = proven or b.run.green.get(tree, True)   # False: only a later tree of the stack was tested, so main may not stop here
-        if tree in b.run.green or proven: ok, tail = True, ""
+        b.certain = proven or b.run.green.get(tree, True) or not self.is_auto(b.repo)   # False: only a later tree of the stack was tested, so main may not stop here; a repo the train never merges has no main to stop
+        if tree in b.run.green or proven or (not self.is_auto(b.repo) and b.branch in b.run.passed): ok, tail = True, ""
         elif b.run.pending:   # the stack broke before this branch
             self.settle(b.run)
             return "rebuild"
