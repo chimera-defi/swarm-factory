@@ -200,17 +200,66 @@ def _read_main_numstats(repo, main_sha):
     return frozenset(got)
 
 
+COPED_FILE = "copied_cache.json"   # {repo\ttip\tmain sha: [copied commit, complete]}; immutable shas only, so a moved head is a new key and re-proves
+_COPED_KEEP = 8192
+
+
+@functools.lru_cache(maxsize=16)
+def _copied_file_at(path, mtime_ns, size):
+    got = landing_state.json_read(pathlib.Path(path), {})
+    return got if isinstance(got, dict) else {}
+
+
+def _copied_cache(root):
+    path = pathlib.Path(root) / COPED_FILE
+    try:
+        st = path.stat(); stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stamp = (-1, 0)
+    return path, _copied_file_at(str(path), *stamp)
+
+
+def _copied_note(root, key, value):
+    try:
+        path, got = _copied_cache(root)
+        if got.get(key) == value: return
+        got[key] = value
+        while len(got) > _COPED_KEEP: got.pop(next(iter(got)))
+        with open(path.with_name(path.name + ".lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                cur = landing_state.json_read(path, {})
+                cur = cur if isinstance(cur, dict) else {}
+                cur[key] = value
+                while len(cur) > _COPED_KEEP: cur.pop(next(iter(cur)))
+                landing_state.json_write(path, cur)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 @functools.lru_cache(maxsize=1024)
 def _copied_result(repo, tip, main_sha):
     """(copied commit, proof complete): complete is False when git could not answer, so the empty answer is no proof."""
     if tip in _commits_on(repo, main_sha): return "", True   # main holds the tip itself: nothing was copied
+    root = pathlib.Path(ROOT)
+    key = "\t".join((repo_key(repo), str(tip), str(main_sha)))
+    _path, cached = _copied_cache(root)
+    got = cached.get(key)
+    if isinstance(got, list) and len(got) == 2 and got[1] is True:
+        return str(got[0] or ""), True
     # A copy touches the same files by the same line counts, so one tip commit without such a twin settles it; cherry-mark took seconds per lane.
     mine, theirs = _numstats(repo, f"{main_sha}..{tip}"), _main_numstats(repo, main_sha)
-    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)): return "", True
+    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)):
+        _copied_note(root, key, ["", True])
+        return "", True
     rc, out = _run(repo, "rev-list", "--cherry-mark", "--left-right", "--no-merges", f"{main_sha}...{tip}")
     if rc: return "", False
-    if not out or any(l.startswith(">") for l in out.splitlines()): return "", True
-    return next((l[1:] for l in out.splitlines() if l.startswith("=") and _on(repo, l[1:], main_sha)), ""), True
+    if not out or any(l.startswith(">") for l in out.splitlines()): res = "", True
+    else: res = next((l[1:] for l in out.splitlines() if l.startswith("=") and _on(repo, l[1:], main_sha)), ""), True
+    _copied_note(root, key, [res[0], True])
+    return res
 
 
 def copied(repo, tip, main_sha):

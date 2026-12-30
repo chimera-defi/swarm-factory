@@ -361,11 +361,29 @@ def _tidy_proof(repo, branch, base=None, statuses=None, cache=None, env=None):
     return ok
 
 
-def tidy_picked(d, base, env=None):
+def tidy_picked(d, base, env=None, fact_key=""):
     """True when every commit ahead of base is patch-equivalent on it; a merge commit has no patch id, so it never is."""
-    if not base or (env.gq(d, "rev-list", "--merges", "--count", f"{base}..HEAD") or "").strip() != "0": return False
-    lines = [x for x in (env.gq(d, "cherry", base, "HEAD") or "").splitlines() if x]
-    return bool(lines) and all(x.startswith("- ") for x in lines)
+    if fact_key and fact_key in _facts(env): return bool(_facts(env)[fact_key])
+    if not base: return False
+    cnt = env.gq(d, "rev-list", "--merges", "--count", f"{base}..HEAD")
+    if (cnt or "").strip() != "0":
+        if fact_key and cnt and cnt.strip().isdigit(): _fact_note(env, fact_key, 0)
+        return False
+    raw = env.gq(d, "cherry", base, "HEAD")
+    lines = [x for x in (raw or "").splitlines() if x]
+    picked = bool(lines) and all(x.startswith("- ") for x in lines)
+    if fact_key and raw is not None: _fact_note(env, fact_key, int(picked))
+    return picked
+
+
+def _picked_fact_key(info, cache):
+    """The immutable cache key of one worktree HEAD's patch-equivalence answer, or '' when either exact head is unknown."""
+    if cache is None: return ""
+    repo, base, head = str(info.get("repo") or ""), str(info.get("base") or ""), str(info.get("head") or "")
+    base_head = str(cache.get(("basehead", repo, base)) or "")
+    if re.fullmatch(r"[0-9a-f]{40,64}", base_head) and re.fullmatch(r"[0-9a-f]{40,64}", head):
+        return "\t".join(("picked", os.path.realpath(repo), base_head, head))
+    return ""
 
 
 def tidy_changes(d, env=None):
@@ -866,7 +884,7 @@ def _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size):
         if train:
             if info["merged"] or info["ahead"] == 0: why = "train merged" if info["merged"] else "train ended"
             elif tip_match and _tidy_proof(info["repo"], branch, info["base"], cache=ctx.cache, env=env): why = "train landed (branch ref kept)"
-            elif tip_match and tidy_picked(d, info["base"], env): why = "train patches on base (branch ref kept)"
+            elif tip_match and tidy_picked(d, info["base"], env, fact_key=_picked_fact_key(info, ctx.cache)): why = "train patches on base (branch ref kept)"
             else: run.keep("unmerged train", d, size); return None
         elif info["merged"]: why = "merged"
         elif info["ahead"] == 0: why = "failed/no-change old"
@@ -1033,22 +1051,28 @@ def _tidy_pack_out(run, ctx, out, out_cut, old_cut):
     """Pack old out logs and .files dirs per day into archives, keeping recent, unlanded and failure logs."""
     env, dry = ctx.env, ctx.dry
     landed_ids = {w[5:-6] if w.startswith("lane/") and w.endswith("-swarm") else w for w in ctx.c["landed"]}
-    fail_logs = []
-    for p in out.glob("*.log"):
-        if p.is_file() and not p.is_symlink() and p.name.split(".", 1)[0] in ctx.fail_ids: fail_logs.append(p)
-    fail_logs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    keep_fail = set(fail_logs[:200])
+    entries = []
+    try:
+        with os.scandir(out) as it:
+            for e in it:
+                try:
+                    if e.name.endswith((".log", ".session.json")) and e.is_file() and not e.is_symlink():
+                        st = e.stat()
+                        entries.append((e.name, pathlib.Path(e.path), st.st_mtime, e.name.split(".", 1)[0], st.st_size, e.name.endswith(".log")))
+                    elif e.name.endswith(".files") and e.is_dir() and not e.is_symlink():
+                        st = e.stat()
+                        entries.append((e.name, pathlib.Path(e.path), st.st_mtime, e.name[:-6].split(".", 1)[0], 0 if st.st_mtime >= ctx.out_cut else st.st_size, False))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    fail_logs = sorted((x for x in entries if x[5] and x[3] in ctx.fail_ids), key=lambda x: x[2], reverse=True)
+    keep_fail = {x[0] for x in fail_logs[:200]}
     by_day = {}
-    for p in sorted(out.iterdir()):
-        if p.name.endswith((".log", ".session.json")) and p.is_file() and not p.is_symlink():
-            st = p.stat()
-            mt, jid, size = st.st_mtime, p.name.split(".", 1)[0], st.st_size
-        elif p.name.endswith(".files") and p.is_dir() and not p.is_symlink():
-            st = p.stat()
-            mt, jid, size = st.st_mtime, p.name[:-6].split(".", 1)[0], 0
+    for name, p, mt, jid, size, _ in sorted(entries):
+        if p.name.endswith(".files"):
             if mt < out_cut: mt, size = max(env.newest(p), mt), env.du(p)   # a recent folder stays whatever its size: not measured
-        else: continue
-        if p in keep_fail: run.keep("failure log (last 200)", p, size); continue
+        if name in keep_fail: run.keep("failure log (last 200)", p, size); continue
         if mt >= out_cut: run.keep("out recent", p, size); continue
         if jid not in landed_ids and jid not in ctx.c["landed"] and mt >= old_cut: run.keep("unlanded <30d", p, size); continue
         if dry: run.gone(p, "out archive", size); continue
@@ -1219,9 +1243,10 @@ def _tidy_run(st, dry=None, conf=None, now=None, env=None):
     """One tidy sweep: reconcile landed proof, remove finished clean worktrees, archive small ignored paths and declared scratch; dry changes nothing."""
     now = time.time() if now is None else now
     if dry is None: dry = bool(env.DRY) if env is not None else False
-    conf = tidy_conf(conf, env)
+    held_pressure = conf.get("_pressure") if isinstance(conf, dict) else None
+    conf = dict(tidy_conf(conf, env))
     c, (statuses, fail_ids), briefs = env.gather_live(), tidy_statuses(env), tidy_briefs(env)
-    free_pct, work_gb, guard = _tidy_pressure(conf, env)
+    free_pct, work_gb, guard = held_pressure if held_pressure is not None else _tidy_pressure(conf, env)
     half = 2 if guard else 1
     job_age, out_cut, old_cut = 2 * 3600 / half, now - float(conf["out_days"]) * 86400 / half, now - 30 * 86400 / half
     work_over = work_gb > float(conf["work_max_gb"])
@@ -1273,7 +1298,9 @@ def tidy(st, dry=None, conf=None, now=None, env=None):
         try: fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             lock_f.close(); return "skipped: tidy sweep already running"
-    try: line = env._tidy_run(st, dry=dry, conf=conf, now=now)
+    run_conf = dict(conf)
+    if not dry: run_conf["_pressure"] = pr
+    try: line = env._tidy_run(st, dry=dry, conf=run_conf, now=now)
     finally:
         if lock_f:
             try: fcntl.flock(lock_f, fcntl.LOCK_UN)

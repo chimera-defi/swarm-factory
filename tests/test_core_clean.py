@@ -16,7 +16,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from swarm.core import clean  # noqa: E402
+from swarm.core import clean, tmp_scan  # noqa: E402
 
 CONF = {"out_days": 14, "min_free_pct": 0, "work_max_gb": 100000, "roots": [], "load_max": 1e9}
 
@@ -880,4 +880,50 @@ def test_tidy_gate_reads_disk_pressure_once(env, monkeypatch):
     monkeypatch.setattr(clean, "_tidy_pressure", counting)
     st = {"swept": time.time() - 7200}
     clean.tidy(st, dry=False, conf=CONF, env=e)
-    assert len(calls) == 2   # one gate read, one inside the sweep itself; three before the fix
+    assert len(calls) == 1   # the gate read is the sweep's pressure read too
+
+
+def test_own_recent_tmp_tree_does_not_descend(tmp_path, monkeypatch):
+    """A swarm-owned tree with a recent direct entry is already known recent: deep contents cannot change that verdict."""
+    d = tmp_path / "swarm-check-recent"
+    deep = d / "deep" / "nested"
+    deep.mkdir(parents=True)
+    (deep / "old").write_text("old")
+    (d / "recent").write_text("new")
+    now = time.time()
+    old = now - 3 * 86400
+    age(deep, old)
+    os.utime(d / "deep", (old, old))
+    os.utime(d / "recent", (now, now))
+    os.utime(d, (old, old))
+    seen, orig = [], os.scandir
+
+    def counting(path):
+        seen.append(os.fspath(path))
+        return orig(path)
+
+    monkeypatch.setattr(os, "scandir", counting)
+    got = tmp_scan.inspect_entry(str(d), os.lstat(d), "own", now - 86400)
+    assert got == ("tmp recent", None, 0)
+    assert seen == [str(d)]
+
+
+def test_tidy_picked_fact_cache_reuses_exact_heads(env):
+    root, repo, e = env
+    w = wt(root, repo, "pickedcache", merged=False)
+    info = clean.tidy_wt(w, env=e)
+    cache = {("basehead", info["repo"], info["base"]): git(repo, "rev-parse", "main").strip()}
+    key = clean._picked_fact_key(info, cache)
+    assert key
+    calls, orig = [], e.gq
+
+    def counting(d, *a):
+        calls.append(a)
+        return orig(d, *a)
+
+    e.gq = counting
+    assert clean.tidy_picked(w, "main", e, fact_key=key) is False
+    assert [a for a in calls if a[0] in ("rev-list", "cherry")]
+    calls.clear()
+    assert clean.tidy_picked(w, "main", e, fact_key=key) is False
+    assert not [a for a in calls if a[0] in ("rev-list", "cherry")], "the same immutable base and worktree heads re-prove nothing"

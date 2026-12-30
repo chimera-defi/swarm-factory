@@ -47,6 +47,19 @@ def _fail(error):
     raise error
 
 
+def _entries(root):
+    """os.scandir entries split the way os.walk presents them: directory symlinks are dirs, but are not descended into."""
+    with os.scandir(root) as it:
+        found = list(it)
+    dirs, files, entries = [], [], []
+    for entry in found:
+        try: is_dir = entry.is_dir()
+        except OSError: is_dir = False
+        entries.append((entry, is_dir))
+        (dirs if is_dir else files).append(entry.name)
+    return dirs, files, entries
+
+
 def inspect_entry(path, info, kind, cut):
     """Return a keep reason or an optional removal label and measured size. kind: own, listed, or unsigned (Python's default temp name)."""
     directory = stat.S_ISDIR(info.st_mode)
@@ -56,20 +69,38 @@ def inspect_entry(path, info, kind, cut):
     newest, size = None, 0
     label = None
     if directory:
-        for root, dirs, files in os.walk(path, onerror=_fail):
+        recent, result, result_size = False, None, 0
+
+        def scan(root):
+            """Scan in os.walk's top-down order. Once a non-unsigned tree is known recent, only repo guards still matter."""
+            nonlocal newest, size, label, recent, result, result_size
+            dirs, files, entries = _entries(root)
             if root == path and not dirs and not files:
                 label = "tmp empty"
-                break
+                return True
             if kind != "own" and (guard := _repo_guard(root, dirs, files)):
-                return guard, None, 0
-            for entry in dirs + files:
-                item = os.lstat(os.path.join(root, entry))
+                result = guard
+                return True
+            for entry, is_dir in [x for x in entries if x[1]] + [x for x in entries if not x[1]]:
+                item = entry.stat(follow_symlinks=False)
                 newest = item.st_mtime if newest is None else max(newest, item.st_mtime)
                 if not stat.S_ISDIR(item.st_mode): size += item.st_size
                 if unsigned and size > MAX_BYTES:
-                    return "tmp over 50 MB", None, size
+                    result, result_size = "tmp over 50 MB", size
+                    return True
+                if item.st_mtime >= cut:
+                    if kind == "own":
+                        result = "tmp recent"
+                        return True
+                    recent = True
             if unsigned:
                 label = "tmp mkdtemp"
+            for entry, is_dir in entries:
+                if is_dir and not entry.is_symlink() and scan(entry.path): return True
+            return False
+
+        scan(path)
+        if result: return result, None, result_size
     if label == "tmp mkdtemp": cut -= 2 * 86400
     if (info.st_mtime if newest is None else newest) >= cut:
         return "tmp recent", None, 0
