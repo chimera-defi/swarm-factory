@@ -1,5 +1,5 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
-import contextlib
+import contextlib, shlex
 import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.core import history
@@ -280,6 +280,14 @@ def _dedupe_requirements(wt, repo, current, incoming):
     if out == lines: return False
     p.write_text("".join(out)); return True
 
+def _red_files(tail):
+    """The test files a red run names (its FAILED/ERROR ids), sorted."""
+    return sorted({x.split("::")[0] for x in re.findall(r"(?:FAILED|ERROR) (\S+)", tail)})
+
+def _narrow(cmd, files):
+    """The stack's pytest command with its `tests` directory argument swapped for the named files, or None when it has no such argument."""
+    return cmd.replace(" tests ", " " + " ".join(shlex.quote(f) for f in files) + " ", 1) if files and " tests " in cmd else None
+
 def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext, req_file="", untested_sources=None):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
     Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test.
@@ -313,11 +321,18 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
             _run(wt, "reset", "-q", "--hard", prev); continue
         head = _git(wt, "rev-parse", "HEAD")
         stack.append((branch, head, _tests_for(repo, wt, prev, head, tests, name)))   # each step's own command: one without tests keeps its syntax check
+    red = []   # the test files the last red run named: a probe reruns those first, and a red one costs no full run
     def test(n):
         if _run(wt, "checkout", "-q", "--detach", stack[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None
-        with unlocked(): ok, tail = _run_tests(" && ".join(dict.fromkeys(c for _, _, c in stack[:n])), wt)
+        cmd = " && ".join(dict.fromkeys(c for _, _, c in stack[:n]))
+        with unlocked():
+            narrow = _narrow(cmd, red)
+            ok, tail = _run_tests(narrow, wt) if narrow else (None, "")
+            if ok is False and not tail.startswith("timeout") and not _red_files(tail): ok, tail = (None, "")   # a narrow that names no test file is not a verdict (a named file is missing here): the full suite decides
+            if ok is not False or tail.startswith("timeout"): ok, tail = _run_tests(cmd, wt)   # a named file still red refuses the probe; else the full suite decides
         if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != stack[n - 1][1]: return None   # no answer, or the command moved off what it tested
         if ok: ran.add(_git(repo, "rev-parse", f"{stack[n - 1][1]}^{{tree}}"))
+        else: red[:] = _red_files(tail)
         return ok
     good, bad, n = 0, len(stack) + 1, len(stack)
     while len(stack) > 1 and bad - good > 1 and (n == len(stack) or time.monotonic() < deadline):

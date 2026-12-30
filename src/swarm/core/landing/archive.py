@@ -620,6 +620,7 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
     repos, cap, keep = conf(root, R)
     res = {"items": [], "moved": [], "deferred": [], "skips": collections.Counter(), "review_code": []}
     lock = None
+    train_busy = False
     try:
         if not dry:
             lock = landing_state.try_lock(root / ".archive.lock")
@@ -627,7 +628,7 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
             if trains:
                 tf = landing_state.try_lock(root / ".train.lock")
                 if tf is not None: tf.close()
-                else: trains = False   # a running train would skip every -train move below; do not spend the cap on them
+                else: trains = False; train_busy = True   # a running train would skip every -train move below; do not spend the cap on them
         lists, stayed = {}, collections.Counter()
         for repo in repos:
             if _git(repo, "rev-parse", "--git-dir") is None: continue
@@ -636,6 +637,10 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
             items, skips = plan(root, repo, trains, keep, only, lists)
             res["skips"] += skips
             res["review_code"] = lists.get("review_code", res["review_code"])
+            if train_busy:
+                kept = [i for i in items if not i["name"].endswith("-train")]
+                res["skips"]["train-running"] += len(items) - len(kept)
+                items = kept
             if not dry:
                 room = max(cap - len(res["items"]), 0)
                 items, late = items[:room], items[room:]

@@ -24,7 +24,7 @@ _PASS = threading.local()   # active claim pass: {key: answer}, set only inside 
 
 class claim_pass:
     """One claim pass. Only the cheap, stamp-keyed `paid_halted` answer is shared across the lanes/briefs the pass
-    asks instead of re-reading PAID_STOP.json per ask under start_lock. host_hold/host_full/draining/devin_ok and
+    asks instead of re-reading PAID_STOP.json per ask under start_lock. Host load, drain state, plan availability and
     box guards are live host inputs read on every ask, so slot_cap, pool_yield(+targets) and wants_slot are not
     memoised for the pass: a host change mid-pass answers as a fresh check does."""
     def __enter__(self):
@@ -830,7 +830,7 @@ def over_go(lane, tid, want, *brief):
 
 def _lane_unavailable(lane, L, now, slots=False):
     """This lane cannot start now: held, at its effective (or borrowed-slot) cap, or spent."""
-    cap_now = slot_cap(lane, now) if slots else eff_cap(lane)
+    cap_now = slot_cap(lane) if slots else eff_cap(lane)
     return hold_active(lane, now) or active.get(lane, 0) >= cap_now or used_up(L, lane)
 
 

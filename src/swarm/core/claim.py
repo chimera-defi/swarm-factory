@@ -9,10 +9,8 @@ _git = lambda *a, **k: _run.git(*a, **k)
 _PASS = threading.local()   # active take() pass: {key: answer}, set only inside claim_pass()
 
 class claim_pass:
-    """One take() pass: lane_brief_mine / delivery_first / delivery_brief / public_brief answers are shared
-    across lanes, the two own-loops of take() and the duplicate delivery asks, instead of rescanning every
-    lane (privacy scan, host_only, connected, lane_refuses_brief) per brief under start_lock. It also enters
-    the pools claim pass. An enclosing pass is reused; outside a pass nothing is cached."""
+    """Share public and delivery eligibility scans within take(), including nested passes.
+    Recheck lane readiness and ownership on every ask, including after recursive calls."""
     def __enter__(self):
         self._own = getattr(_PASS, "d", None) is None
         if self._own: _PASS.d = {}
@@ -80,10 +78,6 @@ def _want(want):
 
 
 def lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
-    return _memo(("mine", lane, want, tid, cwd, body, _opts_key(opts), rv, tier, int(age), pinned_only, long_wait, prefer_delivery),
-                 _lane_brief_mine, lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait, prefer_delivery)
-
-def _lane_brief_mine(lane, want, tid, cwd, body, opts, rv, tier, age, pinned_only, long_wait=False, prefer_delivery=True):
     """(mine, the diff a tool without a checkout would get): whether lane's family may claim this brief, owned here for both the scan and the waiting answer."""
     want = _want(want)
     M = pools.R["lanes"].get(lane, {}); tool, diff = tools.of(M), None
@@ -711,10 +705,6 @@ def _delivery_ready(lane, tid, want, cwd, body, opts, rv, tier, age):
 _delivery_asking = threading.local()
 
 def delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
-    return _memo(("first", lane, tid, want, cwd, body, _opts_key(opts), rv, tier, int(age)),
-                 _delivery_first, lane, tid, want, cwd, body, opts, rv, tier, age)
-
-def _delivery_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     """The other lane whose remote sandbox should build this brief, because it costs this machine nothing; else an empty string."""
     if delivery_brief(lane, tid, want, cwd, body, opts, rv): return ""
     # A candidate's own checks ask about other lanes (over_go asks the Go lane), which asks this again: the inner ask answers "none".

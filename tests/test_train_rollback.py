@@ -168,6 +168,35 @@ def test_box_fail_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, mon
     assert st["stack_max"]["repo"] == 2
 
 
+def test_red_member_of_a_stack_costs_one_full_run_per_probe_not_per_file(tmp_path, repo, monkeypatch):
+    """A stack of 4 with one red member (b3, bad.txt) and a suite that names its failing file. Before: the stack and each bisect probe
+    ran the full suite (3 full runs). After: a probe first reruns only the named file, so a red probe costs no full run
+    (2 full runs, 2 narrow). The green prefix (b1, b2) still gets its full run; b3 is refused."""
+    import time
+    from swarm.core.landing import testrun
+
+    ready_items = []
+    for name in ("b1", "b2", "b3", "b4"):
+        git(repo, "checkout", "-qb", f"lane/{name}-swarm", "main")
+        commit(repo, name, **({"bad.txt": "x"} if name == "b3" else {f"{name}.txt": name}))
+        ready_items.append((f"lane/{name}-swarm", name, "", ""))
+        git(repo, "checkout", "-q", "main")
+    calls = []
+
+    def fake_run_tests(cmd, worktree):
+        calls.append("full" if "tests -q" in cmd else "narrow")
+        if (pathlib.Path(worktree) / "bad.txt").exists():
+            return False, "1 failed, 3 passed (host); FAILED tests/test_bad.py::test_bad"
+        return True, ""
+
+    monkeypatch.setattr(testrun, "_run_tests", fake_run_tests)
+    st = {"branches": {}, "stack_max": {}}
+    branches, trees = testrun._batch_green(tmp_path, str(repo), tmp_path / "batch-wt", "main", st, ready_items, 4,
+                                           {"repo": "python -m pytest tests -q"}, "repo", time.monotonic() + 60)
+    assert branches == ["lane/b1-swarm", "lane/b2-swarm"]
+    assert calls.count("full") == 2 and calls.count("narrow") == 2, calls
+
+
 def test_trailer_rewrite_keeps_both_parents_of_a_merge(repo):
     git(repo, "checkout", "-qb", "side")
     commit(repo, "side", side="side")
