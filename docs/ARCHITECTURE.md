@@ -128,7 +128,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/scheduler.py | sweep line, insights and batching for ops_loop | `sweep_line, insights` | core/config, core/derived, core/paths, core/settings, core/telemetry, core/tools |
 | boxes/__init__.py | package root of sandbox box providers | - | - |
 | boxes/base.py | shared HTTP and command reply helpers | `http, box_reply, reply_size, size_reply` | - |
-| boxes/agent37.py | Agent37 API client and box provider: pacing, retries, create, upload, exec, fetch, delete, cost, sweep, warm pool | `create, upload, exec, fetch, delete, cost, sweep, _pool_take, release, _pool_drain, _pool_purge, watch` | adapters/opencode, boxes/base, boxes/pins, core/config, core/paths, core/settings |
+| boxes/agent37.py | Agent37 API client and box provider: pacing, retries, create, upload, exec, fetch, delete, cost, sweep, warm pool | `create, upload, exec, fetch, delete, cost, sweep, _pool_take, release, _pool_drain, _pool_purge, watch` | adapters/opencode, boxes/base, boxes/pins, core/config, core/history, core/paths, core/settings |
 | boxes/hamster.py | Hamster (tryhamster/Chief) MCP client and delivery-sandbox handling | `call, ask, sandbox, files, apply, main` | boxes/base, core/config, core/landing/state, core/settings |
 | boxes/ssh.py | run a job on a second server over SSH: ship the inputs, start it, follow the log, bring the branch back | `create, drs, put, get, delete, slot_free` | boxes/agent37, core/config, core/settings, core/tools |
 | boxes/devin.py | Devin cloud sandbox commands and file transfers | `drs, pick, put, get` | boxes/base |

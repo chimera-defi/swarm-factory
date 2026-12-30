@@ -1,9 +1,11 @@
 """Agent37 box provider: fake API only, and the moved warm pool."""
+import base64
 import io
 import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -327,3 +329,76 @@ def test_save_records_the_holding_process_pid(iso):
     agent37.BORN["mine"] = 1.0
     agent37._save()
     assert json.loads(agent37._BOXES.read_text())["mine"][6] == os.getpid()
+
+
+def _fake_drs(answers):
+    """drs fake answering by command prefix; unknown commands raise."""
+    def f(did, cmd, timeout=60, env=None):
+        for pat, out in answers:
+            if re.search(pat, cmd):
+                return 0, out(cmd) if callable(out) else out
+        raise AssertionError("unexpected box command: " + cmd[:80])
+    return f
+
+
+def test_a_big_result_download_moves_over_the_box_port(monkeypatch, iso):
+    data = bytes(range(256)) * 400
+    want = len(data)
+    b64len = len(base64.b64encode(data).decode())
+    assert b64len > agent37.CHUNK and want > agent37.DIRECT
+    got_ranges = []
+    status_lines = []
+
+    def http(method, url, data=None, headers=None, timeout=60, opener=None):
+        assert method == "GET" and url == f"https://box-1-{agent37.PORT}.agent37.app/"
+        rng = headers["Range"]
+        a, _, b = rng[6:].partition("-")
+        start, end = int(a), int(b)
+        got_ranges.append((start, end))
+        return 206, data_whole[start:end + 1]
+
+    data_whole = data
+    monkeypatch.setattr(agent37, "http", http)
+    monkeypatch.setattr(agent37, "_status_dl", lambda did, path, nbytes: status_lines.append((did, path, nbytes)))
+    monkeypatch.setattr(agent37, "touch", lambda did: None)
+    monkeypatch.setattr(agent37, "_pace", lambda api: None)
+    answers = [
+        (r"^base64 -w0", f"{b64len}:"),
+        (r"^printf '<<<%s>>>' \$\(wc -c < ", str(want)),
+        (r"nohup python3 /tmp/sx\.py", ""),
+        (r"rm -f /tmp/sx\.py", ""),
+        (r"^rm -f .*\.b64", ""),
+    ]
+    monkeypatch.setattr(agent37, "drs", _fake_drs(answers))
+    assert agent37.get("box-1", "/tmp/big.res") == data
+    assert got_ranges == [(0, want - 1)], got_ranges
+    assert status_lines and status_lines[0][2] == want
+
+
+def test_a_big_download_falls_back_to_chunked_exec_when_the_port_fails(monkeypatch, iso):
+    data = bytes(range(256)) * 400
+    want = len(data)
+    b64 = base64.b64encode(data).decode()
+    b64len = len(b64)
+    monkeypatch.setattr(agent37, "http", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("port down")))
+    monkeypatch.setattr(agent37, "_status_dl", lambda did, path, nbytes: None)
+    monkeypatch.setattr(agent37, "touch", lambda did: None)
+    monkeypatch.setattr(agent37, "_pace", lambda api: None)
+    chunks = {"sent": []}
+
+    def tail(cmd):
+        m = re.search(r"tail -c \+(\d+)", cmd)
+        i = int(m.group(1)) - 1
+        chunks["sent"].append(i)
+        return b64[i:i + agent37.CHUNK]
+    answers = [
+        (r"^base64 -w0", f"{b64len}:"),
+        (r"^printf '<<<%s>>>' \$\(wc -c < ", str(want)),
+        (r"nohup python3 /tmp/sx\.py", ""),
+        (r"rm -f /tmp/sx\.py", ""),
+        (r"tail -c", tail),
+        (r"rm -f .*\.b64", ""),
+    ]
+    monkeypatch.setattr(agent37, "drs", _fake_drs(answers))
+    assert agent37.get("box-1", "/tmp/big.res") == data
+    assert chunks["sent"] == list(range(0, b64len, agent37.CHUNK))

@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import base64, collections, fcntl, hashlib, io, json, logging, os, pathlib, re, shlex, subprocess, threading, time
-from swarm.core import config as _config, paths as _paths, settings
+from swarm.core import config as _config, paths as _paths, settings, history
 from swarm.adapters.opencode import run_args as opencode_args
-from .base import box_reply, http, reply_size
+from .base import box_reply, http, reply_size, size_reply
 from .pins import SCAN_ID, kind_prefix
 
 log = logging.getLogger(__name__)
@@ -15,6 +15,35 @@ _KEY = None
 HERE = _paths.ROOT
 MAX_IN = None
 PART, PORT, DIRECT = 90_000_000, 8801, 65_000
+SENDER = '''import http.server, sys, time, os
+path, port = sys.argv[1], int(sys.argv[2])
+class H(http.server.BaseHTTPRequestHandler):
+    timeout = 300
+    def log_message(s, *a): pass
+    def do_GET(s):
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        rng = s.headers.get("Range")
+        if rng and rng.startswith("bytes="):
+            a, _, b = rng[6:].partition("-")
+            start = int(a or 0); end = int(b) if b else size - 1
+        end = min(end, size - 1)
+        if start >= size or start > end:
+            s.send_response(416); s.send_header("Content-Length", "0"); s.end_headers(); return
+        s.send_response(206 if rng else 200)
+        s.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        s.send_header("Content-Length", str(end - start + 1)); s.end_headers()
+        left = end - start + 1
+        with open(path, "rb") as f:
+            f.seek(start)
+            while left:
+                c = f.read(min(left, 1 << 20))
+                if not c: return
+                s.wfile.write(c); left -= len(c)
+srv = http.server.HTTPServer(("0.0.0.0", port), H); srv.timeout = 30
+end = time.time() + 3600
+while time.time() < end: srv.handle_request()
+'''
 RECEIVER = '''import http.server, sys, time
 path, want, got = sys.argv[1], int(sys.argv[2]), set()
 open(path, "wb").close()
@@ -438,11 +467,60 @@ def put(did, path, data):
     return False
 
 
+def _status_dl(did, path, nbytes):
+    """One STATUS line when a result download starts, so a finished job is not silent while its bytes copy back."""
+    try:
+        history.append(history.status_file(_paths.ROOT), time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), f"box-{did}", "-", "start", f"result download {path} {nbytes} B")
+    except OSError:
+        pass
+
+
+def _port_get(did, path, size):
+    """Download raw bytes over the box port in PART-sized ranged GETs, byte-count checked; raises on any miss."""
+    script = base64.b64encode(SENDER.encode()).decode()
+    off, chunks = 0, []
+    try:
+        drs(did, f"p=$(cat /tmp/sx.pid 2>/dev/null); grep -q 'sx[.]py' /proc/$p/cmdline 2>/dev/null && kill $p && sleep 1; echo {script} | base64 -d > /tmp/sx.py; nohup python3 /tmp/sx.py {shlex.quote(path)} {PORT} > /tmp/sx.log 2>&1 < /dev/null & echo $! > /tmp/sx.pid; sleep 2; echo '<<<>>>'", 60)
+        while off < size:
+            touch(did)
+            _pace("ports")
+            if HALT[0]: raise RuntimeError(f"download size not reached: agent37 halted ({HALT[0]})")
+            want = min(PART, size - off)
+            headers = {"X-Agent37-Key": key(), "Range": f"bytes={off}-{off + want - 1}"}
+            try:
+                status, body = http("GET", f"https://{did}-{PORT}.agent37.app/", None, headers, min(600, 120 + size // 20000))
+            except Exception as e:
+                raise RuntimeError(f"agent37 {type(e).__name__} at byte {off}") from None
+            if status in (429, 403):
+                refused(f"HTTP {status} on download"); raise RuntimeError(f"download size not reached: agent37 HTTP {status} at byte {off}")
+            if status >= 400 or len(body) != want:
+                raise RuntimeError(f"agent37 HTTP {status} at byte {off}: got {len(body)} of {want} bytes")
+            chunks.append(body); off += len(body)
+    finally:
+        try:
+            drs(did, f"p=$(cat /tmp/sx.pid 2>/dev/null); grep -q 'sx[.]py' /proc/$p/cmdline 2>/dev/null && kill $p; rm -f /tmp/sx.py /tmp/sx.pid /tmp/sx.log; echo '<<<>>>'", 60)
+        except Exception as exc:
+            log.debug("agent37 download sender cleanup failed did=%s: %s", did, type(exc).__name__)
+    got = b"".join(chunks)
+    if len(got) != size: raise RuntimeError(f"download size not reached: agent37 got {len(got)} of {size} bytes")
+    return got
+
+
 def get(did, path):
-    """Download raw bytes via chunked base64 through exec; the last chunk's call also clears the box's copy."""
+    """Download raw bytes: small files inline, big ones over the box port with the chunked base64 exec path as fallback."""
     got = box_reply(drs, did, f"base64 -w0 {path} > {path}.b64; n=$(wc -c < {path}.b64); printf '<<<%s:' $n; [ $n -le {CHUNK} ] && {{ cat {path}.b64; rm -f {path}.b64; }}; echo '>>>'", 120, f"download of {path}")
     size, _, first = got.partition(":")
     if (size := reply_size(size, f"download of {path}")) <= CHUNK: return base64.b64decode(first)
+    raw = size_reply(drs, did, f"printf '<<<%s>>>' $(wc -c < {path})", 120, f"size of {path}")
+    if raw > DIRECT:
+        _status_dl(did, path, raw)
+        try:
+            data = _port_get(did, path, raw)
+            try: drs(did, f"rm -f {path}.b64; echo '<<<>>>'", 60)
+            except Exception as exc: log.debug("agent37 result copy cleanup failed: %s", type(exc).__name__)
+            return data
+        except Exception as exc:
+            log.debug("agent37 port download failed for %s, chunked fallback: %s", path, type(exc).__name__)
     parts = []
     for i in range(0, size, CHUNK):
         last = i + CHUNK >= size
