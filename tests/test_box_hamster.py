@@ -1,4 +1,6 @@
 """Hamster client and sandbox tests with a fake service."""
+import importlib.util
+import json
 import os
 import pathlib
 import subprocess
@@ -92,6 +94,49 @@ def test_hamster_build_uses_sandbox_only_when_the_flag_is_on_and_the_repo_is_pub
     assert "--sandbox" not in private_repo
     private_marker, _ = _hamster_cmd(swarm_stack, tmp_path, monkeypatch, "privbody", True, "fix-priv-body", "Write to someone@example.com.\n")
     assert "--sandbox" not in private_marker
+
+
+def test_the_one_file_box_runtime_reads_box_routing_and_commits_an_edit(tmp_path, monkeypatch, capsys):
+    from conftest import mkrepo
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({
+        "lanes": {"hamster": {"tool": "hamster", "model": "box/model", "floor_usd": 0.25}},
+        "site": {"hamster_secrets": "~/secrets/hamster", "hamster_instance": "instance-id", "hamster_org": "org-id"},
+        "repos": {"unowned": []},
+    }))
+    monkeypatch.setenv("SWARM_ROUTING", str(routing))
+    spec = importlib.util.spec_from_file_location("hamster_box_runtime_test", ROOT / "src/swarm/boxes/hamster.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.SEC == pathlib.Path.home() / "secrets/hamster"
+    assert mod.INSTANCE == "instance-id" and mod.ORG == "org-id"
+
+    repo = mkrepo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    brief = "Edit a.txt to say done."
+    answer = "@@FILE a.txt\n@@FIND\nbase\n@@WITH\ndone\n@@END\nDONE\n"
+    prompts = []
+    def call(tool, args, *rest):
+        if tool == "create": prompts.append(args["body"])
+        return {"invocationId": "i1", "status": "completed", "result": {"text": answer, "usage": {"toolCalls": 0}}}
+    monkeypatch.setattr(mod, "balance", lambda call: 2.0)
+    monkeypatch.setattr(mod, "call", call)
+    assert mod.main(["--limit", "120", "--edit", brief]) == 0
+    assert "===== a.txt =====" in prompts[0] and "base" in prompts[0]
+    assert (repo / "a.txt").read_text() == "done\n"
+    assert subprocess.run(["git", "-C", str(repo), "diff", "--quiet"], capture_output=True).returncode == 0
+    out = capsys.readouterr().out
+    assert "hamster: committed a.txt" in out
+    assert "hamster: wall=" in out and "spent=$0.0000 balance=$2.0000 model=box/model" in out
+
+
+def test_the_box_runtime_runs_as_one_file_and_reports_a_missing_login(tmp_path):
+    routing = tmp_path / "routing.json"
+    routing.write_text(json.dumps({"lanes": {"hamster": {"tool": "hamster", "model": "box/model"}}, "site": {"hamster_secrets": "~/secrets/hamster"}}))
+    env = {"HOME": str(tmp_path / "home"), "SWARM_ROUTING": str(routing), "PATH": os.environ.get("PATH", "")}
+    r = subprocess.run([sys.executable, str(ROOT / "src/swarm/boxes/hamster.py"), "--limit", "1", "fix it"], env=env, capture_output=True, text=True, timeout=10)
+    assert r.returncode != 0
+    assert "no login file" in r.stderr and "secrets/hamster/token.json" in r.stderr
 
 
 def test_main_prints_the_token_estimate_and_measured_reply_tokens(capsys, monkeypatch):

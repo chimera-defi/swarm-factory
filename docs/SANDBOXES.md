@@ -224,6 +224,12 @@ deliver work from its own remote sandbox. Add `instance.json` and `token.json` t
 `site.hamster_secrets` names (default `~/.config/swarm/secrets/hamster`), set `site.hamster_org` and
 `site.hamster_instance`, and add a lane with `"tool": "hamster"`. See [REFERENCE.md](REFERENCE.md) for lane fields.
 
+On your own SSH job server, the admin copy is `~/secrets/hamster/instance.json` and
+`~/secrets/hamster/token.json`, mode 600. `jobctl` copies exactly those two files into a lease when the swarm
+asks for the `hamster` login; the host-only refresh helper (`auth.py`) is not copied, and wiping the lease never
+writes a changed token back over the admin copy. The box job gets the lane's model and balance floor plus the
+organisation and instance ids in its reduced routing file.
+
 - Ask mode (reviews, one-shot prompts): the brief, and for a review the diff (up to `tuning.hamster_max`,
   26,000 bytes), are sent to the service; answers are plain text or edit blocks. This never runs tools on
   your machine.

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
-# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude] prints a free, wiped job user; release <user> <token> (a no-op unless the
+# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude|hamster] prints a free, wiped job user; release <user> <token> (a no-op unless the
 # token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (expired leases and idle desk users).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -20,14 +20,15 @@ valid() { [[ "$1" =~ ^job[0-9]+$ ]] && [[ " ${POOLS[*]} " == *" $1 "* ]]; }
 as_user() { local user=$1; shift; timeout -k 2s 12s setpriv --reuid="$user" --regid="$user" --clear-groups "$@"; }
 admin_user=${ADMIN_USER:-swarm}
 admin_home=${ADMIN_HOME:-/home/$admin_user}
-login_path() {
+login_paths() {
+  LOGIN_PATHS=()
   case "$1" in
     devin) return 2 ;;   # Devin stays on the host: never copy its sign-in to a box
-    codex) rel=.codex/auth.json ;;
-    claude) rel=.claude/.credentials.json ;;
+    codex) LOGIN_PATHS=(.codex/auth.json) ;;
+    claude) LOGIN_PATHS=(.claude/.credentials.json) ;;
+    hamster) LOGIN_PATHS=(secrets/hamster/instance.json secrets/hamster/token.json) ;;
     *) return 2 ;;
   esac
-  admin_file=$admin_home/$rel
 }
 login_status() (
   set -o pipefail
@@ -38,29 +39,48 @@ login_status() (
     devin) as_user "$2" devin auth status | grep -Ei '^[[:space:]]*Logged in([ .]|$)' ;;
     codex) as_user "$2" codex login status ;;
     claude) as_user "$2" claude auth status | grep -E '"loggedIn":[[:space:]]*true' ;;
+    hamster)
+      local rel; local files=()
+      login_paths "$1" || exit 1
+      for rel in "${LOGIN_PATHS[@]}"; do files+=("$3/$rel"); done
+      as_user "$2" python3 -c 'import json,sys; sys.exit(0 if all((lambda d: isinstance(d.get("access_token"), str) and bool(d["access_token"]))(json.load(open(p))) for p in sys.argv[1:]) else 1)' "${files[@]}" >/dev/null 2>&1 ;;
   esac
 )
 signed_in() (
-  login_path "$1" && [ -s "$admin_file" ] || exit 1
+  local rel
+  login_paths "$1" || exit 1
+  for rel in "${LOGIN_PATHS[@]}"; do [ -s "$admin_home/$rel" ] || exit 1; done
   login_status "$1" "$admin_user" "$admin_home"
 )
 stamp() { stat -c '%d:%i:%z' "$1"; }
 grant_login() (
   set -o pipefail
-  local u=$1 tool=$2 dst
-  login_path "$tool" || exit 2
-  dst=/jobs/$u/home/$rel
-  printf '%s\n' "$tool" > "$S/$u.login" && stamp "$admin_file" >> "$S/$u.login" || exit 1
-  as_user "$u" mkdir -p "${dst%/*}" || exit 1
+  local u=$1 tool=$2 rel src dst original="" issued=""
+  login_paths "$tool" || exit 2
+  for rel in "${LOGIN_PATHS[@]}"; do
+    src=$admin_home/$rel
+    [ -s "$src" ] || exit 1
+    original+="${original:+,}$(stamp "$src")"
+  done
   umask 077
-  as_user "$admin_user" cat "$admin_file" | as_user "$u" dd of="$dst" status=none || exit 1
-  [ -s "$dst" ] && stamp "$dst" >> "$S/$u.login"
+  for rel in "${LOGIN_PATHS[@]}"; do
+    src=$admin_home/$rel
+    dst=/jobs/$u/home/$rel
+    as_user "$u" mkdir -p "${dst%/*}" || exit 1
+    as_user "$admin_user" cat "$src" | as_user "$u" dd of="$dst" status=none || exit 1
+    [ -s "$dst" ] || exit 1
+    issued+="${issued:+,}$(stamp "$dst")"
+  done
+  printf '%s\n%s\n%s\n' "$tool" "$original" "$issued" > "$S/$u.login"
 )
 save_refresh() (
   set -o pipefail
   local u=$1 tool original issued src tmp
   { read -r tool && read -r original && read -r issued; } < "$S/$u.login" || exit 1
-  login_path "$tool" || exit 1
+  [ "$tool" != hamster ] || exit 0   # the two Hamster tokens are copies, never a refresh of the host login
+  login_paths "$tool" || exit 1
+  rel=${LOGIN_PATHS[0]}
+  admin_file=$admin_home/$rel
   src=/jobs/$u/home/$rel
   # Ignore unchanged files and never clobber a newer login from another lease.
   [[ -f $src && -s $src && $(realpath -e "$src") == "$src" && $(stamp "$src") != "$issued" ]] || exit 0
@@ -102,7 +122,7 @@ case "${1:-}" in
   acquire)
     pool=${2:-}; ttl=${3:-7200}; tok=${4:-}
     [[ "$pool" =~ ^[a-z]+$ ]] && [ -n "${POOLS[$pool]:-}" ] && [[ "$ttl" =~ ^[0-9]+$ ]] && [[ "$tok" =~ ^[0-9a-f]+$ ]] || exit 2
-    [ -z "${6:-}" ] || login_path "$6" || exit 2
+    [ -z "${6:-}" ] || login_paths "$6" || exit 2
     nft list table inet jobegress >/dev/null 2>&1 || { echo "jobctl: egress rules not loaded" >&2; exit 4; }
     lock
     for u in ${POOLS[$pool]}; do

@@ -1,5 +1,5 @@
 """Hamster: one prompt to a remote agent through `swarm hamster`. It gets the diff of a review; for a build it may use its own sandbox."""
-import re, sys
+import pathlib, re, sys
 
 from swarm.boxes import hamster as remote
 from swarm.core.tools import Done, Tool
@@ -23,8 +23,10 @@ def closing(text):
 class Hamster(Tool):
     program = "-"   # it runs through `swarm hamster`: nothing to install here
     checkout = False
-    retry_errors = log_usage = delivers = True
+    sign_in = box_login = retry_errors = log_usage = delivers = True
     diff_max, log_exposes = "HAMSTER_MAX", "cost/wall/model"
+    box_program = "/tmp/swarm-hamster.py"
+    box_runtime = str(pathlib.Path(remote.__file__))
 
     def command(self, job):
         text, diff = job.prompt, job.diff() if job.review else None
@@ -33,6 +35,7 @@ class Hamster(Tool):
             if job.no_diff(): raise Done("ok", "no-change")
         if diff is not None: text = f"{NO_CHECKOUT}{text}\n\nDIFF:\n{diff}{job.review_rules}"
         where = ["--sandbox"] if job.lane.get("sandbox") and job.build and job.public() else ["--edit"] if job.opts.get("edit") else []
+        if job.on_box: return ["python3", self.box_program, "--limit", str(job.limit - 60), *where, text]
         return [sys.executable, job.swarm, self.name, "--limit", str(job.limit - 60), *where, text]
 
     def ask(self, job):

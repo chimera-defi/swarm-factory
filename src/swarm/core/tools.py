@@ -43,6 +43,7 @@ class Tool:
     box_overflow = False           # leaves a job for a lane that can use a box, and takes it when none did
     delivers = False               # with `sandbox: true` on the lane it builds in its own remote sandbox and pushes a branch: no load here
     diff_max = ""                  # no checkout: most bytes of diff it is sent, or the name of a limit of the runner
+    box_program = box_runtime = "" # a script copied to a box before the job: where it goes there, and the file here
     # how it ends
     silent = False                 # prints nothing until it is done: silence is no stall
     rate_wait = False              # a rate limit in its output is waited out and the command run again

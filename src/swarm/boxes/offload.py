@@ -502,12 +502,16 @@ def _reattach(lane, task, rec):
 def land_writes(lane, task, files, writes):
     return outputs.land_writes(lane, task, files, writes, write_ok, _run.note)
 def group_public_only(lane): return bool(pools.LANES[lane][2]) if lane in pools.LANES else True
-BOX_LANE_KEYS = ("tool", "model", "variant", "gateway", "time_limit_s", "cost", "privacy", "cap")
+BOX_LANE_KEYS = ("tool", "model", "variant", "gateway", "time_limit_s", "cost", "privacy", "cap", "floor_usd")
+HAMSTER_BOX_SECRETS = "~/secrets/hamster"
 def box_routing(lane):
-    """The routing file a box gets: this job's lane and nothing else. No address, key, path, repo list or other lane leaves the host."""
+    """The routing file a box gets: this job's lane and nothing else. No address, key, host path, repo list or other lane leaves the host."""
     L = pools.R["lanes"].get(lane) or {}
-    return json.dumps({"lanes": {lane: {k: L[k] for k in BOX_LANE_KEYS if k in L}}, "kinds": {}, "quota": {}, "schedule": {"total": 1},
-                       "repos": {"workspace": "", "public": [], "safe": [], "private": [], "shared_dirs": []}}).encode()
+    cfg = {"lanes": {lane: {k: L[k] for k in BOX_LANE_KEYS if k in L}}, "kinds": {}, "quota": {}, "schedule": {"total": 1},
+           "repos": {"workspace": "", "public": [], "safe": [], "private": [], "shared_dirs": []}}
+    if L.get("tool") == "hamster":
+        cfg["site"] = {"hamster_secrets": HAMSTER_BOX_SECRETS, "hamster_instance": _config.site("hamster_instance"), "hamster_org": _config.site("hamster_org")}
+    return json.dumps(cfg).encode()
 def _job_keys(lane, opts):
     """Every secret a box result of this lane could carry: its env values and the lane's own keys."""
     keys = _secrets.env_secret_values((opts or {}).get("env"))
@@ -588,6 +592,8 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     def starting(backend, did):
         def before_run():
             if o.get("box_key") and backend is not agent37: _put_key(did, backend)
+            box_tool = tools.of(pools.R["lanes"].get(lane, {}))
+            if login and getattr(box_tool, "box_runtime", None): backend.put(did, box_tool.box_program, pathlib.Path(box_tool.box_runtime))
             started[0] = True; task["_box_started"] = True; setup = round(time.time() - setup0, 3)
             for x in task.get("group") or (): x["setup_s"] = setup; (x.get("task") or {}).update(setup_s=setup)
             task["setup_s"] = setup; record()
@@ -918,11 +924,20 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
             except (ValueError, TypeError): pass
         def command(member, prompt, seconds, stall_s):
             if login:
-                j = tools.Job(tool, L, prompt, id=member["id"], opts=member.get("opts") or {}, review=_run.base(member["id"]).startswith("rv"), limit=seconds, on_box=True)
+                tid, opts, body = str(member["id"]), member.get("opts") or {}, member.get("brief") or prompt
+                mtree = member.get("tree") or tree
+                cwd = (mtree[1] if mtree else member.get("cwd")) or ""
+                base = _run.base(tid)
+                build = _run.telemetry.brief_type(base, body) == "build" and bool(opts.get("edit") or not (base.startswith(("plan-", "ask-")) or body.rstrip().endswith("?")))
+                j = tools.Job(tool, L, prompt, id=tid, cwd=cwd, brief=body, opts=opts, review=base.startswith("rv"), build=build, limit=seconds, on_box=True,
+                              diff=lambda: _run.subq_diff(cwd, body, _run.diff_limit(tool)), diff_over=lambda: _run.subq_diff_over(cwd, body, _run.diff_limit(tool)),
+                              no_diff=lambda: _run.rv_no_diff(cwd, body), public=lambda: _run.public_brief(cwd, body, opts, tid),
+                              review_rules=_run.REVIEW, swarm=str(_run.tool("swarm")))
                 argv = tool.command(j)
                 return j.model, "".join(f"{k}={shlex.quote(v)} " for k, v in j.env.items()) + shlex.join(argv)
             return model, _run.sandbox_a37.opencode_cmd(model, prompt, stall=stall_s, variant=variant, config=job_env["OPENCODE_CONFIG_CONTENT"], **({"keyed": True} if keyed else {}))
-        model, run = command(task, shown, limit, stall)
+        try: model, run = command(task, shown, limit, stall)
+        except tools.Done: return host("other: tool ends without a run")
         task["model_eff"] = model
         run = mirror.prelude(_run.sandbox_ssh, tree[1] and _run.git(task["cwd"], "rev-parse", "--show-toplevel"), pathlib.Path.home()) + run
         contract = {k: task["opts"][k] for k in ("output", "check", "review", "worktree", "branch", "privacy", "priority") if task.get("opts", {}).get(k)}

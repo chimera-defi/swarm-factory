@@ -1,11 +1,63 @@
 """Hamster (tryhamster / Chief) MCP client and delivery-sandbox handling. Functions that talk to the service take ``call`` in,"""
 from __future__ import annotations
 
-import hashlib, json, os, pathlib, re, subprocess, threading, time
+import hashlib, json, os, pathlib, re, subprocess, sys, threading, time
 
-from swarm.core import config as _config, settings
-from swarm.core.landing import state as _landing_state
-from .base import http
+if __package__:
+    from swarm.core import config as _config, settings
+    from swarm.core.landing import state as _landing_state
+    from .base import http
+else:
+    import urllib.error, urllib.request
+
+    def http(method, url, data=None, headers=None, timeout=60, opener=None):
+        """One box HTTP call: (status, body bytes); 4xx/5xx come back as (code, error body) for caller-specific."""
+        req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+        try:
+            with (opener or urllib.request.urlopen)(req, timeout=timeout) as r: return r.status, r.read()
+        except urllib.error.HTTPError as e: return e.code, e.read()
+
+    def _routing():
+        path = os.environ.get("SWARM_ROUTING")
+        try: return json.loads(pathlib.Path(path).expanduser().read_text()) if path else {}
+        except (OSError, ValueError): return {}
+
+    class _Config:
+        """The small part of swarm.core.config this one-file box runtime reads."""
+        DEFAULTS = {"hamster_secrets": "~/.config/swarm/secrets/hamster", "hamster_instance": "", "hamster_org": ""}
+
+        @staticmethod
+        def site(key):
+            site = _routing().get("site")
+            return site.get(key, _Config.DEFAULTS.get(key, "")) if isinstance(site, dict) else _Config.DEFAULTS.get(key, "")
+
+        @staticmethod
+        def site_path(key):
+            value = _Config.site(key)
+            return pathlib.Path(os.path.expanduser(value)) if value else None
+
+        @staticmethod
+        def unowned():
+            repos = _routing().get("repos")
+            return set((repos or {}).get("unowned") or []) if isinstance(repos, dict) else set()
+
+        @staticmethod
+        def _block(name):
+            block = _routing().get(name)
+            return block if isinstance(block, dict) else {}
+
+    class _Settings:
+        @staticmethod
+        def lane(row, key):
+            return (row or {}).get(key, 0.0 if key == "floor_usd" else None) if isinstance(row or {}, dict) else None
+
+    class _LandingState:
+        @staticmethod
+        def run_git(cwd, *args, timeout=None, **_kw):
+            try: return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=timeout)
+            except (OSError, subprocess.SubprocessError): return None
+
+    _config, settings, _landing_state = _Config, _Settings, _LandingState
 
 SEC = _config.site_path("hamster_secrets")
 URL, ACCOUNT = "https://workbench.tryhamster.com/mcp", "https://tryhamster.com/mcp"
@@ -489,3 +541,7 @@ def main(argv):
         tokens = f" tokens~est={est}" if est else ""
     print(f"hamster: wall={time.time() - t0:.0f}s spent=${before - after:.4f} balance=${after:.4f} model={model}{suffix}{tokens} prompt_bytes={len(prompt.encode())} answer_bytes={len(text.encode())}")
     return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,4 +1,5 @@
 """SSH login leases against a disposable jobctl filesystem and fake SSH transport."""
+import json
 import re
 import shlex
 import subprocess
@@ -6,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import lane, mkrepo
+from conftest import git, lane, mkrepo
 from swarm.app import tools
 
 
@@ -37,6 +38,11 @@ claude() { echo "{\"loggedIn\": ${CLAUDE_IN:-true}}"; }
     for path in (".codex/auth.json", ".local/share/devin/credentials.toml", ".claude/.credentials.json"):
         (admin / path).parent.mkdir(parents=True)
         (admin / path).write_text("fixture")
+    hamster = admin / "secrets/hamster"
+    hamster.mkdir(parents=True)
+    for name in ("instance.json", "token.json"):
+        (hamster / name).write_text(json.dumps({"access_token": "fixture"}))
+    (hamster / "auth.py").write_text("fixture")
 
     def call(*args, rc=0, **env):
         env = {"USERS_LOG": str(tmp_path / "users"), "ADMIN_HOME": str(tmp_path / "home" / "swarm"), **env}
@@ -55,6 +61,16 @@ def test_status_is_silent_and_rejects_signed_out_even_on_zero_exit(box):
     box("signed-in", "claude", CLAUDE_IN="false", rc=1)
     box("signed-in", "claude")
     box("acquire", "swarm", "60", "aa", "-", "../bad", rc=2)
+
+
+def test_hamster_sign_in_needs_both_token_files(box, tmp_path):
+    box("signed-in", "hamster")
+    token = tmp_path / "home/swarm/secrets/hamster/token.json"
+    away = token.with_suffix(".json.away")
+    token.rename(away)
+    box("signed-in", "hamster", rc=1)
+    away.rename(token)
+    box("signed-in", "hamster")
 
 
 def test_release_refreshes_once_and_wipes_before_reuse(box, tmp_path):
@@ -165,6 +181,98 @@ def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, mo
     assert task["brief"] in argv[-1]
     adapter = tools.of(tool)
     assert argv == [tool, *adapter.command(tools.Job(adapter, cfg, argv[-1], review=True, on_box=True))[1:]]
+
+
+
+def test_hamster_login_copy_skips_refresh_code_and_never_writes_back(box, tmp_path):
+    admin = tmp_path.joinpath("home", "swarm", "secrets", "hamster")
+    home = tmp_path.joinpath("jobs", "job1", "home", "secrets", "hamster")
+    assert box("acquire", "swarm", "60", "aa", "-", "hamster") == "job1"
+    for name in ("instance.json", "token.json"):
+        assert json.loads((home / name).read_text())["access_token"] == "fixture"
+        assert (home / name).stat().st_mode & 0o777 == 0o600
+    assert not (home / "auth.py").exists()
+    before = (admin / "instance.json").read_text(), (admin / "token.json").read_text()
+    (home / "instance.json").write_text(json.dumps({"access_token": "changed-in-job"}))
+    (home / "token.json").write_text(json.dumps({"access_token": "changed-in-job"}))
+    box("release", "job1", "aa")
+    assert ((admin / "instance.json").read_text(), (admin / "token.json").read_text()) == before
+    assert not home.exists()
+
+
+def _hamster_box_run(swarm_stack, tmp_path, monkeypatch, task, patch=b"", tree=None, **lane_kw):
+    cfg = lane(tool="hamster", model="h/m", gateway="h", cap=1, floor_usd=0.25, **lane_kw)
+    st = swarm_stack({"hamster": cfg})
+    r, boxes = map(st.load, ("run", "swarm.boxes.offload"))
+    ssh = r.sandbox_ssh
+    monkeypatch.setattr(ssh, "signed_in", lambda _: False)
+    assert r.box_block_reason("hamster") == "lane cannot run on box: hamster CLI needs sign-in"
+    monkeypatch.setattr(ssh, "signed_in", lambda name: name == "hamster")
+    monkeypatch.setattr(ssh, "host", lambda: "fake")
+    monkeypatch.setattr(ssh, "available", lambda: True)
+    monkeypatch.setattr(boxes.mirror, "manifest", lambda _: {})
+    monkeypatch.setattr(r, "brief_private", lambda *a: False)
+    monkeypatch.setattr(r, "api_key", lambda: "fake-scrub-key")
+    monkeypatch.setattr(boxes.job, "prepare", lambda *a, **kw: None)
+    monkeypatch.setattr(r, "receipt", lambda *a: "done")
+    calls = []
+    monkeypatch.setattr(ssh, "_jobctl", lambda *args: calls.append(args) or "job1")
+    uploads = []
+    monkeypatch.setattr(ssh, "put", lambda did, path, data: uploads.append((str(path), str(data))) or True)
+    commands, run_kwargs = [], []
+    def run_job(did, tid, path, cmd, *args, **kw):
+        assert kw["backend"] is ssh
+        run_kwargs.append(kw)
+        kw["before_run"]()
+        commands.append(shlex.split(cmd))
+        return 0, "hamster: wall=1s spent=$0.0100 balance=$1.9900 model=h/m tokens~est=10\nVERDICT PASS", patch, b""
+    monkeypatch.setattr(boxes.job, "run_job", run_job)
+    tree = tree or (task["cwd"], task["cwd"], "lane/test-swarm", r.git(task["cwd"], "rev-parse", "HEAD"))
+    assert r.box_block_reason("hamster") == "" and boxes.box_guards("hamster")
+    result = r.offload("hamster", task, tree, task["brief"], 60)
+    assert result and result[0] == "ok", (result, task.get("host_reason"), calls, commands)
+    return r, cfg, calls, uploads, commands, run_kwargs
+
+
+def test_hamster_review_offload_ships_diff_runtime_routing_and_login(swarm_stack, tmp_path, monkeypatch):
+    repo = str(mkrepo(tmp_path / "repo"))
+    base = git(repo, "rev-parse", "HEAD").strip()
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", str(wt), "-b", "lane/test-swarm")
+    (wt / "a.txt").write_text("changed\n")
+    git(wt, "commit", "-qam", "change")
+    brief = f"Independent review of commits {base[:10]}..HEAD in this repo.\n"
+    task = dict(id="rv-ham", cwd=repo, brief=brief, opts={}, box_only=True)
+    tree = (repo, str(wt), "lane/test-swarm", base)
+    r, cfg, calls, uploads, commands, run_kwargs = _hamster_box_run(swarm_stack, tmp_path, monkeypatch, task, tree=tree)
+    assert calls[0][-2:] == ("mirror", "hamster")
+    assert calls[1] == ("release", "job1", calls[0][3])
+    argv, = commands
+    assert argv[:4] == ["python3", "/tmp/swarm-hamster.py", "--limit", "0"]
+    assert "--edit" not in argv and "--sandbox" not in argv
+    assert "no checkout" in argv[-1] and "\n\nDIFF:\n" in argv[-1] and "diff --git" in argv[-1]
+    uploaded, source = uploads[0]
+    assert uploaded == "/tmp/swarm-hamster.py" and source.endswith("src/swarm/boxes/hamster.py")
+    routing = json.loads(run_kwargs[0]["routing_cfg"])
+    assert routing["lanes"]["hamster"]["floor_usd"] == cfg["floor_usd"]
+    assert routing["site"]["hamster_secrets"] == "~/secrets/hamster"
+    assert set(routing["site"]) == {"hamster_secrets", "hamster_instance", "hamster_org"}
+    assert str(tmp_path) not in json.dumps(routing)
+    assert "hamster: wall=1s spent=$0.0100 balance=$1.9900 model=h/m" in (r.OUT / "rv-ham.hamster.log").read_text()
+
+
+def test_hamster_edit_offload_uses_edit_mode_on_the_box(swarm_stack, tmp_path, monkeypatch):
+    repo = str(mkrepo(tmp_path / "repo"))
+    (tmp_path / "repo" / "a.txt").write_text("done\n")
+    patch = subprocess.run(["git", "-C", repo, "diff"], capture_output=True, check=True).stdout
+    git(repo, "checkout", "-q", "--", "a.txt")
+    brief = "Edit a.txt to say done.\n"
+    task = dict(id="fix-ham", cwd=repo, brief=brief, opts={"edit": True}, box_only=True)
+    _r, _cfg, calls, uploads, commands, run_kwargs = _hamster_box_run(swarm_stack, tmp_path, monkeypatch, task, patch=patch)
+    argv, = commands
+    assert argv[:4] == ["python3", "/tmp/swarm-hamster.py", "--limit", "0"]
+    assert "--edit" in argv and "--sandbox" not in argv
+    assert calls[0][-2:] == ("mirror", "hamster") and uploads[0][0] == "/tmp/swarm-hamster.py"
 
 
 def test_devin_lane_is_host_only_and_never_asks_a_box_for_sign_in(swarm_stack, monkeypatch):
