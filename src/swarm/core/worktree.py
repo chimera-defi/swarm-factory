@@ -190,4 +190,11 @@ def worktree(task):
         base = _git(path, "merge-base", base, "HEAD") or base
     seed_cache(top, path, o.get("cache"))
     cwd = path / os.path.relpath(task["cwd"], top)
+    if isinstance(task, dict) and "untracked0" not in task:
+        snap = {}
+        for p in (_git(path, "ls-files", "--others", "--exclude-standard", "-z") or "").split("\0"):
+            if not p: continue
+            try: snap[p] = hashlib.sha1((pathlib.Path(path) / p).read_bytes()).hexdigest()
+            except OSError: pass
+        task["untracked0"] = snap
     return str(cwd if cwd.is_dir() else path), (top, path, branch, base)

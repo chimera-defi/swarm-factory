@@ -1,5 +1,5 @@
 """A job's finish and close: git result, WIP, restarts, recovery, stop hooks and close_job for every end (a cancel still uses end_cancelled); runner helpers and state arrive through configure(); never imports the runner."""
-import logging, os, pathlib, re, subprocess, threading, time
+import hashlib, logging, os, pathlib, re, subprocess, threading, time
 from swarm.core import config as _config
 from swarm.core import paths as _paths
 from swarm.core import brief as _brief
@@ -29,12 +29,37 @@ class CommitError(RuntimeError):
 
 COMMIT_S = 900   # a repo's own hooks may run its tests; without an end a stuck one holds the slot for good
 
+def _pre_untracked(task):
+    """{path: sha1} of the worktree's untracked files at job start (None when unknown): files that were already there
+    before the job began are not the job's own changes and must never ride into its branch unchanged."""
+    snap = task.get("untracked0") if isinstance(task, dict) else None
+    return snap if isinstance(snap, dict) else None
+
+def _unchanged_pre(path, task):
+    """Files now that were already untracked, byte-identical, before the job started (whether still untracked or staged)."""
+    pre = _pre_untracked(task)
+    if not pre: return []
+    out = []
+    for p, sha in pre.items():
+        if not isinstance(p, str) or not isinstance(sha, str): continue
+        try:
+            if hashlib.sha1((pathlib.Path(path) / p).read_bytes()).hexdigest() == sha: out.append(p)
+        except OSError: continue
+    return out
+
 def commit_all(path, task, msg):
     """Stage and commit everything in a job worktree, keeping submodule pins out unless the brief names one.
+    Untracked files that predate the job, unchanged, stay out: a job's branch holds only its own changes.
     A repo commit-msg hook (header/trailer rules) rejects this auto message: check pre-commit first, then retry with
     --no-verify so only commit-msg is skipped; a failing pre-commit blocks the commit and raises."""
-    subprocess.run(["git", "-C", path, "add", "-A"], capture_output=True)
+    add = ["git", "-C", str(path), "add", "-A"]
+    keep = _unchanged_pre(path, task)
+    if keep:
+        add += ["--", ".", *[":(exclude,literal)" + p for p in keep]]
+        subprocess.run(["git", "-C", str(path), "reset", "-q", "HEAD", "--", *keep], capture_output=True)   # unstage a pre-existing file the job staged
+    subprocess.run(add, capture_output=True)
     if not re.search(r"(?i)\bsubmodule", task.get("brief", "")): unstage_pins(path)
+    if subprocess.run(["git", "-C", str(path), "diff", "--cached", "--quiet"], capture_output=True).returncode == 0: return
     env = settings.commit_env(settings.get("git.commit_name"), settings.get("git.commit_email"))
     e = settings.get("git.commit_email")
     cfg = ["-c", f"user.email={e}"] if e else []
@@ -326,7 +351,14 @@ def park_brief(src):
 def save_wip(lane, task, tree, why, rc=None, *, resume=True):
     """WIP-commit a dirty worktree and queue <id>-cont.md so the rerun builds on it; capped chains park instead."""
     tid = task["id"]; path, branch, base = tree[1], tree[2], tree[3]; b = _run.base(tid)
-    dirty = _run.git(path, "status", "--porcelain"); ahead = _run.git(path, "rev-list", "--count", f"{base}..HEAD") or "0"
+    rows = (_run.git(path, "status", "--porcelain", "-z", "--untracked-files=all") or "").split("\0")
+    keep = set(_unchanged_pre(path, task))
+    dirty = False
+    for rec in rows:
+        if len(rec) < 4 or rec[2] != " ": continue
+        if rec[:2] in ("??", "A ") and rec[3:] in keep: continue
+        dirty = True; break
+    ahead = _run.git(path, "rev-list", "--count", f"{base}..HEAD") or "0"
     if dirty: commit_all(path, task, f"WIP: {why}"); _run.note(lane, tid, "WIP committed", why)
     if not resume or not (dirty or ahead != "0"): return None
     prio = tier_line(task); o = dict(task.get("opts", {})); rows = status_rows()

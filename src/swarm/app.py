@@ -1,6 +1,6 @@
 """Joins the parts of the swarm: the hooks that core, adapters and landing code call but may not import are set here, on import.
 Entry points (cli, ops_loop, fill) import this module first; runner() adds what only the queue runner needs."""
-import functools, importlib, pathlib, types
+import functools, importlib, pathlib, subprocess, types
 
 from swarm.adapters import probe
 from swarm.addons import export_guard, land_share
@@ -57,6 +57,7 @@ def wire():
     ready._TIDY_REAP = train._TIDY_REAP = archive._TIDY_REAP = late(OPS, "tidy_reap")
     def _conflict_rebase(root, repo, br, base, tid, bid, warn, fork, owner):
         if resolve._dropped_landed(root, bid): return
+        if subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q", f"refs/heads/{br}"], capture_output=True, check=False).returncode: return   # renamed held/* or gone: no rebase to re-queue
         review = "owner" if branch._review_owner(root, tid) else "none"
         resolve._enqueue(root, bid, resolve._rebase_fresh_brief(repo, br, base, warn, fork, owner, review))
     ready._CONFLICT_REBASE = _conflict_rebase

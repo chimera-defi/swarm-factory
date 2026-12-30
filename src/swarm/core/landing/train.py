@@ -558,6 +558,10 @@ class Pass:
             self.say(b.name, branch, f"refused stale-base ({s}) resolver {bid} dropped as landed")
             return True
         spent = _rd.rebase_spent(root, candidate)   # one rebase per branch (queued, running or already ran)
+        if not git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{candidate}"):
+            self.stats["folded"] += 1
+            self.say(b.name, branch, f"refused stale-base ({s}) branch renamed or gone, no rebase", stale_bid=bid)
+            return True
         if not spent and not any((root / d / f"{bid}.md").exists() for d in ("queue", "taken", "queue-merged")):
             tid = restack.tid(branch)
             _enqueue(root, bid, _rebase_fresh_brief(repo, candidate, b.main, s, b.mbase, history.brief_owner(tid, _brief_text(root, tid)),
