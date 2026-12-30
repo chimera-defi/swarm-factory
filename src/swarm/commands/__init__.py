@@ -63,7 +63,7 @@ _SPECS = [
     ("tune", "the lane cap pass (timer duty)", "cmd_tune", ("--dry!",)),
     ("ops", "one full maintenance pass, for real; --train or --tune runs only that part, --dry prints what it would do", "cmd_ops", ("--train!", "--tune!", "--dry!")),
     ("fill", "queue standing repo work: swarm fill [ROUND] [KIND,KIND]", "cmd_fill", ("round?", "kinds?")),
-    ("land-ready", "print the branches waiting to land, one tab-separated row each", "cmd_land_ready", ()),
+    ("land-ready", "print the branches waiting to land, one tab-separated row each", "cmd_land_ready", ("--triage!",)),
     ("sync-public", "copy main to the public mirror when it changed (timer duty)", "cmd_sync_public", ()),
     ("hamster-feed", "queue review briefs for the hamster lane (timer duty)", "cmd_hamster_feed", ()),
     ("drain", "stop new starts", "cmd_flag", ()),

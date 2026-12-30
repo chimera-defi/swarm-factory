@@ -86,7 +86,7 @@ def tested(root, now, conf=None):
         block = lambda why: (counts.__setitem__(why, counts[why] + 1), True)[1]
         if "drop" in vs and "land" not in vs and block("drop verdict"): continue
         if any(land_branch._review_owner(root, t) for t in land_branch._tested_tids(branch, v)) and block("waits for its owner"): continue
-        if not ("land" in vs or any(land_branch._review_none(root, t) for t in land_branch._tested_tids(branch, v))) and block("awaiting review"): continue
+        if not ("land" in vs or any(land_branch._review_none(root, t) or not land_branch._review_header(root, t) for t in land_branch._tested_tids(branch, v))) and block("awaiting review"): continue
         raw = v.get("repo") or ""; repo = checkout(raw) if raw and os.path.isdir(raw) else ""
         if not repo and block("repo missing"): continue
         if (rule := policy(repo, landing, conf, now)) == "auto" and block("train turn"): continue
@@ -302,6 +302,108 @@ def _auto_repo(repo, landing):
     real = os.path.realpath(repo)
     return real in _real(landing.get("auto")) or real.startswith(tuple(p + os.sep for p in _real(landing.get("local_auto")))) and not git(real, "remote")
 CODE_MERGE_H = 8 * STALL_H   # a clean merge the train has not landed by now gets a model job after all
+TRIAGE_HEADER = ("owner", "repo", "branch", "tip", "recommend", "merge_sha", "reason")
+
+
+def _dropped_reasons(root):
+    """{branch: reason} from dropped.tsv, first column exact (the '-' placeholder ignored)."""
+    out = {}
+    try: lines = (pathlib.Path(root or ROOT) / "dropped.tsv").read_text(errors="replace").splitlines()
+    except OSError: return out
+    for line in lines:
+        c = line.split("\t")
+        if c and c[0].strip() not in ("", "-"): out[c[0].strip()] = c[1].strip() if len(c) > 1 else ""
+    return out
+
+
+def _owner_of(repo, owners):
+    """Owner session for repo: site.owners maps a session to repo basenames or paths; unmapped repos go to the lander/coordinator."""
+    base = os.path.basename(os.path.normpath(str(repo)))
+    for owner, xs in (owners or {}).items():
+        for x in ([xs] if isinstance(xs, (str, os.PathLike)) else xs or []):
+            s = os.path.expanduser(str(x))
+            if os.path.basename(s.rstrip("/")) == base or os.path.realpath(s) == os.path.realpath(str(repo)): return owner
+    return config.role("coordinator") or "swarm-status"
+
+
+def _full_sha(repo, sha):
+    sha = str(sha or "")
+    if not sha: return ""
+    return git(repo, "rev-parse", "--verify", "-q", sha + "^{commit}") or ""
+
+
+def _merge_sha(repo, tip, main_sha):
+    """A merge commit on main that holds tip, else tip itself (fast-forward or direct)."""
+    got = lp._merge_parent_maps(str(repo), main_sha)
+    if got:
+        second, later = got
+        if sha := second.get(tip) or later.get(tip): return sha
+    return tip
+
+
+def _triage_one(repo, branch, root, owners, dropped, mains):
+    out = {"owner": _owner_of(repo, owners), "repo": os.path.basename(os.path.realpath(repo)), "branch": branch,
+           "tip": "", "recommend": "drop", "merge_sha": "", "reason": ""}
+    tip = git(repo, "rev-parse", "--verify", "-q", "refs/heads/" + branch + "^{commit}")
+    if not tip and (ref := lp.lane_ref(repo, branch)): tip = git(repo, "rev-parse", "--verify", "-q", ref + "^{commit}")
+    tip = tip or ""
+    out["tip"] = tip
+    if repo not in mains: mains[repo] = next((b for b in ("main", "master") if git(repo, "rev-parse", "-q", "--verify", b)), "")
+    main = mains[repo]
+    main_sha = _full_sha(repo, main) if main else ""
+    why = dropped.get(branch)
+    if why is not None:
+        out["reason"] = "dropped.tsv: " + why
+        sha = lp.claim(why) or ""
+        if not sha and tip and main_sha and git(repo, "merge-base", "--is-ancestor", tip, main_sha) is not None:
+            sha = _merge_sha(repo, tip, main_sha)
+        out["merge_sha"] = _full_sha(repo, sha) if sha else ""
+        return out
+    if not tip:
+        out["reason"] = "branch not found (stale READY row)"
+        return out
+    if not main_sha:
+        out["recommend"] = "hold"; out["reason"] = "no default branch (main/master)"
+        return out
+    if git(repo, "merge-base", "--is-ancestor", tip, main_sha) is not None:
+        out["merge_sha"] = _merge_sha(repo, tip, main_sha)
+        out["reason"] = f"already on {main} at {out['merge_sha']}"
+        return out
+    if copied := lp.copied(repo, tip, main_sha):
+        out["merge_sha"] = _full_sha(repo, copied) or copied
+        out["reason"] = f"commits copied on {main} at {out['merge_sha']}"
+        return out
+    if lp.same_tree(repo, main, tip):
+        out["merge_sha"] = main_sha
+        out["reason"] = f"same content already on {main} at {main_sha}"
+        return out
+    out["recommend"] = "land"
+    out["reason"] = f"tip {tip[:9]} not on {main}"
+    return out
+
+
+def triage_ready(root=None, branches=None, owners=None, repos=()):
+    """Classify READY branches per owner as land or drop, citing the merge sha on the default branch for every drop.
+    branches: [(repo_path, branch)]; default reads the landing ready ledger's READY rows and resolves repo basenames from listed_repos/repos."""
+    root = pathlib.Path(root or ROOT)
+    owners = (config.site("owners") if owners is None else owners) or {}
+    if branches is None:
+        known = {os.path.basename(str(rp).rstrip("/")): str(rp) for rp in repos}
+        try:
+            for rp in ready.listed_repos((config.load() or {}).get("landing", {}) or {}, root):
+                known.setdefault(os.path.basename(str(rp).rstrip("/")), str(rp))
+        except Exception: pass
+        branches = []
+        for c in landing_state.ready_rows(root):
+            if len(c) > 5 and c[5] == "READY":
+                br = c[1].strip() if len(c) > 1 and c[1].strip().startswith("lane/") else c[0].strip()
+                label = c[7].strip() if len(c) > 7 and c[7].strip() else c[0].strip()
+                branches.append((known.get(label, label), br))
+    dropped, mains = _dropped_reasons(root), {}
+    out = [_triage_one(str(repo), branch, root, owners, dropped, mains) for repo, branch in branches]
+    return sorted(out, key=lambda r: (r["owner"], r["repo"], r["branch"]))
+
+
 def owners(root, table, mains, now, add):
     """One open landing brief per repo. A tested owner-PR backlog triggers it on the next pass; ordinary stalled work keeps the old rate limit."""
     made = []

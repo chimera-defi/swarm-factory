@@ -1688,8 +1688,8 @@ def cmd_pulse(a):
         snap = ROOT / "PULSE_SNAPSHOT.md"
         try:
             text = snap.read_text()
-        except OSError:
-            pass   # no snapshot yet: fall through to the live picture
+        except (OSError, UnicodeDecodeError):
+            pass   # no snapshot yet (or unreadable): fall through to the live picture
         else:
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
             sys.stdout.write(f"snapshot age {max(0, int((time.time() - snap.stat().st_mtime) / 60))} min\n")
@@ -2141,7 +2141,12 @@ def cmd_fill(a):
     """Queue standing repo work."""
     importlib.import_module(FILL).main(a.round, a.kinds)
 
-def cmd_land_ready(_):
+def cmd_land_ready(a=None):
+    if getattr(a, "triage", False):
+        from swarm.addons import land_share as _ls
+        print("\t".join(_ls.TRIAGE_HEADER))
+        for r in _ls.triage_ready(ROOT): print("\t".join(str(r[k]) for k in _ls.TRIAGE_HEADER))
+        return
     for r in _ready.rows(_ready.listed_repos(load().get("landing", {}), ROOT)): print("\t".join(r[:7]))
 
 def cmd_sync_public(_):
@@ -2174,7 +2179,7 @@ def _main():
     need_ready = a.cmd in READS_TELEMETRY
     if need_ready and a.cmd in ("pulse", "now") and not (getattr(a, "fresh", False) or getattr(a, "lane", None) or getattr(a, "json", False) or getattr(a, "hours", 24) not in (None, 24)):
         try: (ROOT / "PULSE_SNAPSHOT.md").read_text(); need_ready = False
-        except OSError: pass
+        except (OSError, UnicodeDecodeError): pass
     if need_ready: _telemetry.ready()
     a.f(a)
 

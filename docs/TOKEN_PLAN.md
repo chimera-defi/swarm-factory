@@ -42,7 +42,7 @@ PYTHONPATH=src python3 - <<'PY'
 import datetime as dt
 from swarm.addons import reports as R
 from swarm.core import telemetry as T
-rows = R.claude_brief_rows(root='.', days=8, tele=T)
+rows = R.claude_brief_rows(days=8, tele=T)
 for r in rows: print(r["day"], r["briefs_landed"], r["claude_msgs"], r["turns_per_landed"], r["fresh_in_per_landed"], r["claude_coverage_pct"])
 PY
 ```
