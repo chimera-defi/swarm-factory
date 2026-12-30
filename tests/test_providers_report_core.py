@@ -670,3 +670,19 @@ def test_scorecard_shows_claude_session_spend_beside_zero_lane_jobs(swarm_stack,
     haiku = next(p for p in d["providers"] if p["provider"] == "haiku")
     assert haiku["claude_sessions_usd_7d"] == 1769.5
     assert "Claude sessions telemetry $1,769.50" in scorecard.stats_markdown(d)
+
+
+def test_merged_rate_leaves_out_jobs_that_have_nothing_to_merge(tmp_path):
+    from swarm.addons import scorecard
+    db = tmp_path / "t.db"; con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (brief_id, ended, success, brief_type)"); con.execute("CREATE TABLE lands (brief_id, repo, merge_sha, basis)")
+    at = int(dt.datetime.now(dt.timezone.utc).timestamp()) - 3600
+    iso = dt.datetime.fromtimestamp(at, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    jobs = [("build-1", iso), ("landhost-helper-1", iso), ("landprep-helper-1", iso), ("rv-helper-1", iso), ("owner-job-1", iso)]
+    con.executemany("INSERT INTO jobs VALUES (?,?,1,'build')", jobs)
+    con.commit(); con.close()
+    (tmp_path / "done").mkdir(exist_ok=True)
+    (tmp_path / "done" / "owner-job-1.md").write_text("cwd: /tmp\nreview: owner\nDo it.\n")
+    T = types.SimpleNamespace(ROOT=tmp_path, open_ro=lambda: sqlite3.connect(db))
+    rows = [l.split() for l in scorecard.merged_rate(tele=T, now=dt.datetime.fromtimestamp(at + 40 * 3600, dt.timezone.utc)).splitlines()[1:]]
+    assert sum(int(r[1]) for r in rows) == 1, "helpers and review: owner are left out of the denominator"

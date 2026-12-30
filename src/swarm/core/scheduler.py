@@ -5,7 +5,7 @@ import datetime, os, re, time
 SWEEP_INTERVAL_S = 15 * 60
 SWEEP_WORK_CACHE_S = 3600
 INSIGHTS = "INSIGHTS.tsv"
-QUEUE_LOW_N, QUEUE_LOW_S = 10, 600   # under 10 queued briefs for 10 min wakes the ops.queue_low_wake sessions once; re-armed when the queue is back at 10
+QUEUE_LOW_N, QUEUE_LOW_S = settings.QUEUE_LOW_N, 600   # under 10 queued briefs for 10 min wakes the ops.queue_low_wake sessions once; re-armed when the queue is back at 10
 
 
 def _num(v, cast=float):

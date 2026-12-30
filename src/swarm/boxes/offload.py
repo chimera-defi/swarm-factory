@@ -828,7 +828,12 @@ def _drop_scratch(task):
     task.pop("ssh_only", None)
 def offload(lane, task, tree, brief, limit, fresh=False):
     try: return _offload_job(lane, task, tree, brief, limit, fresh)
-    finally: _drop_scratch(task)
+    finally:
+        pre = task.pop("pre_group", None) or []
+        if pre:
+            try: _run.group_release(pre)
+            except Exception: pass
+        _drop_scratch(task)
 def _offload_job(lane, task, tree, brief, limit, fresh=False):
     L = pools.R["lanes"].get(lane, {}); _run.zdr_guard(L)
     def host(reason):
@@ -965,8 +970,17 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
                 except Exception as e:
                     _run.note(lane, mid, "box group member reattach failed", _scrub_box_error(task, e)[:120]); _run.group_release([{"file": mf}])
         elif not att and not writes and not scan_tree and hasattr(_run, "group_claim"):
-            claimed = _run.group_open(lane, _run.group_claim(lane, task))
-        else: claimed = []
+            pre = task.pop("pre_group", None) or []
+            if pre:
+                try: claimed = _run.group_open(lane, pre)
+                except Exception:
+                    _run.group_release(pre); claimed = []
+            else:
+                claimed = _run.group_open(lane, _run.group_claim(lane, task))
+        else:
+            pre = task.pop("pre_group", None) or []
+            if pre: _run.group_release(pre)
+            claimed = []
         if claimed:
             same_base, dropped = [], []
             for gt in claimed:

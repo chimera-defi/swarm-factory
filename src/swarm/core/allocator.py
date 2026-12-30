@@ -652,11 +652,21 @@ def lift_holds(st, now=None, *, env):
     return "; ".join(out)
 
 
+def _below_floor(env):
+    """True while the queue sits under the queue_low_wake floor (10), so the fill duties ride the tune pass too."""
+    try:
+        return int(env.queued_count()) < settings.QUEUE_LOW_N
+    except Exception:
+        return False
+
+
 def tune(*, env):
     """`swarm ops --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour.
 
     Refill rides every pass (the 5-min timer), not only the full one: at the live drain rate a full
-    queue empties in minutes, long before the 30-min tick's refill would run again."""
+    queue empties in minutes, long before the 30-min tick's refill would run again. Below the
+    queue_low_wake floor the fill duties (supply, standing_fill) ride the same pass, so rows that
+    ran out cannot leave the queue low until the next long tick (ASKS 989 never-empty)."""
     with open(env.ROOT / ".tune.lock", "w") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return
@@ -664,10 +674,20 @@ def tune(*, env):
         st = env.jload(env.ROOT / f, None) or {k: ops[k] for k in TUNE_KEYS if k in ops}
         full = time.time() - st.get("pool_tune", 0) >= (1800 if env.queue_wait_min() > 30 else 3600)
         if full: st["exceptions"] = []   # kept between full passes, so the slower long tick reports them
-        for duty in (env.paid_guard, env.heartbeat, env.provider_park, env.refill_tune) + ((env.lift_holds,) if full else ()) + (env.rebalance,):
+        duties = [env.paid_guard, env.heartbeat, env.provider_park, env.refill_tune] + ([env.lift_holds] if full else [])
+        for duty in duties:
             if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
             st["exceptions"] = list(dict.fromkeys(st.get("exceptions", [])))   # kept over many passes: each once
             env.put(f, json.dumps(st))
+        if _below_floor(env):   # ASKS 989: rows exhausted below the floor -> source further real work on this pass too
+            off = set(settings.get("ops.duties_off") or [])
+            for duty in [d for d in (getattr(env, "supply", None), getattr(env, "standing_fill", None)) if d is not None and d.__name__ not in off]:
+                if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
+                st["exceptions"] = list(dict.fromkeys(st.get("exceptions", [])))
+                env.put(f, json.dumps(st))
+        if line := env.guard_duty(st, env.rebalance): env.log_line(env.rebalance.__name__, line)
+        st["exceptions"] = list(dict.fromkeys(st.get("exceptions", [])))
+        env.put(f, json.dumps(st))
 
 
 def set_caps(root, conf, asked, save):

@@ -672,3 +672,88 @@ def test_group_finish_logs_blocked_memory_and_reset_failures(tmp_path, monkeypat
     msg = " ".join(r.getMessage() for r in caplog.records)
     assert "box group blocked memory update failed id=two: RuntimeError" in msg
     assert "box group reset_tree failed id=two: RuntimeError" in msg
+
+
+def test_a_competing_lane_cannot_take_a_same_project_brief_before_the_box_group_claims_it(swarm_stack, tmp_path, monkeypatch):
+    """The group is claimed at take time, under the claim lock, so an idle lane cannot take the same-project sibling first."""
+    st = swarm_stack({"free": lane(), "other": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run"); worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "cp-one", repo, "Make one.txt ONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "cp-two", repo, "Make two.txt TWO.", extra="review: none\n", age=110)
+    boots = {"n": 0}
+    real_boot = job._boot
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+    def create(*a, **kw): return "box-1"
+    def put(did, path, data):
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(path).write_bytes(data.read_bytes() if hasattr(data, "read_bytes") else data)
+        return True
+    def drs(did, cmd, timeout=300, env=None, bg=None):
+        r0 = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=timeout)
+        return r0.returncode, r0.stdout.split("<<<")[-1].split(">>>")[0] if "<<<" in r0.stdout else r0.stdout
+    def opencode_cmd(model, prompt, **kw):
+        if "ONE" in prompt: return "echo one > one.txt; echo VERDICT: land"
+        if "TWO" in prompt: return "echo two > two.txt; echo VERDICT: land"
+        return "echo unrecognised >&2; exit 9"
+    monkeypatch.setattr(agent37, "available", lambda: True)
+    monkeypatch.setattr(agent37, "create", create)
+    monkeypatch.setattr(agent37, "put", put)
+    monkeypatch.setattr(agent37, "KEY_FILE", str(r.ROOT / "oc-key"))
+    monkeypatch.setattr(agent37, "get", lambda did, path: pathlib.Path(path).read_bytes())
+    monkeypatch.setattr(agent37, "drs", drs)
+    monkeypatch.setattr(agent37, "delete", lambda did: True)
+    monkeypatch.setattr(agent37, "release", lambda did: True)
+    monkeypatch.setattr(agent37, "opencode_cmd", opencode_cmd)
+    monkeypatch.setattr(agent37, "watch", lambda *a, **kw: None)
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r, "api_key", lambda *a, **kw: "testkey")
+    monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
+    monkeypatch.setattr(worker, "_command", lambda *a, **kw: (None, ("fail host-fallback", "-", "-")))
+    task = worker._claim_scan("free", "agent37")
+    assert task and task["id"] == "cp-one"
+    assert [t["id"] for t in (task.get("pre_group") or [])] == ["cp-two"]
+    assert not (st.root / "queue" / "cp-two.md").exists() and (st.root / "taken" / "cp-two.md").exists()
+    stolen = r.take("other")
+    assert stolen is None or stolen["id"] != "cp-two", "the idle lane must not take the claimed group member"
+    r.pools.active["free"] += 1
+    start = worker._launch("free", task)
+    state, detail, logname = worker.run("free", task)
+    worker._finish("free", task, state, detail, logname, start)
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served both briefs"
+    assert (st.root / "done" / "cp-one.md").exists() and (st.root / "done" / "cp-two.md").exists()
+    assert git(repo, "show", "lane/cp-one-swarm:one.txt") == "one\n"
+    assert git(repo, "show", "lane/cp-two-swarm:two.txt") == "two\n"
+
+
+def test_disk_low_after_claim_puts_preclaimed_group_members_back(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"free": lane()}, sandbox={"group_max": 3})
+    r = st.load("run"); worker = st.load("swarm.core.worker")
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "dl-one", repo, "Make one.txt ONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "dl-two", repo, "Make two.txt TWO.", extra="review: none\n", age=110)
+    monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    task = worker._claim_scan("free", "agent37")
+    assert task and task["id"] == "dl-one"
+    assert [t["id"] for t in (task.get("pre_group") or [])] == ["dl-two"]
+    assert (st.root / "taken" / "dl-two.md").exists()
+    seen = {"n": 0}
+    def claim(lane, provider):
+        seen["n"] += 1
+        return task if seen["n"] == 1 else None
+    def give_back(t, lane, cool=120):
+        (st.root / "STOP").write_text("x")
+        t["file"].rename(st.root / "queue" / t["file"].name)
+    monkeypatch.setattr(worker, "_claim", claim)
+    monkeypatch.setattr(worker, "_ready", lambda *a: True)
+    monkeypatch.setattr(r, "disk_low", lambda: True)
+    monkeypatch.setattr(r, "give_back", give_back)
+    worker.worker("free")
+    assert (st.root / "queue" / "dl-one.md").exists()
+    assert (st.root / "queue" / "dl-two.md").exists() and not (st.root / "taken" / "dl-two.md").exists()

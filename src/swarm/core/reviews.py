@@ -149,11 +149,15 @@ def _has_review(prefix, tid):
     stem = fit_id(f"{prefix}-", tid)
     if stem in batched_reviews() or f"{prefix}-{tid}" in batched_reviews(): return True
     pfx = prefix + "-"
+    done_hit = False
     for d in (_run.QUEUE, _run.TAKEN, _run.DONE):   # done/ holds 12k briefs
         names = dir_names(d)
         for start in review_starts(tid, prefix):
             for name in _run.land_ready.starting(names, start):
-                if name.endswith(".md") and review_stem_matches(name[:-3], tid, pfx): return True
+                if name.endswith(".md") and review_stem_matches(name[:-3], tid, pfx):
+                    if d is not _run.DONE: return True
+                    done_hit = True
+    if done_hit and _run.land_ready.verdict(prefix, tid, _run.ROOT) != "none": return True
     return False
 
 

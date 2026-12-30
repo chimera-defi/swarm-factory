@@ -408,7 +408,8 @@ def _groom_unreviewed(st, now, *, env):
         if again and (env.land_ready.standing(repo, base, br, fam, env.ROOT)[0] or len(env.land_ready.reviewed_as_is(repo, base, br, fam, env.ROOT)[0]) > 1): rec("reviewed as it is now, no land", name, br); continue   # one answer per state of the branch; a review without one is asked once more
         if again and any(review_retry_tail(f.stem, fam) for d in ("queue", "taken", "queue-merged", "queue-parked") for f in (env.ROOT / d).glob("rv-*.md") if d in ("queue", "taken") or f.stem == again): rec("review already queued or run", name, br); continue
         if not again and (env.swarm_run.review_exists(tid, repo, br) or (fam != tid and env.swarm_run.review_exists(fam, repo, br)) \
-                or any((env.ROOT / d / n).exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2") for n in (f"{pre}-{fam}.md", f"{fit_id(pre+'-', fam)}.md"))):
+                or any((env.ROOT / d / n).exists() for d in ("queue", "taken", "done", "queue-merged", "queue-parked") for pre in ("rv", "rv2") for n in (f"{pre}-{fam}.md", f"{fit_id(pre+'-', fam)}.md")
+                        if d in ("queue", "taken", "queue-merged") or env.land_ready.verdict(pre, fam, env.ROOT) != "none")):
             rec("review already queued or run", name, br); continue
         rid = again or fit_id("rv-", fam)
         _cwd = str(env.ROOT / "work" / rid) if not on_wt else str(env.ROOT / "work" / tid)

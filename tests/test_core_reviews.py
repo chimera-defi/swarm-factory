@@ -372,3 +372,14 @@ def test_review_owner_header_is_read_the_same_by_brief_reviewer_lander_and_unlan
         assert reviews.brief_review(tid, root) == "owner", tid
         assert branch._review_header(root, tid) == "owner" and branch._review_owner(root, tid), tid
         assert branch._review_owner(root, tid) and unlanded._review_owner(root, tid), tid
+
+
+def test_a_done_review_brief_without_a_verdict_does_not_block_the_branch_s_review(swarm_stack, tmp_path):
+    run, root, repo = _run(swarm_stack, tmp_path)
+    _branch(repo, "verdone", "feature")
+    (root / "done").mkdir(exist_ok=True)
+    (root / "done" / "rv-verdone.md").write_text("cwd: %s\nlane: any\nIndependent review.\n" % repo)
+    assert not run.review_exists("verdone", str(repo), "lane/verdone-swarm"), "verdict-less done review must not count"
+    (root / "out").mkdir(exist_ok=True)
+    (root / "out" / "rv-verdone.plain.log").write_text("VERDICT: land\n")
+    assert run.review_exists("verdone", str(repo), "lane/verdone-swarm"), "a verdict is the branch's review"

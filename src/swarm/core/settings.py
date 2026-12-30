@@ -418,6 +418,8 @@ LANE_SETTINGS = {
     "price_cache_read": (0.0, "Dollars per million cached input tokens."),
 }
 
+QUEUE_LOW_N = 10   # the queue floor: under it the queue_low_wake sessions are woken and tune() runs the fill duties
+
 
 def _dig(cfg, key):
     node = cfg

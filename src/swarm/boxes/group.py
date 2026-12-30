@@ -82,7 +82,9 @@ def group_claim(lane, primary, most=None):
         if len(out) >= most - 1: break
         try: task = _eligible(lane, f, key0, stuck)
         except Exception: continue
-        if not task or _run.write_targets(task): continue
+        try:
+            if not task or _run.write_targets(task): continue
+        except Exception: continue
         try: task_writes = _run.write_files(task["opts"], task["brief"])
         except Exception: continue
         if writes & task_writes: continue

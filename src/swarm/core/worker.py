@@ -514,11 +514,20 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
             note(lane, tid, "rate limit, retrying", f"in {wait}s (try {attempt + 1}/{_run.RATE_ATTEMPTS - 1})"); time.sleep(wait); attempt += 1; continue
         break
     return (text, rc, cost_cap, rate_waited, key_leaked, priv_reported, model, errs), None
+def _release_pre_group(task):
+    pre = task.pop("pre_group", None) or []
+    if pre:
+        try: _run.group_release(pre)
+        except Exception: pass
 def run(lane, task):
     """Run one taken brief: worktree/media/sandbox, prompt, offload/session/host gates, command, attempts, closing state."""
     tid = task["id"]; opts = task.get("opts") or {}; cfg = _lane_conf(lane)
-    if cancel_requested(tid): return "cancelled", "-", "-"
-    if _run.disk_low(): return "held: disk", "-", "-"
+    if cancel_requested(tid):
+        _release_pre_group(task)
+        return "cancelled", "-", "-"
+    if _run.disk_low():
+        _release_pre_group(task)
+        return "held: disk", "-", "-"
     task.setdefault("routing_version", _config.version() or None)
     cwd, tree = _run.worktree(task); task["tree"] = tree; path = tree[1] if tree else None
     task["start"] = git(path, "rev-parse", "HEAD") if tree else None
@@ -526,8 +535,12 @@ def run(lane, task):
     if shared and os.path.realpath(shared) == os.path.realpath(path): task["shared"] = shared = None
     task["shared_head"] = git(shared, "rev-parse", "HEAD") if shared else None
     task["shared_state"] = _run.shared_snapshot(shared) if shared else None; task.pop("host_reason", None)
-    if opts.get("media") and (done := media_step(lane, task, tree, cwd)): return done
-    if (done := _run.sandbox_run(lane, task, tree, cwd)): return done
+    if opts.get("media") and (done := media_step(lane, task, tree, cwd)):
+        _release_pre_group(task)
+        return done
+    if (done := _run.sandbox_run(lane, task, tree, cwd)):
+        _release_pre_group(task)
+        return done
     brief = task["brief"]; kind = _run.telemetry.brief_type(tid, brief); arms = {}
     for slot in _run.frames.conf()["templates"]:
         if slot == "job_tail": continue   # wraps the closing rules, below
@@ -542,6 +555,7 @@ def run(lane, task):
     task["template_arms"] = arms
     brief = job_prompt(framed, cwd, tree, limit, pools.LANES[lane][2], brief, fixed_tail=fixed_tail, output=opts.get("output") or "", kind=kind)
     name = opts.get("session")
+    if name: _release_pre_group(task)
     if name and not needs.available(_run.CRSS):
         task["no_retry"] = True; return "fail " + needs.session_missing(_run.CRSS), "-", "-"
     if not name and (done := _run.offload(lane, task, tree, brief, limit)): return done
@@ -686,6 +700,10 @@ def _claim_scan(lane, provider):
         now = time.time()   # taking a brief can take seconds: the spacing and the wait before the next look count from here
         if task:
             boxed = sbx or bool(task.get("box_only")) or bool(_run.offload_why(lane, task))
+            if boxed and hasattr(_run, "group_claim"):
+                try: pre = _run.group_claim(lane, task)
+                except Exception: pre = []
+                if pre: task["pre_group"] = pre
             with pools.lock: active[lane] += 1
             _run.start_due[provider] = now + max(_run.SPACING, settings.lane(_lane_conf(lane), "spacing_s"))
             if not boxed: _run.start_due["host"] = now + _run.SPACING
@@ -723,7 +741,7 @@ def _observe(lane, task):
     try: return run(lane, task)
     except _execute.CommitError as e: return "fail commit", str(e)[:160], "-"
     except Exception as e: return f"fail {e}", "-", "-"
-    finally: stop.set(); d = task.pop("_job_tmp", ""); d and shutil.rmtree(d, ignore_errors=True)
+    finally: stop.set(); _release_pre_group(task); d = task.pop("_job_tmp", ""); d and shutil.rmtree(d, ignore_errors=True)
 def _hold_backoff(task):
     n = holds[task["id"]] = holds.get(task["id"], 0) + 1
     cooling[task["id"]] = time.time() + min(1800, 300 * n)
@@ -896,6 +914,7 @@ def worker(lane):
         task = _claim(lane, provider)
         if not task: time.sleep(20); continue
         if _run.disk_low():
+            _release_pre_group(task)
             with pools.lock:
                 pools.active[lane] -= 1; _run.give_back(task, lane); holds[task["id"]] = holds.get(task["id"], 0) + 1
                 cooling[task["id"]] = time.time() + min(1800, 300 * holds[task["id"]]); note(lane, task["id"], "held: disk", "work/ below the free-space floor")

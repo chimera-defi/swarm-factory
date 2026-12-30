@@ -61,13 +61,28 @@ def _write(path, rows, cols, key=None):
 def export(path, rows):
     _write(path, rows, [*HEAD_COLS, *PULSE["telemetry"].CAUSES, *TAIL_COLS], key=lambda r: (r["day"] == "24h", r["day"], r["lane"]))
 
+def brief_review_of(T, tid):
+    """The review: header value of tid's brief in the telemetry store's checkout (owner: the owner lands it, never auto-merge)."""
+    try:
+        head = (pathlib.Path(T.ROOT) / "done" / f"{tid}.md").read_text(errors="replace").split("\n\n", 1)[0]
+    except OSError:
+        return ""
+    m = re.search(r"^review:\s*(\w+)", head, re.M)
+    return m.group(1) if m else ""
+
+
 def merged_rate(days=5, tele=None, now=None):
-    """Per UTC day: build tasks that ended ok (retries count as one task) and the share merged within 6 h, 24 h and ever, by the merge commit's own time."""
+    """Per UTC day: build tasks that ended ok (retries count as one task) and the share merged within 6 h, 24 h and ever, by the merge commit's own time.
+    Jobs that have nothing to merge are left out: landing/review helper ids (landhost-, landprep-, rv-) and briefs whose review is the owner's."""
     T = tele or PULSE["telemetry"]; now = (now or dt.datetime.now(dt.timezone.utc)).timestamp()
     base = lambda b: re.sub(r"(-(rq|cont|again|retry))+$", "", b or "")
+    helper = lambda b: bool(re.match(r"(landhost|landprep|rv2?-)", b or ""))
     done, shas, merged, by_day = {}, collections.defaultdict(list), {}, collections.defaultdict(list)
     with contextlib.closing(T.open_ro()) as con:
-        for b, end in con.execute("SELECT brief_id, ended FROM jobs WHERE success=1 AND brief_type='build' AND ended<>'' ORDER BY ended"): done.setdefault(base(b), parse_ts(end).timestamp())
+        for b, end in con.execute("SELECT brief_id, ended FROM jobs WHERE success=1 AND brief_type='build' AND ended<>'' ORDER BY ended"):
+            bb = base(b)
+            if helper(bb) or brief_review_of(T, bb) == "owner": continue
+            done.setdefault(bb, parse_ts(end).timestamp())
         for b, repo, sha in con.execute("SELECT brief_id, repo, merge_sha FROM lands WHERE basis='proof' AND merge_sha<>''"): shas[os.path.expanduser(repo or str(T.ROOT))].append((base(b), sha))
     for repo, pairs in shas.items():
         out = subprocess.run(["git", "-C", repo, "log", "--no-walk", "--ignore-missing", "--format=%H %ct", *{s for _b, s in pairs}], capture_output=True, text=True).stdout
