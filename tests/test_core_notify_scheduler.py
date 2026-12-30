@@ -13,6 +13,12 @@ import swarm.core.notify as notify          # noqa: E402
 from swarm.core import settings             # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _campaign_hold_off(monkeypatch):
+    """The repeat-notice tests pin today's re-fire delivery; the quiet-wakes hold is off unless a test asks for it."""
+    monkeypatch.setattr(settings, "SETTINGS", {**settings.SETTINGS, "ops.campaign_hold_s": (0, "")})
+
+
 def _retired_routing(tmp_path, monkeypatch, status=None):
     import json
     from swarm.core import config
@@ -879,3 +885,18 @@ def test_no_mailbox_campaign_target_is_unchanged(tmp_path, monkeypatch):
     out = notify.completion_push(now=notify.time.time() + 60)
     assert wakes == [] and posts == [], (wakes, posts)
     assert "no mailbox" in out, out
+
+
+def test_a_campaign_refire_within_the_hold_reaches_the_asker_once(tmp_path, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(settings, "SETTINGS", {**settings.SETTINGS, "ops.campaign_hold_s": (1200, "")})
+    finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
+    finish("a1", push=False); finish("a1")
+    assert len(msgs) == 1 and "a1 ok" in msgs[0]
+    finish("a2", push=False)
+    later = _time.time() + 1300
+    monkeypatch.setattr(notify.time, "time", lambda: later - 1300 + 60)
+    notify.completion_push(now=later - 1300 + 60)   # the re-fire lands inside the hold: the asker is told once
+    assert len(msgs) == 1, msgs
+    notify.completion_push(now=later)   # past the hold: the later notice carries the current totals
+    assert len(msgs) == 2 and "a2 ok" in msgs[1] and "2 job(s)" in msgs[1], msgs

@@ -67,6 +67,7 @@ def _has_key(crss, run_notice):
     return supported
 
 UNVERIFIED = "unverified"   # truthy: pasted and Enter pressed, the turn not seen yet; not delivery either, so the bus row stays unread
+LOUD_RX = re.compile(r"(?i)(?<![\w-])(?:(?:fail(?:ed)?|stuck|fix first)(?![\w-])|operator:)")   # a notice that names a failed, stuck, fix-first or operator-dropped job pastes at once
 
 def box_holds(crss, run_notice, session, msg, timeout):
     """True when msg is still unsent in the input box (a swallowed Enter): the next send then presses Enter only."""
@@ -76,7 +77,7 @@ def box_holds(crss, run_notice, session, msg, timeout):
     boxes = re.findall(r"^❯(.*?)^─", pane, re.M | re.S)
     return r.returncode == 0 and bool(boxes) and "".join(boxes[-1].rsplit("\n❯", 1)[-1].split()) == "".join(msg.split())
 
-def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, key=None):
+def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, key=None, send_now=False):
     """True delivered; UNVERIFIED pasted and Enter pressed with no turn seen yet (never resend it); False for no session command, a missing tool, a refusal, a timeout or text still in the input box (a swallowed Enter)."""
     def verdict(r):
         if r.returncode == 0: return True
@@ -84,7 +85,7 @@ def crss_send(crss, run_notice, session, msg, timeout=5, no_bus_mirror=False, ke
             return False if box_holds(crss, run_notice, session, msg, timeout) else UNVERIFIED
         return False
     if not crss: return False
-    env = {"env": {**os.environ, "CRSS_NO_BUS_MIRROR": "1"}} if no_bus_mirror else {}
+    env = {"env": {**os.environ, "CRSS_NO_BUS_MIRROR": "1", **({"CRSS_SEND_NOW": "1"} if send_now else {})}} if no_bus_mirror else ({"env": {**os.environ, "CRSS_SEND_NOW": "1"}} if send_now else {})
     argv = [crss, "send", session, msg]
     if key and _has_key(crss, run_notice):
         k = batch.clean_key(key)
@@ -124,17 +125,21 @@ def _post_ok(res):
 def _wake_ok(res):
     return (res == "ok" or res == UNVERIFIED) if isinstance(res, str) else bool(res)
 
-def _call_wake(wake, session, summary, key=None, no_bus_mirror=False):
-    try: return wake(session, summary, key=key, no_bus_mirror=no_bus_mirror)
+def _call_wake(wake, session, summary, key=None, no_bus_mirror=False, send_now=None):
+    extra = {} if send_now is None else {"send_now": send_now}
+    try: return wake(session, summary, key=key, no_bus_mirror=no_bus_mirror, **extra)
     except TypeError:
-        try: return wake(session, summary, no_bus_mirror=no_bus_mirror)
+        try: return wake(session, summary, no_bus_mirror=no_bus_mirror, **extra)
         except TypeError: return wake(session, summary)
 
-def _call_send(fn, to, msg, key=None):
-    try: return fn(to, msg, key=key)
-    except TypeError: return fn(to, msg)
+def _call_send(fn, to, msg, key=None, send_now=None):
+    extra = {} if send_now is None else {"send_now": send_now}
+    try: return fn(to, msg, key=key, **extra)
+    except TypeError:
+        try: return fn(to, msg, **extra)
+        except TypeError: return fn(to, msg)
 
-def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
+def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm", loud=False):
     """Send to each target, marking each channel so retries never repeat; wake attempts are capped, then mailed."""
     ok = True
     for t in targets:
@@ -149,7 +154,7 @@ def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm"):
             tries = int(rec.get("tries") or 0)
             if tries < MAX_WAKE_TRIES:
                 no_mirror = bool(t.get("bus_to") and rec.get("bus"))
-                res = _call_wake(wake, t["live_s"], summary, key=key, no_bus_mirror=no_mirror)
+                res = _call_wake(wake, t["live_s"], summary, key=key, no_bus_mirror=no_mirror, send_now=True if loud else None)
                 if _wake_ok(res):
                     rec["wake"] = True; rec.pop("tries", None)
                     if res != UNVERIFIED: ack_bus(rec.get("message_id", ""), t.get("bus_to") or "")   # a failed wake is retried; the bus line is never repeated; an unseen turn leaves the row for the mailbox watcher
@@ -370,7 +375,7 @@ def wake_failures(live, parked, now, ctx):
         n = int(tries.get(key) or 0)
         ok = False
         if n < MAX_WAKE_TRIES:
-            ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key))
+            ok = _wake_ok(_call_send(ctx.send_fn, live_owner, msg, key=key, send_now=True))
             if not ok: tries[key] = n + 1
         if ok or (n >= MAX_WAKE_TRIES or tries.get(key, 0) >= MAX_WAKE_TRIES):
             if not ok:
@@ -635,8 +640,8 @@ def pending_bases():
         except OSError: pass
     return out
 
-def send_crss(session, msg, no_bus_mirror=False, key=None):
-    return crss_send(CRSS, run_notice, session, msg, timeout=SEND_TIMEOUT_S, no_bus_mirror=no_bus_mirror, key=key)
+def send_crss(session, msg, no_bus_mirror=False, key=None, send_now=False):
+    return crss_send(CRSS, run_notice, session, msg, timeout=SEND_TIMEOUT_S, no_bus_mirror=no_bus_mirror, key=key, send_now=send_now)
 
 def live_match(name, live):
     if not name or not live: return None
@@ -706,9 +711,10 @@ def waits_on(root, tid, base):
                     if t.startswith("split-"): tokens.add(t[len("split-"):])
     return bool(tokens & {_base(tid), base})
 
-def _deliver(summary, key, targets, done, now, sender="swarm"):
+def _deliver(summary, key, targets, done, now, loud=None, sender="swarm"):
     """Send to each target person, marking each person/channel so retries never repeat a delivered message."""
-    return deliver(summary, key, targets, done, now, post=POST, wake=send_crss, sender=sender)
+    if loud is None: loud = bool(LOUD_RX.search(re.sub(r"(?i)\blog=\S*", "", summary or "")))
+    return deliver(summary, key, targets, done, now, post=POST, wake=send_crss, sender=sender, loud=loud)
 
 def _rv(base):
     out = []
@@ -895,6 +901,7 @@ def _completion_push(ids=None, now=None):
                 bad = bad or bool(mi and not auto and failed_m)
                 try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
                 except FileNotFoundError: member_tgt[mid] = None
+            loud_camp = bool(bad) or any(re.search(r"(?i)(?:\bstuck\b|fix first|operator:)", re.sub(r"(?i)\blog=\S*", "", l)) for l in member_line.values())
             targets, seen_who = [], set()   # (who key in the seen record, target) per recipient
             for mid in new[:18]:
                 tgt = member_tgt.get(mid)
@@ -935,14 +942,19 @@ def _completion_push(ids=None, now=None):
             base_key = nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16]
             record_done = {k: dict(v) for k, v in prev_to.items()}
             ok_all, attempted = True, False
+            hold_s = float(settings.get("ops.campaign_hold_s") or 0)
             for who, tgt in targets:
                 listed = _listed(who)
                 if not listed: continue
+                prev_rec = prev_to.get(who) or {}
+                if not loud_camp and prev_rec and (prev_rec.get("wake") or prev_rec.get("bus") or prev_rec.get("gave_up")) and prev_rec.get("at") and now - float(prev_rec["at"]) < hold_s:
+                    record_done[who] = dict(prev_rec)   # already told within the hold: the next notice carries the current totals
+                    continue
                 if _quiet_for(listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
                 # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
                 key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
                 td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
-                ok_all = _deliver(_summary(listed), key, [tgt], td, now) and ok_all
+                ok_all = _deliver(_summary(listed), key, [tgt], td, now, loud_camp) and ok_all
                 attempted = True
                 record_done[who] = td.get(tgt["who"], td.get(who, {}))
             if not attempted: continue

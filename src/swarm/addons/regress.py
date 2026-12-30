@@ -413,6 +413,9 @@ def save_alerts(root, st):
     os.replace(tmp, p)
 
 
+QUEUE_IDLE_METRICS = {"held_lanes_n", "slots_fill_pct", "fill_yield_n"}   # the queue condition itself: told once by the queue-low wake, not by regression alarms
+
+
 def send_alerts(root, now, comp, send=None, dry=False):
     """One message per flagged metric per 24h to the session routing site.regress_to names."""
     session = None
@@ -424,7 +427,7 @@ def send_alerts(root, now, comp, send=None, dry=False):
     sent = []
     for m in METRICS:
         rec = comp.get(m["name"]) or {}
-        if not rec.get("flagged"):
+        if not rec.get("flagged") or m["name"] in QUEUE_IDLE_METRICS:
             continue
         if now - st.get(m["name"], 0) < 24 * 3600:
             continue  # one message per metric per 24h: a second run stays silent

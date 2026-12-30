@@ -327,6 +327,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `ops.ready_max` | `0` | Reviewed branches waiting for two hours before an alarm; 0 is off. |
 | `ops.disk_alarm_pct` | `90` | Disk use that raises an alarm. |
 | `ops.queue_low_wake` | `[]` | Sessions woken once when fewer than ten briefs were queued for ten minutes. |
+| `ops.campaign_hold_s` | `1200` | Seconds a campaign completion notice waits before the same asker is told again; the next notice carries the current totals. |
 | `ops.timezone` | `""` | Time zone of the reports, for example Europe/Lisbon. Empty: this machine's own. |
 | `tick.daily_usd` | `10` | Dollars a day at which the pay-per-use lanes stop. |
 | `tick.promo_usd` | `null` | Dollars a day at which the promo lanes stop. Unset: no limit. |
