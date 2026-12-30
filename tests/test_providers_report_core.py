@@ -280,7 +280,7 @@ def test_north_star_prints_accuracy_and_dropped_work_guards_with_coverage(tmp_pa
     assert row["dropped_work"] == 1 and row["ended_briefs"] == 4
     line = R.north_star_lines(tmp_path, days=1, now=now, tz="UTC", tele=tele)[-1]
     assert "tok/landed work" in line and "coverage 100.0%" in line
-    assert "acc 50.0% cov 66.7%" in line and "drop 1/4 briefs" in line
+    assert "reworked 50.0% (" in line and "cov 66.7%" in line and "drop 1/4 briefs" in line
 
 
 def test_north_star_sweep_at_0100z_picks_finished_operator_zone_day(monkeypatch):

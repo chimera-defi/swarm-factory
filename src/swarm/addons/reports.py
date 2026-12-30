@@ -1000,7 +1000,7 @@ def north_star_line(r):
     Beside it, the accuracy guard (landed shas fixed/reverted within 3d, with merge_sha coverage) and dropped work (briefs ended with no success and not landed)."""
     dtok = lambda v: fmt_tokens(v, thousand_nd=0, small_nd=0)
     cov, n = r.get("tokens_recorded_pct"), r.get("briefs_landed") or 0
-    guards = f"acc {pct(r.get('accuracy_pct'))} cov {pct(r.get('accuracy_cov_pct'))} drop {r.get('dropped_work', 0)}/{r.get('ended_briefs', 0)} briefs"
+    guards = f"reworked {pct(r.get('accuracy_pct'))} (landed, then fixed or reverted; lower is better; recent days still rising) cov {pct(r.get('accuracy_cov_pct'))} drop {r.get('dropped_work', 0)}/{r.get('ended_briefs', 0)} briefs"
     if not r.get("comparable"):
         why = "no landed jobs" if not n else f"< {NORTH_STAR_MIN_COVERAGE:g}% coverage"
         return f"north {r.get('day')} n {n} coverage {pct(cov)} not comparable ({why}) | {guards}"
