@@ -75,6 +75,29 @@ def test_swarm_repo_work_files_stay_out_of_main_but_the_report_is_saved(swarm_st
     assert (root / "out" / "work-reports" / "wp" / "work" / "wp" / "report.md").read_text() == "the report\n"
 
 
+def test_a_swarm_repo_branch_that_only_touches_work_files_is_report_only(swarm_stack):
+    st = swarm_stack({"plain": lane()})
+    from swarm.core.landing import train as M
+    root = point_root(st.root, M)
+    repo = root
+    git(repo, "init", "-q", "-b", "main")
+    (repo / ".gitignore").write_text("/work/\n/out/\n/STATUS.tsv\n")
+    (repo / "a.txt").write_text("base\n")
+    git(repo, "add", ".gitignore", "a.txt")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "checkout", "-q", "-b", "lane/wp-swarm")
+    (repo / "work" / "landprep-swarm-12270203").mkdir(parents=True)
+    (repo / "work" / "landprep-swarm-12270203" / "LANDPREP_REPORT.md").write_text("the report\n")
+    git(repo, "add", "-f", "work/landprep-swarm-12270203/LANDPREP_REPORT.md")
+    git(repo, "commit", "-qm", "landprep work report")
+    git(repo, "checkout", "-q", "main")
+    add_worktree(root, repo, "wp")
+    ready(root, "wp")
+    assert M._report_only_branch(str(repo), "lane/wp-swarm", "main"), "work/ is live state in the swarm repo"
+    M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/wp-swarm").get("state") == "report-only"
+    assert "work" not in git(repo, "ls-tree", "--name-only", "main").splitlines()
+
 def test_every_eligible_branch_is_reported_even_when_unserved(swarm_stack, tmp_path):
     """A pass limited to one merge still names the branch it could not reach and why."""
     M, root, repo = _train(swarm_stack, tmp_path)

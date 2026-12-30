@@ -138,3 +138,24 @@ def test_a_stale_first_review_is_due_again_when_only_the_second_covers_head(runn
     assert run.skip_reason("rv-x", str(r), body) is None, "the stale first review is due again"
     fresh = f"Independent review of commits abc..{head} in this repo.\ncommit: {head}\n"
     assert run.skip_reason("rv2-x", str(r), fresh) == "review verdict already exists", "the fresh second review is not due again"
+
+
+def test_a_second_review_with_an_unrecorded_old_verdict_is_due_after_the_branch_moves(runner, monkeypatch):
+    run, root, r = runner
+    _rule(monkeypatch, two=True)
+    old = git(r, "rev-parse", "HEAD").strip()
+    (root / "done").mkdir(exist_ok=True)
+    (root / "done" / "rv2-x.md").write_text(f"cwd: {r}\nlane: any\nSecond review.\n")
+    (root / "out").mkdir(exist_ok=True)
+    log = root / "out" / "rv2-x.a.log"
+    log.write_text("VERDICT: land\n")
+    os.utime(log, (time.time() - 100, time.time() - 100))
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write("12:05Z\ta\trv2-x\treviewed\tland\t9s\trv2-x.a.log\n")
+    (r / "p.py").write_text("p = 2\n")
+    git(r, "add", "p.py")
+    git(r, "commit", "-qm", "second")
+    head = git(r, "rev-parse", "HEAD").strip()
+    body = f"cwd: {r}\nlane: any\ncommit: {head}\nSecond review.\n"
+    assert head != old
+    assert run.skip_reason("rv2-x", str(r), body) is None, "an old verdict with no recorded sha does not cover the new head"

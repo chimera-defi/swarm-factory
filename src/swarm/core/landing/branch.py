@@ -55,12 +55,19 @@ REPORT_PATTERN = landing_state.REPORT_PATTERN
 REPORT_FILE = landing_state.REPORT_FILE   # a report unless the build changed the file
 _REPORT_NOTE = landing_state._REPORT_NOTE  # canonical notes classifier, not monkeypatched with REPORT_FILE
 
+def _live_work(repo):
+    """True when repo is the swarm's own checkout: its work/ directory is live state, not code."""
+    root = os.environ.get("SWARM_ROOT") or getattr(_rd, "ROOT", None) or ROOT
+    return bool(root) and os.path.realpath(str(repo)) == os.path.realpath(str(root))
+
 def _report_only_branch(repo, branch, main=None, requested=(), brief=""):
     """True when the branch's diff against main changes only report/notes files, or a brief that says it writes nothing left only new
-    non-code files it never names (an edit of an existing doc, or a file the brief names, is work to land)."""
+    non-code files it never names (an edit of an existing doc, or a file the brief names, is work to land).
+    In the swarm's own repo, files under work/ are live state and count as notes."""
     main = main or _rd.base_of(repo)
-    return (landing_state.report_only_branch(repo, branch, main, REPORT_FILE, requested)
-            or bool(config.WRITES_NOTHING.search(brief or "") and landing_state.report_only_branch(repo, branch, main, landing_state.REPORT_DIFF, requested)
+    live = _live_work(repo)
+    return (landing_state.report_only_branch(repo, branch, main, REPORT_FILE, requested, live_work=live)
+            or bool(config.WRITES_NOTHING.search(brief or "") and landing_state.report_only_branch(repo, branch, main, landing_state.REPORT_DIFF, requested, live_work=live)
                     and not git(repo, "diff", "--no-renames", "--name-only", "--diff-filter=a", f"{main}...{branch}").strip()
                     and not any(pathlib.PurePath(f).stem.lower() in brief.lower() for f in git(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}").splitlines())))
 

@@ -120,11 +120,16 @@ def job_report_files(repo, branch, main, requested=()):
     return [f for f in files if JOB_REPORT.search(f) and f not in req]
 
 
-def report_only_branch(repo, branch, main, report_file=None, requested=()):
-    """True when the branch's diff against main changes only report/notes files, none of them explicitly requested by the brief."""
+def _work_state(path, live_work):
+    return bool(live_work) and (path == "work" or path.startswith("work/"))
+
+
+def report_only_branch(repo, branch, main, report_file=None, requested=(), live_work=False):
+    """True when the branch's diff against main changes only report/notes files, none of them explicitly requested by the brief.
+    live_work: this is the swarm's own repo, where work/ is live state (a job's report under work/ is not code)."""
     files = _changed_files(repo, branch, main)
     req = {_rel(p) for p in requested}
-    return bool(files) and all((report_file or REPORT_FILE).search(f) for f in files) and not any(f in req for f in files)
+    return bool(files) and all((report_file or REPORT_FILE).search(f) or _work_state(f, live_work) for f in files) and not any(f in req for f in files)
 
 
 @functools.lru_cache(maxsize=256)
@@ -134,11 +139,11 @@ def main_identities(repo, main_sha):
     return None if rc else {tuple(l.split(" ", 1)) for l in out.splitlines() if " " in l}
 
 
-def report_only_or_empty(repo, branch, main, report_file=None, requested=()):
+def report_only_or_empty(repo, branch, main, report_file=None, requested=(), live_work=False):
     """True when the branch's diff against main is empty or changes only report/notes files, none explicitly requested by the brief."""
     files = _changed_files(repo, branch, main)
     req = {_rel(p) for p in requested}
-    return files is not None and (not files or (all((report_file or REPORT_FILE).search(f) for f in files) and not any(f in req for f in files)))
+    return files is not None and (not files or (all((report_file or REPORT_FILE).search(f) or _work_state(f, live_work) for f in files) and not any(f in req for f in files)))
 
 
 def run_git(repo_dir, *args, input=None, env=None, timeout=None, text=True, errors=None, config=(), stdin=None):

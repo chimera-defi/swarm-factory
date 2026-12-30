@@ -485,7 +485,7 @@ def re_review_due(tid, cwd, body):
     if not head: return False
     own = _run.land_ready.config.review_rule()[0] and bool(REVIEW_ID.match(tid or ""))
     named, (seen, shas) = _brief.review_sha(body), _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), tid.split("-")[0] if own else "")
-    if named and seen: return bool(shas) and not any(_brief.same_commit(named, x) for x in shas)
+    if named and seen and shas: return not any(_brief.same_commit(named, x) for x in shas)
     hm, rm = re.search(r"(?m)^commit: ([0-9a-f]{40})\b", body), re.search(r"commits \w+\.\.([0-9a-f]{40}|HEAD)\b", body)
     end = ("HEAD" if rm[1] == "HEAD" else rm[1] + "^{commit}") if rm else ""
     reviewed = hm[1] if hm else (_run.git(cwd, "rev-parse", "-q", "--verify", end) or "" if end else "")

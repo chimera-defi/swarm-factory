@@ -430,7 +430,7 @@ def _rows(repos=(), skip_no_code=True):
                 _reap(ROOT, repo, br)
                 continue
             if (tid, br, repo) in tidied: continue   # nothing left to land
-        if skip_no_code and landing_state.report_only_or_empty(repo, br, base): continue   # machinery output or no-op: nothing a landing owner may merge
+        if skip_no_code and landing_state.report_only_or_empty(repo, br, base, live_work=os.path.realpath(repo) == os.path.realpath(ROOT)): continue   # machinery output or no-op: nothing a landing owner may merge
         if os.path.basename(os.path.realpath(repo)) in unowned: continue   # after the landed checks, so a finished worktree is still cleared
         vtid = job_of(ROOT, tid)   # continuations share the logical job's one review
         state = states.get(tid)
