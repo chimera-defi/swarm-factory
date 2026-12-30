@@ -318,14 +318,16 @@ def _brief_repo(root, stem):
 def _landing_sha(repo, stem):
     """The merge sha of lane/<stem>-swarm when it is on repo's main, else ''."""
     branch = proof.lane_ref(str(repo), f"lane/{stem}-swarm") or f"lane/{stem}-swarm"
+    pat = f"^Merge lane/{re.escape(stem)}-swarm"
+    sha = subprocess.run(["git", "-C", str(repo), "log", "main", "--merges", "-1", "--format=%H", f"--grep={pat}"],
+                         capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
+    if sha and _sha_on_main(repo, sha):
+        return sha
     if subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", branch, "main"],
                       capture_output=True, stdin=subprocess.DEVNULL).returncode != 0:
         return ""
-    sha = subprocess.run(["git", "-C", str(repo), "log", "main", "--merges", "-1", "--format=%H", f"--grep={stem}"],
+    sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", branch],
                          capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
-    if not sha:
-        sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", branch],
-                             capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout.strip()
     return sha if _sha_on_main(repo, sha) else ""
 
 
@@ -339,14 +341,16 @@ def fb_repair_landed(root, *, apply=False):
         if r[4] != "landed": continue
         sha = (r[10] or "").strip()
         stem = (r[5] or "").strip()
+        if not sha and re.fullmatch(r"[0-9a-fA-F]{4,40}", stem):   # legacy rows cite the sha in the brief column
+            if _sha_on_main(root, stem):
+                r[10] = stem
+                out.append((r[0], "repointed", stem))
+                continue
+            sha, stem = stem, ""
         if not stem and re.fullmatch(r"bf-[\w.-]+", sha): stem = sha
-        if not sha and re.fullmatch(r"[0-9a-f]{7,40}", stem) and _sha_on_main(root, stem):   # older rows keep the sha in the brief column
-            r[10] = stem
-            out.append((r[0], "repointed", stem))
-            continue
         repo = _brief_repo(root, stem) if stem else None
         if _sha_on_main(repo if repo and repo.exists() else root, sha): continue
-        fixed = _landing_sha(repo, stem) if repo else ""
+        fixed = _landing_sha(repo, stem) if repo else (_landing_sha(root, stem) if stem else "")
         if fixed:
             r[10] = fixed
             out.append((r[0], "repointed", fixed))
