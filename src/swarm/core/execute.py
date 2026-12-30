@@ -93,7 +93,8 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
             gk = L.get("gateway") or ""; b = pools.conc_backoff.get(gk) or 60
             pools.conc_backoff[gk] = min(300, b * 2); hold = time.time() + b
     else:
-        hold = (pools.pool_hold(L, qline) if "pool" in L else None) if box else task.get("hold")
+        hold = (pools.pool_hold(L, qline) if ("pool" in L or _run.reset_s(qline) is not None or L.get("reset")) else None) if box \
+            else (task.get("hold") if task.get("hold") is not None else (pools.pool_hold(L, qline) if (_run.reset_s(qline) is not None or L.get("reset")) else None))
     if free: hold = pools.free_reset(raw)
     elif hold and not pools.long_hold_backed(lane, hold):
         _run.note(lane, "-", f"{provider} quota line not backed by the Go meter: no long hold", qline); hold = None
@@ -113,7 +114,7 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
         paused = max(pools.paused.get(key, 0), time.time() + b); detail = f"paused {b // 60} min"
     pools.paused[key] = paused; pools.hold_causes[key] = cause; live.unlink(missing_ok=True)
     _run.note(lane, "-", f"{key} {detail}", f"{label}: {qline}")
-    if _run.pooled(lane) or lane_only or (hold and not box): pools.save_pauses()
+    pools.save_pauses()
     return lane_only
 def activity(path, git=None):
     git = git or _run.git   # a reader outside the runner passes its own

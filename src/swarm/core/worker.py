@@ -273,10 +273,14 @@ def job_local(limit, tree=None, brief="", output=""):
 def job_tail(limit, public_only=False, tree=None, brief=""):
     """The closing lines every job prompt carries: the run clock, the report/uv rules, and, on a public-only lane, the worktree guard."""
     return job_local(limit, tree, brief) + job_fixed(public_only)
-def job_prompt(framed, cwd, tree, limit, public_only, brief, fixed_tail=None, output=""):
+def job_prompt(framed, cwd, tree, limit, public_only, brief, fixed_tail=None, output="", kind=""):
     """Assemble a job prompt with fixed text first (search rules, fixed tail) and job-specific text last (brief, context, clock/path)."""
     fixed = _run.search_hygiene() + (job_fixed(public_only) if fixed_tail is None else fixed_tail)
-    return _run.routing.redact(fixed + framed + _run.frame_context(cwd, tree) + job_local(limit, tree, brief, output), pools.R)
+    text = fixed + framed + _run.frame_context(cwd, tree) + job_local(limit, tree, brief, output)
+    if kind == "review":
+        vline = _run.sr.VERDICT_LINE.strip()
+        if text.rstrip().splitlines()[-1:] != [vline]: text = text.rstrip("\n") + "\n" + vline + "\n"
+    return _run.routing.redact(text, pools.R)
 def _wrap_cmd(cmd, tool, unit=None, mem=None):
     if not tools.of(tool).checkout: return cmd
     c = ["nice", "-n", "10", *(["ionice", "-c3"] if shutil.which("ionice") else []), *cmd]
@@ -501,8 +505,12 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
         if m:
             rs = reset_s(tail); wait = (rs if rs is not None else 60) + 10
             if wait > 600 or attempt == _run.RATE_ATTEMPTS - 1:
-                now = time.time(); pools.held_at[provider] = now; pools.paused[provider] = now + wait; pools.hold_causes[provider] = "rate"
-                (ROOT / "live" / lane).unlink(missing_ok=True); note(lane, tid, "rate limit, lane paused", f"{wait}s"); rate_waited = True; break
+                now = time.time(); key = lane if quota_lane_only(task, L, lane) else provider
+                pools.held_at[key] = now; pools.paused[key] = max(pools.paused.get(key, 0), now + wait); pools.hold_causes[key] = "rate"
+                (ROOT / "live" / lane).unlink(missing_ok=True)
+                try: pools.save_pauses()
+                except Exception: pass
+                note(lane, tid, "rate limit, lane paused", f"{wait}s"); rate_waited = True; break
             note(lane, tid, "rate limit, retrying", f"in {wait}s (try {attempt + 1}/{_run.RATE_ATTEMPTS - 1})"); time.sleep(wait); attempt += 1; continue
         break
     return (text, rc, cost_cap, rate_waited, key_leaked, priv_reported, model, errs), None
@@ -532,7 +540,7 @@ def run(lane, task):
     fixed_tail, arm = _run.frames.template(tid, "job_tail", fixed_tail, lane, kind)
     if arm: arms["job_tail"] = arm
     task["template_arms"] = arms
-    brief = job_prompt(framed, cwd, tree, limit, pools.LANES[lane][2], brief, fixed_tail=fixed_tail, output=opts.get("output") or "")
+    brief = job_prompt(framed, cwd, tree, limit, pools.LANES[lane][2], brief, fixed_tail=fixed_tail, output=opts.get("output") or "", kind=kind)
     name = opts.get("session")
     if name and not needs.available(_run.CRSS):
         task["no_retry"] = True; return "fail " + needs.session_missing(_run.CRSS), "-", "-"
@@ -800,8 +808,13 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state="requeued", task_detail=review or got)
         release(); provider_requeue(lane, task, log); return
     if marker := _run.stray_marker(task, log): note(lane, tid, "warning shared-checkout-commit", marker)
+    rv_retry = (state == "ok" and base(tid).startswith("rv") and review is None and log != "-"
+                and not tid.endswith(("-retry", "-rq"))
+                and not re.search(r"\b(?:commits=[1-9]\d*|branches=[1-9])", got or ""))
     why, _res = _execute.close_job(lane, task, "reviewed" if review else state, review or got, log, start=start, duration=True,
-                                   gate=lambda: _run.accept(lane, task, state) if state == "ok" else None, settle=state == "ok" and not tid.startswith("split-"), receipt_detail=review or got, task_detail=review or got, clean_empty=got)
+                                   gate=lambda: _run.accept(lane, task, state) if state == "ok" else None, settle=state == "ok" and not tid.startswith("split-"),
+                                   row_state="requeued" if rv_retry else None, row_detail="review ended without VERDICT" if rv_retry else None,
+                                   receipt_detail=review or got, task_detail=review or got, clean_empty=got)
     _stamp_tests(lane, task)
     release(); cont_f = queue / f"{_paths.fit_id('', tid, '-cont')}.md"; target = None
     if why is not None:
@@ -816,9 +829,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         if _run.requeue_once(task, reminder):
             note(lane, tid, "requeued", "review target was absent from that checkout")
         target = done_dir
-    elif (state == "ok" and base(tid).startswith("rv") and review is None
-          and log != "-" and got.startswith("no-change")   # a review that made commits did other work: a retry would repeat it
-          and not tid.endswith(("-retry", "-rq"))):
+    elif rv_retry:   # a review that made commits did other work: a retry would repeat it
         reminder = "Your previous review ended without a VERDICT line. End your reply with a final line: VERDICT: land | fix | drop."
         if _run.requeue_once(task, reminder):
             note(lane, tid, "requeued", "review ended without VERDICT")

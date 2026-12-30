@@ -115,12 +115,29 @@ def repo_name(cwd, *, env=None):
     return os.path.basename(key or os.path.realpath(c.rstrip("/") or c)).removesuffix(".git")
 
 
+def runnable_check(repo, title, check, line=""):
+    """A runnable check for a row: its own check when it names one, a backticked runner in the row, or the repo's test suite."""
+    if CHECKABLE.search(check or ""): return check
+    m = RUNNERS.search(line or "") or RUNNERS.search(title or "")
+    if m: return m[1]
+    root = pathlib.Path(repo) if repo else None
+    if not root or not root.is_dir(): return ""
+    if any((root / f).exists() for f in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini")) or (root / "tests").is_dir() or any(root.glob("test_*.py")):
+        if (root / "uv.lock").exists() and (root / "pyproject.toml").exists(): return "uv run --frozen python -m pytest -q"
+        return "python3 -m pytest -q"
+    if (root / "package.json").exists(): return "npm test"
+    if (root / "Cargo.toml").exists(): return "cargo test"
+    if (root / "go.mod").exists(): return "go test ./..."
+    if (root / "Makefile").exists(): return "make test"
+    return ""
+
+
 def bounded(rid, title, check, line, *, env):
     """(repo, None) when the row can be a brief, else (None, why)."""
     if RECEIPT.search(line): return None, "has receipt"
     if gated(title + " " + check): return None, "gated"
-    if not CHECKABLE.search(check): return None, "no runnable check"
     repo = env.repo_of(check + " " + title)
+    if not runnable_check(repo, title, check, line): return None, "no runnable check"
     if repo and repo_name(repo, env=env) in unowned(env.sw.load()): return None, "unowned repo"
     return (repo, None) if repo else (None, "no repo")
 
@@ -554,7 +571,8 @@ def backfill(st, *, env):
                 elif not env.row_work_exists(repo, line): skipped["already passing"] += 1
                 else:
                     bid = base + time.strftime("-%m%d%H%M")
-                    if env.add_brief(bid, env.brief_text(repo, rid, title, check)): added.append(bid); direct.append(bid)
+                    ck = runnable_check(repo, title, check, line)
+                    if env.add_brief(bid, env.brief_text(repo, rid, title, ck)): added.append(bid); direct.append(bid)
         tail = (f"skipped {skipped['no runnable check']} no runnable check, {skipped['no repo']} no repo, "
                 f"{skipped['gated']} gated, {skipped['already seen']} already seen"
                 + (f", {skipped['already passing']} already passing" if skipped["already passing"] else "")) if not direct else f"{len(vague)} rows without repo/check"
