@@ -472,3 +472,28 @@ def test_fresh_status_checks_reuse_one_scan_while_STATUS_is_unchanged(swarm_stac
     with A._fresh():
         assert A._status_maps(root)[0].get("late") == "ok"
     assert calls["rows"] == 2
+
+
+def test_train_lock_busy_does_not_spend_the_cap_on_train_copies(swarm_stack):
+    root = _swarm(swarm_stack)
+    git(root, "checkout", "-q", "-b", "lane/a-train", "main")
+    git(root, "commit", "-q", "--allow-empty", "-m", "train")
+    git(root, "checkout", "-q", "main")
+    _job(root, "b")
+    with open(root / ".train.lock", "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = A.sweep(root, R={"archive": {"cap": 1}})
+    assert res["moved"] == ["lane/b-swarm"], res
+    assert res["skips"]["train-running"] >= 1 and _ref(root, "lane/a-train")
+    assert _archived(root, "lane/b-swarm")
+
+
+def test_sweep_covers_repos_found_by_tidy_not_only_the_archive_list(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    other = mkrepo(root.parent / "other")
+    _job(other, "extra")
+    _status(root, "extra")
+    monkeypatch.setattr(A, "ROOT", str(root))
+    res = A.sweep(root, R={"repos": {"workspace": str(root.parent), "safe": [str(other)]}})
+    assert "lane/extra-swarm" in res["moved"], res
+    assert _archived(other, "lane/extra-swarm")

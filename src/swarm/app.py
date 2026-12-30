@@ -65,6 +65,20 @@ def wire():
     archive._TIDY_CHANGES, archive._TIDY_GATHER = late(OPS, "tidy_changes"), late(OPS, "gather")
     archive._TIDY_READ, archive._TIDY_BUSY = late(OPS, "read"), late(OPS, "tidy_busy")
     archive._CHAIN, archive._REPORT_FILE = land_share.CHAIN, branch.REPORT_FILE
+    def _tidy_scope_repos(root, R):
+        class _Env:
+            def __init__(self): self.root = str(root)
+            def load_routing(self): return R
+            def gq(self, repo, *a):
+                import subprocess
+                try:
+                    r = subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, timeout=30)
+                except Exception:
+                    return ""
+                return (r.stdout or "").strip() if r.returncode == 0 else ""
+        try: return importlib.import_module("swarm.core.clean").tidy_repos(R, env=_Env())
+        except Exception: return []
+    archive._TIDY_REPOS = _tidy_scope_repos
 
 
 wire()

@@ -19,6 +19,7 @@ _TIDY_REAP = lambda *a, **k: None                                     # ops_loop
 _TIDY_GATHER = lambda root: {"cwds": []}                              # ops_loop.gather
 _TIDY_READ = lambda p: ""                                             # ops_loop.read
 _TIDY_BUSY = lambda *a, **k: False                                    # ops_loop.tidy_busy
+_TIDY_REPOS = lambda root, R: []                                      # wired by swarm.app to clean.tidy_repos
 CAP = 40
 _UNFINISHED = ("start", "starting", "claimed", "offload", "offloaded", "relaned", "requeued")
 _FINISHED = ("dropped", "no-change", "noop", "no_work", "stuck", "landed", "split-done", "skipped", "bad")
@@ -58,6 +59,12 @@ def _git(repo, *a):
     return out if rc == 0 else None
 
 
+def _tidy_scope_repos(root, R):
+    """The repos tidy sweeps, so a branch in any of them has the same archive path as in the archive.repos list."""
+    try: return _TIDY_REPOS(root, R)
+    except Exception: return []
+
+
 def conf(root, R=None):
     if R is None:
         try: R = _ROUTING_LOAD()
@@ -65,8 +72,13 @@ def conf(root, R=None):
     c = R.get("archive") if isinstance(R, dict) else None
     c = c if isinstance(c, dict) else {}
     # another root (a test, a copy) never inherits the configured repos: the config names live checkouts
-    more = c.get("repos") if pathlib.Path(root).resolve() == ROOT else None   # another root never inherits live configured repos
-    return [os.path.realpath(os.path.expanduser(str(x))) for x in more or [root]], int(c.get("cap", CAP)), set(map(str, settings.get("archive.keep", R)))
+    same_root = pathlib.Path(root).resolve() == pathlib.Path(ROOT).resolve()
+    more = c.get("repos") if same_root else None   # another root never inherits live configured repos
+    repos = [os.path.realpath(os.path.expanduser(str(x))) for x in more or [root]]
+    if same_root and isinstance(R, dict):
+        for repo in _tidy_scope_repos(root, R):
+            if repo not in repos: repos.append(repo)
+    return repos, int(c.get("cap", CAP)), set(map(str, settings.get("archive.keep", R)))
 
 
 def job_of(name):
@@ -612,6 +624,10 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
         if not dry:
             lock = landing_state.try_lock(root / ".archive.lock")
             if not lock: res["skips"]["sweep-running"] += 1; return res
+            if trains:
+                tf = landing_state.try_lock(root / ".train.lock")
+                if tf is not None: tf.close()
+                else: trains = False   # a running train would skip every -train move below; do not spend the cap on them
         lists, stayed = {}, collections.Counter()
         for repo in repos:
             if _git(repo, "rev-parse", "--git-dir") is None: continue
