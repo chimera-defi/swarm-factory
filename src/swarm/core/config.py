@@ -740,7 +740,8 @@ ALREADY_DONE_TEXT = re.compile(
 VERDICT_BRIEF_TEXT = re.compile(
     r"(?i)(read-only outside this worktree|change nothing and end with a verdict"
     r"|verdict (?:under|at most|of at most|in at most) \d+ lines|receipts that hold or fail"
-    r"|verify the receipt is still on main)")
+    r"|verify the receipt is still on main|\bverdict\b[^\n]{0,15}\(?\s*max(?:imum)?\s+\d+\s+lines?"
+    r"|first line\s+verdict:\s*land\s*\|\s*drop)")
 
 REPORT_OUTPUT_ASK = re.compile(
     r"(?i)\b(?:report|output|verdict)\b[^\n]{0,60}(?:\b(?:at most|under|in at most|of at most|of|in|within|max(?:imum)?)\b[^\n]{0,15}(?:\d+|N)\s+lines?"
@@ -748,10 +749,17 @@ REPORT_OUTPUT_ASK = re.compile(
     r"|\b(?:final|answer|verdict|message|report|output)\b[^\n]{0,30}\bone line per (?:row|branch|item)\b")
 COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
 NEGATED_COMMIT = re.compile(r"(?i)(?:\b(?:could not|couldn't|cannot|can't|did not|didn't|failed to|unable to|not|never)\b[^\n]{0,25}\bcommit(?:ted)?\b|\bno commit(?:ted)?\b)")
+NO_COMMIT_BRIEF = re.compile(r"(?i)(?:\bno commit(?:ted)?\b|\b(?:do not|don't|never)\s+commit\b|\bwithout\s+commit(?:ting)?\b)")
 CRASH_ENDING = re.compile(r"(?i)(?:\bcrashed\b|^\s*(?:error|fatal|traceback|exception)\s*:|\b(?:box|agent|job)\s+error\b|\b(?:timed|time)\s*out\b)", re.M)
 
 
 VERDICT_GIVEN = re.compile(r"(?im)(?:\bverdict\b|^[^\w\n]*(?:holds?|regressed)\b)")
+
+
+def _closing(text):
+    """The last few non-blank lines of a job's final message, where its own outcome sits, not quoted earlier checks."""
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    return "\n".join(lines[-3:])
 
 
 def verdict_answer(brief, log_text):
@@ -759,7 +767,7 @@ def verdict_answer(brief, log_text):
     job's last message gives one: that is the answer, not a lane no-op. An empty or crashed ending is not an answer."""
     if not VERDICT_BRIEF_TEXT.search(brief or "") or re.search(r"(?m)^Do these \d+ briefs in order", brief): return False   # a merged brief holds other jobs too
     final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if not l.startswith("box-"))
-    return bool(final) and not CRASH_ENDING.search(final) and bool(VERDICT_GIVEN.search(final))
+    return bool(final) and not CRASH_ENDING.search(_closing(final)) and bool(VERDICT_GIVEN.search(final))
 
 
 NOT_FOUND_TEXT = re.compile(r"(?i)\b(?:could\s*not find|couldn't find|cannot find|can't find|unable to find|blocked|no host data)\b")
@@ -813,8 +821,9 @@ def output_answer(brief, log_text=""):
     if not REPORT_OUTPUT_ASK.search(brief or ""): return False
     if verdict_answer(brief, log_text): return True
     final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if l.strip() and not l.startswith("box-"))
-    if not final or CRASH_ENDING.search(final) or NEGATED_COMMIT.search(final): return False
-    return bool(COMMIT_GIVEN.search(final))
+    if not final or CRASH_ENDING.search(_closing(final)): return False
+    if NEGATED_COMMIT.search(final) and not NO_COMMIT_BRIEF.search(brief or ""): return False
+    return bool(COMMIT_GIVEN.search(final) or (NO_COMMIT_BRIEF.search(brief or "") and len(final.splitlines()) >= 2))
 
 
 def rulings_wanted(jid, brief):

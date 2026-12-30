@@ -66,3 +66,52 @@ def test_report_output_and_verdict_brief_answers_are_not_lane_noops(swarm_stack,
     (root / "out" / f"{jid}.free.log").write_text("The old parser holds the same output.\n")
     assert run.build_noop({"id": jid, "brief": VERDICT, "cwd": "/w/repo", "opts": {}}, "no-change", f"{jid}.free.log") is True
     assert T.ok_noop_row(jid, VERDICT, log_text="The old parser holds the same output.\n") is True
+
+
+def test_no_commit_verdict_and_report_answers_are_not_lane_noops(swarm_stack):
+    """A no-commit brief that asks for a bounded verdict/report is answered by its final text; a quoted check timeout
+    inside that answer is not a crash ending, while a real crash ending and a bare prose hold stay lane noops."""
+    stack = swarm_stack({"free": lane(cap=3)})
+    root = stack.root
+    run = stack.load("run")
+    from swarm.core import telemetry as T
+    point_root(root, run); point_root(root, T)
+
+    no_commit = ("Refresh the draft. Write ONE new file, /tmp/draft.md. Edit nothing else. No commit.\n"
+                 "VERDICT (max 20 lines): path and sha256, values checked.\n")
+    verdict_answer_log = "VERDICT\n1. File: /tmp/draft.md; sha256 abc; 12 lines.\n2. 245 checks, 0 mismatches.\n"
+    retry_log = ("File: `/tmp/draft.md`\nSHA-256: `abc`\nCheck: `python3 verify.py`\n"
+                 "Result: 245 checks, 0 mismatches.\nNo commit, per the explicit brief.\n")
+    astra = ("Codex is off. Leave others' uncommitted files as they are: do not commit, stash or revert them.\n"
+             "Output: verdict under 20 lines (pass/fail per check with the command), defects with file:line.\n")
+    astra_log = ("The checks ran.\n`crossings.py` failed at its first step: `systole start` timed out after 140 seconds.\n"
+                 "Verdict: partial pass, crossings blocked by the host, no defects found.\n"
+                 "**Defects with file:line:** none reproduced.\n**Usable outcome:** the report above.\n")
+    drain = ("Drain unlanded branch lane/x-swarm. First check whether main already has its work; if so say drop "
+             "with the main sha. First line VERDICT: land|drop with the reason.\n")
+    drain_log = "VERDICT: drop — main already has the lane's work.\n"
+    accepted = {
+        "st-ye-verdict": (no_commit, verdict_answer_log),
+        "st-ye-retry": (no_commit, retry_log),
+        "astra-blocked": (astra, astra_log),
+        "drain-already": (drain, drain_log),
+    }
+    for jid, (brief, log) in accepted.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+        assert run.build_noop(task, "no-change", f"{jid}.free.log") is False, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is False, jid
+
+    rejected = {
+        "st-ye-crash": (no_commit, "Error: box crashed before commit\n"),
+        "astra-crash": (astra, "Error: box crashed before commit\n"),
+        "verdict-prose": (VERDICT, "The old parser holds the same output.\n"),
+        "build-empty": ("Deliver Foundry.h and return a verdict up to 18 lines.\n", ""),
+    }
+    for jid, (brief, log) in rejected.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+        assert run.build_noop(task, "no-change", f"{jid}.free.log") is True, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is True, jid
