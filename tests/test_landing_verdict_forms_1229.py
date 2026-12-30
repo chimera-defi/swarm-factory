@@ -59,3 +59,34 @@ def test_a_negated_or_conditional_review_never_reads_as_land(log):
     assert ready.parse_verdict(log) == "drop"          # never auto-land
     assert landing_review.review_outcome(log)[0] in ("fix", "drop")
     assert ready.review_outcome(log)[0] == "drop"
+
+
+@pytest.mark.parametrize("log", [
+    "VERDICT: land — both fixes reproduce as real misses on base c65b9afd64, whole touched file passes on HEAD, "
+    "old-vs-new grids move answers only missed→caught with no caught→ignored regression, merge clean; commands: `pytest -q`.\n",
+    "VERDICT: land, report-only audit diff with no code change and no visible defect; nothing runnable from the diff, tests untested here.\n",
+    "VERDICT: land — report is accurate after the gzip-number fix; verified with `node measure.mjs`.\n",
+    "VERDICT: land. The change is data and docs only, the touched tests pass, and main is an ancestor, so the merge reverts nothing.\n",
+    "VERDICT: land -- requested changes present and Python-verified; no defect proven.\n",
+])
+def test_incidental_only_after_before_words_do_not_turn_a_land_into_a_fix(log):
+    assert ready.parse_verdict(log) == "land"
+    assert ready.review_outcome(log)[0] == "land"
+    assert ready.wants_fix(log) is False
+
+
+def test_review_fixes_does_not_queue_a_fix_for_prose_only_land(tmp_path):
+    import types
+    from swarm.addons import operator
+    out = tmp_path / "out"
+    out.mkdir()
+    log = out / "rv-demo.prime.log"
+    log.write_text("VERDICT: land — old-vs-new grids move answers only missed→caught with no caught→ignored regression, merge clean; commands run.\n")
+    queued = []
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, FIX_DAYS=7, FIX_PER_RUN=6,
+        land_ready=types.SimpleNamespace(dropped_branches=lambda root: set(), wants_fix=ready.wants_fix, review_outcome=ready.review_outcome),
+        add_brief=lambda *a: queued.append(a) or True,
+    )
+    assert operator.review_fixes({}, now=log.stat().st_mtime + 1, env=env) == ""
+    assert queued == []
