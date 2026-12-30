@@ -220,7 +220,7 @@ The example config has no `landing` block. Without one, swarm merges only into i
 | `tests` | Test command per repo name or path. Without one, swarm picks tests from the changed files. |
 | `pr_only` | Repos that are never merged locally. Branches are prepared for you to open a pull request. |
 | `local_auto` | Directories whose repos with no git remote may be merged. |
-| `per_tick` | Most branches handled per repo in one pass. |
+| `per_tick` | Branches of one repo tested in one landing pass. |
 | `pass_budget_s` | Time budget for one pass. |
 | `hold` | List of `{repo, owner, until, why}` entries that pause landing. |
 | `one_resolver_per_repo` | `true` (default): at most one conflict resolver job at a time per repo; other conflicts wait. `false`: queue one for each conflicting branch. |
