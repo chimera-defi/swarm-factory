@@ -412,7 +412,8 @@ def _groom_unreviewed(st, now, *, env):
             rec("review already queued or run", name, br); continue
         rid = again or fit_id("rv-", fam)
         _cwd = str(env.ROOT / "work" / rid) if not on_wt else str(env.ROOT / "work" / tid)
-        if env.review_id_collision(env.ROOT, rid, _cwd, repo):
+        collision = getattr(env, "review_id_collision", None)
+        if collision and collision(env.ROOT, rid, _cwd, repo):
             rec("review id collides across repos", name, br); continue
         mb = env.git(repo, "merge-base", base, br)
         if not mb or not env.swarm_run.reviewable_diff(path, mb, head, fam): rec("no code to review", name, br); continue

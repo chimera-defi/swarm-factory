@@ -511,3 +511,31 @@ def test_a_token_only_pause_row_keeps_the_start_for_the_next_terminal():
     held, ok = rows
     assert held[4] == t0 + dt.timedelta(minutes=1) and held[8] == [], "a pause row is not its own evidence"
     assert ok[2] and ok[3] == t0, "the later terminal still pairs with the held attempt's start"
+
+
+def test_repair_undated_keeps_a_duplicate_old_row(tmp_path, monkeypatch):
+    """f1223-11: the repair never deletes a job row, not even a duplicate old one whose re-dated id already exists."""
+    root = build(tmp_path)
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write("11:50Z\tfw\tdup\tok\tno-change\t300s\tdup.fw.log\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    log = root / "out" / "dup.fw.log"
+    log.write_text("done\n")
+    epoch = dt.datetime(2026, 12, 20, 11, 5, tzinfo=dt.timezone.utc).timestamp()
+    os.utime(log, (epoch, epoch))
+    old_id = "dup|fw|2026-12-20T11:50Z"
+    new_id = "dup|fw|2026-12-20T11:05Z"
+    con = T.connect()
+    con.execute("INSERT INTO jobs (id, job, lane, ok) VALUES (?,?,?,1)", (old_id, "dup", "fw"))
+    con.execute("INSERT INTO jobs (id, job, lane, ok) VALUES (?,?,?,1)", (new_id, "dup", "fw"))
+    con.commit()
+    con.close()
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        telemetry_ingest._repair_undated(con, NOW)
+        con.commit()
+        left = con.execute("SELECT id FROM jobs ORDER BY id").fetchall()
+    finally:
+        con.close()
+    assert sorted(x[0] for x in left) == sorted([old_id, new_id]), left

@@ -478,7 +478,12 @@ def save_table(root, cfg=None):
     try:
         cfg = cfg if cfg is not None else config.load().get("landing", {})
         got = rows(listed_repos(cfg, root))
-        landing_state.ready_path(root).write_text("".join("\t".join(str(x) for x in r[:7]) + "\n" for r in got))
+        holds = restack._active_holds(cfg.get("hold"), time.time())
+        held = [r for r in got if restack._covers(cfg.get("land_skip"), r[7]) or os.path.realpath(r[7]) in holds]
+        got = [r for r in got if r not in held]
+        text = "".join("\t".join(str(x) for x in r[:7]) + "\n" for r in got)
+        if held: text += f"# held (nothing may land): {len(held)}\n"
+        landing_state.ready_path(root).write_text(text)
         return len(got)
     finally:
         globals()["ROOT"], globals()["LANDED_F"], globals()["LANDED"] = old

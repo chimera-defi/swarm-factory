@@ -1467,11 +1467,12 @@ def cmd_land(a):
         if getattr(a, "dry", False):
             if as_json: print(json.dumps({"id": tid, "branch": br, "base": base, "state": "dry", "diff": diff}))
             return
-    out = subprocess.run(_swarm("land-ready"), capture_output=True, text=True).stdout
-    ready_path(ROOT).write_text(out)
-    nready = sum(1 for l in out.splitlines() if l.endswith("READY") or "\tREADY\t" in l)
-    if as_json: print(json.dumps({"state": "ok", "ready": nready, "rows": len(out.splitlines()), **({"id": tid} if tid else {})}))
-    else: print(f"LAND_READY: {nready} READY of {len(out.splitlines())} branches")
+    _ready.save_table(ROOT)
+    out = ready_path(ROOT).read_text(errors="replace")
+    rows = [l for l in out.splitlines() if "\t" in l]
+    nready = sum(1 for l in rows if l.endswith("READY") or "\tREADY\t" in l)
+    if as_json: print(json.dumps({"state": "ok", "ready": nready, "rows": len(rows), **({"id": tid} if tid else {})}))
+    else: print(f"LAND_READY: {nready} READY of {len(rows)} branches")
 
 def cmd_nudge(a):
     as_json = bool(getattr(a, "json", False))

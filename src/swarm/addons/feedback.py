@@ -340,6 +340,10 @@ def fb_repair_landed(root, *, apply=False):
         sha = (r[10] or "").strip()
         stem = (r[5] or "").strip()
         if not stem and re.fullmatch(r"bf-[\w.-]+", sha): stem = sha
+        if not sha and re.fullmatch(r"[0-9a-f]{7,40}", stem) and _sha_on_main(root, stem):   # older rows keep the sha in the brief column
+            r[10] = stem
+            out.append((r[0], "repointed", stem))
+            continue
         repo = _brief_repo(root, stem) if stem else None
         if _sha_on_main(repo if repo and repo.exists() else root, sha): continue
         fixed = _landing_sha(repo, stem) if repo else ""

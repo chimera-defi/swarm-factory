@@ -394,13 +394,26 @@ def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=N
                 print(f"box snapshot: bundle snapshot failed, full pack fallback: {type(e).__name__}: {why}", file=sys.stderr, flush=True)
                 tar, bs = pathlib.Path(snap.name) / "snap.tgz", None
                 repo = pathlib.Path(snap.name) / "repo"
-                subprocess.run(["git", "init", "-q", "-b", "swarm-snapshot", str(repo)], capture_output=True, check=True)
+                try:
+                    subprocess.run(["git", "init", "-q", "-b", "swarm-snapshot", str(repo)], capture_output=True, check=True)
+                except subprocess.CalledProcessError as e:
+                    print(f"box snapshot: git init failed: {secrets.scrub((e.stderr or b'').decode(errors='replace')[-400:])}", file=sys.stderr, flush=True); raise
                 uri = pathlib.Path(tree_path).resolve().as_uri()
                 pull = ["git", "-C", str(repo), "fetch", "-q", "--upload-pack", "git -c pack.threads=2 upload-pack", "--no-tags", uri]
-                subprocess.run([*pull, "HEAD:refs/swarm/head"], capture_output=True, check=True)
+                try:
+                    subprocess.run([*pull, "HEAD:refs/swarm/head"], capture_output=True, check=True)
+                except subprocess.CalledProcessError as e:
+                    print(f"box snapshot: fetch HEAD failed: {secrets.scrub((e.stderr or b'').decode(errors='replace')[-400:])}", file=sys.stderr, flush=True); raise
                 refs = [f"refs/heads/{x}:refs/heads/{x}" for x in dict.fromkeys(("main", "master", *branches)) if _has(tree_path, f"refs/heads/{x}")]
-                if refs: subprocess.run([*pull, *refs], capture_output=True, check=True)
-                subprocess.run(["tar", "cf", str(tar), "-C", str(repo), ".git"], capture_output=True, check=True)
+                if refs:
+                    try:
+                        subprocess.run([*pull, *refs], capture_output=True, check=True)
+                    except subprocess.CalledProcessError as e:
+                        print(f"box snapshot: fetch refs failed: {secrets.scrub((e.stderr or b'').decode(errors='replace')[-400:])}", file=sys.stderr, flush=True); raise
+                try:
+                    subprocess.run(["tar", "cf", str(tar), "-C", str(repo), ".git"], capture_output=True, check=True)
+                except subprocess.CalledProcessError as e:
+                    print(f"box snapshot: tar failed: {secrets.scrub((e.stderr or b'').decode(errors='replace')[-400:])}", file=sys.stderr, flush=True); raise
                 big = tar.stat().st_size > getattr(b, "CACHE_MIN", 0); kind = "full"
         elif cap is None:
             tar = pathlib.Path(snap.name) / "snap.tgz"

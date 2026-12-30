@@ -13,7 +13,7 @@ UNREADABLE = "unreadable"
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _HEAD = re.compile(r"(?i)^[\s*_`#>-]*(?:(?:final|review|overall)\s+)?VERDICT\b")
 _BARE = re.compile(r"(?i)^[\s*_`#>]*(land|fix first|fix|do not land)[.*_`\s]*$")
-_TAIL = re.compile(r"""(?i)^[^"'()=/\\]*\bverdict\s*:""")
+_TAIL = re.compile(r"""(?i)^[^"'()=/\\]*\bverdict\s*:[\s*_`]*(?:\*\*|__)?(?:[\w'-]+\s+){0,3}?(?:land|fix|drop)(?:\*\*|__)?(?=[\s*_`]*(?:$|[\u2014\u2013:.,;!(]))""")
 _UP = re.compile(r"""(?i)^[\s*_`#>\-]*(?:\*\*|__)?(LAND|FIX)(?:\*\*|__)?(?=\s*(?:$|[\u2014\u2013:.,!\-]|\s+`?[0-9a-f]{7,40}\b))""")
 _LOW = re.compile(r"""(?i)^[\s*_`#>\-]*(?:\*\*|__)?(land|fix)(?:\*\*|__)?(?=\s*(?:[\u2014\u2013]|\s+`?[0-9a-f]{7,40}\b))""")
 _PASS = re.compile(r"""(?i)^[\s*_`#>\-]*(?:\*\*)?PASS(?:\*\*)?\b[\s:,\-]*`?[0-9a-f]{7,40}\b""")

@@ -231,6 +231,10 @@ def _hold_for(holds, repo, branch):
         if h := holds.get((rp, b)): return h
     return None
 
+def _covers(xs, repo):
+    """A routing list entry may be a basename or a path; compare repos by real canonical path."""
+    real, base = os.path.realpath(repo), os.path.basename(os.path.realpath(repo))
+    return any((s := os.path.expanduser(str(x))) == base or os.path.realpath(s) == real for x in ([xs] if isinstance(xs, (str, os.PathLike)) else xs or []))
 def _active_holds(entries, now):
     """The holds that still stand, {realpath: {owner, why, until}} plus {(realpath, branch): {...}} for
     entries naming a branch (that branch and its rv branch only). A structured entry {repo, owner, until, why[, branch]}

@@ -1212,13 +1212,13 @@ def _seed_plan_hist(con, lanes, now):
                     (lane, ts or "1970-01-01T00:00Z", m["provider_key"], m["route"], "plan", m["model"], float(usd), period, m["tool"], m["active"], source or "plan"))
 
 def _repair_undated(con, now):
-    """Replace jobs rows old ingest dated by guessed clock age for undated STATUS: re-derive from out log mtime where it exists, keep the row when the log is gone, and drop a duplicate only once the new id exists."""
+    """Replace jobs rows old ingest dated by guessed clock age for undated STATUS: re-derive from out log mtime where it exists, keep the row when the log is gone, and leave a duplicate old row alone: the repair never deletes a job row."""
     raw, sr = [l.split("\t") for l in _read_status().splitlines()], _T["sr"]
     if not raw: return
     raw = [r + [""] * (7 - len(r)) for r in raw if len(r) > 3 and (sr.ts_epoch(r[0]) is not None or sr.ts_minute(r[0]) is not None) and r[1] not in ("host", "go")]
     try: ages = _history.ages(raw, now)
     except Exception: ages = []
-    t0, repairs, drops = now.replace(second=0, microsecond=0), [], []
+    t0, repairs = now.replace(second=0, microsecond=0), []
     for r, age in zip(raw, ages):
         ep, _md, cells = sr.row_stamp(r)
         job = cells[2] if len(cells) > 2 else ""
@@ -1231,12 +1231,10 @@ def _repair_undated(con, now):
             old_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (old_id,)).fetchone()
             new_exists = con.execute("SELECT 1 FROM jobs WHERE id=?", (new_id,)).fetchone()
             if old_exists and not new_exists: repairs.append((new_id, old_id))
-            elif old_exists and new_exists: drops.append(old_id)
     for new_id, old_id in repairs:
         con.execute("UPDATE jobs SET id=? WHERE id=?", (new_id, old_id))   # preserve rows older than a 72 h ingest window
         con.execute("UPDATE OR IGNORE job_settings SET id=? WHERE id=?", (new_id, old_id))
         con.execute("UPDATE OR IGNORE job_submitters SET id=? WHERE id=?", (new_id, old_id))
-    for old_id in drops: con.execute("DELETE FROM jobs WHERE id=?", (old_id,))
 
 def _dedupe_failures(con):
     """One-off collapse of existing twin failures rows: same job, lane and cause within 3 minutes, newest kept."""

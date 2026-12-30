@@ -63,6 +63,15 @@ def test_a_landed_row_is_repointed_at_the_merge_sha_of_its_brief(tmp_path):
     assert feedback.fb_repair_landed(root, apply=True) == []
 
 
+def test_a_landed_row_with_its_sha_in_the_brief_column_keeps_landed(tmp_path):
+    root = _root(tmp_path)
+    head = _git(root, "rev-parse", "HEAD")
+    (root / "FEEDBACK.tsv").write_text("\t".join(_row("3925de", brief=head)[:9]) + "\n")
+    assert [(k, act) for k, act, _ in feedback.fb_repair_landed(root, apply=True)] == [("3925de", "repointed")]
+    row = feedback.read_rows(root)[0]
+    assert row[4] == "landed" and row[10] == head
+
+
 def test_dry_run_reports_and_writes_nothing(tmp_path):
     root = _root(tmp_path)
     (root / "FEEDBACK.tsv").write_text("\t".join(_row("cd34ef", sha="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")) + "\n")

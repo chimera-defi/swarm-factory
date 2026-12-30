@@ -518,7 +518,7 @@ def test_fb_set_never_rewrites_a_closed_row_and_drafting_skips_swarm_ops_alarm_r
     marked = []
     env2 = types.SimpleNamespace(
         ROOT=tmp_path, DRY=False, DRAFTS=drafts, QUALITY="", GATED=fb.re.compile(r"$^"),
-        fb=types.SimpleNamespace(read_rows=lambda r: [["ab12cd", "2026-12-23T00:00Z", "swarm-ops", "bug", "new", "", "", "1", "foo swarm"]], TERMINAL=fb.TERMINAL, age_days=fb.age_days),
+        fb=types.SimpleNamespace(read_rows=lambda r: [["ab12cd", time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), "swarm-ops", "bug", "new", "", "", "1", "foo swarm"]], TERMINAL=fb.TERMINAL, age_days=fb.age_days),
         read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
         status_file=lambda r: r / "STATUS.tsv", landed_file=lambda r: r / "landed.txt",
         fb_brief_keys=lambda r: {}, swarm=lambda *a: (0, ""), fb_pick_rows=lambda r, b: [],

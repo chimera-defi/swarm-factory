@@ -147,3 +147,18 @@ def test_a_branch_renamed_out_of_lane_is_not_a_landing_row(tmp_path, monkeypatch
     monkeypatch.setattr(ready.config, "unowned", lambda: set())
     names = {r[1] for r in ready.rows([str(repo)])}
     assert "feature/zz" not in names
+
+
+def test_save_table_leaves_out_repos_nothing_may_land(tmp_path, monkeypatch):
+    """f1223-14: land_skip and operator-hold repos leave READY and count as held, not as waiting branches."""
+    repo = mkrepo(tmp_path / "repo")
+    fake = [("repo", "lane/x-swarm", "1", "land", "none", "READY", "", str(repo), "x")]
+    monkeypatch.setattr(ready, "rows", lambda repos, skip_no_code=True: fake)
+    root = tmp_path / "root"
+    root.mkdir()
+    ready.save_table(root, {"land_skip": [str(repo)]})
+    text = (root / "LAND_READY.tsv").read_text()
+    assert "READY" not in text and "# held (nothing may land): 1" in text, text
+    ready.save_table(root, {})
+    text = (root / "LAND_READY.tsv").read_text()
+    assert "READY" in text and "# held" not in text, text

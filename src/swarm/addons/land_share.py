@@ -2,6 +2,7 @@
 import collections, contextlib, datetime as dt, functools, os, pathlib, re, shutil
 from swarm.core import telemetry as T
 from swarm.core.landing import archive, branch as land_branch, proof as lp, ready
+from swarm.core.landing.restack import _covers
 from swarm.core.paths import ROOT
 from swarm.addons import reports as RPT
 from swarm.core import brief as brief_core, config, history, settings
@@ -55,10 +56,6 @@ def repo_of(root, job):
         if cwd and os.path.isdir(os.path.expanduser(cwd)) and (got := checkout(os.path.expanduser(cwd))): return got
     return None
 main_ref = lambda repo: next((b for b in ("main", "master") if git(repo, "rev-parse", "-q", "--verify", b)), "")
-def _covers(xs, repo):
-    """A routing list entry may be a basename or a path; compare repos by real canonical path."""
-    real, base = os.path.realpath(repo), os.path.basename(os.path.realpath(repo))
-    return any((s := os.path.expanduser(str(x))) == base or os.path.realpath(s) == real for x in ([xs] if isinstance(xs, (str, os.PathLike)) else xs or []))
 def _visibility(repo, conf):
     return next((k for k in ("public", "safe", "private") if isinstance(repos := conf.get("repos") if isinstance(conf, dict) else {}, dict) and _covers(repos.get(k), repo)), "")
 def policy(repo, landing, conf, now):
