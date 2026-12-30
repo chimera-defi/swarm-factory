@@ -623,6 +623,8 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
             ref = shlex.quote(f"refs/heads/{branch}")
             safe_ref_diff = _safe_diff(tid, EXCL, ref)
             since = (f"git diff --cached --binary HEAD {EXCL} > {TMP}/{tid}.wip && (export GIT_INDEX_FILE={TMP}/{tid}.idx; git read-tree {ref} || exit 1; if [ -s {TMP}/{tid}.wip ] && ! git apply --cached --3way {TMP}/{tid}.wip >/dev/null 2>&1; then git read-tree {ref}; {safe_ref_diff}; exit 1; fi; {safe_ref_diff})")
+        if drs(did, f"test -d {shlex.quote(w)} && test -f {TMP}/{tid}.log && echo '<<<ok>>>' || echo '<<<no>>>'", 60)[1].strip() != "ok":
+            raise RuntimeError("box lost the run's output: the job, or a test it ran, cleaned /tmp or killed the run")
         out = drs(did, f"cd {w} && {{ rm -f .git/index.lock; git add -A && {since}; }} 2>{TMP}/{tid}.err; st=$?; tar czf {TMP}/{tid}.files.tgz {collect or '--files-from /dev/null'} 2>/dev/null; P={TMP}/{tid}.patch; F={TMP}/{tid}.files.tgz; if [ $(cat $P $F | wc -c) -le {INLINE if hasattr(b, 'release') else 12_000} ]; then echo \"<<<$st|$(base64 -w0 $P)|$(base64 -w0 $F)>>>\"; else tar cf {TMP}/{tid}.both.tar $P $F 2>/dev/null; echo \"<<<$st>>>\"; fi", 500)[1]
         out, *inline = out.strip().split("|")
         if out != "0" and not from_job:
