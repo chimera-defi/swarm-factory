@@ -1041,9 +1041,11 @@ def _tidy_pack_out(run, ctx, out, out_cut, old_cut):
     by_day = {}
     for p in sorted(out.iterdir()):
         if p.name.endswith((".log", ".session.json")) and p.is_file() and not p.is_symlink():
-            mt, jid, size = p.stat().st_mtime, p.name.split(".", 1)[0], p.stat().st_size
+            st = p.stat()
+            mt, jid, size = st.st_mtime, p.name.split(".", 1)[0], st.st_size
         elif p.name.endswith(".files") and p.is_dir() and not p.is_symlink():
-            mt, jid, size = p.stat().st_mtime, p.name[:-6].split(".", 1)[0], 0
+            st = p.stat()
+            mt, jid, size = st.st_mtime, p.name[:-6].split(".", 1)[0], 0
             if mt < out_cut: mt, size = max(env.newest(p), mt), env.du(p)   # a recent folder stays whatever its size: not measured
         else: continue
         if p in keep_fail: run.keep("failure log (last 200)", p, size); continue
@@ -1259,12 +1261,13 @@ def tidy(st, dry=None, conf=None, now=None, env=None):
     conf = tidy_conf(conf, env)
     lock_f = None
     if not dry:
+        pr = _tidy_pressure(conf, env)   # one disk read for the gate checks below, not one per check
         if st.get("swept") is not None and now - float(st["swept"]) < SWEEP_EVERY:
-            if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not _tidy_pressure(conf, env)[2]: return "not due"
+            if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not pr[2]: return "not due"
         try: load5 = float(os.getloadavg()[1])
         except (OSError, AttributeError): load5 = 0.0
         load_max = float(conf.get("load_max") or 0.7 * (os.cpu_count() or 1))
-        if load5 >= load_max and not _tidy_pressure(conf, env)[2]:
+        if load5 >= load_max and not pr[2]:
             return f"skipped: 5m load {load5:.1f} >= {load_max:g}, retry next tick"
         lock_f = open(env.root / ".tidy.lock", "a+")
         try: fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)

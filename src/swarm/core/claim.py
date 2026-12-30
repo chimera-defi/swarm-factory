@@ -787,11 +787,12 @@ def _rv_commit(repo, commit):
 
 def _rv_candidates(cwd, repo):
     """Repos a review's named commit may live in, canonical repo first: the header repo and cwd, the repo behind each worktree, its main checkout."""
-    out = []
+    out, seen = [], set()
     def add(p):
         if not p: return
         p = os.path.expanduser(str(p).strip())
-        if not p: return
+        if not p or p in seen: return
+        seen.add(p)
         canon = ""
         if os.path.isdir(p):
             common = _git(p, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -810,6 +811,18 @@ def _rv_candidates(cwd, repo):
                     if c:
                         c = c.rstrip("/")
                         add_raw(os.path.realpath(os.path.dirname(c) if os.path.basename(c) == ".git" else c))
+                    break
+            job, work = os.path.basename(p), pathlib.Path(p).parent
+            if job and work.name == "work" and _run is not None:
+                root = work.parent
+                for d in ("done", "queue-merged", "taken", "queue", "queue-parked"):
+                    bf = root / d / f"{job}.md"
+                    if not bf.exists(): continue
+                    try: text = _run._read_brief_cached(bf)[0]
+                    except Exception: continue
+                    for k in ("repo", "cwd"):
+                        m = re.search(rf"(?m)^{k}:\s*(.+?)\s*$", text)
+                        if m: add(m.group(1).strip())
                     break
         if canon: add_raw(canon)
         add_raw(os.path.realpath(p) if os.path.isdir(p) else p)

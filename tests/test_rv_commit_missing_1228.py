@@ -69,6 +69,24 @@ def test_a_review_queued_for_a_commit_in_the_parent_repo_is_taken(swarm_stack, t
     assert task["cwd"] == str(repo) and task["opts"]["at"] == head, task
 
 
+
+def test_a_review_whose_landhost_worktree_is_gone_reads_commit_from_job_brief_repo(swarm_stack, tmp_path):
+    st = swarm_stack({"free": lane()})
+    run = st.load("run")
+    repo, base, head = _repo_with_change(tmp_path)
+    landhost = "landhost-chimericlabs-llc-202612300149"
+    gone = st.root / "work" / landhost
+    (st.root / "done").mkdir(exist_ok=True)
+    (st.root / "done" / f"{landhost}.md").write_text(f"cwd: {repo}\nlane: commandcode\nrepo: {repo}\nLand it.\n")
+    f = st.root / "queue" / "rv-landhosted.md"
+    f.write_text(f"cwd: {gone}\nlane: any\nrepo: {gone}\ncommit: {head[:10]}\n"
+                 f"Independent review of commits {base[:10]}..HEAD in this repo.\n")
+    os.utime(f, (time.time() - 300, time.time() - 300))
+    task = run.take("free")
+    assert task and task["id"] == "rv-landhosted", task
+    assert task["cwd"] == os.path.realpath(str(repo)), task["cwd"]
+    assert task["opts"]["at"] == head
+
 def test_a_review_whose_checkout_lacked_its_branch_records_no_verdict_and_needs_it_to_start(swarm_stack, tmp_path):
     run = swarm_stack({"free": lane()}).load("run")
     repo, base, head = _repo_with_change(tmp_path)

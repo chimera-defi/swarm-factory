@@ -865,3 +865,19 @@ def test_ahead_and_commit_time_fact_cache_reprove_moved_heads(env):
     rebased = clean.tidy_wt(w, env=e)
     assert len([a for a in calls if a[:2] == ("rev-list", "--count")]) == 1, "a moved base head re-proves the count"
     assert rebased["ahead"] == 2
+
+
+def test_tidy_gate_reads_disk_pressure_once(env, monkeypatch):
+    """The not-due/load gate shares one disk-pressure read instead of one per check."""
+    root, repo, e = env
+    calls = []
+    orig = clean._tidy_pressure
+
+    def counting(conf, env=None):
+        calls.append(1)
+        return orig(conf, env)
+
+    monkeypatch.setattr(clean, "_tidy_pressure", counting)
+    st = {"swept": time.time() - 7200}
+    clean.tidy(st, dry=False, conf=CONF, env=e)
+    assert len(calls) == 2   # one gate read, one inside the sweep itself; three before the fix
