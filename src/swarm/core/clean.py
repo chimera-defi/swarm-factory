@@ -470,9 +470,12 @@ def _pass_ref_sha(repo, ref, env):
     return (env.gq(repo, "rev-parse", "--verify", "-q", ref) or "").strip() if hasattr(env, "gq") else ""
 
 
-def tidy_wt(d, cache=None, env=None):
+def tidy_wt(d, cache=None, env=None, scan=True):
     p = os.path.realpath(d)
-    if cache is not None and ("wt", p) in cache: return cache[("wt", p)]
+    if cache is not None and ("wt", p) in cache:
+        got = cache[("wt", p)]
+        if got is not None and scan and not got.get("scanned"): tidy_scan_wt(p, got, env)
+        return got
     fast = _git_fast(d)
     ck = ("common", p)
     if cache is not None and ck in cache: common = cache[ck]
@@ -510,12 +513,20 @@ def tidy_wt(d, cache=None, env=None):
                 ahead = int(cnt.strip()) if cnt and cnt.strip().isdigit() else None
                 if fk and ahead is not None: _fact_note(env, fk, ahead)
             if cache is not None: cache[ak] = ahead
-    bad, ignored, regen = tidy_changes(d, env)
+    bad, ignored, regen = tidy_changes(d, env) if scan else (False, [], [])
     ref_sha = head if branch and ref else (env.gq(d, "rev-parse", "--verify", "-q", f"refs/heads/{branch}") or "").strip() if branch else ""
     merged = bool(branch and base and branch in _tidy_candidates(repo, base, cache, env) and _tidy_proof(repo, branch, base, None, cache, env))
     info = {"repo": repo, "branch": branch, "dirty": bad, "ignored": ignored, "regen": regen, "busy": busy,
-            "base": base, "ahead": ahead, "merged": merged, "head": head, "ref_sha": ref_sha}
+            "base": base, "ahead": ahead, "merged": merged, "head": head, "ref_sha": ref_sha, "scanned": scan}
     if cache is not None: cache[("wt", p)] = info
+    return info
+
+
+def tidy_scan_wt(d, info, env=None):
+    """Fill in the expensive dirty/ignored scan once, after cheaper facts have already ruled removal out."""
+    if not info.get("scanned"):
+        bad, ignored, regen = tidy_changes(d, env)
+        info.update(dirty=bad, ignored=ignored, regen=regen, scanned=True)
     return info
 
 
@@ -801,14 +812,18 @@ class _TidyRun:
         size = size or 0
         self.removed += 1; self.freed += size; self.rows.append((str(p), reason, size))
 
-    def remove_wt(self, d, repo, why, size, pin_sha=None, force=()):
+    def remove_wt(self, d, repo, why, size, pin_sha=None, force=(), reflog_sha=None):
         """Pin and remove one worktree, or record why it was kept."""
         env = self.env
         d = pathlib.Path(d)
         if self.protected(d): self.keep("systemd unit", d, size); return False
         if size is None: size = env.du(d)
         if self.dry: self.wt_removed += 1; self.gone(d, why, size); return True
-        tips = env.reflog_tips(repo, d)
+        tips = None
+        if reflog_sha:
+            only = env.gq(d, "log", "-g", "--format=%H", "HEAD")
+            if only is not None and only.split() and set(only.split()) == {reflog_sha}: tips = []   # a branch still at every reflog head leaves nothing unpinned
+        if tips is None: tips = env.reflog_tips(repo, d)
         if tips is None: self.keep("reflog check failed", d, size); return False
         if tips and not env.pin(repo, d.name, tips): self.keep("reflog pin failed", d, size); return False
         sha = pin_sha or (env.gq(d, "rev-parse", "HEAD") or "").strip()
@@ -929,7 +944,12 @@ def _tidy_sweep_worktrees(run, ctx, wts):
     for d in wts:
         seen_paths.add(os.path.realpath(d))
         if run.protected(d): run.keep("systemd unit", d, None); continue
-        info = tidy_wt(d, ctx.cache, env)
+        fast = _git_fast(d)
+        if fast and tidy_busy(d, ctx.c, env):
+            busy = any(os.path.exists(os.path.join(fast[1], f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
+            run.keep("merge/rebase in progress" if busy else "in use", d, None)
+            continue
+        info = tidy_wt(d, ctx.cache, env, scan=False)
         if not info:
             if tidy_leftover_dir(d, env) and not tidy_busy(d, ctx.c, env):
                 size = env.du(d)
@@ -941,14 +961,23 @@ def _tidy_sweep_worktrees(run, ctx, wts):
         size = None
         if info["busy"]: run.keep("merge/rebase in progress", d, size); continue
         if tidy_busy(d, ctx.c, env): run.keep("in use", d, size); continue
-        if info["dirty"]:
-            _tidy_dirty_worktree(run, ctx, d, info); continue
         name, branch = d.name, info["branch"]
         tip_match = bool(branch) and bool(info["ref_sha"]) and info["head"] == info["ref_sha"]
         train = bool(branch) and (name.startswith(("train-", "land-", "merge", "landing")) or d.parent.name == "land" or branch.startswith(("land/", "train/")))
+        row = ctx.statuses.get(name)
+        finished = (row and row[3] in {"ok", "reviewed", "dropped"} and not train
+                    and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
+        if not ctx.dry and not ctx.work_over and not finished:
+            ct = _wt_ct(ctx.cache, d, env, info["head"])
+            if ctx.now - ct < ctx.job_age:
+                run.keep("recent <2h", d, size)   # clean or dirty, a tree this new stays; the status scan cannot change that
+                continue
+        tidy_scan_wt(d, info, env)
+        if info["dirty"]:
+            _tidy_dirty_worktree(run, ctx, d, info); continue
         why = _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size)
         if why is None: continue
-        run.remove_wt(d, info["repo"], why, size, info["head"])
+        run.remove_wt(d, info["repo"], why, size, info["head"], reflog_sha=info["ref_sha"] if tip_match else None)
     return seen_paths
 
 

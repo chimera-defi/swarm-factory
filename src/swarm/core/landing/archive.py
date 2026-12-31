@@ -1,7 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
-import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, sqlite3, time, uuid
+import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, select, sqlite3, subprocess, time, uuid
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
@@ -233,7 +233,7 @@ def _branch_keys(name):
 
 def _train_state(root, name, sha):
     """The train row's last state for a -train copy: row key, candidate or the tip it was cut from."""
-    for k, v in landing_state.train_rows(root).items():
+    for k, v in _train_rows(root).items():
         if k == name or v.get("candidate") == name or v.get("src") == sha: return str(v.get("state") or "")
     return ""
 
@@ -270,17 +270,29 @@ def named(root):
     return _memo(("named", str(root)), read)
 
 
-@functools.lru_cache(maxsize=64)
-def _status_scan(path, mtime_ns, size):
-    """({job: "ok" or "end" when its status ends finished}, {job: last status word}) for one immutable STATUS file version."""
-    finals, last = {}, {}
-    for r in history.rows(path):
-        if r.job_id == "-": continue
+_STATUS_FOLDS = {}   # history's append-only ledger cache, folded into the archive final/last maps
+
+
+def _fold_status_maps(acc, text):
+    finals, last = acc
+    for line in text.splitlines():
+        r = history._line(line)
+        if r is None or r.job_id == "-": continue
         word = last[r.job_id] = r.status.split(" ")[0]
         kind = history.report_outcome(r.cells)
         if kind == "ok": finals[r.job_id] = "ok"
         elif kind == "fail" or word in _FINISHED: finals[r.job_id] = "end"
         elif kind in ("requeue", "stop") or word in _UNFINISHED: finals[r.job_id] = False
+
+
+@functools.lru_cache(maxsize=64)
+def _status_scan(path, mtime_ns, size):
+    """({job: "ok" or "end" when its status ends finished}, {job: last status word}) for one immutable STATUS file version.
+    The shared append-only ledger reader folds only new lines when STATUS grows under us; a rewrite starts over."""
+    with history._LOCK:
+        val, torn = history._advance(path, _STATUS_FOLDS, lambda: ({}, {}), _fold_status_maps)
+        finals, last = dict(val[0]), dict(val[1])
+        _fold_status_maps((finals, last), torn)
     return finals, last
 
 
@@ -299,12 +311,28 @@ def train_open(root):
     """Branches an unfinished train row still needs: its own, its candidate and its resolver's output."""
     def read():
         out = set()
-        for br, v in landing_state.train_rows(root).items():
+        for br, v in _train_rows(root).items():
             if v.get("state") in ("merged", "empty", "dropped", "gone", "", None): continue
             out.update(x for x in (br, v.get("candidate"), v.get("parent")) if x)
             if v.get("res_id"): out.update((f"lane/{v['res_id']}-swarm", f"lane/{rebase.tid(br)}-rs"))
         return out
     return _memo(("train-open", str(root)), read)
+
+
+_TRAIN_ROWS = {}   # path -> (stat key, rows): train.json is megabytes; freshness is its stat, not a fresh JSON parse per branch
+
+
+def _train_rows(root):
+    """train.json rows, re-parsed when the file's stat changes; archive only reads the rows."""
+    path = pathlib.Path(root) / "train.json"
+    try: key = (path.stat().st_mtime_ns, path.stat().st_size)
+    except OSError: return {}
+    ent = _TRAIN_ROWS.get(str(path))
+    if ent and ent[0] == key: return ent[1]
+    rows = landing_state.train_rows(root)
+    if len(_TRAIN_ROWS) >= 32: _TRAIN_ROWS.pop(next(iter(_TRAIN_ROWS)))
+    _TRAIN_ROWS[str(path)] = (key, rows)
+    return rows
 
 
 checked_out = landing_state.checked_out
@@ -419,7 +447,7 @@ def _source_state(root, repo, main, src, dropped, last, key):
         if k in dropped: return "dropped", dropped[k] or "dropped.tsv"
     job = job_of(src)
     if job and last.get(job) == "dropped": return "dropped", "status dropped"
-    v = landing_state.train_rows(pathlib.Path(root)).get(src) or {}
+    v = _train_rows(root).get(src) or {}
     if v.get("state") in ("dropped", "empty"): return "dropped", f"train {v['state']}"
     ok, how = lp.landed_proof(repo, src, main, status_file=from_main)
     if ok: return "landed", how
@@ -457,7 +485,8 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
         landed = name in merged or bool(trained)
         how_item, copy_item = "", False
         if not landed:
-            why = dropped.get(name) or (dropped.get(f"lane/{job}-swarm") or dropped.get(job) if job else None)
+            keys = (name, f"lane/{job}-swarm", job) if job else (name,)
+            why = next((dropped[k] for k in keys if k in dropped), None)
             finished = bool(done.get(job)) if job else True
             if why is not None and finished:
                 how_item = "dropped: " + why if why else "dropped"
@@ -509,13 +538,106 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
     return items, skips
 
 
+class _CatRefs:
+    """One persistent cat-file reader for fresh ref answers during apply: same reads, no fork per branch."""
+    def __init__(self, repo):
+        self.repo, self.pr = str(repo), None
+        try:
+            self.pr = subprocess.Popen(["git", "-C", self.repo, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError: pass
+
+    def close(self):
+        pr, self.pr = self.pr, None
+        if not pr: return
+        try:
+            if pr.stdin: pr.stdin.close()
+        except OSError: pass
+        try: pr.wait(timeout=2)
+        except subprocess.TimeoutExpired: pr.kill(); pr.wait()
+
+    def rev(self, ref):
+        """The commit ref names now, or ''; falls back to the ordinary one-shot git read when the pipe breaks."""
+        pr = self.pr
+        name = str(ref or "")
+        if not pr or not pr.stdin or not pr.stdout or "\n" in name or "\r" in name:
+            return lp._rev(self.repo, ref)
+        try:
+            pr.stdin.write((name + "^{commit}\n").encode())
+            pr.stdin.flush()
+            ready, _, _ = select.select([pr.stdout], [], [], 60)
+            if not ready: raise TimeoutError("cat-file batch-check")
+            line = pr.stdout.readline().decode(errors="replace").strip()
+        except (OSError, ValueError, TimeoutError):
+            self.close()
+            return lp._rev(self.repo, ref)
+        parts = line.split()
+        return parts[0] if len(parts) >= 2 and parts[1] == "commit" and re.fullmatch(r"[0-9a-f]{40,64}", parts[0]) else ""
+
+
+def _ref_dirs(refs):
+    """Every proper parent of a ref: a target in this set is a directory and cannot also be a ref."""
+    out = set()
+    for ref in refs:
+        parts = str(ref).split("/")
+        for i in range(1, len(parts)): out.add("/".join(parts[:i]))
+    return out
+
+
+class _ApplyView:
+    """The ref state apply mutates: one lane-head and archive-ref listing per repo, updated by each successful move."""
+    def __init__(self, repo):
+        self.repo, self.cat = str(repo), _CatRefs(repo)
+        self.heads = dict(l.split(" ", 1) for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines())
+        self.arch_refs = set((_git(repo, "for-each-ref", "--format=%(refname)", lp.ARCHIVE_REF + "lane/") or "").split())
+        self.arch_dir = _ref_dirs(self.arch_refs)
+
+    def close(self): self.cat.close()
+
+    def rev(self, ref): return self.cat.rev(ref)
+
+    def moved(self, name, ref):
+        self.heads.pop(name, None)
+        self.arch_refs.add(ref)
+        parts = ref.split("/")
+        for i in range(1, len(parts)): self.arch_dir.add("/".join(parts[:i]))
+
+    def archived_names(self):
+        return {lp.lane_name(r) for r in self.arch_refs}
+
+
+_APPLY_VIEW = contextvars.ContextVar("swarm_archive_apply_view", default=None)
+
+
+def _live_rev(repo, ref):
+    view = _APPLY_VIEW.get()
+    return view.rev(ref) if view is not None and view.repo == str(repo) else lp._rev(repo, ref)
+
+
+def _lane_heads(repo):
+    view = _APPLY_VIEW.get()
+    if view is not None and view.repo == str(repo): return list(view.heads.items())
+    return [l.split(" ", 1) for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines()]
+
+
+def _archived_names(repo):
+    view = _APPLY_VIEW.get()
+    return view.archived_names() if view is not None and view.repo == str(repo) else set(lp.archived(repo))
+
+
+def _archive_dir_taken(repo, ref):
+    view = _APPLY_VIEW.get()
+    if view is not None and view.repo == str(repo): return ref in view.arch_dir
+    return bool(_git(repo, "for-each-ref", "--count=1", "--format=x", ref + "/"))
+
+
 def _target(repo, item):
     """(archive ref, its current sha or ''): an archive ref at another sha is never overwritten."""
     ref = lp.ARCHIVE_REF + item["name"]
-    have = lp._rev(repo, ref)
-    if (have and have != item["sha"]) or _git(repo, "for-each-ref", "--count=1", "--format=x", ref + "/"):   # taken, or a directory
+    have = _live_rev(repo, ref)
+    if (have and have != item["sha"]) or _archive_dir_taken(repo, ref):   # taken, or a directory
         ref += "-" + item["sha"][:12]
-        have = lp._rev(repo, ref)
+        have = _live_rev(repo, ref)
     return ref, have
 
 
@@ -526,12 +648,43 @@ def _record(root, item, ref):
     _record_ref(root, item, ref)
 
 
+_LEDGER_INDEX = {}   # archive ledger path -> (stat key, membership tuples, branch names); own appends update it in place
+
+
+def _ledger_index(root):
+    """Membership and branch-name indexes of ARCHIVE.tsv, re-read only when an outside write changes the file."""
+    path = pathlib.Path(root) / lp.LEDGER
+    try: key = (path.stat().st_mtime_ns, path.stat().st_size)
+    except OSError: key = (0, 0)
+    ent = _LEDGER_INDEX.get(str(path))
+    if ent and ent[0] == key: return ent
+    rows = lp.ledger(root)
+    members = {(r[1], r[2], r[3], r[4], r[6]) for r in rows}
+    names = {r[2] for r in rows}
+    ent = (key, members, names)
+    if len(_LEDGER_INDEX) >= 32: _LEDGER_INDEX.pop(next(iter(_LEDGER_INDEX)))
+    _LEDGER_INDEX[str(path)] = ent
+    return ent
+
+
+def _ledger_note_own_append(root, item, ref, ent):
+    """The row this process just wrote is already indexed; do not reparse the whole append-only ledger for it."""
+    path = pathlib.Path(root) / lp.LEDGER
+    ent[1].add((lp.repo_key(item["repo"]), item["name"], item["sha"], ref, item["landing"]))
+    ent[2].add(item["name"])
+    try: key = (path.stat().st_mtime_ns, path.stat().st_size)
+    except OSError: key = (0, 0)
+    _LEDGER_INDEX[str(path)] = (key, ent[1], ent[2])
+
+
 def _record_ref(root, item, ref):
     key = lp.repo_key(item["repo"])
-    if not any(r[1:5] == [key, item["name"], item["sha"], ref] and r[6] == item["landing"] for r in lp.ledger(root)):
+    ent = _ledger_index(root)
+    if (key, item["name"], item["sha"], ref, item["landing"]) not in ent[1]:
         with open(root / lp.LEDGER, "a") as f:
             f.write("\t".join((time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), key, item["name"], item["sha"],
                                 ref, item["how"], item["landing"], item["job"] or "-")) + "\n")
+        _ledger_note_own_append(root, item, ref, ent)
 
 
 def _job_of_branch(name):
@@ -565,10 +718,10 @@ def _mark_siblings(root, item):
     landed = bool(item.get("landing"))
     if not landed and not str(item.get("how") or "").startswith("dropped"): return []
     fam = family(job)
-    heads = [l.split(" ", 1) for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines()]
+    heads = _lane_heads(repo)
     famsibs = set(landing_state.sibling_branches([h for h, _ in heads], job))
     done0 = _status_maps(root)[0]
-    known = {n for n, _ in heads} | set(lp.archived(repo)) | {r[2] for r in lp.ledger(root)} | set(ready.dropped_branches(root))
+    known = {n for n, _ in heads} | _archived_names(repo) | set(_ledger_index(root)[2]) | set(ready.dropped_branches(root))
     fam_norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
                 if x.startswith("lane/") and x.endswith("-swarm")}
     kin = []
@@ -610,7 +763,7 @@ def _stale(root, repo, item):
     """Why a planned item may no longer move, read fresh ('' when it may): a new job can claim a branch at any time."""
     with _fresh():
         name = item["name"]
-        if lp._rev(repo, "refs/heads/" + name) != item["sha"]: return "ref-moved"
+        if _live_rev(repo, "refs/heads/" + name) != item["sha"]: return "ref-moved"
         full, short, fam = _branch_keys(name)
         if {full, short, fam} & named(root): return "named-by-brief"
         if name in train_open(root) and not item.get("copy"): return "train-open"
@@ -739,7 +892,7 @@ def _move(root, repo, item):
     if name.endswith("-train"):   # a train run may be using it; held for the one transaction, so a landing tick is not skipped
         train = landing_state.try_lock(root / ".train.lock")
         if not train: return "train-running"
-    try: done = landing_state.archive_branch(repo, name, reason=item["how"], archive_ref=ref, expected_sha=sha)
+    try: done = landing_state.archive_branch(repo, name, reason=item["how"], archive_ref=ref, expected_sha=sha, expected_archive_sha=have)
     finally:
         if train: train.close()
     if not done: return "ref-moved"
@@ -747,6 +900,7 @@ def _move(root, repo, item):
     if name in checked_out(repo):   # a worktree added since that listing now points at nothing: put the head back
         _refs(repo, f"create refs/heads/{name} {sha}\n" + ("" if have else f"delete {ref} {sha}\n"))
         return "checked-out"
+    if (view := _APPLY_VIEW.get()) is not None and view.repo == str(repo): view.moved(name, ref)
     _record_ref(root, item, ref)
     _archive_task(root, item)
     return ""
@@ -755,10 +909,16 @@ def _move(root, repo, item):
 def apply(root, repo, items):
     """Per branch: re-check, record, mark siblings, drop a clean idle worktree, then move the ref in one transaction."""
     root, moved, skips = pathlib.Path(root), [], collections.Counter()
-    for item in items:
-        why = _move(root, repo, item)
-        if why: skips[why] += 1
-        else: moved.append(item["name"])
+    view = _ApplyView(repo)
+    token = _APPLY_VIEW.set(view)
+    try:
+        for item in items:
+            why = _move(root, repo, item)
+            if why: skips[why] += 1
+            else: moved.append(item["name"])
+    finally:
+        _APPLY_VIEW.reset(token)
+        view.close()
     _apply_memo_begin()
     return moved, skips
 

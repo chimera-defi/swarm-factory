@@ -238,9 +238,17 @@ def rebase_spent(root, branch):
                for d in ("done", "queue-parked") for p in (root / d).glob("*.md"))
 
 
+@functools.lru_cache(maxsize=32)
+def _dropped_branches_at(path, mtime_ns, size):
+    return frozenset(c[0].strip() for c in landing_state.tsv_rows(pathlib.Path(path)) if c and c[0].strip() and c[0].strip() != "-")
+
+
 def dropped_branches(root=None):
     """Branches with a deliberate drop row in dropped.tsv (first column); never land them."""
-    return {c[0].strip() for c in landing_state.tsv_rows(pathlib.Path(root or ROOT) / "dropped.tsv") if c and c[0].strip() and c[0].strip() != "-"}
+    p = pathlib.Path(root or ROOT) / "dropped.tsv"
+    try: st = p.stat()
+    except OSError: return set()
+    return set(_dropped_branches_at(str(p), st.st_mtime_ns, st.st_size))
 
 
 def _repo_of_branch(br):

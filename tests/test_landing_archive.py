@@ -131,6 +131,15 @@ def test_a_reused_lane_name_overwrites_no_archive_and_is_not_landed(swarm_stack)
     assert _ref(root, f"refs/archive/lane/re-swarm-{new[:12]}") == new
 
 
+def test_a_dropped_row_with_an_empty_reason_still_retires_the_branch(swarm_stack):
+    root = _swarm(swarm_stack)
+    _job(root, "dr0", merge=False)
+    (root / "dropped.tsv").write_text("lane/dr0-swarm\t\t\n")
+    items, skips = A.plan(root, str(root))
+    assert [i["name"] for i in items] == ["lane/dr0-swarm"], (items, dict(skips))
+    assert items[0]["how"] == "dropped" and not items[0]["landing"]
+
+
 def test_cap_defers_overflow_and_keep_protects(swarm_stack):
     root = _swarm(swarm_stack)
     for tid in ("a", "b", "kept"):
@@ -453,14 +462,14 @@ def test_package_reads_saved_verdict_without_archive_land(tmp_path):
 def test_one_pass_reads_status_and_live_state_once(swarm_stack, monkeypatch):
     root = _swarm(swarm_stack)
     calls = {"rows": 0, "gather": 0}
-    real_rows = A.history.rows
+    real_rows = A.history._advance
     def rows(*a, **k):
         calls["rows"] += 1
         return real_rows(*a, **k)
     def gather(root):
         calls["gather"] += 1
         return {"cwds": []}
-    monkeypatch.setattr(A.history, "rows", rows)
+    monkeypatch.setattr(A.history, "_advance", rows)
     monkeypatch.setattr(A, "_TIDY_GATHER", gather)
 
     with A._pass():
@@ -474,11 +483,11 @@ def test_fresh_status_checks_reuse_one_scan_while_STATUS_is_unchanged(swarm_stac
     root = _swarm(swarm_stack)
     _status(root, "done")
     calls = {"rows": 0}
-    real_rows = A.history.rows
+    real_rows = A.history._advance
     def rows(*a, **k):
         calls["rows"] += 1
         return real_rows(*a, **k)
-    monkeypatch.setattr(A.history, "rows", rows)
+    monkeypatch.setattr(A.history, "_advance", rows)
 
     A._status_maps(root)
     with A._fresh():

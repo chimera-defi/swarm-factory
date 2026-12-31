@@ -867,6 +867,20 @@ def test_ahead_and_commit_time_fact_cache_reprove_moved_heads(env):
     assert rebased["ahead"] == 2
 
 
+def test_a_recent_worktree_that_must_stay_costs_no_status_scan(env):
+    """A non-dry sweep knows a tree younger than the grace period stays whether clean or dirty, so it does not scan it."""
+    root, repo, e = env
+    w = wt(root, repo, "recentskip", merged=True, when=time.time())
+    calls, orig = [], e.gq
+    def counting(d, *a):
+        calls.append(a)
+        return orig(d, *a)
+    e.gq = counting
+    clean.tidy({}, dry=False, conf=CONF, env=e)
+    assert w.exists()
+    assert not [a for a in calls if a and a[0] == "status"]
+
+
 def test_tidy_gate_reads_disk_pressure_once(env, monkeypatch):
     """The not-due/load gate shares one disk-pressure read instead of one per check."""
     root, repo, e = env

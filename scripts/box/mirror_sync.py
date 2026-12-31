@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Send what the file sandbox.ssh.mirror_list lists to your job server's read-only mirror: committed branches of listed repos and listed
 files, each secret-scanned before it leaves. Run on the swarm host:  scripts/box/mirror_sync.py [--check] [--from-tick]  (--check sends nothing)."""
-import fcntl, hashlib, json, os, pathlib, shlex, shutil, subprocess, sys, tempfile
+import base64, fcntl, hashlib, json, os, pathlib, shlex, shutil, subprocess, sys, tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "src"))
@@ -249,13 +249,15 @@ def main(check=False, from_tick=False, state_root=None):
             if check:
                 print("would send:", ", ".join(r for _, r, _ in good)); return 1 if bad else 0
             state.unlink(missing_ok=True)   # a run that fails from here is retried
-            admin(f"rm -f {ROOT}/MANIFEST.json")   # nothing counts as mirrored while it changes
-            admin(f"mkdir -p {ROOT}/root\npython3 - <<'PRUNE_EOF'\n{prune_script(f'{ROOT}/root', [r for _, r, _ in good])}PRUNE_EOF")
+            admin(f"rm -f {shlex.quote(f'{ROOT}/MANIFEST.json')}")   # nothing counts as mirrored while it changes
+            admin(f"mkdir -p {shlex.quote(f'{ROOT}/root')}\npython3 - <<'PRUNE_EOF'\n{prune_script(f'{ROOT}/root', [r for _, r, _ in good])}PRUNE_EOF")
             for kind, rel, at in good:
                 send(kind, rel, at, m["repos"].get(rel)); print("sent", rel)
         links = "".join(r + "\n" for _, r, _ in good)
         for name, body in (("LINKS", links), ("MANIFEST.json", json.dumps(m))):
-            admin(f"cat > {ROOT}/{name}.tmp <<'MIRROR_EOF'\n{body.rstrip()}\nMIRROR_EOF\nmv {ROOT}/{name}.tmp {ROOT}/{name}")
+            path, tmp = f"{ROOT}/{name}", f"{ROOT}/{name}.tmp"
+            data = base64.b64encode((body.rstrip() + "\n").encode()).decode()
+            admin(f"printf %s {shlex.quote(data)} | base64 -d > {shlex.quote(tmp)} && mv {shlex.quote(tmp)} {shlex.quote(path)}")
         if bad and good: sync_record(state, sig); return REFUSED_SENT
         if bad: return 1   # nothing went: retry rather than record
         sync_record(state, sig); return 0

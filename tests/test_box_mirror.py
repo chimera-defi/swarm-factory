@@ -444,3 +444,24 @@ def test_the_last_manifest_stands_when_the_box_is_full_or_re_read(world, monkeyp
     monkeypatch.setattr(sandbox_ssh, "_ssh", lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=b"", stderr=b""))
     mirror.manifest(sandbox_ssh); wait()
     assert mirror.manifest(sandbox_ssh) == {}, "an empty manifest read stays empty"
+
+
+def test_mirror_admin_commands_quote_the_root_and_manifest_content(sync, tmp_path, monkeypatch):
+    injected = tmp_path / "INJECTED"
+    evil_root = f"{tmp_path / 'mirror'};touch {injected};#"
+    listed = tmp_path / "mirror.list"
+    listed.write_text("file MIRROR_EOF\nfile x; touch " + str(tmp_path / "INJECTED2") + "\n")
+    configure(monkeypatch, tmp_path, mirror=evil_root, mirror_list=str(listed))
+    monkeypatch.setattr(sync, "gitleaks_bin", lambda: "gitleaks")
+    monkeypatch.setattr(sync, "pin", lambda kind, rel, at, clean=None, prior_scan=None: ("", {"head": "h"}))
+    monkeypatch.setattr(sync, "send", lambda *a: None)
+    monkeypatch.setattr(sync, "sync_signature", lambda *a: "sig")
+    monkeypatch.setattr(sync, "sync_recent", lambda *a: False)
+    def admin(script, **k):
+        r = subprocess.run(["bash", "-s"], input="set -eu; umask 022\n" + script, capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+    monkeypatch.setattr(sync, "admin", admin)
+    assert sync.main(state_root=tmp_path) == 0
+    assert not injected.exists() and not (tmp_path / "INJECTED2").exists()
+    assert (pathlib.Path(evil_root) / "MANIFEST.json").exists()

@@ -342,21 +342,33 @@ def _ref_ok(repo_dir, ref):
     return done is not None and done.returncode == 0
 
 
+_ARCHIVE_OLD_UNKNOWN = object()
+
+
 def archive_branch(repo_dir, branch, *, reason, archive_prefix="refs/archive/",
-                   archive_ref=None, expected_sha=None):
+                   archive_ref=None, expected_sha=None, expected_archive_sha=_ARCHIVE_OLD_UNKNOWN):
     """Move refs/heads/<branch> to <archive_prefix><branch> in one update-ref transaction; True when moved.
-    The commit stays reachable; an archive ref at another commit is never clobbered."""
+    The commit stays reachable; an archive ref at another commit is never clobbered. expected_archive_sha is the
+    caller's just-read target state ('' for missing): the transaction verifies it, so the usual pre-reads are skipped."""
     name = _short_ref(branch)
     if not name or name.startswith("-"): return False
     src, dst = f"refs/heads/{name}", archive_ref or f"{str(archive_prefix).rstrip('/')}/{name}"
-    if not (_ref_ok(repo_dir, src) and _ref_ok(repo_dir, dst)): return False
-    sha = _rev(repo_dir, src)
-    old = _rev(repo_dir, dst)
+    fast = expected_sha is not None and expected_archive_sha is not _ARCHIVE_OLD_UNKNOWN and not any(
+        c.isspace() for x in (src, dst) for c in x)
+    if fast:
+        sha, old = expected_sha, expected_archive_sha or None
+    else:
+        if not (_ref_ok(repo_dir, src) and _ref_ok(repo_dir, dst)): return False
+        sha = _rev(repo_dir, src)
+        old = _rev(repo_dir, dst)
     if not sha or (expected_sha and sha != expected_sha) or (old is not None and old != sha): return False
     script = (f"update {dst} {sha} {old}\n" if old else f"create {dst} {sha}\n") + f"delete {src} {sha}\n"
     done = _git(repo_dir, "update-ref", "-m", "archive: " + (" ".join(str(reason or "").split()) or "no reason given"), "--stdin", stdin=script)
-    return done is not None and done.returncode == 0
-
+    if done is not None and done.returncode == 0: return True
+    if fast:   # a target can appear or vanish after the caller read it: re-read once and decide as before
+        return archive_branch(repo_dir, branch, reason=reason, archive_prefix=archive_prefix,
+                              archive_ref=archive_ref, expected_sha=expected_sha)
+    return False
 
 _COPY_PREFIX = re.compile(r"^(?:rv\d*|rvb|rbb?|resb?)-")
 _COPY_END = re.compile(r"-(?:swarm|train|rs)$")
