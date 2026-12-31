@@ -1390,7 +1390,7 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
     branches = {str(b).strip() for b in branches if b and str(b).strip()}
     repo = tidy_repo_of(repo, env)
     if not repo or not branches: return []
-    c0, r0 = env.gather(root), pathlib.Path(root) if root is not None else env.root
+    c0, r0 = env.gather(root, read_briefs=False), pathlib.Path(root) if root is not None else env.root
     taken = list((r0 / "taken").glob("*.md")) if (r0 / "taken").is_dir() else []
     c = {**c0, "stems": [p.stem for p in taken], "texts": [env.read(p) for p in taken]}
     porcelain, removed = env.gq(repo, "worktree", "list", "--porcelain") or "", []

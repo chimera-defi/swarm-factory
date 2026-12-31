@@ -84,7 +84,7 @@ class Env:
                 try: best = max(best, os.lstat(os.path.join(r, f)).st_mtime)
                 except OSError: pass
         return best
-    def gather(self, root=None):
+    def gather(self, root=None, read_briefs=True):
         return {"cwds": [], "cmds": [], "procs": [], "stems": [], "texts": self.live_texts,
                 "landed": set(), "ready": set()}
     def gather_live(self, root=None): return self.gather(root)
@@ -941,3 +941,13 @@ def test_tidy_picked_fact_cache_reuses_exact_heads(env):
     calls.clear()
     assert clean.tidy_picked(w, "main", e, fact_key=key) is False
     assert not [a for a in calls if a[0] in ("rev-list", "cherry")], "the same immutable base and worktree heads re-prove nothing"
+
+
+def test_tidy_reap_asks_gather_for_no_queue_briefs(tmp_path):
+    """Per merge, tidy_reap reads only the taken briefs: gather is asked for no queue brief text."""
+    root, repo, env = make_clean_env(tmp_path)
+    (root / "queue" / "q1.md").write_text("x")
+    asked, gather = [], env.gather
+    env.gather = lambda r=None, read_briefs=True: asked.append(read_briefs) or gather(r, read_briefs=read_briefs)
+    clean.tidy_reap(repo, ["lane/none-swarm"], root=root, env=env)
+    assert asked == [False]

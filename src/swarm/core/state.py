@@ -595,10 +595,10 @@ def _gather_base(r0, briefs, *, env):
             "landed": set(env.read(env.landed_file(r0)).split()),
             "ready": {x for l in env.read(env.land_ready_file(r0)).splitlines() for x in l.split() if x.startswith("lane/")}}
 
-def gather(root=None, *, env):
-    """What tidy reads outside a worktree. root defaults to ROOT."""
+def gather(root=None, *, env, read_briefs=True):
+    """What tidy reads outside a worktree. root defaults to ROOT. read_briefs=False: the caller reads the briefs it needs itself."""
     r0 = pathlib.Path(root) if root is not None else env.ROOT
-    briefs = [f for q in [*r0.glob("queue*"), r0 / "taken"] for f in (q.glob("*.md") if q.is_dir() else [q] if q.is_file() else [])]
+    briefs = [f for q in [*r0.glob("queue*"), r0 / "taken"] for f in (q.glob("*.md") if q.is_dir() else [q] if q.is_file() else [])] if read_briefs else []
     return env._gather_base(r0, briefs)
 
 def gather_live(root=None, *, env):

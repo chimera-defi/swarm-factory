@@ -8,7 +8,7 @@ def configure(run_module=None):
     global _run
     if run_module is None: return
     _run = run_module
-    _shippable.clear(); _needs.clear(); _gstate.clear(); live_file_named.cache_clear()
+    _shippable.clear(); _needs.clear(); _gstate.clear(); _ls.clear(); live_file_named.cache_clear()
 PATH_END = ".,:;?!”’"
 HOME_PATH = re.compile(r"(?:~|/)[^\s'\"`<>|;,()\[\]]+")
 _HOST_TOOL_WORDS = r"systemctl|journalctl|tmux|localhost|127\.0\.0\.1|git (?:push|merge|fetch|pull)|(?:push|fetch|pull)\s+(?:to\s+|from\s+)?origin\b|gh (?:pr|api|run)|merge into|you own landing|swarm (?:add|status|pulse|drop|deploy|restart|train)"
@@ -34,7 +34,7 @@ def _secret_path():
     priv = "|".join(re.escape(n) for n in sorted(names))
     return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
-SHIP_MAX = 500_000; SHIP_JOB_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
+SHIP_MAX = 500_000; SHIP_JOB_MAX = 500_000; _shippable, _HB, _gstate, _needs, _ls = {}, {}, {}, {}, {}
 _HB_ANY = {}   # _HB without the lane: the walk itself does not depend on it
 def _git_state(cwd):
     """(HEAD, ref, index, packed-refs) file stats: changes on commit, checkout or stage, without a subprocess."""
@@ -45,6 +45,18 @@ def _git_state(cwd):
         h = (g / "HEAD").read_text(errors="replace").strip(); p = [g / "HEAD"] + ([g / h.split(":", 1)[1].strip()] if h.startswith("ref:") else []) + [g / "index", g / "packed-refs"]
         return tuple((x.stat().st_mtime_ns, x.stat().st_size) if x.exists() else None for x in p)
     except (OSError, IndexError): return ()
+def _ls_files(cwd, *args):
+    """git ls-files, answered once per index state: one queue pass asks it for every word of every brief."""
+    st = _git_state(cwd)
+    key = (str(cwd), st, args)
+    if st and key in _ls:
+        try: return _ls[key]
+        except KeyError: pass   # cleared by another thread between the check and the read
+    out = _run.git(cwd, "ls-files", *args)
+    if st and out is not None:
+        if len(_ls) > 8000: _ls.clear()
+        _ls[key] = out
+    return out
 def _via_symlink(path):
     """True when path or any directory on the way to it is a symlink."""
     try:
@@ -236,7 +248,7 @@ def done_reports_named(text, read_only=False, cwd=None, home=None):
             try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
             except OSError: continue
             if not p.is_file(): continue
-            if top and _run.git(cwd, "ls-files", "--", w): continue
+            if top and _ls_files(cwd, "--", w): continue
             add(orig, p, w)
     return out
 
@@ -355,7 +367,7 @@ def _live_globs(cwd, body):
 def live_file_named(cwd, body, dirs=False):
     here = _live_words(cwd, body, dirs)
     if not here or not _run.repo_path(cwd, "--show-toplevel"): return ""
-    return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
+    return next((f"names {w}, which git does not hold" for w in here if not _ls_files(cwd, "--", w)), "")
 
 live_file_named.cache_clear = lambda _w=_live_words.cache_clear: (_HB.clear(), _HB_ANY.clear(), _w())
 def _at(text, needle, m=None):
@@ -487,18 +499,18 @@ def _paths_uncached(task, tree, home):
         try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
         except OSError: continue
         if not p.is_file(): continue
-        if cwd_top and _run.git(cwd, "ls-files", "--", w): continue
+        if cwd_top and _ls_files(cwd, "--", w): continue
         if p not in seen and not ships_ref(p, orig, body, w, home, read_only, cwd): return True, False, _why("brief names a live file", body, w)
         seen.add(p)
     for w in _live_words(cwd, body, True):
         try: p = (pathlib.Path(cwd) / w).resolve()
         except OSError: continue
-        if p.is_dir() and not (cwd_top and _run.git(cwd, "ls-files", "--", w)):
+        if p.is_dir() and not (cwd_top and _ls_files(cwd, "--", w)):
             return True, False, _why("brief names a live file", body, w)
     for w, hits in _live_globs(cwd, body):
         rels = [os.path.relpath(h, cwd) for h in hits]
         if any(r.startswith("..") for r in rels): return True, False, _why("brief names a live file", body, w)
-        tracked = (_run.git(cwd, "ls-files", "-z", "--", *rels) or "").split("\0")
+        tracked = (_ls_files(cwd, "-z", "--", *rels) or "").split("\0")
         held = {"/".join(t.split("/")[:n]) for t in tracked for n in range(1, t.count("/") + 2)}   # a tracked file and every folder above it
         if any(r not in held for r in rels): return True, False, _why("brief names a live file", body, w)
     for orig, p, raw in named_mentions(allowed_text(pin_text(body))):
