@@ -243,3 +243,18 @@ def test_a_landhost_folder_of_the_same_repo_does_not_collide(swarm_stack, tmp_pa
     f.write_text(f"cwd: {landhost}\nlane: free\nIndependent review of branch lane/hunt-x-swarm. Report the verdict.\n")
     sw.cmd_add(_ns(f, "rv2-hunt-x"))
     assert (st.root / "queue" / "rv2-hunt-x.md").exists(), "the lander's own folder must not collide with the job's review namespace"
+
+
+def test_a_second_review_in_the_same_repo_on_another_checkout_branch_does_not_collide(swarm_stack, tmp_path):
+    """Feedback bus 52705/52706: an rv2 of a done job whose branch is in this repo is not a cross-repo collision."""
+    from swarm.core.queue import review_id_collision
+    st = swarm_stack({"free": lane()})
+    repo = mkrepo(tmp_path / "repo")
+    tid = "supply-claude-remote-session-skill-scripts-crss-7441e3"
+    git(repo, "checkout", "-q", "-b", f"lane/{tid}-swarm")
+    (repo / "a.txt").write_text("change\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "change")
+    git(repo, "checkout", "-q", "-b", "lane/other-swarm")
+    (st.root / "done" / f"{tid}.md").write_text(f"cwd: {repo}\nlane: any\nby: supply\nRun the pass.\n")
+    assert review_id_collision(st.root, f"rv2-{tid}", str(repo), str(repo)) == ""

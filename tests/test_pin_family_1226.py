@@ -1,6 +1,9 @@
 """Model-family pins survive relaning; merged briefs inherit their parts' pin and family."""
+import os
 import pathlib
+import time
 
+from conftest import lane, mkrepo, point_root
 from swarm.core import pools
 
 
@@ -97,3 +100,49 @@ def test_groom_small_keeps_different_model_families_apart(swarm_stack, tmp_path,
     assert len(carriers) == 1 and "sw-c" in got and "sw-a" not in got and "sw-b" not in got, got
     text = (st.root / "queue" / f"{carriers[0]}.md").read_text()
     assert "model: deepseek\n" in text and ". sw-a" in text and ". sw-b" in text and "sw-c" not in text
+
+def _put(queue, name, cwd, body, extra=""):
+    f = queue / f"{name}.md"
+    f.write_text(f"cwd: {cwd}\nlane: any\n{extra}{body}\n")
+    os.utime(f, (time.time() - 60,) * 2)
+    return f
+
+
+def test_a_private_repo_drops_a_second_review_pin_whose_family_is_public_only(swarm_stack, tmp_path):
+    stack = swarm_stack({
+        "subq": lane(model="test/subq", privacy="public", cap=1),
+        "other": lane(model="test/other", privacy="any", cap=1),
+    })
+    root = stack.root
+    from swarm.app import runner as _runner
+    run = _runner()
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "unlisted-repo")   # unlisted: private
+    f = _put(root / "queue", "rv2-supply-unlisted-repo", repo,
+             "Second review.\n", extra="model: subq\npri: 7\n")
+    assert run.take("subq") is None, "public-only lane must refuse the private repo review"
+    text = f.read_text()
+    assert "model:" not in text[:120], f"the unusable pin must be dropped, got: {text[:120]!r}"
+    task = run.take("other")
+    assert task and task["id"] == "rv2-supply-unlisted-repo", "the unpinned review is claimable by any lane"
+
+
+def test_a_public_repo_keeps_the_pin_and_only_its_family_takes_it(swarm_stack, tmp_path):
+    repos = {"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "pub")],
+             "safe": [], "private": [], "shared_dirs": []}
+    stack = swarm_stack({
+        "subq": lane(model="test/subq", privacy="public", cap=1),
+        "other": lane(model="test/other", privacy="any", cap=1),
+    }, repos=repos)
+    root = stack.root
+    from swarm.app import runner as _runner
+    run = _runner()
+    point_root(root, run)
+    repo = mkrepo(tmp_path / "pub")
+    f = _put(root / "queue", "rv2-supply-pub", repo,
+             "Second review.\n", extra="model: subq\npri: 7\n")
+    assert f.exists()
+    assert "model: subq" in f.read_text(), "a public repo keeps the pin"
+    assert run.take("other") is None, "another family must not take the pinned review"
+    task = run.take("subq")
+    assert task and task["id"] == "rv2-supply-pub", "the family lane takes it"

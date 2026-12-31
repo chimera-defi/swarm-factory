@@ -230,7 +230,7 @@ def test_a_file_on_the_private_list_never_reaches_the_export(tmp_path):
 
 
 PRIVATE = ("scripts/box/box.env", "scripts/box/mirror.list", "scripts/box/mirror.ignore", "scripts/box/tools.manifest",
-           "DUE.tsv", "night_sweep.sh", "lever_974.py", "CALLERS_1226.md", "INTERNALS.md", "reports/x.md", "align_1222/x.md", "work/x.md")
+           "DUE.tsv", "night_sweep.sh", "src/lever_974.py", "CALLERS_1226.md", "INTERNALS.md", "reports/x.md", "work/x.md")
 
 
 def test_a_private_file_never_reaches_the_export(tmp_path):

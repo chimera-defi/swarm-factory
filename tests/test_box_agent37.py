@@ -402,3 +402,17 @@ def test_a_big_download_falls_back_to_chunked_exec_when_the_port_fails(monkeypat
     monkeypatch.setattr(agent37, "drs", _fake_drs(answers))
     assert agent37.get("box-1", "/tmp/big.res") == data
     assert chunks["sent"] == list(range(0, b64len, agent37.CHUNK))
+
+
+def test_create_maps_other_characters_in_the_idempotency_key(iso, monkeypatch):
+    seen = []
+    def fake_call(method, url, headers=None, body=None, *a, **k):
+        seen.append(headers["Idempotency-Key"])
+        return 200, {"id": "box-1", "status": "running"}
+    monkeypatch.setattr(agent37, "_call", fake_call)
+    monkeypatch.setattr(agent37, "_event", lambda *a, **k: None)
+    monkeypatch.setattr(agent37, "_save", lambda *a, **k: None)
+    monkeypatch.setattr(agent37, "step", lambda *a, **k: None)
+    monkeypatch.setattr(agent37, "reset_steps", lambda *a, **k: None)
+    assert agent37.create("rv-hunt-retry-t123113.brief", btype="vm") == "box-1"
+    assert seen and re.fullmatch(r"[A-Za-z0-9_-]{1,255}", seen[0]), seen

@@ -259,7 +259,7 @@ def _create(job_id="job", fresh=False, env=None, btype=None, repo=None, public_o
     if not fresh and (did := _pool_take(want, repo, public_only)):
         step("create"); return did
     if repo: _job.repo_match = "miss"
-    idem = f"{job_id}-{time.time_ns()}"
+    idem = re.sub(r"[^A-Za-z0-9_-]", "_", f"{job_id}-{time.time_ns()}")
     tpls = {"default": cfg("default_template"), "vm": cfg("template"), "performance": cfg("template")}
     stock = {k: settings.SETTINGS["agent37." + k][0] for k in ("default_template", "template")}
     fb = {"default": stock["default_template"], "vm": stock["template"], "performance": stock["template"]}

@@ -278,6 +278,9 @@ def review_id_collision(root, tid, cwd, repo=""):
         if not own:
             m2 = re.match(r"lane/(.+)-swarm$", br or "")
             if m2 and _history.CHAIN_RE.sub("", m2[1].removesuffix("-nodiff")) == target: own = True
+        if not own and any(_landing_state.git_text(here, "rev-parse", "-q", "--verify", ref)
+                           for ref in (f"refs/heads/lane/{target}-swarm", f"refs/archive/lane/{target}-swarm", f"refs/heads/{target}")):
+            own = True
         if not own and os.path.basename(os.path.realpath(str(here))).startswith("landhost-"): own = True
         if own: return ""
     return (f"review id {tid} collides with {target} held in {place} (cwd {other}, by {hh.get('by') or 'unknown'}); "
