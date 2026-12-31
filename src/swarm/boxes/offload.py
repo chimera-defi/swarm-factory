@@ -621,42 +621,59 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             return rc, text, patch, files
         return job.run_job(did, task["id"], tree[1], o["run"], collect, run_timeout, paths, backend=backend, branches=branches,
                            extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
-    for i, prov in enumerate(order):
-        p, backend = prov.name, prov.backend
-        box.on_start = box.after = None
-        if got: got.clear()
-        adopting = att and p == "ssh"
-        if not (backend.take_slot() if adopting else prov.take()): continue
-        try:
-            setup0 = time.time(); record()
-            if not att or setup_box: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
-            with prov.open(box) as did:
-                BOXED[task["id"]] = task["box_id"] = did
-                if prov.delete: BOX_DELETE[did] = prov.delete
-                try:
-                    if att and not setup_box: kw = {"attach": att}
-                    else:
-                        if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
-                        keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and backend is agent37) else None
-                        kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {}), **({"key_b64": keyb64} if keyb64 else {})}
-                    rc, text, patch, files = run_box(backend, did, timeout, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
-                finally:
-                    BOX_DELETE.pop(did, None)
-            if box.left: return "stopped", "-", log.name
-            ran = True
-            break
-        except Exception as e:
-            if prepared: prepared["snap"].cleanup()
-            task.pop("box_id", None)
-            if not pools.STOPPING[0]: BOXED.pop(task["id"], None)
-            if isinstance(e, _run.sandbox_ssh.BoxFull) and not box_urgent(task) and not started[0]: raise SshBusy(str(e)) from None
-            if ssh_only and not started[0]: raise SshBusy(str(e)) from None
-            if started[0] or i == len(order) - 1: raise
-            _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1].name}", _scrub_box_error(task, e)[:120])
-        finally:
-            if adopting: backend.release_slot()
-            else: prov.give()
-    if not ran: raise (SshBusy if ssh_only else RuntimeError)("no sandbox provider: no free slot")
+    full = None
+    waits = 0
+    while True:
+        full = None
+        for i, prov in enumerate(order):
+            p, backend = prov.name, prov.backend
+            box.on_start = box.after = None
+            if got: got.clear()
+            adopting = att and p == "ssh"
+            if not (backend.take_slot() if adopting else prov.take()): continue
+            try:
+                setup0 = time.time(); record()
+                if not att or setup_box: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
+                with prov.open(box) as did:
+                    BOXED[task["id"]] = task["box_id"] = did
+                    if prov.delete: BOX_DELETE[did] = prov.delete
+                    try:
+                        if att and not setup_box: kw = {"attach": att}
+                        else:
+                            if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
+                            keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and backend is agent37) else None
+                            kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {}), **({"key_b64": keyb64} if keyb64 else {})}
+                        rc, text, patch, files = run_box(backend, did, timeout, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
+                    finally:
+                        BOX_DELETE.pop(did, None)
+                if box.left: return "stopped", "-", log.name
+                ran = True
+                break
+            except Exception as e:
+                if prepared: prepared["snap"].cleanup()
+                task.pop("box_id", None)
+                if not pools.STOPPING[0]: BOXED.pop(task["id"], None)
+                if isinstance(e, _run.sandbox_ssh.BoxFull) and not started[0]:
+                    full = e
+                    if i < len(order) - 1:
+                        _run.note(lane, task["id"], f"sandbox {p} full, trying {order[i + 1].name}", _scrub_box_error(task, e)[:120])
+                        continue
+                    break
+                if ssh_only and not started[0]: raise SshBusy(str(e)) from None
+                if started[0] or i == len(order) - 1: raise
+                _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1].name}", _scrub_box_error(task, e)[:120])
+            finally:
+                if adopting: backend.release_slot()
+                else: prov.give()
+        if ran: break
+        if full is not None and waits < 5 and not pools.STOPPING[0] and not _run.cancel_requested(task["id"]):
+            waits += 1
+            time.sleep(1)
+            continue
+        break
+    if not ran:
+        if full is not None: raise SshBusy("no sandbox provider: no free slot: " + _scrub_box_error(task, full)[:110])
+        raise (SshBusy if ssh_only else RuntimeError)("no sandbox provider: no free slot")
     try:
         env_keys = _secrets.env_secret_values(o.get("env"))
         text = _secrets.scrub(_run.scrub(text), values=env_keys)
@@ -870,7 +887,9 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if task.get("opts", {}).get("where") == "host": return host("pinned where:host")
         why = "box only" if task.get("box_only") else offload_why(lane, task, tree)
         if not why: return host(host_path_reason(task, tree, lane) if host_file_brief(task, tree, None, lane) else "offload not triggered")
-        if not box_slot_free(lane): return host("other: no box slot")
+        if not box_slot_free(lane):
+            _run.note(lane, task["id"], "box full", "waits for a slot")
+            return "held", "-", "-"
     brief = "\n".join(l for l in brief.splitlines() if "swarm search QUERY" not in l)
     task["host_reason"] = "box fallback"
     tool = tools.of(L); login = tool.name if tool.box_login else None
@@ -1097,11 +1116,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
         if _run.draining() == "restart": _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
-        if _run.host_busy():
-            task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "back to queue: " + _scrub_box_error(task, e)[:110])
-            return "held", "-", log.name
-        _run.note(lane, task["id"], "box full", "runs on host: " + _scrub_box_error(task, e)[:110])
-        task.pop("host_reason", None); return host("other: no box slot")
+        task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "waits for a slot: " + _scrub_box_error(task, e)[:110])
+        return "held", "-", log.name
     except Exception as e:
         if _run.cancel_requested(task["id"]):
             release_group(); return "cancelled", "-", log.name

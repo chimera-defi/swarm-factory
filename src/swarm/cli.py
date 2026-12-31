@@ -385,7 +385,7 @@ def queue_eta(tid):
             text, headers, _body = _brief._read_brief_entry(p)
             prios[p] = _claim.priority_of(p, headers=headers, default=dflt)
             tiers[p] = _claim.tier_of(p, text=text)
-        files.sort(key=lambda p: (tiers[p], -prios[p], p.stat().st_mtime))
+        files.sort(key=lambda p: _claim.queue_order_key(p, tiers[p], prios[p]))
     except Exception:
         return ""
     ids = [p.stem for p in files]
@@ -393,15 +393,28 @@ def queue_eta(tid):
     pos = ids.index(tid) + 1
     if why := held_why(tid): return f"queue position {pos} of {len(ids)}, {why}"
     ahead = pos + len(ids)   # allow as many more jobs placed ahead as are queued now
+    ahead_ids = [p.stem for p in files[:pos - 1]]
+    named = ""
+    if ahead_ids:
+        me = files[pos - 1]
+        labels = []
+        for p in files[:pos - 1]:
+            bits = []
+            if tiers[p] < tiers[me]: bits.append("tier %d" % tiers[p])
+            elif prios[p] > prios[me]: bits.append("priority %d" % prios[p])
+            elif p.stem.startswith("rv") and not me.stem.startswith("rv"): bits.append("review")
+            else: bits.append("older")
+            labels.append(f"{p.stem} ({', '.join(bits)})")
+        named = "; placed ahead: " + ", ".join(labels)
     rate = drain_rate()
     if rate and rate * 2 >= ETA_MIN_JOBS:   # drain_rate counts over 2 h
         lo, hi = pos / rate * 60, ahead / rate * 60
-        return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; {rate:.1f} jobs/h recent drain)"
+        return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; {rate:.1f} jobs/h recent drain){named}"
     kind = "rv" if tid.startswith("rv") else "work"
     med = median_wait(kind)
-    if med is None: return f"queue position {pos} of {len(ids)}, ETA unknown (too few finished jobs)"
+    if med is None: return f"queue position {pos} of {len(ids)}, ETA unknown (too few finished jobs){named}"
     lo, hi = pos * med / 60, ahead * med / 60
-    return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; median wait {kind} {med / 60:.0f} min)"
+    return f"queue position {pos} of {len(ids)}, ETA ~{lo:.0f} min to ~{hi:.0f} min (allowing jobs placed ahead; median wait {kind} {med / 60:.0f} min){named}"
 
 def median_wait(kind, hours=168):
     """Median wait_s of finished jobs of this kind in the window, from telemetry."""
@@ -1933,10 +1946,16 @@ def cmd_unlanded_rv(_):
 
 def cmd_ls(a):
     out = views.job_list(ROOT)
+    if any(e.get("state") == "queued" for e in out):
+        from swarm.core import claim as _claim
+        if _claim._run is None: runner()
+        reasons = _claim.queue_reasons(ROOT, held_why())
+        for e in out:
+            if e.get("state") == "queued": e["reason"] = reasons.get(e["id"]) or ""
     if getattr(a, "json", False): print(json.dumps(out))
     else:
-        print("\t".join(["id", "lane", "state", "wait", "run"]))
-        for e in out: print("\t".join("-" if e[k] is None else str(e[k]) for k in ("id", "lane", "state", "wait", "run")))
+        print("\t".join(["id", "lane", "state", "wait", "run", "reason"]))
+        for e in out: print("\t".join("-" if e.get(k) is None else str(e.get(k)) for k in ("id", "lane", "state", "wait", "run", "reason")))
 
 def cmd_show(a):
     tid = _id(a)

@@ -202,7 +202,7 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
             finally:
                 sandbox_ssh.release_slot()
             assert got[0] == "ok" and created and (T / "out" / "slot1.log").read_text().startswith("sandbox agent37 ")
-            # jobctl exit 3 is retried briefly, then a non-urgent job takes SshBusy instead of a billed spill
+            # jobctl exit 3 is retried briefly, then the next provider with a free slot takes the job
             from swarm.boxes import offload as boxes
             set_cfg("box.test", 2); created.clear(); os.environ["FAKE_ACQUIRE_FULL"] = "1"
             before = len([l for l in JOBCTL.read_text().splitlines() if " acquire " in l])
@@ -215,13 +215,10 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
                 __getattr__ = lambda self, name: getattr(real_time, name)
             real_time, sandbox_ssh.time = sandbox_ssh.time, Clock()
             try:
-                try:
-                    run.sandbox_once("free", task_for("full1"), ("repo", str(repo), "br", head0), T / "out" / "full1.log", False, only=["agent37"])
-                    raise AssertionError("expected SshBusy")
-                except boxes.SshBusy as e:
-                    assert "no free user" in str(e)
+                got = run.sandbox_once("free", task_for("full1"), ("repo", str(repo), "br", head0), T / "out" / "full1.log", False, only=["agent37"])
+                assert got[0] == "ok" and created and (T / "out" / "full1.log").read_text().startswith("sandbox agent37 "), (got, created)
                 acquires = len([l for l in JOBCTL.read_text().splitlines() if " acquire " in l]) - before
-                assert acquires >= 2 and not created, (acquires, created)
+                assert acquires >= 2, acquires
             finally:
                 sandbox_ssh.ACQUIRE_WAIT_S, sandbox_ssh.ACQUIRE_STEP_S, sandbox_ssh.time = wait, step, real_time
                 os.environ.pop("FAKE_ACQUIRE_FULL", None)
@@ -347,8 +344,8 @@ if __name__ == "__main__":
     test_sandbox_ssh()
 
 
-def test_exit3_nonurgent_never_calls_agent37(monkeypatch, tmp_path):
-    """A full ssh box pool is busy, not a reason to buy an Agent37 box for ordinary work."""
+def test_exit3_nonurgent_tries_the_next_provider_with_a_free_slot(monkeypatch, tmp_path):
+    """A full ssh box pool falls through to another provider with a free slot instead of pinning the job to the host."""
     root = pathlib.Path(__file__).resolve().parents[1]
     if str(root) not in sys.path: sys.path.insert(0, str(root / "src"))
     from swarm.app import runner as _runner
@@ -368,7 +365,14 @@ def test_exit3_nonurgent_never_calls_agent37(monkeypatch, tmp_path):
     monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
     monkeypatch.setattr(boxes.job, "prepare", lambda *a, **k: {"snap": Snap()})
     monkeypatch.setattr(boxes.agent37, "available", lambda: True)
-    monkeypatch.setattr(boxes.agent37, "create", lambda *a, **k: calls.append(a) or "a37-should-not-be-created")
+    import contextlib
+    class Slots:
+        def free(self): return True
+        @contextlib.contextmanager
+        def hold(self, *a, **k): yield self
+    monkeypatch.setattr(boxes, "A37_SLOTS", Slots())
+    monkeypatch.setitem(boxes.pools.LANES, "free", ("m", "g", True, 1))
+    monkeypatch.setattr(boxes.agent37, "create", lambda *a, **k: calls.append(a) or (_ for _ in ()).throw(RuntimeError("agent37 tried")))
     monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
     monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
     monkeypatch.setattr(run.sandbox_ssh, "take_slot", lambda: True)
@@ -379,10 +383,10 @@ def test_exit3_nonurgent_never_calls_agent37(monkeypatch, tmp_path):
     task = {"id": "fix-full", "cwd": str(tmp_path), "brief": "b\n", "opts": {"where": "sandbox", "run": "true"}}
     try:
         boxes.sandbox_once("free", task, ("repo", str(tmp_path), "br", "head"), tmp_path / "x.log", False, only=["agent37"])
-        raise AssertionError("expected SshBusy")
-    except boxes.SshBusy as e:
-        assert "no free user" in str(e)
-    assert calls == []
+        raise AssertionError("expected the next provider to be tried")
+    except RuntimeError as e:
+        assert "agent37 tried" in str(e)
+    assert calls, "the next provider with a free slot was not tried"
 
 
 def test_standalone_script_runs_on_a_machine_without_a_user_routing_file(tmp_path):

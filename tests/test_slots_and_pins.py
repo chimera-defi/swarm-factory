@@ -1256,8 +1256,8 @@ def test_a_full_box_pool_holds_the_brief_without_charging_it_a_failure(boxed, mo
     assert _offload(r, tree)[0] == "held" and not r.BOX_FAILS
 
 
-@pytest.mark.parametrize("busy, state, reason", [(True, "held", None), (False, None, "other: no box slot")])
-def test_a_full_ssh_box_runs_on_host_unless_the_host_is_load_held(boxed, monkeypatch, busy, state, reason):
+@pytest.mark.parametrize("busy, state, reason", [(True, "held", None), (False, "held", None)])
+def test_a_full_ssh_box_waits_for_a_slot_instead_of_running_on_host(boxed, monkeypatch, busy, state, reason):
     r, tree = boxed
     from swarm.boxes import offload
     events = []

@@ -910,7 +910,7 @@ def test_show_status_json_and_ls_for_scripts(tmp_path, monkeypatch, capsys):
     assert [r["id"] for r in rows] == ["j-1", "gone"] and rows[0]["status"] == "ok" and rows[1]["note"] == "no STATUS row"
     monkeypatch.setattr(sw.views, "job_list", lambda root: [{"id": "j-1", "lane": "free", "state": "done", "wait": None, "run": None}])
     sw.cmd_ls(argparse.Namespace(json=False))
-    assert capsys.readouterr().out.splitlines()[1] == "j-1\tfree\tdone\t-\t-"
+    assert capsys.readouterr().out.splitlines()[1] == "j-1\tfree\tdone\t-\t-\t-"
 
 
 def test_fill_and_ab_reject_unknown_names(swarm_stack, monkeypatch, capsys):

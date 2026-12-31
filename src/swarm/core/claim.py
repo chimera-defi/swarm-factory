@@ -383,6 +383,37 @@ def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     if _host_held(root): return f"hold ({'host only' if _run.host_only(tid, opts, cwd, body) else 'box eligible'})"
     return ""
 
+def queue_reasons(root, held=""):
+    """Why each queued brief waits, in one pass over queue: the global hold, repo cap/overlap, cooling, after or host hold."""
+    root = pathlib.Path(root)
+    try:
+        keys = list(_run.running) if _run is not None and _run.running else taken_slots(root)
+    except Exception:
+        try: keys = taken_slots(root)
+        except Exception: keys = []
+    out = {}
+    for p in sorted((root / "queue").glob("*.md")) if (root / "queue").exists() else []:
+        tid = p.stem
+        try:
+            _text, headers, body = _brief._read_brief_entry(p)
+            cwd = headers.get("cwd")
+            if not cwd: continue
+            opts = _brief.options(headers)
+            why = held
+            if not why:
+                try: why = blocked_detail(cwd, opts, body, tid, keys, root)
+                except Exception: why = ""
+            if not why and opts.get("after"):
+                try:
+                    a = after_block(tid, opts["after"])
+                    if a == "wait": why = "after: " + opts["after"]
+                    elif a: why = a
+                except Exception: pass
+            out[tid] = why
+        except (OSError, ValueError): continue
+    return out
+
+
 def queued_block(path, root=None):
     """Blocking rule for a queued brief file (`swarm show`), parsing it like take()."""
     try:
@@ -465,7 +496,7 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
                 if t == 1 and not f.stem.startswith("rv") and GENERIC.match(f.stem): tiers[f] = _run.tier_of(f, True)
         prios = {f: _run.aged_priority(f) for f in files}
         reserve = settings.lane(L, "reserve"); long_wait = reserve and _run.stuck_s() > 30; tool = tools.of(L)
-        files.sort(key=lambda f: (tiers[f], -prios[f], f.stat().st_mtime if f.exists() else 0))
+        files.sort(key=lambda f: queue_order_key(f, tiers[f], prios[f]))
         counted, scan_why = set(), {}
         def refused(f, reason, sk=None):
             scan_why[f.name] = reason
@@ -932,6 +963,10 @@ def rv_no_diff(cwd, body, ref="HEAD"):
     try:
         return all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", m], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
     except subprocess.TimeoutExpired: return False
+
+def queue_order_key(f, tier, priority):
+    """Queue order: tier, higher priority first, a waiting review before builds of equal priority, then age."""
+    return (tier, -priority, 0 if f.stem.startswith("rv") else 1, f.stat().st_mtime if f.exists() else 0)
 
 def tier_of(f, waiting0=False, text=None):
     try: txt = (text if text is not None else _run._read_brief_cached(f)[0])[:700]
