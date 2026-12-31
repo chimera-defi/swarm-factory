@@ -224,6 +224,7 @@ def _run_tests(cmd, wt):
 
 def _run_tests_where(cmd, wt):
     box = ""   # a real box failure is kept beside the host's verdict
+    confirm = None   # only the failed files are rechecked on the host, never another full suite
     root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), _remote_cmd(wt)
     for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box
         if not enabled: continue
@@ -231,7 +232,16 @@ def _run_tests_where(cmd, wt):
             ok, tail = run(cmd, wt)
             if ok is None: return None, tail
             if ok: return ok, tail   # a box failure is confirmed here: boxes fail tests the host passes
-            if not _box_gap(tail): box = f"{box}; box: {tail}"
+            if not _box_gap(tail):
+                files = _red_files(tail)
+                narrow = _narrow(cmd, files)
+                if not narrow:
+                    if re.search(r"(?i)\bpytest\b|\b(?:forge|bun|npm|yarn|pnpm|cargo|go|make)\s+test\b|\bctest\b", cmd): return False, tail   # already narrow, or no file named: the box failure itself is the verdict
+                    box = f"{box}; box: {tail}"   # a syntax or diff check is cheap enough for the host's word and may depend on host tools
+                    continue
+                box = f"{box}; box: {tail}"
+                confirm = narrow
+                break
         except Exception as e:
             first = (str(e).strip().splitlines() or [""])[0]
             try: first = pools.scrub(first)[:160]
@@ -239,7 +249,8 @@ def _run_tests_where(cmd, wt):
             failed = f"{name} runner failed: {type(e).__name__}: {first}"
             print(f"testrun: {failed}; falling back", flush=True)   # the journal keeps it even when the host tests then pass
             box = f"{box}; {failed}"
-    ok, tail = _run_tests_host(cmd, wt)
+    ok, tail = _run_tests_host(confirm or cmd, wt)
+    if ok and confirm: return ok, f"{tail} (host files){box}"
     return ok, tail if ok else f"{tail} (host){box}"   # the host's word first: callers read how it starts
 
 def _review_changes_code(repo, ref, tip):

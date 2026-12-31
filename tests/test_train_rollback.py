@@ -126,18 +126,17 @@ def test_trailer_rewrite_keeps_fork_point_when_main_moves(repo):
     assert git(repo, "diff", "--name-only", "HEAD^", "HEAD") == "work"
 
 
-def test_box_fail_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, monkeypatch):
-    """A host timeout after a box failure still reports a timeout so _batch_green stops instead of bisecting."""
+def test_box_gap_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, monkeypatch):
+    """A host timeout after a box environment gap still reports a timeout so _batch_green stops instead of bisecting."""
     import time
     from swarm.core.landing import testrun
 
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "1 failed in box"))
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "No module named boxdep"))
     monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (False, "timeout 900 s"))
     ok, tail = testrun._run_tests("pytest", repo)
     assert ok is False
     assert tail.startswith("timeout 900 s (host)")
-    assert "box: 1 failed in box" in tail
     with monkeypatch.context() as m:   # without boxrun the swarm's own suite goes straight to the host
         m.setattr(testrun, "ROOT", repo)
         m.setattr(testrun.shutil, "which", lambda n: None)
@@ -209,26 +208,40 @@ def test_trailer_rewrite_keeps_both_parents_of_a_merge(repo):
     assert len(git(repo, "rev-list", "--parents", "-1", "HEAD").split()) == 3
 
 
-def test_box_test_failure_retries_on_host_once(tmp_path, repo, monkeypatch):
-    """A real box failure retries on the host: host pass wins, host fail keeps the box detail, a box gap leaves the host's word."""
+def test_box_test_failure_confirms_only_failed_files_on_host(tmp_path, repo, monkeypatch):
+    """A real box failure is confirmed with the named failing files, not another full suite on the host; a box gap still uses the host."""
     from swarm.core.landing import testrun
 
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
+    cmd = "python3 -m pytest tests -q"
+    narrow = "python3 -m pytest tests/test_bad.py -q"
+    box_fail = "1 failed in box; FAILED tests/test_bad.py::test_bad"
     host = []
-    try:
-        monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "box failed"))
-        monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
-        assert testrun._run_tests("cmd", repo) == (True, "host pass") and host == ["cmd"]
-        host.clear()
-        monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (False, "host fail"))[1])
-        ok, tail = testrun._run_tests("cmd", repo)
-        assert ok is False and "box failed" in tail and "host fail (host)" in tail and host == ["cmd"]
-        host.clear()
-        monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "No module named x"))
-        ok, tail = testrun._run_tests("cmd", repo)
-        assert ok is False and tail == "host fail (host)" and host == ["cmd"]
-    finally:
-        pass
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, box_fail))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (True, "host pass"))[1])
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is True and "host pass (host files)" in tail and "box: " + box_fail in tail and host == [narrow]
+
+    host.clear()
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (False, "host fail"))[1])
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is False and "host fail (host)" in tail and "box: " + box_fail in tail and host == [narrow]
+
+    host.clear()
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "1 failed in box"))
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is False and tail == "1 failed in box" and not host, "a box failure with no named file is not rechecked by a full host suite"
+
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "No module named x"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (False, "host fail"))[1])
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is False and tail == "host fail (host)" and host == [cmd]
+
+    host.clear()
+    check = "python3 -m py_compile x.py && git diff --check main..HEAD"
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "compile failed in box"))
+    ok, tail = testrun._run_tests(check, repo)
+    assert ok is False and "host fail (host)" in tail and host == [check], "a non-test syntax check keeps the cheap host fallback"
 
 
 def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatch):
@@ -269,9 +282,10 @@ def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
 
     host.clear()
     monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (False, "host fail"))[1])
-    fake_run.reply = SimpleNamespace(returncode=1, stdout="1 failed in 0.2s\n", stderr="")
+    fake_run.reply = SimpleNamespace(returncode=1, stdout="FAILED tests/test_x.py::test_x\n1 failed in 0.2s\n", stderr="")
     ok, tail = testrun._run_tests(cmd, repo)
-    assert ok is False and "host fail (host); box: 1 failed in 0.2s" == tail and host == [cmd]
+    assert ok is False and "host fail (host); box: 1 failed in 0.2s; FAILED tests/test_x.py::test_x" == tail
+    assert host == ["python3 -m pytest tests/test_x.py -q"]
 
 
 def test_a_busy_box_is_retried_once_before_the_host_fallback(tmp_path, repo, monkeypatch):
