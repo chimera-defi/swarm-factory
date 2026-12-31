@@ -1,5 +1,5 @@
 """Text and log parsing for telemetry: Claude session transcripts, box logs and failure classification; never opens the database."""
-import datetime as dt, functools, json, os, pathlib, re, sqlite3, time
+import datetime as dt, functools, json, os, pathlib, re, sqlite3, statistics, time
 
 from swarm.core import causes, settings, tools
 from swarm.core import paths as _paths
@@ -96,7 +96,7 @@ HOME = _DEFAULT_HOME
 CLAUDE_PROJECTS = _DEFAULT_CLAUDE
 CLAUDE_MAX_AGE_D = 3   # ~/.claude/projects holds tens of GB; only transcripts touched in the last days are read (a full scan killed the ingest at ~200 s)
 BOX_LOG_HEADERS = ("sandbox agent37 ", "sandbox ssh ")
-BOX_TOKENS_RE = re.compile(r"^box-tokens in=(\d+) out=(\d+) cache=(\d+)(?: cr=(\d+) cw=(\d+) reason=(\d+) model=(\S+) variant=(\S+) gen_ms=(\d+) gen_tok=(\d+))? t0=(\d+)(?: tool_calls=(\d+))?\s*$", re.M)
+BOX_TOKENS_RE = re.compile(r"^box-tokens in=(\d+) out=(\d+) cache=(\d+)(?: cr=(\d+) cw=(\d+) reason=(\d+) model=(\S+) variant=(\S+) gen_ms=(\d+) gen_tok=(\d+))? t0=(\d+)(?: tool_calls=(\d+))?(?: write_ms=(\d+) write_tok=(\d+) ttft_ms=(\d+))?\s*$", re.M)
 BOX_RES_RE = re.compile(r"^box-resources mem_kb=(\d+) cpu_s=([\d.]+) t0=(\d+)\s*$", re.M)
 NOOP_MODEL_STOPPED = re.compile(r"(?i)model_reply_empty|model did not answer|ended its turn without a response|ended cancelled|model_call_unavailable|no response from|stopped responding|model stopped")
 NOOP_TESTS_FAILED = re.compile(r"(?i)\btests?\b[^\n]{0,60}\bfail|\bfail(?:ed|ing)?\b[^\n]{0,40}\btests?\b|failed: \d+|\btests? failed\b|FAILED")
@@ -443,7 +443,7 @@ def box_line(job, lane, started=None, ended=None, log=True, root=None):
     if text is None: return None
     m = _wrapper_trailer(text, _box_log_mtime(job, lane, root))
     if m is None: return None
-    keys = ("in", "out", "cache", "cr", "cw", "reason", "model", "variant", "gen_ms", "gen_tok", "t0", "tool_calls")
+    keys = ("in", "out", "cache", "cr", "cw", "reason", "model", "variant", "gen_ms", "gen_tok", "t0", "tool_calls", "write_ms", "write_tok", "ttft_ms")
     d = {k: (v if k in ("model", "variant") else int(v)) if v else None for k, v in zip(keys, m.groups())}
     if started is None: return d
     if _box_window(d["t0"], started, ended)[0]: return d
@@ -655,32 +655,59 @@ def net_ms(a0, b0, tools):
     return b0 - a0 - busy
 
 def _tools(con, sid):
-    """{message_id: [(start, end)]} of one session's tool parts, by the part session index."""
+    """{message_id: [(start, end)]} of one session's tool parts, by the part session index; a tool part without timing keeps its message key with no interval."""
     out = {}
     q = "select message_id, json_extract(data,'$.state.time.start'), json_extract(data,'$.state.time.end') from part where session_id=? and json_extract(data,'$.type')='tool'"
     for mid, a, b in con.execute(q, (sid,)):
+        out.setdefault(mid, [])
+        if a and b: out[mid].append((a, b))
+    return out
+
+def _writes(con, sid):
+    """{message_id: [(start, end)]} of one session's text and reasoning parts: the time the model wrote."""
+    out = {}
+    q = "select message_id, json_extract(data,'$.time.start'), json_extract(data,'$.time.end') from part where session_id=? and json_extract(data,'$.type') in ('text','reasoning')"
+    for mid, a, b in con.execute(q, (sid,)):
         if a and b: out.setdefault(mid, []).append((a, b))
     return out
+
+def union_ms(ivs):
+    """Length of the union of (start, end) intervals, so overlapping parts are not counted twice."""
+    busy, edge = 0, 0
+    for a, b in sorted(ivs):
+        a = max(a, edge)
+        if b > a: busy, edge = busy + b - a, b
+    return busy
 
 def messages(db, since_ms, sessions=None, net=True):
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     hp = net and con.execute("select 1 from sqlite_master where name='part'").fetchone() is not None
     q = f"select json_extract(data,'$.providerID'), json_extract(data,'$.modelID'), data, session_id, time_created, {'id' if hp else 'NULL'} from message where json_extract(data,'$.role') = 'assistant' and time_created >= ?"
     rs = con.execute(q, (since_ms,)).fetchall() if sessions is None else [r for s in sessions for r in con.execute(q + " and session_id = ?", (since_ms, s)).fetchall()]
-    tools = {}
+    tools, writes = {}, {}
     for prov, model, raw, sid, tc, mid in rs:
         d = json.loads(raw); t, tok = d.get("time") or {}, d.get("tokens") or {}; c, out = tok.get("cache") or {}, (tok.get("output") or 0) + (tok.get("reasoning") or 0)
         total = tok.get("total") or (tok.get("input") or 0) + out + sum(c.get(k) or 0 for k in ("read", "write"))
         done = t.get("completed") and t.get("created"); dur = (t["completed"] - t["created"]) / 1000 if done else 0
-        if hp and sid not in tools: tools[sid] = _tools(con, sid)
+        if hp and sid not in tools: tools[sid], writes[sid] = _tools(con, sid), _writes(con, sid)
         gen = net_ms(t["created"], t["completed"], tools[sid].get(mid, ())) / 1000 if done and hp else dur
-        yield prov or "?", model or "?", {"out": out, "total": total, "dur": dur or None, "gen": gen, "net": bool(hp), "cost": d.get("cost") or 0, "sid": sid, "t": tc}
+        wv = writes[sid].get(mid, ()) if hp else ()
+        ttft = (min(a for a, _ in wv) - t["created"]) / 1000 if wv and t.get("created") else None
+        yield prov or "?", model or "?", {"out": out, "total": total, "dur": dur or None, "gen": gen, "net": bool(hp), "cost": d.get("cost") or 0, "sid": sid, "t": tc,
+                                          "tooled": (mid in tools[sid]) if hp else None, "write": union_ms(wv) / 1000, "ttft": ttft}
     con.close()
 
 def gen_stats(ms):
     """(gen_tokens, gen_s, speed_basis) over the same messages; job speed is gen_tokens/gen_s, never wall time."""
     u = [m for m in ms if m["out"] and m["gen"] >= MIN_GEN_S]
     return sum(m["out"] for m in u), sum(m["gen"] for m in u), "msg_net" if u and all(m["net"] for m in u) else "msg_incl_tool" if u else None
+
+def write_stats(ms):
+    """(write_tps, ttft_s): output+reasoning tokens over the text/reasoning time of messages with no tool call; ttft_s is the median wait from message created to its first text/reasoning part."""
+    u = [m for m in ms if m["tooled"] is False and m["out"] and m["write"] > 0]
+    if not u: return None, None
+    tt = [m["ttft"] for m in u if m["ttft"] is not None]
+    return round(sum(m["out"] for m in u) / sum(m["write"] for m in u), 2), (round(statistics.median(tt), 3) if tt else None)
 
 CODEX_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
 

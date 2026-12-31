@@ -61,6 +61,10 @@ def _summarize_export(rows, provider, hours, plan_fee, provider_plan_jobs, rollu
     reasons = {}
     def miss(k, why): reasons[k] = why; return None
     success_pct = round(100.0 * good / nonrestart, 2) if nonrestart else miss("success_pct", "no non-restart jobs")
+    wtps = [float(r["write_tps"]) for r in rows if r.get("write_tps") is not None]
+    ttfts = [float(r["ttft_s"]) for r in rows if r.get("ttft_s") is not None]
+    median_write_tps = round(statistics.median(wtps), 2) if wtps else miss("median_write_tps", "no write-speed rows")
+    median_ttft_s = round(statistics.median(ttfts), 3) if ttfts else miss("median_ttft_s", "no first-part timings")
     if not jobs:
         for k in ("jobs_per_hour_avg", "jobs_per_hour_peak", "good_per_running_hour", "median_tps", "median_minutes", "cents_per_good_job", "cost_basis"):
             miss(k, "no jobs in window")
@@ -80,8 +84,8 @@ def _summarize_export(rows, provider, hours, plan_fee, provider_plan_jobs, rollu
     mix = {k: 0 for k in ("build", "review", "scan", "plan")}; mix.update(collections.Counter(r.get("brief_type") or "other" for r in rows))
     return dict(jobs=jobs, good_jobs=good, success_pct=success_pct, landed=landed, good_per_running_hour=gph,
                 jobs_per_hour_avg=avg, jobs_per_hour_peak=peak, median_tps=med_tps, median_tps_runs=med_tps_runs,
-                median_tps_basis=med_tps_basis, median_minutes=med_min, cents_per_good_job=cents, cost_basis=basis,
-                job_mix=mix, null_reasons=reasons)
+                median_tps_basis=med_tps_basis, median_write_tps=median_write_tps, median_ttft_s=median_ttft_s,
+                median_minutes=med_min, cents_per_good_job=cents, cost_basis=basis, job_mix=mix, null_reasons=reasons)
 
 def export(hours=48, out=None, root=None, db=None, now=None):
     """JSON export for the public article (default 48 h): one row per provider+model+thinking+speed settings (fast, boost, where_run, speed_basis) and one provider roll-up."""

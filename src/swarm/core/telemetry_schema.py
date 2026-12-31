@@ -163,7 +163,7 @@ def _pct(x, alias): return f"round(100.0*sum({x})/nullif(count({x}),0),1) {alias
 V_ATTEMPTS_ALL = f"""SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan,
       coalesce(j.model_key,'unknown') model, coalesce(j.brief_type,'') brief_type, j.brief_id, j.attempt_no, j.effort, j.fast, j.boost, j.where_run, j.speed_basis,
       j.ended, j.fail_cause, j.landed, j.cost_usd, j.cost_source, j.list_usd, j.prov, j.tokens_in, j.tokens_out, j.wait_s, j.provider_key, j.model_res, j.billing,
-      j.tok_in_fresh, j.tok_cache_read, j.tok_cache_write, j.tok_output, j.tok_reasoning, j.gen_s, j.success, j.head_sha, CASE WHEN {not_restart_sql('j')} THEN coalesce(j.success,j.ok) END sx,
+      j.tok_in_fresh, j.tok_cache_read, j.tok_cache_write, j.tok_output, j.tok_reasoning, j.gen_s, j.write_tps, j.ttft_s, j.success, j.head_sha, CASE WHEN {not_restart_sql('j')} THEN coalesce(j.success,j.ok) END sx,
       CASE WHEN j.gen_s>0 THEN j.gen_tokens/j.gen_s END tok_s, CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s, CASE WHEN j.dur_s>0 THEN j.tokens_out/j.dur_s END wall_tok_s,
       CASE WHEN {not_restart_sql('j')} THEN j.dur_s END run_s,
       CASE WHEN coalesce(j.success,j.ok)=1 AND row_number() OVER (PARTITION BY coalesce(j.brief_id,j.id) ORDER BY coalesce(j.success,j.ok)=1 DESC, j.ended DESC, j.rowid DESC)=1
@@ -561,7 +561,12 @@ def _m40(con, T=None):
     con.execute(f"CREATE VIEW v_attempts_all AS {V_ATTEMPTS_ALL}")
     con.execute(f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut")
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38, _m39, _m40]
+def _m41(con, T=None):
+    """ASKS 1198: jobs.write_tps (output+reasoning tokens over text/reasoning part time, messages with no tool call) and jobs.ttft_s (wait to the first text/reasoning part); v_attempts_all carries both."""
+    _add_cols(con, "jobs", dict(write_tps="REAL", ttft_s="REAL"))
+    _m40(con, T)
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38, _m39, _m40, _m41]
 
 
 def _init_task_schema(con):

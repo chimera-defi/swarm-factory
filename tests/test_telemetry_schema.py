@@ -20,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 40
+EXPECTED_VERSION = 41
 EXPECTED_MASTER_ROWS = 75
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "2ae657cfae526f84588fc7f32b55016a0d36e3ea3ffc9828677ecb15a88f3ee9"
+EXPECTED_MASTER_SHA256 = "37d287839d5bae11919d8e2846ac2708641a4a20613980c0e919c441bdd7bc08"
 
 
 def master_snapshot(db):

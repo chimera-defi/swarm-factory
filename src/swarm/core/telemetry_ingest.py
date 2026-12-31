@@ -430,6 +430,8 @@ def session_vals(mm, db, since_ms):
         ms = [m for _p, _m, m in _tp.messages(db, since_ms, sessions=ids)]
         gt, gs, basis = _tp.gen_stats(ms)
         if gs: vals.update(gen_tokens=gt, gen_s=round(gs, 3), speed_basis=basis)
+        wt, ttft = _tp.write_stats(ms)
+        if wt: vals.update(write_tps=wt, ttft_s=ttft)
     except (sqlite3.Error, OSError, ValueError): pass
     tc = _session_tool_calls(db, ids)   # local OpenCode sessions keep their tool parts in opencode.db
     if tc is not None: vals["tool_calls"] = tc
@@ -444,7 +446,8 @@ def box_vals(d, tps=None):
     model = d["model"] if d["model"] != "-" else None; var = d.get("variant")
     return dict(tok_in_fresh=d["in"], tok_cache_read=d["cr"], tok_cache_write=d["cw"], tok_reasoning=d["reason"], tok_output=d["out"] - d["reason"],
                 model_res=None if (model or "").endswith("/auto") else model, effort=(var if var not in (None, "", "-") else _T["THINK_DEFAULT"]) if var is not None else None,
-                gen_s=round(d["gen_ms"] / 1000, 3) if d["gen_tok"] else None, gen_tokens=d["gen_tok"] or None, speed_basis="msg_net" if d["gen_tok"] else None, where_run="box")
+                gen_s=round(d["gen_ms"] / 1000, 3) if d["gen_tok"] else None, gen_tokens=d["gen_tok"] or None, speed_basis="msg_net" if d["gen_tok"] else None, where_run="box",
+                write_tps=round(d["write_tok"] * 1000 / d["write_ms"], 2) if d.get("write_ms") else None, ttft_s=round(d["ttft_ms"] / 1000, 3) if d.get("ttft_ms") else None)
 
 def _box_sources(job, lane, st, t, require_line=False):
     d = _tp.box_line(job, lane, st, t, log=False, root=_T["ROOT"])

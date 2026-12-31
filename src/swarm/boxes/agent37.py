@@ -776,7 +776,7 @@ try:
     o, d = c.execute(s, (t0 * 1000,)).fetchone()
     if d: print("box-speed tps=%.2f t0=%d" % (o * 1000 / d, t0))
 except sqlite3.Error: pass
-x = dict(cr=0, cw=0, reason=0, model="-", variant="-", gen_ms=0, gen_tok=0)
+x = dict(cr=0, cw=0, reason=0, model="-", variant="-", gen_ms=0, gen_tok=0, write_ms=0, write_tok=0, ttft_ms=0)
 try:   # mirrors speed.net_ms/gen_stats: tool time out, messages under 200 ms left dropped
     x["cr"], x["cw"], x["reason"] = c.execute("SELECT coalesce(sum(tokens_cache_read),0), coalesce(sum(tokens_cache_write),0), coalesce(sum(tokens_reasoning),0) FROM session WHERE time_created>=?", (t0 * 1000,)).fetchone()
     m = json.loads(c.execute("SELECT model FROM session WHERE time_created>=? ORDER BY time_created DESC LIMIT 1", (t0 * 1000,)).fetchone()[0])
@@ -797,6 +797,21 @@ try:
             if e > s: busy, edge = busy + e - s, e
         if b - a - busy >= 200: x["gen_ms"] += b - a - busy; x["gen_tok"] += o
 except Exception: pass
+try:   # write speed: messages with no tool part; text/reasoning time (union) and the wait from message created to its first part
+    import statistics
+    tooled = {mid for (mid,) in c.execute("SELECT DISTINCT message_id FROM part WHERE json_extract(data,'$.type')='tool' AND time_created>=?", (t0 * 1000,))}
+    wp, tt = {}, []
+    for mid, a, b in c.execute("SELECT message_id, json_extract(data,'$.time.start'), json_extract(data,'$.time.end') FROM part WHERE json_extract(data,'$.type') IN ('text','reasoning') AND time_created>=?", (t0 * 1000,)):
+        if a and b: wp.setdefault(mid, []).append((a, b))
+    for mid, o, a in c.execute("SELECT id, coalesce(json_extract(data,'$.tokens.output'),0)+coalesce(json_extract(data,'$.tokens.reasoning'),0), json_extract(data,'$.time.created') FROM message WHERE time_created>=? AND json_extract(data,'$.role')='assistant'", (t0 * 1000,)):
+        if mid in tooled or mid not in wp or not (o and a): continue
+        busy, edge = 0, 0
+        for s, e in sorted(wp[mid]):
+            s = max(s, edge)
+            if e > s: busy, edge = busy + e - s, e
+        x["write_ms"] += busy; x["write_tok"] += o; tt.append(min(s for s, _ in wp[mid]) - a)
+    if tt: x["ttft_ms"] = int(statistics.median(tt))
+except Exception: pass
 calls = ""
 try:
     # Count tool parts even when their timing is missing. No session means no measurement.
@@ -805,7 +820,7 @@ try:
         calls = " tool_calls=%d" % count
 except sqlite3.Error: pass
 ti, to, cache = c.execute(q, (t0 * 1000,)).fetchone()
-print("box-tokens in=%d out=%d cache=%d cr=%d cw=%d reason=%d model=%s variant=%s gen_ms=%d gen_tok=%d t0=%d" % (ti, to, cache, x["cr"], x["cw"], x["reason"], "".join(x["model"].split()), "".join(x["variant"].split()), x["gen_ms"], x["gen_tok"], t0) + calls)
+print("box-tokens in=%d out=%d cache=%d cr=%d cw=%d reason=%d model=%s variant=%s gen_ms=%d gen_tok=%d t0=%d" % (ti, to, cache, x["cr"], x["cw"], x["reason"], "".join(x["model"].split()), "".join(x["variant"].split()), x["gen_ms"], x["gen_tok"], t0) + calls + " write_ms=%d write_tok=%d ttft_ms=%d" % (x["write_ms"], x["write_tok"], x["ttft_ms"]))
 """   # last lines of a box job's output (after cat): its opencode.db dies with the box, so telemetry reads speed (as speed.messages counts it) and tokens from the log
 
 
