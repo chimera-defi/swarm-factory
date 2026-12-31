@@ -34,3 +34,15 @@ def test_read_only_survey_briefs_share_a_repo_while_writers_still_cap(swarm_stac
     _put(root / "queue", "w2", repo, "Edit b.py.\n", extra="paths: b.py\n", age=570)
     assert run.take("two") is None
     assert (root / "queue" / "w2.md").exists(), "the repo cap must still hold a second writer"
+
+
+def test_a_brief_that_names_a_code_file_to_edit_still_counts_as_a_writer(swarm_stack, tmp_path, monkeypatch):
+    st = swarm_stack({"one": lane(tool="opencode", model="1/m", gateway="g1", cap=2),
+                      "two": lane(tool="opencode", model="2/m", gateway="g2", cap=2)})
+    run = st.load("run"); root = st.root; point_root(root, run); healthy_host(monkeypatch, run)
+    repo = mkrepo(tmp_path / "repo-w")
+    _put(root / "queue", "w1", repo, "Read-only audit first, then edit a.py. Report only.\n", extra="paths: a.py\n", age=600)
+    assert run.take("one")["id"] == "w1"
+    _put(root / "queue", "w2", repo, "Edit b.py.\n", extra="paths: b.py\n", age=590)
+    assert run.take("two") is None
+    assert (root / "queue" / "w2.md").exists(), "a brief naming a code file must not bypass the repo cap"

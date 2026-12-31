@@ -163,8 +163,11 @@ def overlapping_taken(cwd, files, own_name, detail=False, taken=None):
         if ov: return (p.stem, sorted(ov)[0]) if detail else p.stem
     return (None, None) if detail else ""
 
+_REPORT_PATH = re.compile(r"^(?:reports|out)/|^[^/]+\.(?:md|tsv|png|jpe?g|webp|gif|bmp|avif)$", re.I)
+
 def read_only_job(tid, opts, body=""):
-    """True when the brief is a read-only survey or report (scan/plan kind, or report-only/writes-nothing text): it writes nothing to the checkout, so the per-repo writer cap does not hold it."""
+    """True when the brief is a read-only survey or report (scan/plan kind, or report-only/writes-nothing text) that names no code file to write: it writes nothing to the checkout, so the per-repo writer cap does not hold it."""
+    if any(not _REPORT_PATH.match(f) for f in write_files(opts, body)): return False
     text = "".join(f"{k}: {v}\n" for k, v in (opts or {}).items()) + (body or "")
     return (_run.telemetry.brief_type(tid, text) in ("scan", "plan")
             or bool(_config.REPORT_ONLY_TEXT.search(text) or _config.WRITES_NOTHING.search(text)))

@@ -46,7 +46,6 @@ TUNING_DEFAULTS = {
 GIT_CACHE = {}   # (tag, repo, args) -> (ts, (rc, value)): read-only git repeats within one process, cleared before any mutating call
 _FILE_CACHE = {}   # (path, mtime_ns, size) -> text: a file's bytes are cached while its stat is unchanged
 _GIT_WRITE_CMDS = frozenset("checkout switch merge rebase cherry-pick cherry commit push fetch pull update-ref tag stash clean restore apply am gc prune worktree symbolic-ref mv rm reset revert replace notes filter-branch bisect bundle".split())
-_BRANCH_WRITE_FLAGS = ("-d", "-D", "-f", "-m", "-M", "--force", "--delete", "--move", "--set-upstream", "--set-upstream-to", "--edit-description", "--unset-upstream")
 
 NOOP_RETRY_LINE = ("A previous attempt on {lane} made no changes; if you still find nothing to change, "
                    "say exactly why with file:line evidence.")
@@ -614,6 +613,7 @@ def git_process(repo, *args, config=(), **kwargs):
     ttl = _PASS_GIT_TTL.get()
     if pid is not None and ttl > 0 and git_writes(args):
         GIT_CACHE.clear()   # a mutating call anywhere empties the read cache before it runs
+        _forget_pass_refs(str(repo))
     sub, rest = _git_cmd(args)
     memoable = pid is not None and ttl > 0 and kwargs.get("input") is None and kwargs.get("env") is None \
         and not kwargs.get("check") and sub in _READONLY_MEMO \
@@ -627,6 +627,9 @@ def git_process(repo, *args, config=(), **kwargs):
         if hit is not None and time.time() - hit[0] <= ttl:
             return hit[1]
     done = subprocess.run(cmd, capture_output=True, **kwargs)
+    if git_writes(args):
+        GIT_CACHE.clear()   # a write finished: reads a sibling thread cached during it must not outlive it
+        _forget_pass_refs(str(repo))
     if memoable and done.returncode != 124:
         GIT_CACHE[key] = (time.time(), done)
     return done
@@ -635,13 +638,19 @@ def git_process(repo, *args, config=(), **kwargs):
 def git_writes(args):
     """True when this git argv mutates refs or worktrees: the subcommand after git and its options, branch flags included."""
     cmd, _ = _git_cmd(args)
-    return cmd in _GIT_WRITE_CMDS or (cmd == "branch" and any(f in args for f in _BRANCH_WRITE_FLAGS))
+    return cmd in _GIT_WRITE_CMDS or cmd == "branch"   # creating one moves refs too: never answered from before it
 
 
 def git_clear_if_write(args):
     """A mutating git call anywhere in this process empties the shared read cache before it runs."""
     if git_writes(args):
         GIT_CACHE.clear()
+
+
+FORGET_REPO = []   # core/landing/proof registers itself: a git write drops the repo from live pass views
+def _forget_pass_refs(repo):
+    for fn in FORGET_REPO:
+        fn(repo)
 
 
 def read_cached(p, default=""):
@@ -665,6 +674,7 @@ def git_cached(tag, repo, args, call, ttl=30.0):
     call clears the whole cache before it runs, so later reads never see a pre-mutation result; timeouts and exceptions are not cached."""
     if git_writes(args):
         GIT_CACHE.clear()
+        _forget_pass_refs(str(repo))
         return call()
     key = (tag, str(repo), tuple(args))
     if (hit := GIT_CACHE.get(key)) is not None and time.time() - hit[0] <= ttl: return hit[1]

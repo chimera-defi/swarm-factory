@@ -38,9 +38,16 @@ REPORT_DIFF = re.compile(r"^(?:reports|out)/|^[^/]+\.(?:md|tsv|png|jpe?g|webp|gi
 _REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier
 
 # A job's own report at the repo root or in a dated folder: NAME_MMDD.md, REPORT.md, name-MMDD/ screenshots,
-# the reviewer/report prefixes a job writes at the root (REPORT-pr943.md, REVIEW-rv-<tid>.md, FIX_*.md) and
-# their copies under reports/. Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
-JOB_REPORT_PATTERN = r"^(?:REPORT[^/]*\.md|[^/]+_\d{4}\.md|\d{8}\.md|unlanded-\d{8}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif)|(?:REVIEW|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md|reports/(?:REVIEW|REPORT|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md)$"
+# reviewer/report prefixes at the root (REPORT-pr943.md, REVIEW-rv-<tid>.md, FIX_*.md) and reports/ copies,
+# plus job-invented root names pairing audit with report or a report word with a date. Narrower than REPORT_PATTERN: an ordinary docs/audit/ change is not a job report.
+_REPORT_WORD = r"(?<![a-z])(?:audits?|checks?|reviews?|reports?)(?![a-z])"
+_JOB_REPORT_DATE = r"(?:(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)|(?<!\d)\d{8}(?!\d)|[-_]\d{4}(?=[-_.]))"
+JOB_REPORT_PATTERN = (
+    r"^(?:REPORT[^/]*\.md|[^/]+_\d{4}\.md|\d{8}\.md|unlanded-\d{8}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif)"
+    r"|(?:REVIEW|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md|reports/(?:REVIEW|REPORT|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md"
+    r"|(?=[^/]*(?<![a-z])audits?(?![a-z]))(?=[^/]*(?<![a-z])reports?(?![a-z]))[^/]*\.md"
+    rf"|(?=[^/]*{_REPORT_WORD})(?=[^/]*{_JOB_REPORT_DATE})[^/]*\.md)$"
+)
 JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
 
 

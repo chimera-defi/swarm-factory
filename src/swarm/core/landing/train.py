@@ -17,6 +17,7 @@ from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_fil
 from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
                                         _tool_env_key, _train_has_lane_commits)
 from swarm.core.paths import ROOT, fit_id, fit_parts_id
+from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
 _ROUTING_LOAD = lambda: {}                                  # routing.load
@@ -25,6 +26,13 @@ _TIDY_REAP = lambda repo, branches, root: None              # ops_loop.tidy_reap
 _DB_PATH = lambda root: None                                # telemetry db_path
 
 OPERATIONAL = ("res-", "resb-", "rb-", "rbb-", "req-", "prep-land", "surge-prep-land", "probe-", "split-")   # maintenance branches are inputs to their parent branch, not separately reviewable work
+_FAN_GIT = {}   # the pass git-read cache id handed to the fan workers, whose threads start without it
+
+
+def _fan_thread():
+    pid, ttl = _FAN_GIT.get("pid"), _FAN_GIT.get("ttl")
+    if pid is not None and ttl:
+        _PASS_GIT_ID.set(pid); _PASS_GIT_TTL.set(ttl)
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
 DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
@@ -395,11 +403,12 @@ class Pass:
                 if tok_p is not None: pid_cv.reset(tok_p)
         workers = self.opt("landing.parallel_tests")
         if workers <= 1: return one(repos)
+        _FAN_GIT["pid"], _FAN_GIT["ttl"] = _PASS_GIT_ID.get(), _PASS_GIT_TTL.get()
         named = {}   # repos of one folder name share the train worktree, so one thread takes them in turn
         for repo in repos: named.setdefault(self.by_repo[repo][0][2], []).append(repo)
         self.parallel = True
         try:
-            with concurrent.futures.ThreadPoolExecutor(workers) as pool:
+            with concurrent.futures.ThreadPoolExecutor(workers, initializer=_fan_thread) as pool:
                 for done in [pool.submit(one, group) for group in named.values()]: done.result()
         finally: self.parallel = False
 
@@ -1096,6 +1105,11 @@ def run_pass(root, cfg=None, now=None, only_repo=None, only_branch=None):
     now = time.time() if now is None else now
     if cfg is None: cfg = _ROUTING_LOAD().get("landing", {})
     cfg = cfg if isinstance(cfg, dict) else {}
+    with proof.ref_pass():   # one git-read cache for the whole pass: repeats reuse the first answer
+        return _run_pass(root, cfg, now, only_repo, only_branch)
+
+
+def _run_pass(root, cfg=None, now=None, only_repo=None, only_branch=None):
     p = Pass(root, cfg, now)
     with _read_cache():
         _refresh_tested(root, p.st, only_repo, only_branch)

@@ -504,6 +504,9 @@ def test_unrequested_report_prefix_and_reports_copies_stay_off_main(swarm_stack,
     _branch(root, repo, "pf", [("feature.txt", "feature\n"),
                                ("REVIEW-rv-merged-sw-dispatchbench-641613.md", "rv\n"),
                                ("REPORT-pr943.md", "rep\n"),
+                               ("freshness-badge-audit-report.md", "audit report\n"),
+                               ("pair-stray-reports-1231-review.md", "review\n"),
+                               ("slip-check-2026-12-31.md", "check\n"),
                                ("reports/FIX_band.md", "fix\n"),
                                ("reports/REVIEW_merged-sw-x.md", "rv\n")])
     out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
@@ -511,6 +514,7 @@ def test_unrequested_report_prefix_and_reports_copies_stay_off_main(swarm_stack,
     names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
     assert "feature.txt" in names
     for f in ("REVIEW-rv-merged-sw-dispatchbench-641613.md", "REPORT-pr943.md",
+              "freshness-badge-audit-report.md", "pair-stray-reports-1231-review.md", "slip-check-2026-12-31.md",
               "reports/FIX_band.md", "reports/REVIEW_merged-sw-x.md"):
         assert f not in names, f
     assert "REVIEW-rv-merged-sw-dispatchbench-641613.md" in out, "one clear line must name the file kept off main"

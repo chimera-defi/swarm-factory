@@ -5,7 +5,7 @@ import bisect, collections, contextlib, contextvars, fcntl, fnmatch, functools, 
 
 from swarm.core import history, state as _state
 from swarm.core import settings
-from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as _pass_id_cv, _PASS_GIT_TTL as _pass_ttl_cv
+from swarm.core.config import FORGET_REPO, GIT_CACHE, _PASS_GIT_ID as _pass_id_cv, _PASS_GIT_TTL as _pass_ttl_cv
 from swarm.core.landing import state as landing_state
 from swarm.core.paths import CODE, ROOT   # noqa: F401  (CODE kept for parity with the old flat import)
 
@@ -545,6 +545,7 @@ def archived(repo, pattern="refs/archive/lane/"):
 
 _NO_PASS = object()
 _PASS_REFS = contextvars.ContextVar("swarm_landing_pass_refs", default=None)
+_VIEWS = set()
 
 
 class RefPass:
@@ -554,6 +555,17 @@ class RefPass:
         self._arch_map, self._arch_sorted, self._arch_pos = {}, {}, {}
         self._arch_cache = {}
         self.neg_pending, self.repo_keys = {}, {}
+
+    def forget(self, repo):
+        repo, rp = str(repo), os.path.realpath(str(repo))
+        self._refs.pop(repo, None)
+        self._arch.pop(repo, None)
+        self._arch_rows.pop(repo, None)
+        self._arch_map.pop(repo, None)
+        self._arch_sorted.pop(repo, None)
+        self._arch_pos.pop(repo, None)
+        self._arch_cache = {k: v for k, v in self._arch_cache.items() if k[0] not in (repo, rp)}
+        self.repo_keys = {k: v for k, v in self.repo_keys.items() if k not in (repo, rp) and v not in (repo, rp)}
 
     def _load(self, repo):
         repo = str(repo)
@@ -661,10 +673,12 @@ def ref_pass():
     token = _PASS_REFS.set(view)
     ttl_tok = _pass_ttl_cv.set(86400.0)
     id_tok = _pass_id_cv.set(uuid.uuid4().hex)
+    _VIEWS.add(view)
     try:
         yield view
     finally:
         try:
+            _VIEWS.discard(view)
             _neg_flush(view)
             _holds_flush(view)
             copied_cache_flush()
@@ -675,6 +689,14 @@ def ref_pass():
             _pass_id_cv.reset(id_tok)
             for key in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
                 GIT_CACHE.pop(key, None)
+
+
+def forget_repo(repo):
+    for view in list(_VIEWS):
+        view.forget(repo)
+
+
+FORGET_REPO.append(forget_repo)
 
 
 def lane_tips(repo):
