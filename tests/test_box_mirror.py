@@ -123,6 +123,19 @@ def test_what_was_scanned_is_what_gets_sent(sync, tmp_path, monkeypatch):
     assert why == "" and info["head"] == before and git(tmp_path / "pin", "rev-parse", "refs/heads/main") == before
 
 
+def test_a_later_scan_reads_only_new_commits_and_never_skips_on_an_unknown_tip(sync, tmp_path, monkeypatch):
+    mkrepo(tmp_path / "home" / "sib")
+    monkeypatch.setattr(sync, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
+    seen = []
+    monkeypatch.setattr(sync, "leaks", lambda *a: seen.append(a[-1]) or "")
+    clean = {"sib": ["0" * 40]}
+    _, info = sync.pin("repo", "sib", tmp_path / "a", clean)
+    assert "--not" not in seen[-1] and info["head"] in clean["sib"]
+    sync.pin("repo", "sib", tmp_path / "b", clean)
+    assert f"--not " in seen[-1] and info["head"] in seen[-1]
+
+
 @pytest.mark.skipif(not shutil.which("gitleaks"), reason="no gitleaks")
 def test_a_secret_typed_into_a_merge_is_found(sync, tmp_path, monkeypatch):
     repo = mkrepo(tmp_path / "home" / "sib")

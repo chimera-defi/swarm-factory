@@ -687,7 +687,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
         if state == "ok" and kept: task["box_refs"], task["box_moves"] = kept, moves
         if lost and rc == 0: task["tail"] = ("branches not brought back: " + "; ".join(lost))[:160]
         model = task.get("model_eff") or (pools.LANES.get(lane) or (None,))[0] or (pools.R["lanes"].get(lane) or {}).get("model")
-        free_elsewhere = rc != 0 and box_free_limit(lane, task, tree, p, _run.free_limit_line(text or "", lane, model))
+        free_elsewhere = rc != 0 and box_free_limit(lane, task, tree, p, _run.free_limit_line(text or "", lane, model, rc))
         if rc != 0 and _run.model_tool_run(task, lane):
             if free_elsewhere:
                 state = "requeued"; task.pop("quota_line", None)
@@ -877,9 +877,12 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
     if att: model, variant = att["model"] or model, att["variant"]
     task["model_eff"] = model
     log = _run.OUT / f"{task['id']}.{lane}.log"; box_text = ""
-    def box_quota_line():
+    def box_quota_line(rc=0):
         lines = [ln for ln in _run.provider_error_lines(box_text, lane, model) if _run.QUOTA.search(ln) or _run.CONCURRENCY.search(ln)]
-        return lines[0] if lines else _run.free_limit_line(box_text, lane, model)
+        if rc == 124:
+            pid0, _, mid0 = str(model or "").partition("/"); pid0, mid0 = pid0.lower(), mid0.lower()
+            lines = [ln for ln in lines if _run.OC_STREAM_ERR.search(ln) and _run._model_match(_run.OC_MODEL.search(ln), pid0, mid0)]
+        return lines[0] if lines else _run.free_limit_line(box_text, lane, model, rc)
     def hold_lane_for_quota(qline):
         task["quota_line"] = qline; _run.quota_hold(lane, task, qline, "box quota", box=True)
     no_fb = object(); no_fresh = object()
@@ -1037,7 +1040,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if (r[0] in ("ok", "quota") or spent) and t2.get("box_id"): task["box_id"] = t2["box_id"]
         if r[0] != "ok":
             if r[0] == "requeued": return quota_return(None, "requeued", r[2])
-            if r[0] == "quota" or (qline := box_quota_line()):
+            _rc_run = int((re.match(r"fail rc=(\d+)$", r[0] or "") or [0, 0])[1])
+            if r[0] == "quota" or (qline := box_quota_line(_rc_run)):
                 if (fb := tier_fallback()) is not no_fb: return fb
                 if r[0] == "quota":
                     for k in ("quota_line", "hold", "lane_hold"): task.update({k: t2[k]} if k in t2 else {})
@@ -1098,7 +1102,9 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if pools.STOPPING[0]: return "stopped", "-", log.name
         release_group()
         msg = _scrub_box_error(task, e)[:100]
-        if qline := box_quota_line():
+        _head = (box_text or "").splitlines()[:1]
+        _mrc = re.match(r"sandbox \S+ \S+ rc=(\d+)", _head[0]) if _head else None
+        if qline := box_quota_line(int(_mrc[1]) if _mrc else 0):
             if (fb := tier_fallback()) is not no_fb: return fb
             return quota_return(qline)
         if "instance_limit_reached" in str(e) or re.search(r"HTTP 409\b", str(e)):

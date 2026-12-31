@@ -35,7 +35,13 @@ def leaks(*args):
     return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["gitleaks failed"])[-1]
 
 
-def pin(kind, rel, at):
+def scan_key():
+    """What a clean verdict depends on: the scanner and the ignore list. A change to either rescans all history."""
+    g = pathlib.Path(shutil.which(gitleaks_bin()) or gitleaks_bin())
+    return hashlib.sha256(b"".join(p.read_bytes() for p in (g, HERE / "mirror.ignore") if p.is_file())).hexdigest()
+
+
+def pin(kind, rel, at, clean=None):
     """(why the entry may not be sent else '', what was pinned at `at`). The pinned copy is what gets scanned and what gets
     sent, so a commit or edit landing meanwhile stays here until the next run."""
     p = HOME / rel
@@ -54,10 +60,15 @@ def pin(kind, rel, at):
     head, branch = g("rev-parse", "refs/mirror/head"), run("git", "-C", str(p), "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
     info = {"head": head, "branch": branch if refs.get(branch) == head else "", "refs": refs}
     # merges show no diff by default: remerge shows what a merge itself added (a secret typed into a conflict resolution)
-    why = leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head")
+    # commits behind a tip that already passed were scanned then. A tip git no longer has is left out: gitleaks exits 0 when
+    # git fails, so an unknown revision here would pass without scanning anything.
+    seen = [t for t in (clean or {}).get(rel, []) if run("git", "-C", str(at), "cat-file", "-e", t + "^{commit}").returncode == 0]
+    skip = " --not " + " ".join(seen) if seen else ""
+    why = leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head" + skip)
     # remerge shows nothing for an octopus, so those are diffed against every parent instead
-    if not why and g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head"):
-        why = leaks("-s", str(at), "--log-opts=--min-parents=3 --diff-merges=separate --branches refs/mirror/head")
+    if not why and g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head", *skip.split()):
+        why = leaks("-s", str(at), "--log-opts=--min-parents=3 --diff-merges=separate --branches refs/mirror/head" + skip)
+    if not why and clean is not None: clean[rel] = sorted({head, *refs.values()})
     return why, info
 
 
@@ -129,13 +140,18 @@ def main(check=False, from_tick=False, state_root=None):
         if from_tick and sync_recent(state):   # a hand run (say, to withdraw an entry) always sends
             print("mirror sync skipped: a successful send is less than 30 min old"); return 0
         if from_tick and not sync_needed(state, sig): return 0
+        scanned, key = root / "mirror_scanned.json", scan_key()
+        try: saved = json.loads(scanned.read_text())
+        except (OSError, ValueError): saved = {}
+        clean = saved.get("tips", {}) if saved.get("key") == key else {}
         with tempfile.TemporaryDirectory() as tmp:
             good, bad, m = [], {}, {"repos": {}, "files": {}}
             for i, (kind, rel) in enumerate(listed):
                 at = pathlib.Path(tmp) / str(i)
-                why, info = pin(kind, rel, at)
+                why, info = pin(kind, rel, at, clean)
                 if why: bad[rel] = why; print(f"refused {rel}: {why}", file=sys.stderr); continue
                 good.append((kind, rel, at)); m[f"{kind}s"][rel] = info
+            scanned.write_text(json.dumps({"key": key, "tips": clean}))
             if check:
                 print("would send:", ", ".join(r for _, r, _ in good)); return 1 if bad else 0
             state.unlink(missing_ok=True)   # a run that fails from here is retried

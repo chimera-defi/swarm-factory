@@ -186,7 +186,7 @@ def group_finish(lane, specs, results, provider, did, skip=(), keys=()):
             if verdict: task["review_verdict"] = verdict
             state = f"fail rc={rc}" if rc != 0 else "fail box-patch" if patch_err else "ok"
             if rc != 0 and _run.model_tool_run(task, lane):
-                if _run.box_free_limit(lane, task, tree, provider, _run.free_limit_line(text, lane, spec.get("model"))): state = "requeued"
+                if _run.box_free_limit(lane, task, tree, provider, _run.free_limit_line(text, lane, spec.get("model"), rc)): state = "requeued"
                 elif _run.quota_check(task, lane, text, rc, spec.get("model")): state = "quota"
             detail = patch_err if patch_err else _run.receipt(task, tree, lane, state)
             _run._finish(lane, task, state, detail, log.name, start, slot_release=False)

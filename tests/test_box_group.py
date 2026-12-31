@@ -142,6 +142,43 @@ def _drive(st, r, worker, first_id):
     return state, detail
 
 
+def test_disjoint_declared_write_paths_share_one_box_setup(swarm_stack, tmp_path, monkeypatch):
+    """Supply-style briefs declare disjoint write paths; that write set is overlap input, not a reason to refuse a group."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "supply-one", repo, "Make one.txt containing one.", extra="review: none\npaths: one.txt\ntier: 2\npri: 4\n", age=120)
+    put_brief(st.root / "queue", "supply-two", repo, "Make two.txt containing two.", extra="review: none\npaths: two.txt\ntier: 2\npri: 4\n", age=110)
+    put_brief(st.root / "queue", "supply-overlap", repo, "Change one.txt again.", extra="review: none\npaths: one.txt\ntier: 2\npri: 4\n", age=100)
+    boots = {"n": 0}
+    real_boot = job._boot
+
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "one.txt" in prompt: return "echo one > one.txt; echo VERDICT: land"
+        if "two.txt" in prompt: return "test ! -e one.txt && echo two > two.txt; echo VERDICT: land"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+
+    state, detail = _drive(st, r, worker, "supply-one")
+
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served both declared-path briefs"
+    assert (st.root / "done" / "supply-one.md").exists() and (st.root / "done" / "supply-two.md").exists()
+    assert (st.root / "queue" / "supply-overlap.md").exists(), "a declared write-path overlap still does not join the group"
+    assert git(repo, "show", "lane/supply-one-swarm:one.txt") == "one\n"
+    assert git(repo, "show", "lane/supply-two-swarm:two.txt") == "two\n"
+
+
 def test_a_box_gets_only_its_own_lane_of_the_config(swarm_stack, tmp_path, monkeypatch):
     """No command or uploaded file carries a server address, a key path, a repo list or another lane."""
     repo = mkrepo(tmp_path / "repo")

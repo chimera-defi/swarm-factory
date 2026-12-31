@@ -1013,10 +1013,16 @@ def _retry_error(text, lane, model):
         return lines[-1]
     return ""
 
-def free_limit_line(text, lane, model):
-    """The provider or CLI error line saying a free usage limit is used up, also the plain last error that names no model; "" otherwise."""
+def free_limit_line(text, lane, model, rc=0):
+    """The provider or CLI error line saying a free usage limit is used up, also the plain last error that names no model; "" otherwise.
+    A timed-out run (rc=124) only holds on a provider stream error line that names this lane's model, never a quoted plain error block."""
     fin = final_process_error(text)
-    for block in provider_error_lines(text, lane, model) + ([fin] if not OC_MODEL.search(fin) else []):
+    blocks = provider_error_lines(text, lane, model)
+    if rc == 124:
+        pid0, _, mid0 = str(model or "").partition("/"); pid0, mid0 = pid0.lower(), mid0.lower()
+        blocks = [b for b in blocks if OC_STREAM_ERR.search(b) and _model_match(OC_MODEL.search(b), pid0, mid0)]
+    elif not OC_MODEL.search(fin): blocks = blocks + [fin]
+    for block in blocks:
         if pools.FREE_LIMIT.search(block): return " ".join(block.split())   # one line, keeping a reset named on the next one
     return ""
 def tool_errors(text, lane, model):
@@ -1033,7 +1039,10 @@ def quota_lane_only(task, L, lane):
     return bool(task.get("lane_hold")) or _run.routing.lane_is_paid(L, lane)
 def quota_check(task, lane, text, rc, model):
     L = _lane_conf(lane); lines = provider_error_lines(text, lane, model)
-    qline = next((ln for ln in lines if QUOTA.search(ln)), "") or (free_limit_line(text, lane, model) if rc else "")
+    if rc == 124:
+        pid0, _, mid0 = str(model or "").partition("/"); pid0, mid0 = pid0.lower(), mid0.lower()
+        lines = [ln for ln in lines if OC_STREAM_ERR.search(ln) and _model_match(OC_MODEL.search(ln), pid0, mid0)]
+    qline = next((ln for ln in lines if QUOTA.search(ln)), "") or (free_limit_line(text, lane, model, rc) if rc else "")
     conline = next((ln for ln in lines if CONCURRENCY.search(ln)), "")
     cline = next((ln for ln in tool_errors(text, lane, model).splitlines() if CREDITS.search(ln)), "") if rc else ""
     if pools.FREE_LIMIT.search(cline): qline, cline = qline or cline, ""   # a used-up free allowance is not an empty balance, whatever status it carries

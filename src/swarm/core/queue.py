@@ -30,8 +30,8 @@ def base(tid):
     return CHAIN.sub("", tid or "")
 
 
-BOX_GROUP_BLOCK = ("session", "media", "after", "where", "run", "paths", "env", "worktree", "branch",
-                   "model", "variant", "speed", "tier", "consumes", "scratch", "keep")
+BOX_GROUP_BLOCK = ("session", "media", "after", "where", "run", "env", "worktree", "branch",
+                   "model", "variant", "speed", "consumes", "scratch", "keep")
 
 
 def box_project_key(cwd, private=False, git=None):
@@ -41,7 +41,7 @@ def box_project_key(cwd, private=False, git=None):
 
 
 def box_groupable_options(opts):
-    """Plain model briefs can share a sequenced box; custom sandboxes, sessions, media, order and path contracts cannot."""
+    """Plain model briefs can share a sequenced box; custom sandboxes, sessions, media, dependencies and per-job model contracts cannot."""
     return not any((opts or {}).get(k) for k in BOX_GROUP_BLOCK)
 
 
