@@ -398,7 +398,7 @@ def _picked_fact_key(info, cache):
 
 def tidy_changes(d, env=None):
     """(bad, ignored, regen): tracked changes, ignored non-regenerable paths, regenerable dirs."""
-    st = env.gq(d, "status", "--porcelain", "-z", "--ignored=matching")
+    st = env.gq(d, "status", "--porcelain", "-z", "--ignored=traditional")
     if st is None: st = env.gq(d, "status", "--porcelain", "-z", "--ignored")
     if st is None: return True, [], []
     bad, ignored, regen = False, [], []
@@ -1380,6 +1380,12 @@ def tidy_repo_of(path, env=None):
     return os.path.realpath(str(top).strip()) if top and str(top).strip() else None
 
 
+def _queued_briefs(r0, env):
+    """(stems, texts) of the queued briefs: a queued review names its worktree as cwd before it starts."""
+    qs = sorted((r0 / "queue").glob("*.md")) if (r0 / "queue").is_dir() else []
+    return [p.stem for p in qs], [env.read(p) for p in qs]
+
+
 def tidy_reap(repo, branches, root=None, dry=False, env=None):
     """Remove clean idle worktrees for branches; branch kept, reflog tips pinned."""
     if isinstance(branches, str): branches = [branches]
@@ -1389,6 +1395,7 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
     c0, r0 = env.gather(root, read_briefs=False), pathlib.Path(root) if root is not None else env.root
     taken = list((r0 / "taken").glob("*.md")) if (r0 / "taken").is_dir() else []
     c = {**c0, "stems": [p.stem for p in taken], "texts": [env.read(p) for p in taken]}
+    queued = None
     porcelain, removed = env.gq(repo, "worktree", "list", "--porcelain") or "", []
     unit_paths = _systemd_unit_paths()
     for block in (b for b in porcelain.split("\n\n") if b.strip()):
@@ -1402,6 +1409,8 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
         if _unit_protects(unit_paths, rp): continue
         info = tidy_wt(pathlib.Path(rp), env=env)
         if not info or info["branch"] != br or info["dirty"] or info["busy"] or tidy_busy(pathlib.Path(rp), c, env): continue
+        if queued is None: queued = _queued_briefs(r0, env)   # read only once a worktree is about to go
+        if tidy_busy(pathlib.Path(rp), {**c, "stems": c["stems"] + queued[0], "texts": c["texts"] + queued[1]}, env): continue
         size = env.du(rp)
         if dry: removed.append((rp, size)); continue
         tips = env.reflog_tips(info["repo"] or repo, pathlib.Path(rp))

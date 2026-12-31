@@ -146,6 +146,8 @@ def named_mentions(text):
         try:
             if orig.is_absolute() and orig != pathlib.Path("/"): yield orig, orig.resolve(), r
         except (OSError, RuntimeError): continue
+
+
 def mention_unread(text, raw):
     """Every mention of this path sits under a read prohibition: a box never needs a file the brief says not to read."""
     occ = list(re.finditer(re.escape(raw), text or ""))

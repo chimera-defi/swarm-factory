@@ -943,6 +943,19 @@ def test_tidy_picked_fact_cache_reuses_exact_heads(env):
     assert not [a for a in calls if a[0] in ("rev-list", "cherry")], "the same immutable base and worktree heads re-prove nothing"
 
 
+def test_tidy_reap_keeps_a_merged_worktree_a_queued_brief_names(env):
+    """A review queued with cwd at a landhost worktree must not lose it when that branch merges (its review then failed cwd_missing)."""
+    root, repo, e = env
+    w = wt(root, repo, "landhost-x", merged=True)
+    q = root / "queue" / "rv-landhost-x.md"
+    q.write_text(f"cwd: {w}\nlane: any\n\nReview the frozen diff.\n")
+    assert clean.tidy_reap(repo, ["lane/landhost-x-swarm"], root=root, env=e) == []
+    assert w.exists()
+    q.unlink()
+    assert clean.tidy_reap(repo, ["lane/landhost-x-swarm"], root=root, env=e)
+    assert not w.exists()
+
+
 def test_tidy_reap_asks_gather_for_no_queue_briefs(tmp_path):
     """Per merge, tidy_reap reads only the taken briefs: gather is asked for no queue brief text."""
     root, repo, env = make_clean_env(tmp_path)
