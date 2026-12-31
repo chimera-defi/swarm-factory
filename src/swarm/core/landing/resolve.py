@@ -40,9 +40,17 @@ def _mergiraf_ok(mgf):
 def _merge_tree(repo, main, branch, base=None):
     return landing_state.merge_tree(repo, main, branch, base=base, messages=False, timeout=300, fail=99)
 
+_CONFLICTS = {}   # (repo, main sha, branch sha, base sha) -> conflict count; a merge-tree answer is a function of those shas
+
 def _conflict_count(repo, main, branch, base=None):
+    key = (str(repo), _git(repo, "rev-parse", "--verify", "-q", main), _git(repo, "rev-parse", "--verify", "-q", branch), _git(repo, "rev-parse", "--verify", "-q", base) if base else "")
+    if key in _CONFLICTS: return _CONFLICTS[key]
     rc, out = _merge_tree(repo, main, branch, base)
-    return 0 if rc == 0 else len([l for l in out.splitlines()[1:] if l.strip()]) or 1
+    n = 0 if rc == 0 else len([l for l in out.splitlines()[1:] if l.strip()]) or 1
+    if rc != 99 and all(key[1:3]) and (key[3] or not base):   # 99: merge-tree could not run or timed out, which is no answer to keep
+        if len(_CONFLICTS) >= 4096: _CONFLICTS.clear()
+        _CONFLICTS[key] = n
+    return n
 
 def _conflict_hash(repo, main, branch, base=None):
     """The conflicted stage entries (mode, oid, stage, path): an unrelated main move leaves them alone."""
