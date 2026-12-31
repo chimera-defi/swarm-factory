@@ -1,7 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
-import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, sqlite3, time
+import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, sqlite3, time, uuid
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
@@ -233,15 +233,22 @@ def _report_only(root, job, files):
     return bool(_REPORT_ONLY(job, landing_state.brief_text(root, job, dirs=("done", "queue-merged", "queue", "taken", "queue-parked"))))
 
 
-def _copy_source(name, repo, known):
+@functools.lru_cache(maxsize=256)
+def _repo_common(repo):
+    """The git dir's parent name, read once per repo: every copy-source guess asks for it."""
+    common = lp._run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]
+    return os.path.basename(os.path.dirname(common)) if common else ""
+
+
+def _copy_source(name, repo, known, norm=None):
     """The source branch a -train/-rs/rb-/res- copy was made from, else ''. known: every branch name ever seen here."""
     stem = name.removeprefix("lane/")
     stem = stem[:-len("-swarm")] if stem.endswith("-swarm") else stem
     base = next((stem[:-len(s)] for s in ("-train", "-rs") if stem.endswith(s)), "")
     cands = [base] if base else []
     names = {os.path.basename(os.path.realpath(str(repo).rstrip("/")))}
-    common = lp._run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]
-    if common: names.add(os.path.basename(os.path.dirname(common)))
+    common = _repo_common(repo)
+    if common: names.add(common)
     for x0 in ([base] if base else []) + [stem]:
         m = re.match(r"^(?:(?:rbb|rb|resb|res))-(.+)$", x0)
         if not m: continue
@@ -252,10 +259,11 @@ def _copy_source(name, repo, known):
                     if z and z not in cands: cands.append(z)
     for c in cands:
         if f"lane/{c}-swarm" in known: return f"lane/{c}-swarm"
-    by_norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
-               if x.startswith("lane/") and x.endswith("-swarm")}
+    if norm is None:
+        norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
+                if x.startswith("lane/") and x.endswith("-swarm")}
     for c in cands:
-        if b := by_norm.get(landing_state.norm_tid(c)): return b
+        if b := norm.get(landing_state.norm_tid(c)): return b
     return f"lane/{cands[0]}-swarm" if cands else ""
 
 
@@ -278,7 +286,7 @@ def _source_state(root, repo, main, src, dropped, last, key):
 
 def plan(root, repo, trains=True, keep=(), only=None, lists=None):
     """Plan one repo as a cached pass when called on its own; a sweep keeps one pass across all repos."""
-    with _pass(): return _plan(root, repo, trains, keep, only, lists)
+    with _pass(), lp.ref_pass(): return _plan(root, repo, trains, keep, only, lists)
 
 
 def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
@@ -296,6 +304,8 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
     taken = set((_git(repo, "for-each-ref", "--format=%(refname)", lp.ARCHIVE_REF) or "").split())
     dropped, key = _dropped_map(root), lp.repo_key(repo)
     known = set(all_heads) | set(lp.archived(repo)) | {r[2] for r in lp.ledger(root)} | set(dropped) | {f"lane/{j}-swarm" for j in last}
+    copy_norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
+                 if x.startswith("lane/") and x.endswith("-swarm")}
     for name, sha in sorted(heads.items()):
         job = job_of(name)
         trained = lp.landing(root, repo, name, sha, main)[0]
@@ -307,7 +317,7 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
             if why is not None and finished:
                 how_item = "dropped: " + why if why else "dropped"
             else:
-                src = _copy_source(name, repo, known)
+                src = _copy_source(name, repo, known, copy_norm)
                 state, evidence = _source_state(root, repo, main, src, dropped, last, key) if src else ("", "")
                 if state:
                     how_item, copy_item = f"copy of {state} source {src}" + (f" ({evidence})" if evidence else ""), True
@@ -414,10 +424,12 @@ def _mark_siblings(root, item):
     famsibs = set(landing_state.sibling_branches([h for h, _ in heads], job))
     done0 = _status_maps(root)[0]
     known = {n for n, _ in heads} | set(lp.archived(repo)) | {r[2] for r in lp.ledger(root)} | set(ready.dropped_branches(root))
+    fam_norm = {landing_state.norm_tid(x[len("lane/") : -len("-swarm")]): x for x in known
+                if x.startswith("lane/") and x.endswith("-swarm")}
     kin = []
     for n, s in heads:
         if n == item["name"]: continue
-        if n in famsibs or _copy_source(n, repo, known) == item["name"] or _review_of_job(n, job): kin.append((n, s))
+        if n in famsibs or _copy_source(n, repo, known, fam_norm) == item["name"] or _review_of_job(n, job): kin.append((n, s))
     if not kin: return []
     main, names, done, dropped = rebase.default_branch(repo), named(root), done0, ready.dropped_branches(root)
     checked, keep, out = checked_out(repo), item.get("keep") or (), []
@@ -439,7 +451,7 @@ def _mark_siblings(root, item):
         elif name.endswith("-train"):
             if not (_train_state(root, name, sha) in ("empty", "dropped", "gone")
                     or _git(repo, "merge-base", "--is-ancestor", sha, src) is not None): continue
-        elif _copy_source(name, repo, known) != item["name"]: continue   # a copy with no job of its own closes only with its source
+        elif _copy_source(name, repo, known, fam_norm) != item["name"]: continue   # a copy with no job of its own closes only with its source
         if sha != src and k not in ("review", "resolver") and not name.endswith("-train") and any(_git(repo, "merge-base", "--is-ancestor", x, sha) is not None for x in (src, closed)): continue   # follow-up work on top of it
         if not history.validate_why(f"superseded-by:{job}", repo)[0]: continue
         history.append_dropped(root, [name], f"superseded-by:{job}", successor=job)
@@ -647,7 +659,13 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
                 res["deferred"] += [i["name"] for i in late]
             res["items"] += items
             if not dry and items:
-                moved, skips = apply(root, repo, items)
+                from swarm.core.config import GIT_CACHE, _PASS_GIT_TTL as ttl_cv
+                tok = ttl_cv.set(0.0)   # move-time checks read live state, never the pass cache
+                try:
+                    moved, skips = apply(root, repo, items)
+                finally:
+                    ttl_cv.reset(tok)
+                    GIT_CACHE.clear()   # the moves above rewrote refs this cache still answers for
                 res["moved"] += moved; res["skips"] += skips; stayed += skips
         if not dry and (res["moved"] or res["deferred"] or stayed):
             with open(root / "ARCHIVE.log", "a") as f:
@@ -663,11 +681,30 @@ def line(res):
     return f"archived {len(res['moved'])} lane branches, deferred {len(res['deferred'])} over the cap"
 
 
+@contextlib.contextmanager
+def _read_cache():
+    """One hook pass's git read cache: argv-keyed, emptied before any mutating call, dropped at the end.
+
+    ref_pass's RefPass view is not for a hook that moves refs below it, but the argv cache alone is safe:
+    every mutating git call clears it first (config.git_process), so a move is never answered from before it."""
+    from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
+    tok_t, tok_i = ttl_cv.set(86400.0), pid_cv.set(uuid.uuid4().hex)
+    try:
+        yield
+    finally:
+        pid = pid_cv.get()
+        ttl_cv.reset(tok_t)
+        pid_cv.reset(tok_i)
+        for k in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
+            GIT_CACHE.pop(k, None)
+
+
 def hook(root, trains=True, R=None, only=None):
     """For the landing paths: never raises, so archiving can neither fail nor undo a landing. '' when nothing moved.
     The train passes only what it just merged: a full plan takes seconds and it holds the train lock; tidy does the rest."""
     try:
-        res = sweep(root, trains=trains, R=R, only=only)
+        with _read_cache():
+            res = sweep(root, trains=trains, R=R, only=only)
         return line(res) if res["moved"] or res["deferred"] else ""
     except Exception as e:
         try:
