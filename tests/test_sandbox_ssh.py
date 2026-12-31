@@ -343,6 +343,7 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
 
 
 if __name__ == "__main__":
+    import tmpiso; tmpiso.isolate()
     test_sandbox_ssh()
 
 

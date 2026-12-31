@@ -7,6 +7,11 @@ _git = lambda *a, **k: _run.git(*a, **k)
 def configure(run_module=None):
     global _run
     if run_module is not None: _run = run_module
+def _head_branch(path):
+    """The checked-out branch name (works on an unborn branch), "HEAD" when detached, else None."""
+    b = _git(path, "symbolic-ref", "--short", "-q", "HEAD")
+    if b: return b
+    return _git(path, "rev-parse", "--abbrev-ref", "HEAD")
 def prior_branch(top, tid):
     """The branch a -cont/-retry brief resumes: its nearest predecessor's lane branch that still exists."""
     cands = [f"{o}-cont-cont", f"{o}-cont", f"{o}-retry", f"{o}-rq", o] if tid.endswith("-s1") and (o := tid[:-3]) else []
@@ -19,7 +24,7 @@ def default_branch(top, pr_only=False):
     return _run.rebase.default_branch(top, pr_only=pr_only)
 def review_rebase(task, top):
     """Before an rv job starts: rebase the branch it reviews onto the latest default tip, point the brief's diff at that tip, and return the branch to review from."""
-    src = task["cwd"]; br = _git(src, "rev-parse", "--abbrev-ref", "HEAD")
+    src = task["cwd"]; br = _head_branch(src) or ""
     if not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/train-", "lane/land-")): return None
     repo = _git(src, "rev-parse", "--show-toplevel") or top; pr = pr_only_repo(repo)
     if pr: _run.rebase.fetch_default(repo)
@@ -161,7 +166,7 @@ def worktree(task):
     if pr: _run.rebase.fetch_default(top)
     reviewed = (o.get("at") or review_rebase(task, top)) if task["id"].startswith("rv") else None
     mains = {default_branch(top), default_branch(top, pr_only=pr)}
-    linked = par and not owns_worktree(top) and not (_git(top, "rev-parse", "--abbrev-ref", "HEAD") or "").startswith("held/") and _git(top, "rev-parse", "--absolute-git-dir") != _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") and all(_git(top, "merge-base", "--is-ancestor", "HEAD", m) is None for m in mains)
+    linked = par and not owns_worktree(top) and not (_head_branch(top) or "").startswith("held/") and _git(top, "rev-parse", "--absolute-git-dir") != _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir") and all(_git(top, "merge-base", "--is-ancestor", "HEAD", m) is None for m in mains)
     fresh = par and not linked or pr and not par and not task["id"].startswith("rv") and any(_git(top, "merge-base", "--is-ancestor", "HEAD", m) is not None for m in mains)
     with pools.lock:
         base = _git(top, "rev-parse", reviewed) if reviewed else (_git(top, "rev-parse", default_branch(top, pr_only=pr) if fresh else "HEAD") or _git(top, "rev-parse", "HEAD"))
@@ -173,7 +178,7 @@ def worktree(task):
                 if not owns_worktree(existing) and not (ours and _git(existing, "status", "--porcelain") == ""): raise RuntimeError(f"{branch} is checked out outside {_run.WORK}, in {existing}: a job would commit that checkout's files")
                 path = existing
         if path.exists():
-            here = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+            here = _head_branch(path)
             if _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") != _git(top, "rev-parse", "--path-format=absolute", "--git-common-dir"): raise RuntimeError(f"worktree {path.name} belongs to another repo")
             if here not in (branch, "HEAD", None) and path == _run.WORK / task["id"] and _git(path, "status", "--porcelain") == "" and _git(path, "switch", branch) is not None: here = branch
             if here != branch:
@@ -183,11 +188,11 @@ def worktree(task):
                 ref_tip = _git(top, "rev-parse", "-q", "--verify", f"refs/heads/{here}") if here not in (None, "", "HEAD") else ""
                 if head and (here in (None, "", "HEAD") or not ref_tip or _git(top, "merge-base", "--is-ancestor", head, ref_tip) is None): _git(top, "update-ref", f"refs/swarm-left/{path.name}-{head[:12]}", head)
                 if _git(top, "rev-parse", "-q", "--verify", f"refs/heads/{branch}"): _git(path, "checkout", "-q", branch)
-                else: _git(path, "checkout", "-q", "-B", branch, start or head or "HEAD")
-                here = _git(path, "rev-parse", "--abbrev-ref", "HEAD")
+                else: _git(path, "checkout", "-q", "-B", branch, *([start or head] if (start or head) else []))
+                here = _head_branch(path)
                 if here != branch: raise RuntimeError(f"worktree {path.name} is still on {here or 'no branch'}, not {branch}")
         elif _git(top, "worktree", "add", str(path), "-b", branch, *([start] if start else [])) is None and _git(top, "worktree", "add", str(path), branch) is None: raise RuntimeError("git worktree add failed")
-        base = _git(path, "merge-base", base, "HEAD") or base
+        if base: base = _git(path, "merge-base", base, "HEAD") or base
     seed_cache(top, path, o.get("cache"))
     cwd = path / os.path.relpath(task["cwd"], top)
     if isinstance(task, dict) and "untracked0" not in task:

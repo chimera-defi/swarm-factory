@@ -91,7 +91,7 @@ def group_claim(lane, primary, most=None):
         try: f.rename(_run.TAKEN / f.name)
         except OSError: continue   # another worker won it, or intake replaced it: either way it is not ours
         task["file"] = _run.TAKEN / f.name
-        try: task["key"] = _run.repo_slot(task["cwd"], False, task["opts"], task["id"])[1]
+        try: task["key"] = _run.repo_slot(task["cwd"], False, task["opts"], task["id"], task.get("brief", ""))[1]
         except Exception:
             group_release([task]); continue
         writes |= task_writes

@@ -163,11 +163,18 @@ def overlapping_taken(cwd, files, own_name, detail=False, taken=None):
         if ov: return (p.stem, sorted(ov)[0]) if detail else p.stem
     return (None, None) if detail else ""
 
-def repo_slot(cwd, rv, opts, stem):
+def read_only_job(tid, opts, body=""):
+    """True when the brief is a read-only survey or report (scan/plan kind, or report-only/writes-nothing text): it writes nothing to the checkout, so the per-repo writer cap does not hold it."""
+    text = "".join(f"{k}: {v}\n" for k, v in (opts or {}).items()) + (body or "")
+    return (_run.telemetry.brief_type(tid, text) in ("scan", "plan")
+            or bool(_config.REPORT_ONLY_TEXT.search(text) or _config.WRITES_NOTHING.search(text)))
+
+def repo_slot(cwd, rv, opts, stem, body=""):
     """(par, key): whether a build brief runs in its own worktree of a repos.parallel repo, and its running-set key."""
     par = not rv and opts.get("parallel") != "no" and parallel_repo(cwd)
     key = cwd + "#rv" if rv else cwd
     if opts.get("where") in ("sandbox", "sandbox-or-local") and opts.get("run"): key = f"sandbox#{stem}"
+    elif read_only_job(stem, opts, body): key = f"readonly#{cwd}\0{stem}"
     elif par: key = f"parallel#{cwd}\0{stem}"
     return par, key
 
@@ -290,9 +297,9 @@ def taken_slots(root=None):
     keys = []
     for p in (pathlib.Path(root) / "taken" if root else _run.TAKEN).glob("*.md"):
         try:
-            headers = _run._read_brief_entry(p)[1]
+            _text, headers, body = _run._read_brief_entry(p)
             if not headers.get("cwd"): continue
-            keys.append(repo_slot(headers["cwd"], p.stem.startswith("rv"), _brief.options(headers), p.stem)[1])
+            keys.append(repo_slot(headers["cwd"], p.stem.startswith("rv"), _brief.options(headers), p.stem, body)[1])
         except (OSError, ValueError): continue
     return keys
 
@@ -364,7 +371,7 @@ def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     """Show's blocking rule for a queued brief: repo cap N/N, overlap FILE with ID, cooling, hold, or ""."""
     root = pathlib.Path(root) if root else _run.ROOT
     rv = tid.startswith("rv")
-    par, key = repo_slot(cwd, rv, opts, tid)
+    par, key = repo_slot(cwd, rv, opts, tid, body)
     keys = list(_run.running) if keys is None else keys
     if cap := _cap_reason(cwd, rv, par, key, opts, keys): return cap
     if ov := _overlap_reason(cwd, rv, opts, body, tid + ".md", root / "taken"): return ov
@@ -570,7 +577,7 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
                 if why: refused(f, why, sk); continue
                 if rvf and _run.same_model(f.stem, lane, age): refused(f, "same model"); continue
                 rv = rvf
-                par, key = repo_slot(cwd, rv, opts, f.stem)
+                par, key = repo_slot(cwd, rv, opts, f.stem, body)
                 if why := repo_block_reason(cwd, rv, par, key, opts, body, f.name):
                     sk = "repo_cap" if why == "repo cap" else "overlap"; refused(f, sk, sk); continue
                 if pools.LANES[lane][2] and (pw := public_start_reason(f.stem, cwd, body, opts)):
@@ -731,7 +738,7 @@ def lane_refuses_brief(k, tid, want, cwd, body, opts, rv, tier, age, check_host=
     if not potential:
         if now < _run.cooling.get(tid, 0): return "cooling"
         if _run.host_wait(tid, opts, cwd, body, k): return "host wait"
-        why = repo_block_reason(cwd, rv, *repo_slot(cwd, rv, opts, tid), opts, body, tid + ".md")
+        why = repo_block_reason(cwd, rv, *repo_slot(cwd, rv, opts, tid, body), opts, body, tid + ".md")
         if why: return why
         if pools.paid_halted(k): return "paid halt"
         if pools.used_up(M, k): return "quota used up"

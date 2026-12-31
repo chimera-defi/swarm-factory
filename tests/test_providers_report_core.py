@@ -430,6 +430,7 @@ def test_merged_rate_counts_a_task_once_by_its_first_merge(tmp_path):
 
 if __name__ == "__main__":
     import tempfile
+    import tmpiso; tmpiso.isolate()
     test_verdicts_rules_never_cost_drop_flat_plan()
     test_payg_lanes_and_order()
     with tempfile.TemporaryDirectory() as d: test_quota_report_rows_new_and_old_forms(pathlib.Path(d))

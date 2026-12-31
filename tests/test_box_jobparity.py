@@ -71,6 +71,7 @@ def test_the_documented_config_path_is_read():
 
 
 if __name__ == "__main__":
+    import tmpiso; tmpiso.isolate()
     test_compare_same_and_different()
     test_deny_refusal_and_missing_list()
     print("ok")

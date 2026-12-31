@@ -458,7 +458,7 @@ def reattach_boxes():
         try:
             headers, brief = parse_headers(f.read_text()); opts = options(headers); cwd, brief = _run.rv_retarget(tid, headers["cwd"], brief, opts); pools.LANES[lane]
             assert os.path.isdir(cwd), f"worktree gone: {cwd}"
-            task.update(cwd=cwd, brief=brief, opts=opts, key=_run.repo_slot(cwd, tid.startswith("rv"), opts, tid)[1])
+            task.update(cwd=cwd, brief=brief, opts=opts, key=_run.repo_slot(cwd, tid.startswith("rv"), opts, tid, brief)[1])
         except Exception as e:
             _run.note(lane, tid, "reattach failed", f"{type(e).__name__}: {e}"[:120]); _free_box(tid, rec["did"], rec.get("prov")); _release_group_members(rec, skip=(tid,)); _run.restart_row(lane, task, None); continue
         opts.pop("media", None)   # made before the box run

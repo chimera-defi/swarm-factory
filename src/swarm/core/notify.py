@@ -885,11 +885,13 @@ def _completion_push(ids=None, now=None):
                     return next((m for m in mem if j == m or j.startswith(m + "-") or j.startswith("split-" + m) or j.startswith(m + "-s")), o)
                 prev_mem = {_member_of(j) for j in prev_jobs}
             prev_fin = set(prev.get("finals", prev_mem))
-            new = mem if not since else [m for m, t in runs.items()
+            told = lambda t: "to" in (seen_all.get(t) or {})   # a job already named alone (mark() records its delivery): the campaign does not name it again
+            cand = mem if not since else [m for m, t in runs.items()
                 if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
+            new = [m for m in cand if not told(runs.get(m, m))]
             unsent_prev = [w for w, r in prev_to.items() if not _prev_delivered(r)]
             retry_mem = [m for m in mem if m in prev_mem]
-            if since and not new and not unsent_prev:
+            if not new and not unsent_prev:
                 seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
             quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
                         asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]

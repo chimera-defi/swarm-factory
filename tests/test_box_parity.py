@@ -122,5 +122,6 @@ def test_without_a_server_the_scripts_say_what_to_set(tmp_path):
 
 
 if __name__ == "__main__":
+    import tmpiso; tmpiso.isolate()
     test_parity_exit_codes()
     print("ok")

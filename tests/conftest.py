@@ -25,6 +25,7 @@ for p in (REPO / "src", REPO):
     if str(p) not in sys.path: sys.path.insert(0, str(p))
 if str(REPO / "tests") not in sys.path:
     sys.path.append(str(REPO / "tests"))
+import tmpiso  # noqa: E402  (the shared tempdir-isolation helper: pytest's session fixture and plain-script test files both use it)
 try:
     import testguard
     testguard.install()
@@ -270,7 +271,7 @@ def _run_tmp():
     """Catch unpaired mkdtemp calls in standalone pytest runs and their children."""
     parent = tempfile.gettempdir()
     owned = pathlib.Path(parent).name.startswith(("swarm-j-", "swarm-check-"))   # the job removes its own folder
-    d = tempfile.mkdtemp(prefix="swarm-t-", dir=parent if owned else "/tmp")
+    d = tmpiso.isolate(prefix="swarm-t-", dir=parent if owned else "/tmp", remove=not owned)
     try:
         with pytest.MonkeyPatch.context() as patch:
             for key in ("TMPDIR", "TEMP", "TMP"):
@@ -281,9 +282,7 @@ def _run_tmp():
             patch.setenv("PATH", f"{stub.parent}:{os.environ['PATH']}")
             yield d
     finally:
-        if not owned:   # a full run leaves enough files to take minutes: delete once pytest, which still tidies in here, has exited (tidy is the backstop)
-            atexit.register(subprocess.Popen, ["nice", "-n", "19", "rm", "-rf", "--", d], start_new_session=True,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pass   # tmpiso.isolate registered the folder's removal at process exit (also when tests fail), once pytest, which still tidies in here, has exited
 
 
 @pytest.fixture(scope="session", autouse=True)

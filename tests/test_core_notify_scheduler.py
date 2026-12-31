@@ -396,6 +396,16 @@ def test_one_push_reads_the_briefs_once_for_all_campaigns(tmp_path, monkeypatch)
     assert len(msgs) == 5 and len(reads) == 1, (len(msgs), len(reads))   # later pushes have nothing new to look up
 
 
+def test_a_job_told_alone_before_its_campaign_is_named_is_not_listed_again_by_the_campaign(tmp_path, monkeypatch):
+    briefs = {"a1": "", "a2": "c"}
+    finish, msgs = _camp_push(tmp_path, monkeypatch, briefs)
+    finish("a1")
+    assert len(msgs) == 1 and "swarm job a1 ok" in msgs[0], msgs
+    briefs["a1"] = "c"
+    finish("a2")
+    assert len(msgs) == 2 and "a2 ok" in msgs[1] and "a1 ok" not in msgs[1], msgs
+
+
 def test_a_failed_announcement_names_every_new_job_again(tmp_path, monkeypatch):
     finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c", "a3": "c"})
     finish("a1"); finish("a2", push=False)

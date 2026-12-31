@@ -134,6 +134,7 @@ def test_collect_and_render(tmp_path):
 
 if __name__ == "__main__":
     import tempfile
+    import tmpiso; tmpiso.isolate()
     test_pure_helpers()
     test_bucket_split_and_spend_table()
     with tempfile.TemporaryDirectory() as d:
