@@ -515,3 +515,10 @@ def test_sweep_covers_repos_found_by_tidy_not_only_the_archive_list(swarm_stack,
     res = A.sweep(root, R={"repos": {"workspace": str(root.parent), "safe": [str(other)]}})
     assert "lane/extra-swarm" in res["moved"], res
     assert _archived(other, "lane/extra-swarm")
+
+
+def test_repo_common_retries_after_a_failed_git_lookup(tmp_path):
+    repo = tmp_path / "later"
+    assert A._repo_common(str(repo)) == ""
+    mkrepo(repo)
+    assert A._repo_common(str(repo)) == "later"

@@ -197,6 +197,18 @@ def test_everything_not_listed_and_passing_is_removed_from_the_box(sync, tmp_pat
     assert tmp_path.is_dir() and not (root / "workspace" / "dropped").exists()
 
 
+def test_prune_script_keeps_paths_that_contain_the_placeholder_words(sync, tmp_path):
+    root = tmp_path / "KEEP"
+    keep = ["workspace/ROOT.txt", "it's"]
+    script = sync.prune_script(str(root), keep)
+    compile(script, "<prune>", "exec")
+    (root / "workspace").mkdir(parents=True)
+    (root / "workspace" / "ROOT.txt").write_text("keep")
+    (root / "workspace" / "bad.txt").write_text("drop")
+    subprocess.run(["python3", "-c", script], check=True)
+    assert (root / "workspace" / "ROOT.txt").exists() and not (root / "workspace" / "bad.txt").exists()
+
+
 def _tick_env(tmp_path, monkeypatch):
     home = tmp_path / "home"; repo = mkrepo(home / "sib"); (home / "c.txt").write_text("one")
     root = tmp_path / "root"; (root / "scripts" / "box").mkdir(parents=True)

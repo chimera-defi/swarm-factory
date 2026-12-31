@@ -370,11 +370,19 @@ def _report_only(root, job, files):
     return bool(_REPORT_ONLY(job, landing_state.brief_text(root, job, dirs=("done", "queue-merged", "queue", "taken", "queue-parked"))))
 
 
-@functools.lru_cache(maxsize=256)
+_REPO_COMMON = {}
+
+
 def _repo_common(repo):
     """The git dir's parent name, read once per repo: every copy-source guess asks for it."""
+    key = str(repo)
+    if key in _REPO_COMMON: return _REPO_COMMON[key]
     common = lp._run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]
-    return os.path.basename(os.path.dirname(common)) if common else ""
+    name = os.path.basename(os.path.dirname(common)) if common else ""
+    if name:
+        if len(_REPO_COMMON) >= 256: _REPO_COMMON.pop(next(iter(_REPO_COMMON)))
+        _REPO_COMMON[key] = name
+    return name
 
 
 def _copy_source(name, repo, known, norm=None):

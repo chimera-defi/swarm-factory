@@ -80,7 +80,7 @@ def admin(script, **k):
 
 # Runs on the box: whatever is under root and not a listed, passing entry goes, whether or not an earlier run finished.
 PRUNE = """import os, shutil
-keep = set(KEEP)
+keep = set({keep})
 def walk(d, pre):
     for e in list(os.scandir(d)):
         rel = pre + e.name
@@ -89,12 +89,12 @@ def walk(d, pre):
             if any(k.startswith(rel + "/") for k in keep): walk(e.path, rel + "/")
             else: shutil.rmtree(e.path)
         else: os.unlink(e.path)
-walk(ROOT, "")
+walk({root}, "")
 """
 
 
 def prune_script(root, keep):
-    return PRUNE.replace("KEEP", repr(sorted(keep))).replace("ROOT", repr(root))
+    return PRUNE.format(keep=repr(sorted(keep)), root=repr(root))
 
 
 def send(kind, rel, pinned, info):
