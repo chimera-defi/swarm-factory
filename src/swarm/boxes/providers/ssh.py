@@ -6,12 +6,18 @@ from swarm.core import pools
 
 PRIVATE = True   # ready() refuses what may not go there
 SURVIVES_RESTART = True   # open() records the lease, so the next runner takes the job over
+FLAT = BUILTIN = True
 
 
 def available(): return backend.available()
+def configured(): return bool(backend.host())
+def open_ok(): return backend.available()
+def why(): return backend.cached_down() or ""
 def slot_free(): return backend.slot_free()
 def take(): return backend.reserve_start()
 def give(): backend.release_slot()
+def resume_take(): return backend.take_slot()
+def resume_give(): backend.release_slot()
 
 
 def ready(job):

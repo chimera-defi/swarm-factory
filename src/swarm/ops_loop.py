@@ -1,5 +1,5 @@
 """ops_loop: hourly maintenance duties with receipts in OPS_LOOP.log; --dry changes nothing."""
-import collections, contextlib, datetime, fcntl, hashlib, importlib.machinery, importlib.util, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
+import collections, contextlib, datetime, fcntl, hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 from swarm import app, cli as sw
 from swarm.app import routing
 from swarm.core import paths
@@ -14,12 +14,49 @@ from swarm.core import queue as _queue, supply as _supply
 from swarm.core import refill as _refill, requeue as _requeue
 from swarm.core import scheduler as _scheduler
 from swarm.core import state as _state
-from swarm.addons import operator as _operator
+from swarm.addons import lazy
 from swarm.core import history as sr, settings
-from swarm.addons import pulse, reports, scorecard
-from swarm.addons import feedback as fb
+_operator, pulse, reports, fb = lazy("operator"), lazy("pulse"), lazy("reports"), lazy("feedback")
+scorecard = lazy("scorecard")
 def status_snap(st):
     return pulse.status_snap(st, env=_flat._Env(None, globals(), _ENV))
+
+def _addon_duty(modname, name):
+    def duty(*a, **k):
+        k.setdefault("env", _ENV)
+        return getattr(importlib.import_module(modname), name)(*a, **k)
+    duty.__name__ = name
+    return duty
+
+def _addon_bound(modname, name):
+    fn = getattr(importlib.import_module(modname), name)
+    if callable(fn) and inspect.signature(fn).parameters.get("env") is not None:
+        def bound(*a, _orig=fn, **k): return _orig(*a, env=_ENV, **k)
+        bound.__name__, bound._orig = name, fn
+        return bound
+    return fn
+
+class _LazyBound:
+    """A bound add-on duty imported on first call, so importing ops_loop loads no add-on."""
+    def __init__(self, modname, name):
+        self._modname, self._name, self.__name__ = modname, name, name
+    def __call__(self, *a, **k):
+        return _addon_bound(self._modname, self._name)(*a, **k)
+    @property
+    def _orig(self):
+        return getattr(importlib.import_module(self._modname), self._name)
+
+def __getattr__(name):
+    if name.startswith("__"): raise AttributeError(name)
+    for modname in ("swarm.addons.operator", "swarm.addons.feedback"):
+        if name in vars(importlib.import_module(modname)): return _addon_bound(modname, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__():
+    names = set(globals())
+    for modname in ("swarm.addons.operator", "swarm.addons.feedback"):
+        names |= set(vars(importlib.import_module(modname)))
+    return sorted(names)
 from swarm.core import notify as recipient
 from swarm.core import telemetry
 from swarm.core import claim as _claim, dropped as drops_audit, groom as _groom, history as _history, requeue as _requeue
@@ -105,6 +142,9 @@ def flag(st, text, key=None):
 
 class _Hooks:
     """Path and side-effect helpers handed to core owner functions as env."""
+    def __getattr__(self, name):
+        if name.startswith("__"): raise AttributeError(name)
+        return getattr(sys.modules[__name__], name)
     ops_module_name = __name__
     digest_sources = "the telemetry store and routing config"
     @property
@@ -198,9 +238,13 @@ def runway_flags(st, text):
     for w in _operator.runway_warnings(text, datetime.datetime.now(datetime.timezone.utc)):
         flag(st, "runway " + w)
 
-_flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, _operator, fb, ctx=_ENV)
+_flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, ctx=_ENV)
+for _name in ("paid_guard", "review_fixes", "credit_todo_clear", "deps_merge", "upgrades", "self_improve", "due", "drops_duty", "drops_neverland", "pulse_snapshot", "lane_bench", "digest"):
+    globals()[_name] = _addon_duty("swarm.addons.operator", _name)
+for _name in ("feedback", "failures_digest", "lane_silent"):
+    globals()[_name] = _addon_duty("swarm.addons.feedback", _name)
 
-_guard = guard_duty
+_guard = _LazyBound("swarm.addons.operator", "guard_duty")
 SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
 TICK_BUDGET_S = float(os.environ.get("SWARM_OPS_TICK_BUDGET_S", "540") or 0)   # one tick's soft wall budget; slow duties resume next tick

@@ -761,6 +761,7 @@ REPORT_OUTPUT_ASK = re.compile(
     r"(?i)(?:\b(?:report|output|verdict)\b[^\n]{0,60}" + _LINE_BUDGET +
     r"|\b(?:final|answer|verdict|message|report|output)\b[^\n]{0,30}\bone line per (?:row|branch|item)\b)")
 FINAL_MESSAGE_ASK = re.compile(r"(?i)\breport\b[^\n]{0,60}\bin\s+(?:your\s+)?final\s+(?:message|response)\b[^\n]{0,80}\bnot\s+in\s+a\s+(?:file|commit)\b")
+LANDING_FINAL_REPORT = re.compile(r"(?i)\byou own landing\b|\bopened PR and head SHA\b")
 VERDICT_OUTPUT_ASK = re.compile(r"(?i)\bverdict\b[^\n]{0,60}" + _LINE_BUDGET)
 EXACT_LINES_ASK = re.compile(r"(?i)\bend\s+with\s+exactly\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+lines?\b")
 COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
@@ -850,7 +851,7 @@ def output_answer(brief, log_text=""):
     final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if l.strip() and not l.startswith("box-"))
     if not final or CRASH_ENDING.search(_closing(final)): return False
     lines = final.splitlines()
-    commit_required = bool(COMMIT_ASK.search(brief)) and not bool(NO_COMMIT_BRIEF.search(brief))
+    commit_required = bool(COMMIT_ASK.search(brief)) and not bool(NO_COMMIT_BRIEF.search(brief)) and not (final_report and LANDING_FINAL_REPORT.search(brief))
     commit_given = bool(COMMIT_GIVEN.search(final))   # positive commit evidence stands; an excluded artifact "not committed" is not a failed job commit
     if commit_required and not commit_given: return False
     if exact: return len(lines) >= _line_count(exact[1])

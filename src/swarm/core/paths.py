@@ -154,7 +154,8 @@ def only_installed(what):
     SWARM_COPY_ACTS=1 is for a test whose commands are all fakes."""
     if installed() or os.environ.get("SWARM_COPY_ACTS") == "1":
         return
-    raise SystemExit(f"{what}: {CODE} is a copy, not the installed swarm of {ROOT}: nothing done")
+    where = "" if CODE.resolve() == ROOT.resolve() else f" of {ROOT}"
+    raise SystemExit(f"{what}: {CODE} is a copy, not the installed swarm{where}: nothing done")
 
 
 def _local_origin(url, cwd):

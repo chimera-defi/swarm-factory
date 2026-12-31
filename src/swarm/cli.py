@@ -3,8 +3,11 @@ import argparse, collections, contextlib, difflib, importlib, io, json, os, path
 
 from swarm.adapters import probe
 from swarm.adapters.probe import offpeak_backlog, quota_pulse_lines  # noqa: F401  (queue.py reads offpeak_backlog through env.sw)
-from swarm.addons import bench as _bench, feed, feedback as _feedback, media, operator as _operator, pulse, reports, research as _research, scorecard, tokens, top as _top, ui as _ui, unlanded, views
-from swarm.addons.feedback import hamster_feed
+from swarm.addons import lazy
+_bench, feed, _feedback, media = lazy("bench"), lazy("feed"), lazy("feedback"), lazy("media")
+_operator, pulse, reports, _research = lazy("operator"), lazy("pulse"), lazy("reports"), lazy("research")
+scorecard, tokens, _top, _ui = lazy("scorecard"), lazy("tokens"), lazy("top"), lazy("ui")
+unlanded, views = lazy("unlanded"), lazy("views")
 from swarm.app import FILL, OPS, routing, runner
 from swarm.boxes import agent37, hamster, offload, mirror
 from swarm.core import (allocator as _allocator, brief as _brief, campaign as _campaign, config as _config, derived as _derived, history as _history,
@@ -141,7 +144,7 @@ def bounce(tid, errs, text="", root=None, post=None):
         summary = scrub_text(f"swarm brief {tid} duplicate: {'; '.join(errs)[:280]}")
         brief_note("duplicate", tid, summary, root=root)
         return summary
-    summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {BRIEF_FIX.get(reason, 'make the error above right and resubmit')}")
+    summary = scrub_text(f"swarm brief {tid} bounced ({reason}): {'; '.join(errs)[:280]} -- fix: {views.BRIEF_FIX.get(reason, 'make the error above right and resubmit')}")
     if (root / "queue").is_dir():   # live queue only: post and keep the rejected brief, never lose it
         # a repeat bounce of the same base id for the same reason, or an automatic sender's review-id collision, goes to the audit mailbox
         auto_collision = reason == "review_id_collision" and _automatic_sender(tid, text)
@@ -1175,7 +1178,12 @@ def briefs_line(days=7):
     """One status line: bounced/auto-fixed/split briefs over the last days."""
     return _history.briefs_line(ROOT, days)
 
-BRIEF_FIX = views.BRIEF_FIX
+def __getattr__(name):
+    if name == "BRIEF_FIX": return views.BRIEF_FIX
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def hamster_feed(root=None):
+    return _feedback.hamster_feed() if root is None else _feedback.hamster_feed(root)
 
 def cmd_lint(a):
     f = pathlib.Path(a.file)
@@ -1780,6 +1788,8 @@ def top_stops():
 
 def cmd_top(a):
     """The whole swarm on one screen, stops first."""
+    try: _telemetry.ready()
+    except SystemExit: pass
     args = ["--json"] if a.json else []
     if a.watch is not None: args += ["--watch", str(a.watch)]
     _top.main(args, extra_stops=top_stops)

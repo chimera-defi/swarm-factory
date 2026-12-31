@@ -7,13 +7,17 @@ The file's name is the provider's name; sandbox.provider lists the names to try,
     put(did, path, data) -> bool        write bytes, or a local file given as a pathlib.Path, to a path on the box
     get(did, path) -> bytes             read a file back
 
-job has lane, task (id, brief, opts), tree, fresh (a second try: do not reuse a box) and env. Optional, with these defaults:"""
+job has lane, task (id, brief, opts), tree, fresh (a second try: do not reuse a box), env, login and attach.
+Optional, with these defaults:"""
 import importlib.util, pathlib
 
 from swarm.core import settings
 
 HERE = pathlib.Path(__file__).resolve().parent
 OPTIONAL = {
+    "configured": None,        # configured at all (even unreachable); default: True
+    "open_ok": None,           # may take a new job now; default: available()
+    "why": None,               # reason text when not ready; default: ""
     "ready": None,             # ready(job) -> bool: may take this job; default: available()
     "slot_free": lambda: True, # room for one more job
     "take": lambda: True,      # take a slot without waiting; False: the next provider is tried
@@ -24,6 +28,11 @@ OPTIONAL = {
     "PRIVATE": False,          # may hold private code
     "ENV": True,               # drs takes env
     "SURVIVES_RESTART": False, # a restarted runner finds its jobs again (needs a box record: agent37 and ssh)
+    "resume_take": None,       # take the slot of an existing box when adopting it (ssh)
+    "resume_give": None,       # give that slot back
+    "FLAT": False,             # no per-job cost: tried before billed providers
+    "KEY_ENV": False,          # open() carries box_key in env instead of putting its key file (agent37)
+    "BUILTIN": False,          # configured even when sandbox.provider does not name it (ssh and agent37)
     "slots": None,             # slots() -> int: concurrent job capacity, when the provider reports one
     "metadata": None,          # metadata() -> dict: plain provider description for status output
 }
@@ -35,6 +44,9 @@ class Provider:
         for k in ("available", "open"): setattr(self, k, getattr(module, k))
         for k, default in OPTIONAL.items(): setattr(self, k, getattr(module, k, default))
         self.name, self.backend = name, self.backend or module
+        self.configured = self.configured or (lambda: True)
+        self.open_ok = self.open_ok or self.available
+        self.why = self.why or (lambda: "")
         self.ready = self.ready or (lambda job: self.available())
         for k in ("drs", "put", "get"): getattr(self.backend, k)   # a missing one is reported when the file is loaded, not in a job
 

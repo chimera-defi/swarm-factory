@@ -141,9 +141,20 @@ def heavy(lane, task, tree):
         if any(len(c) > 5 and _run.base(c[2]) == tid and c[5].endswith("s") and c[5][:-1].isdigit() and int(c[5][:-1]) >= limit for c in _run.status_rows()):
             return "long brief"
     return ""
+def _registry():
+    return providers.load()[0]
+def _draining_restart():
+    return bool(_run and getattr(_run, "draining", lambda: "")() == "restart")
+def _open_ok(p):
+    fn = getattr(p, "open_ok", None)
+    return bool((fn or p.available)())
+def _configured(p):
+    fn = getattr(p, "configured", None)
+    return bool(fn()) if fn else True
 def boxes_configured():
     """True when some box backend is configured, even if it is unreachable right now."""
-    return bool(_run.sandbox_ssh.host()) or bool(agent37.key()) or bool(_own_providers(available=False))
+    found, names = _registry(), set(provider_names())
+    return any(p.OFFLOAD and (n in names or getattr(p, "BUILTIN", False)) and _configured(p) for n, p in found.items())
 def a37_only(task, tree):
     """A brief the SSH box may not run: only Agent37 (when configured and available) can take it."""
     if not task: return False
@@ -158,12 +169,17 @@ def ssh_down():
     down = getattr(getattr(_run, "sandbox_ssh", None), "cached_down", None)
     return down() if down else ""
 def agent37_open():
-    return time.time() >= pools.paused.get("agent37", 0) and agent37.available()
+    p = _registry().get("agent37")
+    if p is None or not hasattr(p, "open_ok"):
+        return time.time() >= pools.paused.get("agent37", 0) and agent37.available()
+    return _open_ok(p)
 def no_box_answers():
     """True when a box backend is configured and none of them answers: waiting for one would only delay the job."""
-    ssh = getattr(_run, "sandbox_ssh", None)
-    if not ((ssh and ssh.host()) or agent37.key() or _own_providers(available=False)): return False
-    return not ((ssh and ssh_open()) or agent37_open() or _own_providers())
+    found, names = _registry(), set(provider_names())
+    live = [p for n, p in found.items() if p.OFFLOAD and (n in names or getattr(p, "BUILTIN", False)) and _configured(p)]
+    if not live: return False
+    restart = _draining_restart()
+    return not any(_open_ok(p) and (not restart or p.SURVIVES_RESTART) for p in live)
 def heavy_host_hold(lane, task, tree):
     """True when a heavy brief can go to a configured box but no slot is free: starting it inside the host job's memory cap gets it SIGKILLed and reads as oom. The wait ends after sandbox.box_wait_s, so a box that stays full never holds a brief for good; boxes that do not answer are not waited for."""
     if task.get("opts", {}).get("where") == "host" or task.get("box_only") or task.get("box_id") or task.get("ssh_only"): return False
@@ -183,6 +199,8 @@ def heavy_host_hold(lane, task, tree):
     return bool(heavy(lane, task, tree)) and time.time() - BOX_WAIT.setdefault(task["id"], time.time()) < settings.get("sandbox.box_wait_s", pools.R)
 def ssh_open():
     """The SSH box may take a new job, also while a restart waits: the next runner adopts it."""
+    p = _registry().get("ssh")
+    if p is not None and hasattr(p, "open_ok"): return _open_ok(p)
     return _run.sandbox_ssh.available()
 def ssh_only_task(task): return bool(task and (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only")))
 def ssh_admit(task=None):
@@ -190,24 +208,35 @@ def ssh_admit(task=None):
     return _run.sandbox_ssh.available() or (not ssh_only_task(task) and _run.sandbox_ssh.takes_new_job())
 def box_available():
     """Some box provider can take a job now."""
-    names = provider_names()
-    return ("ssh" in names and ssh_open()) or ("agent37" in names and agent37_open()) or bool(_own_providers())
+    found, restart = _registry(), _draining_restart()
+    for n in dict.fromkeys(provider_names()):
+        p = found.get(n)
+        if p and p.OFFLOAD and _open_ok(p) and (not restart or p.SURVIVES_RESTART): return True
+    return False
 def other_box_open(lane, task, tree, limited):
-    """True when the other box kind can take this lane now: the job goes there instead of holding the lane."""
-    if limited == "ssh": return "agent37" in provider_names() and agent37_open() and not pools.box_limited(lane, "agent37")   # a full pool is only a wait, not a reason to hold the lane
-    return "ssh" in provider_names() and bool(tree) and not pools.box_limited(lane, "ssh") and ssh_may(lane, task, tree)
+    """True when another box provider can take this lane now: the job goes there instead of holding the lane."""
+    found, restart = _registry(), _draining_restart()
+    for n in dict.fromkeys(provider_names()):
+        if n == limited: continue
+        p = found.get(n)
+        if not p or not p.OFFLOAD or (restart and not p.SURVIVES_RESTART): continue
+        if n == "ssh":   # SSH has lane, repo and private-work rules of its own
+            if bool(tree) and not pools.box_limited(lane, "ssh") and ssh_may(lane, task, tree): return True
+        elif not pools.box_limited(lane, n) and _open_ok(p) and (p.PRIVATE or not a37_only(task, tree)): return True
+    return False
 def box_free_limit(lane, task, tree, box, line):
-    """A free usage limit seen on a box: each box kind has its own address, so its own allowance. Limit that kind for this lane; True when the job can go to the other kind."""
-    if not line or box not in ("ssh", "agent37"): return False
+    """A free usage limit seen on a box: each provider has its own address, so its own allowance. Limit that provider for this lane; True when the job can go to another."""
+    if not line: return False
     pools.limit_box(lane, box, pools.free_reset(line) - time.time())
     return not (task.get("ssh_only") or (task.get("opts") or {}).get("ssh_only")) and other_box_open(lane, task, tree, box)
 def box_slot_free(lane=None):
-    names = provider_names()
-    ssh_ok = "ssh" in names and ssh_open() and not (lane and pools.box_limited(lane, "ssh"))
-    a37_ok = "agent37" in names and agent37_open() and not (lane and pools.box_limited(lane, "agent37"))
-    return ((ssh_ok and _run.sandbox_ssh.slot_free()) or
-            (a37_ok and A37_SLOTS.free()) or
-            any(p.slot_free() for p in _own_providers() if not (lane and pools.box_limited(lane, p.name))))
+    found, restart = _registry(), _draining_restart()
+    for n in dict.fromkeys(provider_names()):
+        p = found.get(n)
+        if not p or not p.OFFLOAD or (restart and not p.SURVIVES_RESTART): continue
+        if lane and pools.box_limited(lane, n): continue
+        if _open_ok(p) and (A37_SLOTS.free() if n == "agent37" else p.slot_free()): return True
+    return False
 def offload_why(lane, task=None, tree=None):
     if box_block_reason(lane) or not box_available(): return ""
     if task and task.get("cwd") and not box_candidate(lane, task, tree): return ""
@@ -535,7 +564,7 @@ def provider_names(names=None):
     return names if "ssh" in names or "agent37" not in names else ["ssh", *names]
 def _own_providers(available=True, private=False):
     """Configured providers besides the two built-in ones that take offloaded jobs; during a restart drain only ones a restarted runner can adopt, and for a private brief only ones that may hold private code."""
-    names = [n for n in provider_names() if n not in ("ssh", "agent37", "devin")]
+    names = [n for n in provider_names() if n not in ("ssh", "agent37")]
     found = providers.load()[0] if names else {}
     restart = bool(names and _run and getattr(_run, "draining", lambda: "")() == "restart")
     return [p for n in names if (p := found.get(n)) and p.OFFLOAD
@@ -548,10 +577,13 @@ def _provider_order(job, only, restart):
         elif pools.box_limited(getattr(job, "lane", ""), n): why.append(f"{n}: free limit used up")
         elif restart and not p.SURVIVES_RESTART: why.append(f"{n}: restart drain")   # the next runner could not adopt the job
         elif not p.PRIVATE and a37_only(job.task, job.tree): why.append(f"{n}: may not hold private code")
-        elif not p.ready(job): why.append(f"{n}: not ready" + (f" ({agent37.HALT[0] or 'no key or low balance'})" if n == "agent37" else f" ({down})" if n == "ssh" and (down := ssh_down()) else ""))
+        elif not p.ready(job):
+            reason = (getattr(p, "why", lambda: "")() if hasattr(p, "why")
+                      else (agent37.HALT[0] or "no key or low balance") if n == "agent37" else ssh_down() if n == "ssh" else "")
+            why.append(f"{n}: not ready" + (f" ({reason})" if reason else ""))
         else: order.append(p)
     if not order: raise RuntimeError("no sandbox provider: " + "; ".join(why))
-    return sorted(order, key=lambda p: p.name != "ssh")  # only ready providers, flat cost first
+    return sorted(order, key=lambda p: not getattr(p, "FLAT", False))  # only ready providers, flat cost first
 class BoxRun:
     """One job on its way to a box: what a provider's open(job) reads, and what it leaves for the end of the run."""
     def __init__(self, lane, task, tree, fresh, login, attach):
@@ -598,7 +630,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     def record(): _run.write_settings(lane, task, task.get("model_eff"), task.get("variant_eff", (pools.R["lanes"].get(lane) or {}).get("variant")), "agent37" if p == "ssh" else p)
     def starting(backend, did):
         def before_run():
-            if o.get("box_key") and backend is not agent37: _put_key(did, backend)
+            if o.get("box_key") and not getattr(prov, "KEY_ENV", False): _put_key(did, backend)
             box_tool = tools.of(pools.R["lanes"].get(lane, {}))
             if login and getattr(box_tool, "box_runtime", None): backend.put(did, box_tool.box_program, pathlib.Path(box_tool.box_runtime))
             started[0] = True; task["_box_started"] = True; setup = round(time.time() - setup0, 3)
@@ -631,8 +663,8 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             p, backend = prov.name, prov.backend
             box.on_start = box.after = None
             if got: got.clear()
-            adopting = att and p == "ssh"
-            if not (backend.take_slot() if adopting else prov.take()): continue
+            adopting = bool(att and getattr(prov, "resume_take", None))
+            if not (prov.resume_take() if adopting else prov.take()): continue
             try:
                 setup0 = time.time(); record()
                 if not att or setup_box: prepared = job.prepare(tree[1], backend, paths, carried, branches, load_stop=_run.load_limits()[0], other_running=lambda: sum(pools.active.values()) > 1)
@@ -643,7 +675,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                         if att and not setup_box: kw = {"attach": att}
                         else:
                             if prov.OFFLOAD: ship_done_reports(did, task, backend=backend)
-                            keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and backend is agent37) else None
+                            keyb64 = base64.b64encode(_run.api_key().encode()).decode() if (o.get("box_key") and getattr(prov, "KEY_ENV", False)) else None
                             kw = {"before_run": starting(backend, did), **({"env": o.get("env")} if prov.ENV else {}), **({"on_start": box.on_start} if box.on_start else {}), **({"key_b64": keyb64} if keyb64 else {})}
                         rc, text, patch, files = run_box(backend, did, timeout, routing_cfg=routing_cfg, transcript=log.with_suffix(".session.json"), **kw)
                     finally:
@@ -665,7 +697,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                 if started[0] or i == len(order) - 1: raise
                 _run.note(lane, task["id"], f"sandbox {p} failed, trying {order[i + 1].name}", _scrub_box_error(task, e)[:120])
             finally:
-                if adopting: backend.release_slot()
+                if adopting: prov.resume_give()
                 else: prov.give()
         if ran: break
         if full is not None and waits < 5 and not pools.STOPPING[0] and not _run.cancel_requested(task["id"]):

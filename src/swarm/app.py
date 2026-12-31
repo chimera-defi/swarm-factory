@@ -3,11 +3,13 @@ Entry points (cli, ops_loop, fill) import this module first; runner() adds what 
 import functools, importlib, pathlib, subprocess, types
 
 from swarm.adapters import probe
-from swarm.addons import export_guard, land_share
+from swarm.addons import lazy
 from swarm.boxes import agent37, job, ssh
 from swarm.core import config, history, notify, privacy, quota, settings, telemetry, tools
 from swarm.core.landing import archive, branch, leaks, ready, resolve, testrun, train
 from swarm.core.paths import CODE, ROOT, only_installed, tool
+
+export_guard, land_share = lazy("export_guard"), lazy("land_share")
 
 OPS, FILL, REPORTS = "swarm.ops_loop", "swarm.fill", "swarm.addons.reports"   # loaded on first call: ops_loop and fill import the CLI, which imports this module
 
@@ -47,7 +49,8 @@ def wire():
     testrun._SET, testrun._BASE_TID = branch._set, branch._base_tid
     branch._POST_HOOK = lambda *a, **k: notify.post_bus(*a, **k)
     branch._HEADER_KEYS = config.HEADER_KEYS
-    leaks._VALUES, leaks._WHOLE = export_guard.private_values, export_guard.whole
+    leaks._VALUES = lambda cfg, env_text="": export_guard.private_values(cfg, env_text)
+    leaks._WHOLE = lambda value, kind="": export_guard.whole(value, kind)
     resolve.REPORT_FILE, resolve._REPORT_NOTE = branch.REPORT_FILE, branch._REPORT_NOTE
     resolve._FORK, resolve._BASE_TID = branch._fork, branch._base_tid
     resolve._PARSE_WHY, resolve._REJECTED = history.parse_why, history.rejected_branches
@@ -65,7 +68,9 @@ def wire():
     archive._APPEND_LANDED = lambda *a, **k: branch._append_landed(*a, **k)
     archive._TIDY_CHANGES, archive._TIDY_GATHER = late(OPS, "tidy_changes"), late(OPS, "gather")
     archive._TIDY_READ, archive._TIDY_BUSY = late(OPS, "read"), late(OPS, "tidy_busy")
-    archive._CHAIN, archive._REPORT_FILE = land_share.CHAIN, branch.REPORT_FILE
+    class _Chain:
+        def sub(self, *a): return land_share.CHAIN.sub(*a)
+    archive._CHAIN, archive._REPORT_FILE = _Chain(), branch.REPORT_FILE
     def _tidy_scope_repos(root, R):
         class _Env:
             def __init__(self): self.root = str(root)
@@ -93,7 +98,7 @@ def ops_todo(key, text=None):
 @functools.cache
 def runner():
     """The queue runner with its helpers, wired once per process."""
-    from swarm.addons import feed, media
+    feed, media = lazy("feed"), lazy("media")
     from swarm.boxes import hamster, job
     from swarm.core import runner as core
     from swarm.core.landing import proof, restack

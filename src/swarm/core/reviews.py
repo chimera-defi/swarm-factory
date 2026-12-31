@@ -9,7 +9,7 @@ import functools, hashlib, json, os, pathlib, re, subprocess, time
 from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history, config as _config, settings
 from swarm.core.landing import state as _landing_state
-from swarm.core.paths import fit_id, review_starts, review_stem_matches
+from swarm.core.paths import fit_id, json_save, review_starts, review_stem_matches
 from swarm.core.privacy import host_literals
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -64,10 +64,9 @@ def remember_nochange(task):
     head = task.get("start") or _run.git(task["cwd"], "rev-parse", "HEAD")   # the commit the job ran on, not where main is now
     if not head or task["id"].startswith(("rv", "split-")): return
     with _run.pools.lock:
-        tmp = _run.ROOT / ".preflight.json.tmp"
         seen = nochange_seen()
         for key in nochange_keys(task["cwd"], task["brief"]): seen[key] = head
-        tmp.write_text(json.dumps(seen)); os.replace(tmp, _run.ROOT / "preflight.json")
+        json_save(_run.ROOT / "preflight.json", seen, indent=None, sort_keys=False)
 
 
 def rv_target(tid):

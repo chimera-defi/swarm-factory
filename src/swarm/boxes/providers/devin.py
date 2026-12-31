@@ -9,6 +9,7 @@ _one = threading.Lock()   # one job at a time
 
 
 def available(): return True
+def configured(): return True
 
 
 def ready(job):

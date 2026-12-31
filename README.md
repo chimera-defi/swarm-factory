@@ -30,9 +30,10 @@ git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm
 ./swarm init                  # config from the example (never overwritten), queue/out/work dirs, what is missing, next command
 ./swarm doctor                # every outside program: found, or missing with its install command and what is off without it
 ./swarm doctor --install      # install the missing needed ones and those of your configured lanes (--dry-run shows them, --all takes every one)
+./swarm deploy HEAD           # link current to this release
 ```
 
-`doctor` needs only Python 3.12 or newer.
+`./swarm deploy` needs Linux with a working systemd user session (`systemd-run --user`); without one it refuses. `loginctl enable-linger "$USER"` lets jobs and timers keep running after you log out. `doctor` needs only Python 3.12 or newer.
 
 ## 🚀 Quick start: give your agent this
 

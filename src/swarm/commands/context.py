@@ -4,7 +4,9 @@ import os
 import time
 import types
 
-from swarm.addons import reports
+from swarm.addons import after, lazy
+
+reports = lazy("reports")
 from swarm.app import routing
 from swarm.boxes import agent37
 from swarm.core import brief as _brief, campaign as _campaign, config as _config, history as _history, notify as recipient
@@ -46,8 +48,8 @@ def wire(api):
     _brief.CONF_LOADER = lambda: _config.load()
     _brief.REPO_CANDIDATES = repo_candidates
 
-    reports.PULSE.update(ROOT=root, ready_tsv=_landing_state.ready_path("").name, train_json=_landing_state.train_path("").name, routing=routing,
-                         routing_source=_config.ROUTING_NAME, sandbox_a37=agent37, telemetry=_telemetry, archive_land=_archive, notify_once=api["_late"]("notify_once"))
+    after("reports", lambda reports: reports.PULSE.update(ROOT=root, ready_tsv=_landing_state.ready_path("").name, train_json=_landing_state.train_path("").name, routing=routing,
+                         routing_source=_config.ROUTING_NAME, sandbox_a37=agent37, telemetry=_telemetry, archive_land=_archive, notify_once=api["_late"]("notify_once")))
 
     _history.HOOKS.update(routing_load=lambda *a, **k: _config.load(*a, **k), ready_rows=ready_rows, train_line=lambda root, ready: _branch.status_line(root, ready),
                           git_text=recipient.git_text, notify_load=recipient.notify_load)

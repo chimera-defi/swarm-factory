@@ -57,6 +57,8 @@ def forward(flat, *owners, ctx=None):
         def __getattr__(self, name):   # a name added to an owner after the import
             for mod in owners:
                 if name in vars(mod): return getattr(mod, name)
+            lazy = flat.get("__getattr__")
+            if lazy is not None: return lazy(name)
             raise AttributeError(f"module {flat['__name__']!r} has no attribute {name!r}")
 
         def __setattr__(self, name, value):

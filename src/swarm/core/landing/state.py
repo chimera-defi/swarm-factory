@@ -1,5 +1,6 @@
 """Landing state: one git/state access layer, the undo blocklist, branch family names and non-destructive archival."""
 
+import contextlib
 import functools
 import fcntl
 import json
@@ -8,6 +9,7 @@ import pathlib
 import re
 import subprocess
 import threading
+import uuid
 from swarm.core import brief as _brief
 from swarm.core.config import git_process
 
@@ -20,6 +22,7 @@ __all__ = [
     "json_read",
     "json_write",
     "load_undo_blocklist",
+    "read_cache",
     "job_report_files",
     "report_only_branch",
     "REPORT_DIFF",
@@ -202,6 +205,23 @@ def json_write(path, data):
     tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.tmp")   # two writers never share one
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
     os.replace(tmp, p)
+
+
+@contextlib.contextmanager
+def read_cache():
+    """One pass's git read cache: it sets _PASS_GIT_TTL and _PASS_GIT_ID for the pass, argv-keyed repeats reuse the
+    first answer within it, and on exit this pass's GIT_CACHE keys are dropped. Every mutating git call clears the
+    argv cache first (config.git_process), so a ref move is never answered from before it."""
+    from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
+    tok_t, tok_i = ttl_cv.set(86400.0), pid_cv.set(uuid.uuid4().hex)
+    try:
+        yield
+    finally:
+        pid = pid_cv.get()
+        ttl_cv.reset(tok_t)
+        pid_cv.reset(tok_i)
+        for k in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
+            GIT_CACHE.pop(k, None)
 
 
 def train_path(root):

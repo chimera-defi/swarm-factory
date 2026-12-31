@@ -10,6 +10,7 @@ import pathlib
 import re
 import sqlite3
 import statistics
+import sys
 from typing import Any
 
 from swarm.addons import rework as _rework
@@ -1144,3 +1145,7 @@ def render_doc(path, R):
     new, n = re.subn(r"(<!-- routing:begin -->).*?(<!-- routing:end -->)", lambda m: f"{m[1]}\n{body}\n{m[2]}", s, flags=re.S)
     if not n: raise SystemExit(f"{path}: no routing markers")
     open(path, "w").write(new)
+
+from swarm.addons import _after, _lock
+with _lock: _hooks = _after.pop(__name__, ())
+for _hook in _hooks: _hook(sys.modules[__name__])

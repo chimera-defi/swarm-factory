@@ -173,3 +173,16 @@ def test_finished_job_files_are_scrubbed_on_host(monkeypatch, tmp_path):
         assert GH not in text and PAT not in text and "zz-fake-main-key-0009" not in text, name
     assert GH in (out / f"{tid}2.lane.log").read_text(), "another job's file is left alone"
     assert run.scrub("ok") == "ok"
+
+
+def test_paths_only_installed_does_not_call_its_own_folder_a_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "installed", lambda: False)
+    monkeypatch.delenv("SWARM_COPY_ACTS", raising=False)
+    monkeypatch.setattr(paths, "CODE", tmp_path)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
+    try:
+        paths.only_installed("merge")
+        raise AssertionError("a copy acted")
+    except SystemExit as e:
+        message = str(e)
+        assert "is a copy, not the installed swarm:" in message and " of " not in message

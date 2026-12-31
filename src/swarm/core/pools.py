@@ -5,6 +5,7 @@ module itself (routing, feed, its callbacks and paths) arrives through configure
 import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
 from swarm.core import config as _config, quota as _quota, secrets as _secrets, settings, tools
+from swarm.core.paths import json_save
 from swarm.core.config import _tier_entries
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -259,7 +260,7 @@ def boost_failure(lane, model, state, log):
         _run.save_routing(mut)
         L.pop("boost", None); _run.note(lane, "-", "Ultra Fast boost cleared", f"{n} consecutive model/server errors"); n = 0
     d[key] = n
-    try: tmp = p.with_suffix(".tmp"); tmp.write_text(json.dumps(d)); tmp.replace(p)
+    try: json_save(p, d, indent=None, sort_keys=False)
     except OSError: pass
 
 # Every opencode job, host or box: tool output past 16 kB goes to a file the job can read (the default 50 kB is re-sent on every later step).
@@ -450,9 +451,7 @@ def save_pauses():
     with lock:
         now = time.time()
         held = {g: t for g, t in paused.items() if g in keys_ok and t > now}
-        tmp = _run.ROOT / (_PAUSES + ".tmp")
-        tmp.write_text(json.dumps({"holds": held, "starts": starts, "causes": {g: hold_causes.get(g, "provider") for g in held}}))
-        os.replace(tmp, _run.ROOT / _PAUSES)
+        json_save(_run.ROOT / _PAUSES, {"holds": held, "starts": starts, "causes": {g: hold_causes.get(g, "provider") for g in held}}, indent=None, sort_keys=False)
 
 def lane_hold_until(lane):
     """Latest hold epoch for a lane: its own lane hold or its provider/gateway hold."""
@@ -503,9 +502,7 @@ def load_pauses():
     if held != raw or kept_causes != causes:   # persist the cleaned holds, not only the in-memory dropped view
         try:
             cleaned = dict(d); cleaned.update(holds=held, starts=d.get("starts", {}), causes=kept_causes)
-            tmp = _run.ROOT / (_PAUSES + ".tmp")
-            tmp.write_text(json.dumps(cleaned))
-            os.replace(tmp, _run.ROOT / _PAUSES)
+            json_save(_run.ROOT / _PAUSES, cleaned, indent=None, sort_keys=False)
         except OSError: pass
 
 def vercel_used(gw, body, L=None):

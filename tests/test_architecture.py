@@ -92,7 +92,7 @@ def test_target_table_has_one_direction():
         if allowed is None: continue
         assert allowed <= set(t), f"{m} may import something without a row: {allowed - set(t)}"
         if m.startswith("core/"): assert not [a for a in allowed if a.startswith(("addons/", "adapters/"))], m
-        if m.startswith("adapters/"): assert allowed <= {"core/tools", "core/settings", "core/config", "core/secrets", "core/paths", m.replace("adapters/", "boxes/")}, m   # its own service's client
+        if m.startswith("adapters/"): assert allowed <= {"core/tools", "core/settings", "core/config", "core/quota", "core/secrets", "core/paths", m.replace("adapters/", "boxes/")}, m   # its own service's client
     assert largest_cycle({m: set(t) - {m} if a is None else a for m, a in t.items()}) == 0
 
 

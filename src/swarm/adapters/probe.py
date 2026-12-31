@@ -13,6 +13,7 @@ import time
 import urllib.error
 import urllib.request
 from swarm.core import config as _config, paths as _paths, secrets as _secrets, settings, tools
+from swarm.core.quota import _now
 
 _DB = "telemetry" + ".db"   # the meter table's file name; the composition root overrides it, so this file never names its state
 
@@ -206,10 +207,6 @@ def offpeak_backlog(conf, holds, now):
     """Lanes with backlog_offpeak in a cheap window (price_mult < 1) and not held: the tick tops their queue up."""
     return [k for k, l in conf["lanes"].items() if l.get("backlog_offpeak") and window_of(l, now)["price_mult"] < 1 and not _lane_held(holds, k, l, now)]
 
-def _now(now=None):
-    return time.time() if now is None else now
-
-
 def _parse_pct(v):
     if isinstance(v, (int, float)): return float(v)
     s = str(v).strip().strip("\"',;()")
@@ -373,8 +370,7 @@ def read_meter_state(root):
 
 def write_meter_state(root, data):
     root = pathlib.Path(root); root.mkdir(parents=True, exist_ok=True)
-    p = root / "meters.json"; tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n"); tmp.replace(p)
+    _paths.json_save(root / "meters.json", data)
 
 def save_lane_reading(root, lane, rec):
     d = read_meter_state(root); d[lane] = rec; write_meter_state(root, d)
@@ -493,7 +489,7 @@ def write_operator_meter(root, R, lane, value, now=None):
             for k in {L.get("gateway"), lane} - {None, ""}:
                 for key in ("holds", "starts", "causes"):
                     if isinstance(d.get(key), dict): d[key].pop(k, None)
-            tmp = p.with_suffix(".tmp"); tmp.write_text(json.dumps(d)); tmp.replace(p)
+            _paths.json_save(p, d, indent=None, sort_keys=False)
         except (OSError, ValueError, AttributeError): pass
     elif str(value).startswith("used="):
         try: pct = float(str(value).split("=", 1)[1].rstrip("%"))

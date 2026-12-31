@@ -1,7 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
-import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, select, sqlite3, subprocess, time, uuid
+import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, select, sqlite3, subprocess, time
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
 from swarm.core import telemetry
@@ -995,22 +995,7 @@ def line(res):
     return f"archived {len(res['moved'])} lane branches, deferred {len(res['deferred'])} over the cap"
 
 
-@contextlib.contextmanager
-def _read_cache():
-    """One hook pass's git read cache: argv-keyed, emptied before any mutating call, dropped at the end.
-
-    ref_pass's RefPass view is not for a hook that moves refs below it, but the argv cache alone is safe:
-    every mutating git call clears it first (config.git_process), so a move is never answered from before it."""
-    from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
-    tok_t, tok_i = ttl_cv.set(86400.0), pid_cv.set(uuid.uuid4().hex)
-    try:
-        yield
-    finally:
-        pid = pid_cv.get()
-        ttl_cv.reset(tok_t)
-        pid_cv.reset(tok_i)
-        for k in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
-            GIT_CACHE.pop(k, None)
+_read_cache = landing_state.read_cache
 
 
 def hook(root, trains=True, R=None, only=None):

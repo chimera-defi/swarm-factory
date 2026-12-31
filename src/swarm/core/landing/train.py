@@ -2,7 +2,7 @@
 bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
-import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types, uuid
+import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
@@ -38,19 +38,7 @@ TIMEOUT_TTL = 1800
 DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
 
 
-@contextlib.contextmanager
-def _read_cache():
-    """One landing pass's git read cache: argv-keyed repeats reuse the first answer, emptied before any mutating call."""
-    from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
-    tok_t, tok_i = ttl_cv.set(86400.0), pid_cv.set(uuid.uuid4().hex)
-    try:
-        yield
-    finally:
-        pid = pid_cv.get()
-        ttl_cv.reset(tok_t)
-        pid_cv.reset(tok_i)
-        for k in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
-            GIT_CACHE.pop(k, None)
+_read_cache = landing_state.read_cache
 
 def _deleted_tests(repo, base, sha):
     """Test function names the landing removes, so the merge message can name them (CODE_QUALITY_1224)."""

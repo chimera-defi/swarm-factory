@@ -4,10 +4,13 @@ import contextlib, time
 from swarm.boxes import agent37 as backend
 from swarm.core import pools
 
-PRIVATE = SURVIVES_RESTART = True
+PRIVATE = SURVIVES_RESTART = BUILTIN = KEY_ENV = True
 
 
 def available(): return backend.available()
+def configured(): return bool(backend.key())
+def open_ok(): return backend.available() and time.time() >= pools.paused.get("agent37", 0)
+def why(): return backend.HALT[0] or "no key or low balance"
 def delete(did): return backend.delete(did)
 
 

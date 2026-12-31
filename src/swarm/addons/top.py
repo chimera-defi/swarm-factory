@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -79,7 +80,12 @@ def collect(root=None, cfg=None, now=None, extra_stops=()):
     routing, T = PULSE["routing"], PULSE["telemetry"]
     root = pathlib.Path(root if root is not None else PULSE["ROOT"]); now = now or dt.datetime.now(UTC); cfg = cfg or routing.load()
     lanes_cfg = cfg.get("lanes", {}); iso = pulse.iso
-    old, T.ROOT = T.ROOT, root; con = T.open_ro(root=root)
+    old, T.ROOT = T.ROOT, root
+    try:
+        con = T.open_ro(root=root)
+    except sqlite3.OperationalError:
+        if T.db_path(root).exists(): T.ROOT = old; raise
+        con = T.connect(path=":memory:")
     try:
         ostate = {**_json(root, "ops_state.json"), **_json(root, "tune_state.json")}
         meters = {l: pulse.lane_quota_rec(root, cfg, l, now) for l in lanes_cfg}

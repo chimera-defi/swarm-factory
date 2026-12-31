@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import os
+import pathlib
 import shutil
 import subprocess
 import sys
@@ -266,3 +267,18 @@ def test_top_host_reasons_give_the_job_id_query():
     text = top.render(d, width=300)
     assert "ran here (24h): pinned where:host 261" in text
     assert "swarm sql" in text and "host_reason" in text and "where_run='host'" in text
+
+
+def test_top_on_a_fresh_install_prints_an_empty_picture(tmp_path):
+    """No telemetry db yet: top exits 0 with an empty picture instead of failing."""
+    import shutil as _shutil
+    root = tmp_path / "state"; root.mkdir()
+    routing = tmp_path / "routing.json"
+    _shutil.copy2(pathlib.Path(__file__).resolve().parents[1] / "examples/routing.example.json", routing)
+    env = {"HOME": str(tmp_path), "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SWARM_ROOT": str(root),
+           "SWARM_ROUTING": str(routing), "SWARM_UV_RUN": "1"}
+    r = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve().parents[1] / "swarm"), "top"],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "SWARM " in r.stdout and "STOPS" in r.stdout and "no telemetry" not in r.stderr
+    assert not (root / "telemetry.db").exists()
