@@ -463,12 +463,21 @@ def cap_events(st, R, now, cfg, *, env):
                     cols = {r[1] for r in con.execute("PRAGMA table_info(failures)")}
                     keyc = "job" if "job" in cols else "rowid"
                     tsc = "ts" if "ts" in cols else "''"
-                    q = f"SELECT {keyc}, lane, {tsc} FROM failures WHERE cause IN ('rate_limit_429','rate_limit','quota')"
+                    detc = "detail" if "detail" in cols else "''"
+                    q = f"SELECT {keyc}, lane, {tsc}, {detc} FROM failures WHERE cause IN ('rate_limit_429','rate_limit','quota')"
                     if tsc != "''": q += " AND ts>=?"
                     q += " AND (blame IS NULL OR blame='' OR blame='provider')" if "blame" in cols else ""
                     rows = con.execute(q, (since,)).fetchall() if tsc != "''" else con.execute(q).fetchall()
-                    for key, lane, ts in rows:
+                    newest = {}
+                    row_lanes = set()
+                    for key, lane, ts, det in rows:
                         add(lane, "err", str(key), ts)
+                        if lane in entries: row_lanes.add(lane)
+                        if (m := re.search(r"Too many concurrent requests[^|\n]*\(limit: (\d+)\)", det or "")) and lane in entries and str(ts or "") >= newest.get(lane, ("",))[0]:
+                            newest[lane] = (str(ts or ""), int(m[1]))
+                    for lane, (_ts, n) in newest.items(): entries[lane]["provider_max_concurrency"] = n   # the provider's own limit, learned from its 429
+                    for lane, e in entries.items():
+                        if "provider_max_concurrency" in e and lane not in row_lanes: e.pop("provider_max_concurrency")
         except sqlite3.Error:
             pass
     # STATUS rows cover an installation before telemetry has ingested the job; same job id dedupes both.
@@ -579,11 +588,15 @@ def rebalance(st, now=None, *, env):
                     restored[n] = (0, back, "paid lane back after quota/hold")
                 continue
             x = facts[n]
-            desired = 0 if x.off else cap_from_mult(e.get("base", x.cap), e.get("mult", 1.0), x.hi)
+            learned = e.get("provider_max_concurrency")
+            cfglim = x.provider_max_concurrency
+            lim = cfglim if cfglim is not None else (int(learned) if learned is not None else None)
+            hi = x.hi if lim is None else min(x.hi, lim)
+            desired = 0 if x.off else cap_from_mult(e.get("base", x.cap), e.get("mult", 1.0), hi)
             off = x.off or ("cap_mult at 0" if desired <= 0 and e.get("base", 0) > 0 else "")
             lo = min(x.lo, desired) if float(e.get("mult", 1.0)) < 1 else x.lo
             e["desired"] = desired
-            facts[n] = replace(x, cap=desired, lo=lo, off=off)
+            facts[n] = replace(x, cap=desired, lo=lo, off=off, hi=hi)
     total = cap_total(R, facts)
     private = any("\nprivacy: private" in t or not env.swarm_run.public_brief(t.split("\n", 1)[0].removeprefix("cwd:").strip(), t) for t in briefs)
     orig = {n: _as_int(R["lanes"][n].get("cap", 0), 0) for n in facts}

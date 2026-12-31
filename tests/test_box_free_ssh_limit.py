@@ -186,3 +186,25 @@ def test_an_agent37_limit_holds_the_lane_when_ssh_is_not_a_candidate(swarm_stack
     monkeypatch.setattr(offload.os, "getloadavg", lambda: (0, 0, 0))
     assert offload.offload_why("free", task, tree) == ""
     assert not offload.box_free_limit("free", task, tree, "ssh", "Error: Free usage limit reached."), "both kinds limited: hold the lane"
+
+
+def test_ssh_only_brief_waits_while_ssh_is_above_the_load_ceiling(swarm_stack, tmp_path, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"other": lane(model="o/m", gateway="og")}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["ssh", "agent37"], "run_timeout_s": 60})
+    run = st.load("run")
+    from swarm.boxes import offload
+    repo, wt = _repo_with_worktree(tmp_path)
+    tree = (str(repo), str(wt), "lane/job-swarm", "HEAD")
+    monkeypatch.setattr(offload.os, "getloadavg", lambda: (0, 0, 0))
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: False)
+    monkeypatch.setattr(run.sandbox_ssh, "takes_new_job", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
+    monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda path: True)
+    monkeypatch.setattr(offload.agent37, "available", lambda: True)
+    task = {"id": "sshonly-wait-1", "cwd": str(wt), "brief": "x\n", "opts": {"run": "true", "ssh_only": True}}
+    assert not offload.ssh_admit(task), "reservation test refuses: the brief is not admitted"
+    assert offload.offload_why("other", task, tree) == "", "an ssh_only brief waits in the queue; agent37 room is not a reason to claim it"
+    assert offload.box_take("other") is None
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
+    assert offload.offload_why("other", task, tree) == "ssh slot free", "once the box reserves, the brief is claimed for it"

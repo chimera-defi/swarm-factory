@@ -104,6 +104,81 @@ def landing_times(con, now, since, name="swarm", until=None):
     return (100 * sum(e <= 6 for e, _ in got) / len(got) if got else None, median(q for _, q in got), median(e for e, _ in got), 100 * cost / landed if cost and landed else None)
 
 
+def _land_ts(t):
+    """lands.ts ('2026-12-29T00:01Z') as epoch seconds, or None."""
+    for fmt in ("%Y-%m-%dT%H:%MZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try: return dt.datetime.strptime(t, fmt).replace(tzinfo=UTC).timestamp()
+        except (ValueError, TypeError): pass
+    return None
+
+
+def _git(repo, *a):
+    try: return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=20).stdout.split()
+    except (OSError, subprocess.TimeoutExpired): return []
+
+
+def _resolve(repo, sha):
+    """A short review-named sha resolved to its full form when the repo is readable, else as named."""
+    if not sha or len(sha) >= 40 or not repo: return sha
+    got = _git(repo, "rev-parse", "--verify", "-q", sha + "^{commit}")
+    return got[0] if got else sha
+
+
+def _landed_head(repo, sha):
+    """The commit(s) a landing put on main: the recorded sha itself and, for a two-parent merge, its branch-side parent."""
+    out = {_resolve(repo, sha)} if sha else set()
+    if repo and sha:
+        ps = _git(repo, "rev-parse", "--verify", "-q", sha + "^2")
+        if ps: out.add(ps[0])
+    return out
+
+
+def verdict_read_windows(root, con, now):
+    """Per window (last 24 h, prior 24 h): (landings, verdict-read-before-merge count, rate %).
+
+    A landing counts as verdict-read when the newest pre-merge review verdict of its job family (rv/rv2, ended
+    ok) is land and its read commit is the exact landed head; a later drop or fix overrides an earlier land.
+    Unreadable windows return None."""
+    from swarm.core.landing import ready as _ready
+    from swarm.core.paths import job_of
+    root = pathlib.Path(root)
+    out = {}
+    for label, lo, hi in (("24h", now - dt.timedelta(hours=24), now), ("prior", now - dt.timedelta(hours=48), now - dt.timedelta(hours=24))):
+        try:
+            rows = con.execute("SELECT brief_id, repo, merge_sha, ts FROM lands WHERE coalesce(outcome,'')='' AND ts>=? AND ts<?",
+                               (iso(lo), iso(hi))).fetchall()
+        except Exception: return None
+        read = 0
+        for brief, repo, sha, ts in rows:
+            at = _land_ts(ts)
+            if at is None: continue
+            heads = _landed_head(repo, sha)
+            fam = job_of(root, brief)
+            newest = None
+            for prefix in ("rv", "rv2"):
+                for n, job, _lane in _ready._verdict_logs(prefix, fam, root):
+                    f = root / "out" / n
+                    try:
+                        if f.stat().st_mtime > at: continue
+                        v = _ready.parse_verdict(_ready._log_text(f))
+                    except OSError: continue
+                    if not v: continue
+                    got = _resolve(repo, _ready._reads(root, job))
+                    cand = (os.stat(f).st_mtime_ns, v == "drop", v, got)
+                    if newest is None or cand[:2] > newest[:2]: newest = cand
+            read += bool(newest and newest[2] == "land" and newest[3] and newest[3] in heads)
+        out[label] = (len(rows), read, 100.0 * read / len(rows) if rows else None)
+    return out
+
+
+def verdict_read_line(vr):
+    """The verdict-read-before-merge line: count/rate for the last 24 h and the prior 24 h, or None when unreadable."""
+    if not vr or vr.get("24h") is None: return None
+    a, b = vr.get("24h"), vr.get("prior")
+    cell = lambda w: "-" if w is None else f"{w[1]}/{w[0]} ({w[2]:.0f}%)" if w[2] is not None else f"{w[1]}/{w[0]}"
+    return f"verdict read before merge: 24h {cell(a)} | prior 24h {cell(b)}"
+
+
 def measure_bottlenecks(con, now, root, unmerged=None, quota_age=None, telemetry_age=None):
     since = iso_minute(now - dt.timedelta(hours=24))
     jobs = con.execute("SELECT job, coalesce(tok_in_fresh,0)+coalesce(tok_output,0), landed, where_run FROM jobs WHERE ended>=?", (since,)).fetchall()
@@ -515,6 +590,8 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         pauses, tick, ostate = jget("pauses.json"), jget("tick.json"), {**jget("ops_state.json"), **jget("tune_state.json")}
         routed = routed_less(con, cfg, items, meters, lasts, tunes, pauses, tick, ostate, now)
         landing = landing_counts(root, cfg, now)
+        try: landing["verdict_read"] = verdict_read_windows(root, con, now)
+        except Exception: landing["verdict_read"] = None
         tidy = str(ostate.get("tidy", "")); gm = re.search(r"(\d+(?:\.\d+)?)\s*GB freed", tidy); failures = {}; noop_sub = collections.Counter()
         for cause, blame, sub, n in con.execute("SELECT cause, blame, sub_cause, count(*) FROM failures WHERE ts>=? AND (? IS NULL OR lane=?) GROUP BY cause, blame, sub_cause ORDER BY count(*) DESC, cause", (iso(now - dt.timedelta(hours=24)), only, only)):
             failures.setdefault(cause, {})[blame] = failures.setdefault(cause, {}).get(blame, 0) + n
@@ -703,6 +780,7 @@ def render(d):
     out.append("-- why routed less --"); out.extend(f"{x['lane']}: cap {x['cap']}{' <' if x['cap'] < x['base'] else ' ='} base {x['base']} — {x['reason']}" for x in d["routed_less"])
     if not d["routed_less"]: out.append("none")
     L, t = d["landing"], d["tidy"]; out.append(f"-- landing/tidy -- READY {L['ready']} | train merged today {L['merged_today']} | resolving {L['resolving']} | NEEDS-OWNER {L['needs_owner']} || tidy: {num_or_dash(t['gb_freed_today'],2) if t['gb_freed_today'] is not None else '-'} GB freed today")
+    if (line := verdict_read_line(L.get("verdict_read"))): out.append(line)
     for h in d.get("landing", {}).get("holds") or []:
         age = "age ?" if h["age_h"] is None else f"age {h['age_h']:.1f}h"
         until = dt.datetime.fromtimestamp(h["until"], UTC).strftime("%Y-%m-%d %H:%MZ") if h["until"] is not None else "until cleared"

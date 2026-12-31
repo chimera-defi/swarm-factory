@@ -336,6 +336,32 @@ def test_cap_mult_grows_x1_25_per_clean_finish_and_halves_on_429(tmp_path):
     assert A.cap_from_mult(1, A.cap_mult_down(1.0)) == 0, "the floor can go below one slot for a small base"
 
 
+def test_learned_provider_limit_keeps_a_grown_lane_under_its_concurrency(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m"}, "b": {"cap": 4, "model": "b/m", "plan_usd": 100}},
+         "bounds": {"a": [1, 8], "b": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, detail TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    for i in range(9):
+        con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)", (f"clean-{i}", f"clean-{i}", "a", iso(now - (10 - i) * 600), 1, "build", 0))
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider",
+                "Too many concurrent requests (limit: 4) | stream error"))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st = {}
+    A.rebalance(st, now=now, env=env)
+    assert st["cap_mult"]["a"]["provider_max_concurrency"] == 4
+    assert R["lanes"]["a"]["cap"] <= 4, ("nine clean finishes grew the lane past the provider's limit of 4", R["lanes"])
+
+
 def test_cap_mult_land_of_an_already_counted_finish_does_not_step_again(tmp_path):
     now = time.time()
     iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
@@ -461,3 +487,79 @@ def test_a_hand_edit_save_still_clamps_to_the_lower_bound(tmp_path, capsys):
     assert "clamped" in capsys.readouterr().err
 
 
+
+
+def test_a_routing_json_raise_beats_a_learned_provider_limit(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m", "provider_max_concurrency": 8}, "b": {"cap": 0, "model": "b/m", "plan_usd": 100}},
+         "bounds": {"a": [1, 8], "b": [0, 0]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, detail TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    for i in range(20):
+        con.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)", (f"clean-{i}", f"clean-{i}", "a", iso(now - (10 - i) * 600), 1, "build", 0))
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider",
+                "Too many concurrent requests (limit: 4) | stream error"))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st = {}
+    A.rebalance(st, now=now, env=env)
+    assert st["cap_mult"]["a"]["provider_max_concurrency"] == 4   # the 429 still learned the provider limit
+    assert R["lanes"]["a"]["cap"] > 4, ("routing.json raise 8 starves the lane at the learned 4", R["lanes"])
+
+
+def test_the_learned_provider_limit_expires_without_a_fresh_failure_row(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m"}, "b": {"cap": 4, "model": "b/m", "plan_usd": 100}},
+         "bounds": {"a": [1, 8], "b": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, detail TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider",
+                "Too many concurrent requests (limit: 4) | stream error"))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st = {}
+    A.rebalance(st, now=now, env=env)
+    assert st["cap_mult"]["a"]["provider_max_concurrency"] == 4
+    con = sqlite3.connect(db); con.execute("DELETE FROM failures"); con.commit(); con.close()
+    A.rebalance(st, now=now + 10, env=env)
+    assert "provider_max_concurrency" not in st["cap_mult"]["a"], ("the learned ceiling outlived its window-empty pass", st["cap_mult"]["a"])
+
+
+def test_a_learned_provider_limit_of_zero_clamps_the_lane_to_zero(tmp_path):
+    now = time.time()
+    iso = lambda t: time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t))
+    R = {"schedule": {"total": 8}, "rebalance": {"live": True},
+         "lanes": {"a": {"cap": 4, "model": "a/m"}, "b": {"cap": 4, "model": "b/m", "plan_usd": 100}},
+         "bounds": {"a": [1, 8], "b": [1, 8]}}
+    env, _saved = _rebal_env(tmp_path, R)
+    db = env.ROOT / "telemetry.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, ended TEXT, ok INTEGER, brief_type TEXT, landed INTEGER DEFAULT 0)")
+    con.execute("CREATE TABLE failures (job TEXT, lane TEXT, ts TEXT, cause TEXT, blame TEXT, detail TEXT, PRIMARY KEY (job, lane, ts))")
+    con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, job_row_id TEXT, ts TEXT, outcome TEXT)")
+    con.execute("INSERT INTO failures VALUES (?,?,?,?,?,?)", ("429-job", "a", iso(now), "rate_limit_429", "provider",
+                "Too many concurrent requests (limit: 0) | stream error"))
+    con.commit(); con.close()
+    env.telemetry_file = lambda root: db
+    env.tele = lambda: types.SimpleNamespace(connect=lambda ro=False: sqlite3.connect(db), limits=lambda lane: (0, None), degraded=lambda *a: None)
+    env.sw.save_routing = lambda mut: mut(R)
+    st = {}
+    A.rebalance(st, now=now, env=env)
+    assert st["cap_mult"]["a"]["provider_max_concurrency"] == 0
+    assert R["lanes"]["a"]["cap"] == 0, ("learned 0 skipped the clamp", R["lanes"])

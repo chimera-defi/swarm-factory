@@ -523,6 +523,22 @@ def timeout_detail(lg, det):
     parts = ([f"last progress {ts}"] if ts else []) + ([f"last command {cmd}"] if cmd else [])
     return scrub(" | ".join(parts))[:200] if parts else last_error(lg, det)
 
+def concurrent_limit(log):
+    """The provider's concurrent-request limit N from a "Too many concurrent requests ... (limit: N)" line, or None."""
+    m = re.search(r"Too many concurrent requests[^\n]*\(limit: (\d+)\)", log or "")
+    return int(m[1]) if m else None
+
+def concurrent_limit_own(log, model):
+    """N from this job's own providerID/modelID "Too many concurrent requests ... (limit: N)" line, last such line wins; a line quoted from another job's provider does not count."""
+    pid, _, mid = str(model).partition("/")
+    if not (pid and mid): return None if "providerID=" in (log or "") else concurrent_limit(log)
+    m = None
+    for mm in re.finditer(rf'(?m)^.*providerID={re.escape(pid)} modelID={re.escape(mid)}[^\n]*Too many concurrent requests[^\n]*\(limit: (\d+)\).*$', log or ""):
+        m = mm
+    if m: return int(m[1])
+    if "providerID=" not in (log or ""): return concurrent_limit(log)
+    return None
+
 def concurrent_error(log, model):
     """opencode's own "Too many concurrent" line for this job's provider/model (a line quoted from another job's log does not count), or ''."""
     pid, _, mid = str(model).partition("/")

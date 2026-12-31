@@ -355,11 +355,15 @@ def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
         cause, blame = ("noop", "lane") if ok_noop else _tp.classify(e, det, head + "\n" + lg, job, nbytes, sigterm_self=sigterm_self)
         if (cause, blame) == ("cancelled", "self"): continue   # our own cancel, not one the provider made. Not a failure: every reader of this table would count it, up to drafting a fix brief
         if blame == "restart": carry.add(b)
+        full = line = ""
         if cause == "crash":   # the provider's refusal can sit far above the tail; only opencode's own error line counts
             try: full = logp.read_text(errors="replace")
             except OSError: full = ""
             if line := _tp.concurrent_error(_tp.ANSI_RE.sub("", _tp.oc2_plain(full)), model):
                 cause, blame, detail = "rate_limit_429", "provider", _tp.scrub(line)[:200]
+        if cause == "rate_limit_429":
+            lim = _tp.concurrent_limit(line) if line and _tp.concurrent_limit(line) is not None else _tp.concurrent_limit_own(full or lg, model)
+            if lim is not None: detail = f"Too many concurrent requests (limit: {lim}) | {detail}"[:200]   # the limit sits past the 200-char cut
         if cause == "job_timeout": detail = _tp.timeout_detail(lg, det)
         sub_c, log_tail = (_tp.noop_subcause(e, det, lg, text), _tp.scrub(_tp.ANSI_RE.sub("", lg or ""))[-120:]) if cause == "noop" else (None, "")
         pm = re.search(r"-(cont|retry|rq)$", job or ""); att_n = att.get(b, 1)

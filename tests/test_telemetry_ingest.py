@@ -571,3 +571,36 @@ def test_failures_ingest_skips_logs_of_plain_success(tmp_path, monkeypatch):
     assert {"b1", "rv-b1", "box1"}.isdisjoint(touched)
     assert {"b2", "f1"} <= {x for x in touched if x in ("b2", "f1")}
     assert {"b1.fw.log", "rv-b1.fw.log", "box1.fw.log"}.isdisjoint(touched)
+
+
+def test_a_rate_limit_429_detail_carries_this_jobs_own_provider_limit(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    (root / "out" / "b1.fw.log").write_text(
+        'timestamp=a level=ERROR message="stream error" providerID=other modelID=other error.error="AI_APICallError: Too many concurrent requests for this model (limit: 2)."\n'
+        'timestamp=b level=ERROR message="stream error" providerID=fireworks modelID=x error.error="AI_APICallError: Too many concurrent requests for this model (limit: 4)."\n')
+    with open(root / "STATUS.tsv", "a") as fh: fh.write("2026-12-20T11:55Z\tfw\tb1\tfail rc=1\t-\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    T.ingest_failures(NOW, LANES)
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        row = con.execute("SELECT detail FROM failures WHERE job='b1'").fetchone()
+        assert row and row[0].startswith("Too many concurrent requests (limit: 4) |"), row
+    finally:
+        con.close()
+
+
+def test_a_rate_limit_429_limit_of_zero_is_still_learned(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    (root / "out" / "b1.fw.log").write_text(
+        'timestamp=b level=ERROR message="stream error" providerID=fireworks modelID=x error.error="AI_APICallError: Too many concurrent requests for this model (limit: 0)."\n')
+    with open(root / "STATUS.tsv", "a") as fh: fh.write("2026-12-20T11:55Z\tfw\tb1\tfail rc=1\t-\n")
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    T.ingest_failures(NOW, LANES)
+    con = sqlite3.connect(root / "telemetry.db")
+    try:
+        row = con.execute("SELECT detail FROM failures WHERE job='b1'").fetchone()
+        assert row and row[0].startswith("Too many concurrent requests (limit: 0) |"), row
+    finally:
+        con.close()

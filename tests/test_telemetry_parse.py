@@ -254,3 +254,25 @@ def test_claude_projects_checkout_root_falls_through(tmp_path, monkeypatch):
     assert P._claude_projects(root=withproj) == withproj / ".claude" / "projects"
     (root / "projects").mkdir()
     assert P._claude_projects(root=root) == root / "projects"
+
+
+def test_concurrent_limit_reads_the_providers_own_limit():
+    assert P.concurrent_limit("Error: Too many concurrent requests for this model (limit: 4). Try again shortly.") == 4
+    assert P.concurrent_limit("timestamp=x level=ERROR message=\"stream error\" Too many concurrent requests for this model (limit: 2).") == 2
+    assert P.concurrent_limit("HTTP 429 rate limit reached") is None
+    assert P.concurrent_limit("payment required (limit: 402)") is None
+
+
+def test_concurrent_limit_own_takes_only_this_jobs_provider_line():
+    log = ('timestamp=x level=ERROR message="stream error" providerID=other modelID=other Too many concurrent requests for this model (limit: 2)\n'
+           'timestamp=y level=ERROR message="stream error" providerID=p modelID=m Too many concurrent requests for this model (limit: 4)\n')
+    assert P.concurrent_limit_own(log, "p/m") == 4, "the foreign provider's quoted line before this job's own must not win"
+    bigger = log + 'timestamp=z level=ERROR message="stream error" providerID=other modelID=other Too many concurrent requests for this model (limit: 8)\n'
+    assert P.concurrent_limit_own(bigger, "p/m") == 4, "a foreign larger N must not disable the clamp"
+    assert P.concurrent_limit_own(log, "other/other") == 2
+    assert P.concurrent_limit_own("Too many concurrent requests for this model (limit: 4)\n", "p/m") == 4, "no providerID-tagged line anywhere: the bare own quote still counts"
+    tagged = 'timestamp=q level=ERROR message="stream error" providerID=other modelID=other free usage\nToo many concurrent requests for this model (limit: 4)\n'
+    assert P.concurrent_limit_own(tagged, "p/m") is None, "provider-tagged foreign lines: a bare quote after them never counts"
+    assert P.concurrent_limit_own(log, "/m") is None and P.concurrent_limit_own(log, "p/") is None
+    two = log + 'timestamp=w level=ERROR message="stream error" providerID=p modelID=m Too many concurrent requests for this model (limit: 6)\n'
+    assert P.concurrent_limit_own(two, "p/m") == 6, "the newest own line wins"
