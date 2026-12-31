@@ -3,7 +3,7 @@ import hashlib, os, re, subprocess, time
 
 from swarm.core import config as _config, settings
 from swarm.core.paths import fit_id
-from swarm.core.queue import _hdr, _landed_set, base, lanes_with_room, queue_target
+from swarm.core.queue import ID_PLACES, _hdr, _landed_set, base as _base, lanes_with_room, queue_target
 
 SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol)$")
 SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|artifacts|archive|examples|docs)/|(^|/)test_|[._-](test|spec)\.|\.min\.", re.I)   # tests, vendored and built files; the rest is site.supply_words
@@ -134,7 +134,12 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
     min_age = SUPPLY_FLOOR_RETAKE_S if floor else SUPPLY_RETAKE_DAYS * 86400
     for m, (t, open_, b) in mod_pass.items():
         if open_ or now - t < min_age or not _touched_since(repo, m, t, b, landed, base, env): taken.add(m)
-    bt = set((env.git(repo, "log", f"--since={SUPPLY_BRANCH_DAYS}.days", "--no-merges", "--format=", "--name-only", "--branches=lane/*", "--not", base) or "").splitlines())
+    own_branches = []
+    for ref in (env.git(repo, "branch", "--list", "lane/*", "--format=%(refname:short)") or "").splitlines():
+        x = ref.strip().removeprefix("lane/")
+        if _base(re.sub(r"-(?:swarm|train)$", "", x)) in passes:
+            own_branches.append("^" + ref.strip())
+    bt = set((env.git(repo, "log", f"--since={SUPPLY_BRANCH_DAYS}.days", "--no-merges", "--format=", "--name-only", "--branches=lane/*", *own_branches, "--not", base) or "").splitlines())
     taken |= bt
     named = set().union(*(env.sw._files_named(t) for t in queued))
     mods = []
@@ -202,7 +207,7 @@ def supply(st, now=None, *, env):
             repo = key(h.get("cwd", ""))
             if live: briefs.setdefault(repo, []).append(text)
             if f.stem.startswith("supply-") and (live or now - t < SUPPLY_DAYS * 86400):
-                mine, bid = passes.setdefault(repo, {}), base(f.stem)
+                mine, bid = passes.setdefault(repo, {}), _base(f.stem)
                 was_t, was_live, was_mod = mine.get(bid, (0, False, ""))   # one pass: the original and its -cont/-retry
                 mine[bid] = (max(t, was_t), live or was_live, h.get("paths") or was_mod)
     landed = _landed_set(env)
@@ -223,7 +228,11 @@ def supply(st, now=None, *, env):
                     close(item); turn.remove(item); continue
                 name = f"{slug(os.path.basename(repo))}-{slug(path)}"
                 if len(name) > 48: name = f"{name[:41].rstrip('-')}-{hashlib.sha1(name.encode()).hexdigest()[:6]}"
-                tid = fit_id("supply-", f"{name}-{time.strftime('%Y%m%d', time.gmtime(now))}")
+                core = f"{name}-{time.strftime('%Y%m%d', time.gmtime(now))}"
+                tid, n = fit_id("supply-", core), 0
+                while any((env.ROOT / d / f"{tid}.md").exists() for d in ID_PLACES):
+                    n += 1
+                    tid = fit_id("supply-", core, f"-r{n}")   # a retake under the floor gets a new id; base() folds it back to this pass
                 kind = "sec" if len(added) % 2 else "hunt"
                 prev = [t for t, open_, _ in passes.get(repo, {}).values() if not open_]
                 note = fm.repeat_note(repo, max(prev)) if prev else ""

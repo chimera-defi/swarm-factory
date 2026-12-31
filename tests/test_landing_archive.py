@@ -522,3 +522,16 @@ def test_repo_common_retries_after_a_failed_git_lookup(tmp_path):
     assert A._repo_common(str(repo)) == ""
     mkrepo(repo)
     assert A._repo_common(str(repo)) == "later"
+
+
+def test_a_worktree_added_while_archiving_puts_the_head_back(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _job(root, "wt")
+    wt, real = root / "work" / "wt", A.landing_state.archive_branch
+    def racing(repo, name, **kw):
+        if not wt.exists() and name == "lane/wt-swarm": git(repo, "worktree", "add", "-q", str(wt), name)
+        return real(repo, name, **kw)
+    monkeypatch.setattr(A.landing_state, "archive_branch", racing)
+    res = A.sweep(root, R={})
+    assert not res["moved"] and res["skips"]["checked-out"] == 1, res
+    assert _ref(root, "lane/wt-swarm") and not _archived(root, "lane/wt-swarm")

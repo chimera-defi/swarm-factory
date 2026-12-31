@@ -116,7 +116,7 @@ def test_what_was_scanned_is_what_gets_sent(sync, tmp_path, monkeypatch):
     repo = mkrepo(tmp_path / "home" / "sib")
     monkeypatch.setattr(sync, "HOME", tmp_path / "home")
     monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
-    monkeypatch.setattr(sync, "leaks", lambda *a: "")
+    monkeypatch.setattr(sync, "leaks_detail", lambda *a: ("", [], True))
     before = git(repo, "rev-parse", "HEAD")
     why, info = sync.pin("repo", "sib", tmp_path / "pin")
     git(repo, "commit", "-q", "--allow-empty", "-m", "landed after the scan")
@@ -167,6 +167,72 @@ def test_an_octopus_merge_is_scanned_not_refused(sync, tmp_path, monkeypatch, ty
     assert bool(sync.pin("repo", "sib", tmp_path / "pin")[0]) == typed
 
 
+def test_scan_state_limits_the_next_scan_to_new_commits(sync, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "home" / "sib")
+    monkeypatch.setattr(sync, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
+    calls = []
+    monkeypatch.setattr(sync, "leaks_detail", lambda *a: calls.append(a) or ("", [], True))
+    why, first = sync.pin("repo", "sib", tmp_path / "pin1")
+    assert why == "" and first["scan"]["refs"]["main"] == git(repo, "rev-parse", "HEAD")
+    (repo / "one").write_text("one"); git(repo, "add", "one"); git(repo, "commit", "-qm", "one")
+    git(repo, "branch", "lane/one")
+    (repo / "two").write_text("two"); git(repo, "add", "two"); git(repo, "commit", "-qm", "two")
+    why, second = sync.pin("repo", "sib", tmp_path / "pin2", prior_scan=first["scan"])
+    assert why == ""
+    assert git(tmp_path / "pin2", "rev-list", "--all", "--not", "--glob=refs/scanned", "--count") == "2"
+    assert any("--glob=refs/scanned" in str(x) for call in calls for x in call)
+
+
+def test_a_finding_is_scanned_once_and_keeps_its_scan_state(sync, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "home" / "sib")
+    monkeypatch.setattr(sync, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
+    calls = []
+    finding = {"Fingerprint": "fp", "Commit": git(repo, "rev-parse", "HEAD"), "File": "c.py", "RuleID": "r", "StartLine": 1}
+    monkeypatch.setattr(sync, "leaks_detail", lambda *a: calls.append(a) or ("leaks found: 1", [finding], True))
+    why, info = sync.pin("repo", "sib", tmp_path / "pin")
+    assert why and len(calls) == 1
+    assert info["scan"]["leaks"] == [finding]
+
+
+def test_gitleaks_exit_one_with_a_report_is_a_completed_scan_without_stderr_wording(sync, tmp_path, monkeypatch):
+    script = tmp_path / "gitleaks"
+    script.write_text("#!/usr/bin/env python3\n"
+                      "import json, pathlib, sys\n"
+                      "p = pathlib.Path(sys.argv[sys.argv.index('--report-path') + 1])\n"
+                      "p.write_text(json.dumps([{'RuleID': 'r', 'File': 'c.py', 'StartLine': 3, 'Commit': 'a' * 40, 'Fingerprint': 'fp', 'Secret': 's', 'Match': 'm'}]))\n"
+                      "sys.exit(1)\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(sync, "gitleaks_bin", lambda: str(script))
+    why, found, complete = sync.leaks_detail("-s", str(tmp_path))
+    assert complete and why and found == [{"Fingerprint": "fp", "Commit": "a" * 40, "File": "c.py", "RuleID": "r", "StartLine": 3}]
+
+
+@pytest.mark.skipif(not shutil.which("gitleaks"), reason="no gitleaks")
+def test_scan_state_keeps_a_reachable_leak_and_drops_a_deleted_one(sync, tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "home" / "sib")
+    monkeypatch.setattr(sync, "HOME", tmp_path / "home")
+    monkeypatch.setattr(sync.sandbox_ssh, "allowed", lambda p: True)
+    why, clean = sync.pin("repo", "sib", tmp_path / "pin1")
+    assert why == ""
+    git(repo, "checkout", "-qb", "lane/leak")
+    fake = "ghp_" + "Zq7Lm2Xv9Rt4Kp8Wn3Bc6Yd1Hs5Fg0JaQe2U"[:36]
+    (repo / "c.py").write_text(f"token = '{fake}'\n"); git(repo, "add", "c.py"); git(repo, "commit", "-qm", "leak")
+    why, hit = sync.pin("repo", "sib", tmp_path / "pin2", prior_scan=clean["scan"])
+    assert why and any(x.get("File") == "c.py" for x in hit["scan"]["leaks"])
+    real_detail, scanned = sync.leaks_detail, []
+    def spy(*a):
+        out = real_detail(*a); scanned.append(list(out[1])); return out
+    monkeypatch.setattr(sync, "leaks_detail", spy)
+    why, kept = sync.pin("repo", "sib", tmp_path / "pin3", prior_scan=hit["scan"])
+    assert why, "a still-reachable leak is a refusal without scanning its commit again"
+    assert scanned and all(found == [] for found in scanned), "the covered leak commit is not scanned again"
+    git(repo, "checkout", "-q", "main"); git(repo, "branch", "-qD", "lane/leak")
+    why, gone = sync.pin("repo", "sib", tmp_path / "pin4", prior_scan=kept["scan"])
+    assert why == "" and gone["scan"]["leaks"] == []
+
+
 def test_the_sync_keeps_its_state_on_this_host_and_forgets_it_when_a_send_fails(sync, tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "gitleaks_bin", lambda: "gitleaks")
     monkeypatch.setattr(sync, "pin", lambda *a: ("", "x"))
@@ -185,6 +251,22 @@ def test_the_sync_keeps_its_state_on_this_host_and_forgets_it_when_a_send_fails(
     assert "send failed" in (tmp_path / "mirror_sync.failed").read_text()
     monkeypatch.setattr(sync, "send", lambda *a: None)
     assert sync.cli(["--state-root", str(tmp_path)]) == 0 and not (tmp_path / "mirror_sync.failed").exists()
+
+
+def test_scan_coverage_is_host_state_not_part_of_the_box_manifest(sync, tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "gitleaks_bin", lambda: "gitleaks")
+    scan = {"key": "k", "head": "h", "refs": {"main": "h"}, "leaks": []}
+    monkeypatch.setattr(sync, "pin", lambda *a: ("", {"head": "h", "branch": "main", "refs": {"main": "h"}, "scan": scan.copy()}))
+    monkeypatch.setattr(sync, "sync_signature", lambda *a: "sig")
+    monkeypatch.setattr(sync, "sync_recent", lambda *a: False)
+    monkeypatch.setattr(sync, "admin", lambda *a, **k: "")
+    sent = []
+    monkeypatch.setattr(sync, "send", lambda kind, rel, at, info: sent.append(info))
+    (tmp_path / "mirror.list").write_text("repo sib\n")
+    configure(monkeypatch, tmp_path, mirror_list=str(tmp_path / "mirror.list"))
+    assert sync.main(state_root=tmp_path) == 0
+    assert json.loads((tmp_path / "mirror_scan.json").read_text())["repos"]["sib"] == scan
+    assert sent == [{"head": "h", "branch": "main", "refs": {"main": "h"}}]
 
 
 def test_everything_not_listed_and_passing_is_removed_from_the_box(sync, tmp_path):

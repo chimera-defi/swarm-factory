@@ -743,6 +743,7 @@ def _move(root, repo, item):
     finally:
         if train: train.close()
     if not done: return "ref-moved"
+    _APPLY_GIT.clear()   # the move rewrote refs; the worktree listing must be read live before the check below
     if name in checked_out(repo):   # a worktree added since that listing now points at nothing: put the head back
         _refs(repo, f"create refs/heads/{name} {sha}\n" + ("" if have else f"delete {ref} {sha}\n"))
         return "checked-out"

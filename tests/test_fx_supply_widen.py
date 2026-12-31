@@ -212,3 +212,24 @@ def test_empty_queue_refills_owned_modules_despite_finished_passes(tmp_path, mon
     assert scanned == [str(repo)]
     assert {t.split("paths: ")[1].splitlines()[0] for t in added} == {"a.py", "b.py", "c.py", "small.py"}
     assert all("Bug hunt" in t or "Security pass" in t for t in added)
+
+
+def test_a_pass_own_recent_branch_does_not_hold_its_module_below_the_floor(tmp_path):
+    from swarm.core import supply as Q
+    repo = _mkrepo(tmp_path)
+    now = time.time()
+    t_old = now - 4 * 86400
+    # another commit (on main) changed c.py after the pass, while the pass's own branch is recent
+    _git(repo, "checkout", "-q", "-b", "lane/supply-pass-20260101-swarm", "main")
+    (repo / "c.py").write_text("w" * 3000)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "pass edit")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "c.py").write_text("v" * 3000)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "later change")
+    env = _fake_env(repo)
+    passes = {"supply-pass-20260101": (t_old, False, "c.py")}
+    mods, _ = Q.supply_repo(str(repo), [], passes, [], now, floor=True, env=env)
+    out = list(mods)
+    assert "c.py" in out, "a pass's own unmerged branch must not hold its module from a floor retake"

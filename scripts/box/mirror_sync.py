@@ -28,22 +28,94 @@ def run(*a, **k):
     return subprocess.run(a, capture_output=True, text=True, **k)
 
 
-def leaks(*args):
-    g = gitleaks_bin()
-    if g is None: raise SystemExit("gitleaks not found: refusing to scan")
-    r = run(g, "detect", "--redact", "--no-banner", "-i", str(HERE / "mirror.ignore"), *args)
-    return "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["gitleaks failed"])[-1]
+SCAN_VERSION = 2   # bump when what must be scanned changes; a prior partial scan is never enough then
 
 
 def scan_key():
-    """What a clean verdict depends on: the scanner and the ignore list. A change to either rescans all history."""
-    g = pathlib.Path(shutil.which(gitleaks_bin()) or gitleaks_bin())
-    return hashlib.sha256(b"".join(p.read_bytes() for p in (g, HERE / "mirror.ignore") if p.is_file())).hexdigest()
+    """What invalidates old scan coverage: scanner version and binary, plus the human-judged ignore list."""
+    try: ignore = hashlib.sha256((HERE / "mirror.ignore").read_bytes()).hexdigest()
+    except OSError: ignore = "missing"
+    try:
+        g = gitleaks_bin(); st = os.stat(g) if g else None
+        tool = f"{st.st_mtime_ns}:{st.st_size}" if st else "missing"
+    except (OSError, TypeError): tool = "missing"
+    return f"v{SCAN_VERSION}:{ignore}:{tool}"
 
 
-def pin(kind, rel, at, clean=None):
+def scan_state_read(root):
+    try:
+        st = json.loads((pathlib.Path(root) / "mirror_scan.json").read_text())
+    except (OSError, ValueError):
+        return {"repos": {}}
+    return st if isinstance(st, dict) and isinstance(st.get("repos"), dict) else {"repos": {}}
+
+
+def scan_state_write(root, state):
+    """Atomically keep scan coverage; it names commits, files and rules, never secret values."""
+    p = pathlib.Path(root) / "mirror_scan.json"
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True) + "\n")
+    os.replace(tmp, p)
+
+
+def scan_refs(bare, entry):
+    """Mark the commits an earlier scan already covered inside this pinned bare repo."""
+    if not isinstance(entry, dict) or entry.get("key") != scan_key(): return
+    raw_refs = entry.get("refs")
+    refs = raw_refs if isinstance(raw_refs, dict) else {}
+    shas = [x for x in dict.fromkeys([entry.get("head") or "", *refs.values()]) if re_full_sha(x)]
+    if not shas: return
+    ask = "".join(sha + "^{commit}\n" for sha in shas)
+    r = run("git", "-C", str(bare), "cat-file", "--batch-check", input=ask)
+    have = [sha for sha, line in zip(shas, r.stdout.splitlines()) if len(line.split()) >= 2 and line.split()[1] == "commit"]
+    updates = "".join(f"update refs/scanned/{n} {sha}\n" for n, sha in enumerate(have))
+    if updates: run("git", "-C", str(bare), "update-ref", "--stdin", input=updates)
+
+
+def re_full_sha(x):
+    return isinstance(x, str) and len(x) == 40 and all(c in "0123456789abcdef" for c in x.lower())
+
+
+def commit_reachable(bare, commit):
+    """commit is reachable from a pinned branch or pinned HEAD; anything unauditable counts as reachable."""
+    if not re_full_sha(commit): return True
+    r = run("git", "-C", str(bare), "branch", "--format=%(refname)", "--contains", commit)
+    if r.returncode == 0 and r.stdout.strip(): return True
+    return run("git", "-C", str(bare), "merge-base", "--is-ancestor", commit, "refs/mirror/head").returncode == 0
+
+
+def _kept_finding(x):
+    """One redacted finding's identifying cells; Match and Secret never enter mirror_scan.json."""
+    if not isinstance(x, dict): return {}
+    return {k: x.get(k) or "" for k in ("Fingerprint", "Commit", "File", "RuleID", "StartLine")}
+
+
+def leaks_detail(*args):
+    """(stderr summary, redacted findings, scan completed) for one gitleaks run."""
+    g = gitleaks_bin()
+    if g is None: raise SystemExit("gitleaks not found: refusing to scan")
+    fd, report = tempfile.mkstemp(prefix="gitleaks-", suffix=".json")
+    os.close(fd); pathlib.Path(report).unlink(missing_ok=True)
+    try:
+        r = run(g, "detect", "--redact", "--no-banner", "-i", str(HERE / "mirror.ignore"), "--report-format", "json", "--report-path", report, *args)
+        try: found = json.loads(pathlib.Path(report).read_text())
+        except (OSError, ValueError): found = []
+    finally:
+        pathlib.Path(report).unlink(missing_ok=True)
+    found = [_kept_finding(x) for x in found if isinstance(x, dict)] if isinstance(found, list) else []
+    err = "" if r.returncode == 0 else (r.stderr.strip().splitlines() or ["gitleaks failed"])[-1]
+    leaks_rc = r.returncode == 1 and bool(found)
+    return err, found, r.returncode == 0 or leaks_rc
+
+
+def leaks(*args):
+    return leaks_detail(*args)[0]
+
+
+def pin(kind, rel, at, clean=None, prior_scan=None):
     """(why the entry may not be sent else '', what was pinned at `at`). The pinned copy is what gets scanned and what gets
-    sent, so a commit or edit landing meanwhile stays here until the next run."""
+    sent, so a commit or edit landing meanwhile stays here until the next run. A repo scan covers only commits the previous
+    scan state did not cover; findings in still-reachable old commits stay refusals until they leave every branch."""
     p = HOME / rel
     if p.is_symlink() or not (p.is_dir() if kind == "repo" else p.is_file()): return "not there, or a link", None
     if kind == "file":
@@ -55,20 +127,43 @@ def pin(kind, rel, at, clean=None):
     run("git", "init", "-q", "--bare", str(at), check=True)
     r = run("git", "-C", str(at), "fetch", "-q", "--no-tags", str(p), "+refs/heads/*:refs/heads/*", "+HEAD:refs/mirror/head")
     if r.returncode: return "could not copy its branches", None
+    scan_refs(at, prior_scan)
     g = lambda *a: run("git", "-C", str(at), *a).stdout.strip()
     refs = dict(l.split(" ", 1)[::-1] for l in g("for-each-ref", "--format=%(objectname) %(refname:short)", "refs/heads").splitlines())
     head, branch = g("rev-parse", "refs/mirror/head"), run("git", "-C", str(p), "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
     info = {"head": head, "branch": branch if refs.get(branch) == head else "", "refs": refs}
     # merges show no diff by default: remerge shows what a merge itself added (a secret typed into a conflict resolution)
-    # commits behind a tip that already passed were scanned then. A tip git no longer has is left out: gitleaks exits 0 when
-    # git fails, so an unknown revision here would pass without scanning anything.
-    seen = [t for t in (clean or {}).get(rel, []) if run("git", "-C", str(at), "cat-file", "-e", t + "^{commit}").returncode == 0]
-    skip = " --not " + " ".join(seen) if seen else ""
-    why = leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head" + skip)
-    # remerge shows nothing for an octopus, so those are diffed against every parent instead
-    if not why and g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head", *skip.split()):
-        why = leaks("-s", str(at), "--log-opts=--min-parents=3 --diff-merges=separate --branches refs/mirror/head" + skip)
-    if not why and clean is not None: clean[rel] = sorted({head, *refs.values()})
+    if clean is not None and prior_scan is None:
+        # commits behind a tip that already passed were scanned then. A tip git no longer has is left out: gitleaks exits 0 when
+        # git fails, so an unknown revision here would pass without scanning anything.
+        seen = [t for t in clean.get(rel, []) if run("git", "-C", str(at), "cat-file", "-e", t + "^{commit}").returncode == 0]
+        skip = " --not " + " ".join(seen) if seen else ""
+        why = leaks("-s", str(at), "--log-opts=--diff-merges=remerge --branches refs/mirror/head" + skip)
+        # remerge shows nothing for an octopus, so those are diffed against every parent instead
+        if not why and g("rev-list", "--min-parents=3", "--branches", "refs/mirror/head", *skip.split()):
+            why = leaks("-s", str(at), "--log-opts=--min-parents=3 --diff-merges=separate --branches refs/mirror/head" + skip)
+        if not why: clean[rel] = sorted({head, *refs.values()})
+    else:
+        revs = "--all --not --glob=refs/scanned"
+        def detail(args):
+            return leaks_detail(*args)
+        why, found, complete = detail(("-s", str(at), f"--log-opts=--diff-merges=remerge {revs}"))
+        # remerge shows nothing for an octopus, so those are diffed against every parent instead
+        if g("rev-list", "--min-parents=3", "--all", "--not", "--glob=refs/scanned"):
+            why2, found2, complete2 = detail(("-s", str(at), f"--log-opts=--min-parents=3 --diff-merges=separate {revs}"))
+            why = why or why2
+            complete = complete and complete2
+            found += found2
+        if isinstance(prior_scan, dict) and prior_scan.get("key") == scan_key():
+            for x in prior_scan.get("leaks") or []:
+                commit = isinstance(x, dict) and x.get("Commit") or ""
+                if not commit or commit_reachable(at, str(commit)):
+                    found.append(x)   # still reachable in the pinned refs (or unauditable): the refusal stands
+        dedup = {(x.get("Fingerprint") or f"{x.get('Commit')}:{x.get('File')}:{x.get('RuleID')}:{x.get('StartLine')}"): x for x in found if isinstance(x, dict)}
+        found = list(dedup.values())
+        if found and not why: why = f"leaks found: {len(found)}"
+        if complete:
+            info["scan"] = {"key": scan_key(), "head": head, "refs": refs, "leaks": found}
     return why, info
 
 
@@ -140,18 +235,17 @@ def main(check=False, from_tick=False, state_root=None):
         if from_tick and sync_recent(state):   # a hand run (say, to withdraw an entry) always sends
             print("mirror sync skipped: a successful send is less than 30 min old"); return 0
         if from_tick and not sync_needed(state, sig): return 0
-        scanned, key = root / "mirror_scanned.json", scan_key()
-        try: saved = json.loads(scanned.read_text())
-        except (OSError, ValueError): saved = {}
-        clean = saved.get("tips", {}) if saved.get("key") == key else {}
         with tempfile.TemporaryDirectory() as tmp:
             good, bad, m = [], {}, {"repos": {}, "files": {}}
+            scans = scan_state_read(root)
             for i, (kind, rel) in enumerate(listed):
                 at = pathlib.Path(tmp) / str(i)
-                why, info = pin(kind, rel, at, clean)
+                why, info = pin(kind, rel, at, None, scans["repos"].get(rel))
+                if isinstance(info, dict) and info.get("scan"):
+                    scans["repos"][rel] = info.pop("scan")   # scan coverage is host state, not part of the box manifest
+                    scan_state_write(root, scans)
                 if why: bad[rel] = why; print(f"refused {rel}: {why}", file=sys.stderr); continue
                 good.append((kind, rel, at)); m[f"{kind}s"][rel] = info
-            scanned.write_text(json.dumps({"key": key, "tips": clean}))
             if check:
                 print("would send:", ", ".join(r for _, r, _ in good)); return 1 if bad else 0
             state.unlink(missing_ok=True)   # a run that fails from here is retried

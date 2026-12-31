@@ -208,3 +208,19 @@ def test_floor_fills_past_repo_open_limit_without_retaking_live_path(tmp_path):
     out = QS.supply({}, now, env=env)
     assert len(added) == 9, (out, len(added))
     assert not any("paths: m0.py" in t for t in added), out
+
+
+def test_supply_retake_gets_a_new_id_when_the_same_day_pass_id_is_held(tmp_path):
+    from swarm.core import supply as QS
+    now = time.time()
+    repo = _mkrepo(tmp_path, {"a.py": "x" * 3000})
+    env, root, R, fm = _replay_env(tmp_path, repo, now)
+    day = time.strftime("%Y%m%d", time.gmtime(now))
+    held = root / "done" / f"supply-repo-a-py-{day}.md"
+    held.write_text(f"cwd: {repo}\npaths: a.py\n")
+    t = now - 12 * 3600
+    os.utime(held, (t, t))
+    added = []
+    env.add_brief = lambda tid, text: (added.append(tid) or True)
+    out = QS.supply({}, now, env=env)
+    assert added == [f"supply-repo-a-py-{day}-r1"], out

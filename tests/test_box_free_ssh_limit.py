@@ -88,6 +88,18 @@ def test_prose_quoting_the_free_limit_does_not_limit_ssh(swarm_stack, tmp_path, 
     assert offload.offload_why("free", task, tree) == "ssh box limited"
 
 
+def test_ssh_admits_a_job_above_load_only_when_it_takes_new_jobs(swarm_stack, monkeypatch):
+    from conftest import lane
+    st = swarm_stack({"other": lane(model="o/m", gateway="og")}, sandbox={"provider": ["ssh", "agent37"]})
+    run = st.load("run")
+    from swarm.boxes import offload
+    monkeypatch.setattr(run.sandbox_ssh, "available", lambda: False)
+    monkeypatch.setattr(run.sandbox_ssh, "takes_new_job", lambda: True)
+    assert offload.ssh_admit()
+    monkeypatch.setattr(run.sandbox_ssh, "takes_new_job", lambda: False)
+    assert not offload.ssh_admit()
+
+
 def test_free_reset_is_the_named_wait_or_the_next_utc_midnight(swarm_stack):
     from conftest import lane
     st = swarm_stack({"free": lane(model="f/m", gateway="g")})
