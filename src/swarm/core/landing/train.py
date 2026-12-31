@@ -254,7 +254,7 @@ class Pass:
             items = [it for it in items if not is_blocked_undo(it[0], blocked)]
         refused = []
         for it in items:
-            bad, why = _rej.rejected(self.root, repo, it[0], ask=True)
+            bad, why = _rej.rejected(self.root, repo, it[0])
             if bad:
                 self.say(name, it[0], f"refused (rejected: {why})", state="refused-reject", note="rejected work")
                 refused.append(it)
@@ -838,6 +838,8 @@ class Pass:
             if (was := self.tips.get((os.path.realpath(repo), ref))) and git(repo, "rev-parse", ref) != was:
                 return f"{ref} moved during the pass, not merged", {}
         if _rd.newest_verdict(b.tid, self.root) == "drop": return "review verdict drop during the pass, not merged", {}
+        bad, why = _rej.rejected(self.root, repo, branch, ask=True)   # ask GitHub now, for the merge itself, not for every waiting branch
+        if bad: return f"refused (rejected: {why})", dict(state="refused-reject", note="rejected work")
         holds = _active_holds((_ROUTING_LOAD().get("landing") or {}).get("hold", []), time.time())
         h = _hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate)) or _live_hook_hold(self.root, repo, branch, b.main, b.train, landing=self.cfg)
         if h: return f"held branch {h.get('branch') or branch} by {h['owner']} during the pass: {h['why']}, not merged", {}

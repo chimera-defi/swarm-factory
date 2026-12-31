@@ -334,6 +334,7 @@ def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
             starts[(lane, job)] = t
             if b not in carry: att[b] = att.get(b, 0) + 1
             carry.discard(b); continue
+        if not _failed(e, det, job) and not (e == "ok" and det.startswith("no-change")): continue   # a plain success needs no brief or log read
         text = btext_at(root, job) or (btext_at(root, b) if b != job else "")
         logp = root / "out" / f"{job}.{lane}.log"
         lg = _tp.oc2_plain(R.tail_bytes(logp, 6000))
@@ -343,8 +344,7 @@ def _ingest_failures_unlocked(now=None, lanes=None, hours=72):
         cwd = re.match(r"cwd:\s*(\S+)", text); lm = re.search(r"^lane:\s*(\S+)", text, re.M)
         ltext = _ruling_log(root, job, lane, b, lg)   # the rulings may sit far above the log's end
         if e in ("noop", "no_work") and _noop_ok(b, text, ltext, expect_noop=(e == "noop")): continue   # its answer, not a lane no-op
-        ask_start, ask_changed = _ask_row_written(job, lane, det, starts.get((lane, job)) or t, root)
-        ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext, start=ask_start, changed=ask_changed)
+        ok_noop = e == "ok" and det.startswith("no-change") and not nochange_accepted(root, job, lane) and ok_noop_row(job, text, cwd[1] if cwd else None, ltext, start=(ask := _ask_row_written(job, lane, det, starts.get((lane, job)) or t, root))[0], changed=ask[1])
         if not _failed(e, det, job) and not ok_noop: continue
         model, nbytes = _model_of(det, lanes.get(lane)), len(text.encode())
         bhead = _tp.scrub(text)[:400] if text and not _tp.KEY_RE.search(text) else ""

@@ -202,3 +202,29 @@ def test_closed_pr_cache_strips_remote_credentials(tmp_path, monkeypatch):
     cached = "".join(p.read_text() for p in (root / "pr_closed").glob("*.json"))
     assert "secret-token" not in cached and "user@" not in cached
     assert json.loads(cached)["url"] == "https://example.com/o/r.git"
+
+
+def test_a_train_pass_asks_github_only_for_the_branch_it_merges(swarm_stack, tmp_path, monkeypatch):
+    """A red branch that never reaches merge must not spend a GitHub call on every pass or timer tick."""
+    import time
+    from conftest import lane, point_root
+    from fixtures_land import add_worktree, land_cfg, make_branch, ready, train_state
+    from swarm.core.landing import train as M
+    import swarm.core.landing.reject as R
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "remote", "add", "origin", "https://github.com/example/r.git")
+    make_branch(repo, "b0", [("ok.txt", "ok\n")])
+    make_branch(repo, "bad", [("bad.txt", "bad\n")])
+    add_worktree(st.root, repo, "b0")
+    add_worktree(st.root, repo, "bad")
+    ready(st.root, "b0"); ready(st.root, "bad")
+    monkeypatch.setattr(R, "closed_heads", lambda root, repo, url: set())
+    asked = []
+    monkeypatch.setattr(R, "pr_state", lambda repo, branch: asked.append(branch) or "")
+    out = M.run_tick(root=st.root, cfg=land_cfg(repo, "test ! -f bad.txt"), now=time.time())
+    assert "lane/b0-swarm: merged " in out and "lane/bad-swarm: blocked test" in out, out
+    assert asked == ["lane/b0-swarm"], asked
+    assert train_state(st.root, "lane/b0-swarm")["state"] == "merged"
+    assert not (repo / "bad.txt").exists(), "a red branch must not merge"

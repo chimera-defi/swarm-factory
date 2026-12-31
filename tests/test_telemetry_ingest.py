@@ -556,3 +556,18 @@ def test_trace_campaign_uses_each_attempts_own_headers(tmp_path, monkeypatch):
         campaigns = dict(con.execute("SELECT job, json_extract(prov, '$.campaign') FROM jobs"))
     assert {job: campaigns[job] for job in briefs} == {
         "b1": "original", "b1-retry": "retry", "b2": None, "f1": None}
+
+
+def test_failures_ingest_skips_logs_of_plain_success(tmp_path, monkeypatch):
+    root = build(tmp_path)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    seen = []
+    orig_b, orig_tail = T.brief_text_at, T.routing.tail_bytes
+    monkeypatch.setattr(T, "brief_text_at", lambda root_, job: seen.append(("brief", job)) or orig_b(root_, job))
+    monkeypatch.setattr(T.routing, "tail_bytes", lambda path, n: seen.append(("log", pathlib.Path(path).name)) or orig_tail(path, n))
+    assert T.ingest_failures(NOW, LANES) == 2
+    touched = {x[1] for x in seen}
+    assert {"b1", "rv-b1", "box1"}.isdisjoint(touched)
+    assert {"b2", "f1"} <= {x for x in touched if x in ("b2", "f1")}
+    assert {"b1.fw.log", "rv-b1.fw.log", "box1.fw.log"}.isdisjoint(touched)
