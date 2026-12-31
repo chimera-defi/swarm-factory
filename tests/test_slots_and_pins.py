@@ -1431,7 +1431,7 @@ def test_devin_leaves_any_work_to_a_box_capable_lane(swarm_stack, tmp_path, monk
     assert r.lane_refuses_brief(*ask[:-1], 600) == "box first", "a box-capable lane is still placement, not a timed host fallback"
     assert r.lane_refuses_brief("dev", "fix-host", "any", str(repo), body, {"where": "host"}, False, 1, 60) == "", "a host-only brief is not deferred"
     r.active["boxer"] = 1
-    assert r.lane_refuses_brief(*ask) == "box first", "a busy capable lane is still placement"
+    assert r.lane_refuses_brief(*ask) == "", "an idle lane does not wait for a full one"
     r.active["boxer"] = 0
     slot[0] = False
     assert r.lane_refuses_brief(*ask) == "box first", "a full box is a wait, not a host fallback"

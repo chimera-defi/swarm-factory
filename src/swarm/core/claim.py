@@ -470,6 +470,8 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
         def refused(f, reason, sk=None):
             scan_why[f.name] = reason
             if sk and (f.name, sk) not in counted: counted.add((f.name, sk)); _run.skip_counts[sk] += 1
+        # A sandbox pass can only take a sandbox command or a delivery build: a lane that delivers nothing reads no more of the other briefs.
+        delivers = bool(tool.delivers and L.get("sandbox"))
         for own in (True, False):
             for f in files:
                 if not f.exists() or time.time() - f.stat().st_mtime < 5: continue
@@ -506,6 +508,7 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
                 found = _brief_findings(f, text, scan_cached)
                 noncwd = [why for _ln, _line, why in found if not why.startswith(_run.brief_reason.CWD_NOT_DIR)]
                 if noncwd: park(f, noncwd[0]); continue
+                if sbx_only and not delivers and not re.search(r"(?m)^run:", text): continue
                 cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
                 opts = _brief.options(headers)
                 if priv_hit: opts["privacy"] = "private"
@@ -683,6 +686,7 @@ def _box_first(lane, tid, want, cwd, body, opts, rv, tier, age):
     if _run.host_file_brief({"id": tid, "cwd": cwd, "brief": body, "opts": opts}, None, None, lane) or not _run.boxes_configured(): return ""
     for q in pools.LANES:
         if q == lane or pools.LANES[q][3] <= 0 or tools.of(pools.R["lanes"].get(q, {})).box_overflow or _run.box_block_reason(q): continue
+        if pools.active.get(q, 0) >= pools.eff_cap(q) or pools.used_up(pools.R["lanes"].get(q, {}), q) or pools.paid_halted(q): continue   # it cannot start this now: an idle lane does not wait for it
         if not lane_refuses_brief(q, tid, want, cwd, body, opts, rv, tier, age, check_host=False, potential=True, box_nested=True): return "box first"
     return ""
 

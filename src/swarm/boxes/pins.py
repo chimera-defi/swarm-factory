@@ -35,6 +35,7 @@ def _secret_path():
     return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
 SHIP_MAX = 500_000; SHIP_JOB_MAX = 500_000; _shippable, _HB, _gstate, _needs = {}, {}, {}, {}
+_HB_ANY = {}   # _HB without the lane: the walk itself does not depend on it
 def _git_state(cwd):
     """(HEAD, ref, index, packed-refs) file stats: changes on commit, checkout or stage, without a subprocess."""
     try:
@@ -356,7 +357,7 @@ def live_file_named(cwd, body, dirs=False):
     if not here or not _run.repo_path(cwd, "--show-toplevel"): return ""
     return next((f"names {w}, which git does not hold" for w in here if not _run.git(cwd, "ls-files", "--", w)), "")
 
-live_file_named.cache_clear = lambda _w=_live_words.cache_clear: (_HB.clear(), _w())
+live_file_named.cache_clear = lambda _w=_live_words.cache_clear: (_HB.clear(), _HB_ANY.clear(), _w())
 def _at(text, needle, m=None):
     if m is not None: s, pos = m.group(0), m.start()
     else:
@@ -393,7 +394,11 @@ def _paths(task, tree, home, lane=None):
         except OSError: named.append((str(p), 0, 0))
     key = (task.get("id"), cwd, body, (task.get("opts") or {}).get("privacy"), (task.get("opts") or {}).get("output"), (task.get("opts") or {}).get("host_why"), tree, home, st, tuple(named), int(time.time() // mirror.TTL_S), id(mirror.manifest), id(mirror.holds), mirror.manifest_epoch(), lane)   # the box's own file list changes without this host seeing it
     if key in _HB: return _HB[key]
-    val = _paths_uncached(task, tree, home)
+    shared = key[:-1]   # the files and git answers behind the reason are the same for every lane: one walk serves all of them
+    if (val := _HB_ANY.get(shared)) is None:
+        val = _paths_uncached(task, tree, home)
+        if len(_HB_ANY) > 2000: _HB_ANY.clear()
+        _HB_ANY[shared] = val
     top = tree[1] if tree else cwd
     if val[:2] == (False, True) and not _run.sandbox_ssh.allowed(top):
         val = (True, False, _why("repo denied on box", body, top))   # the one box with these paths may not run it: only this host can

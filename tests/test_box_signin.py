@@ -27,6 +27,7 @@ find() { [[ $1 == "$PWD"/jobs/* ]] && command find "$@"; }
 devin() { echo "${STATUS:-Logged in as test}"; }
 codex() { echo "fake account"; return "${RC:-0}"; }
 claude() { echo "{\"loggedIn\": ${CLAUDE_IN:-true}}"; }
+grok() { echo "${GROK_STATUS:-You are logged in with test}"; }
 ''')
     script = helper.read_text().replace("/etc/jobctl.conf", str(conf))
     for path in ("/jobs", "/home/$admin_user"):
@@ -35,8 +36,8 @@ claude() { echo "{\"loggedIn\": ${CLAUDE_IN:-true}}"; }
         for d in ("home", f"tmp-inst/{u}", f"vartmp-inst/{u}"):
             (tmp_path / "jobs" / u / d).mkdir(parents=True)
     admin = tmp_path / "home" / "swarm"
-    for path in (".codex/auth.json", ".local/share/devin/credentials.toml", ".claude/.credentials.json"):
-        (admin / path).parent.mkdir(parents=True)
+    for path in (".codex/auth.json", ".local/share/devin/credentials.toml", ".claude/.credentials.json", ".grok/auth.json", ".grok/auth-xai-subscription-token.json"):
+        (admin / path).parent.mkdir(parents=True, exist_ok=True)
         (admin / path).write_text("fixture")
     hamster = admin / "secrets/hamster"
     hamster.mkdir(parents=True)
@@ -60,6 +61,8 @@ def test_status_is_silent_and_rejects_signed_out_even_on_zero_exit(box):
     box("signed-in", "codex")
     box("signed-in", "claude", CLAUDE_IN="false", rc=1)
     box("signed-in", "claude")
+    box("signed-in", "grok", GROK_STATUS="You are not authenticated.", rc=1)
+    box("signed-in", "grok")
     box("acquire", "swarm", "60", "aa", "-", "../bad", rc=2)
 
 
@@ -112,13 +115,14 @@ def test_probe_caches_both_results_per_tool(swarm_stack, monkeypatch):
     monkeypatch.setattr(subprocess, "run", probe)
     import time
     assert ssh.signed_in("codex") and not ssh.signed_in("devin")   # Devin is host-only: never probed on a box
+    ssh.signed_in("grok")   # a never-read grok answer does not pin to host
     for _ in range(100):
         if all(until != float("inf") for until, _ in ssh._logins.values()): break
         time.sleep(0.01)
     for _ in range(2):
         assert ssh.signed_in("codex") and not ssh.signed_in("devin")
         assert not ssh.signed_in("grok")
-    assert sorted(calls) == ["codex"]
+    assert sorted(calls) == ["codex", "grok"]
 
 
 def test_unread_or_expired_sign_in_does_not_pin_to_host(swarm_stack, monkeypatch):
@@ -142,7 +146,7 @@ def test_unread_or_expired_sign_in_does_not_pin_to_host(swarm_stack, monkeypatch
     assert r.box_block_reason("cli") == "lane cannot run on box: codex CLI needs sign-in"
 
 
-@pytest.mark.parametrize("tool", ["codex", "claude"])
+@pytest.mark.parametrize("tool", ["codex", "claude", "grok"])
 def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, monkeypatch):
     cfg = lane(tool=tool, model="full", light_model="light", trailer_by_model={"full": "Full"})
     st = swarm_stack({"cli": cfg})
@@ -178,11 +182,32 @@ def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, mo
     assert r.offload("cli", task, tree, task["brief"], 60)[0] == "ok"
     assert calls[0][-2:] == ("mirror", tool) and calls[1] == ("release", "job1", calls[0][3])
     argv, = commands
-    assert task["brief"] in argv[-1]
+    prompt = next(a for a in argv if task["brief"] in a)
     adapter = tools.of(tool)
-    assert argv == [tool, *adapter.command(tools.Job(adapter, cfg, argv[-1], review=True, on_box=True))[1:]]
+    assert argv == [tool, *adapter.command(tools.Job(adapter, cfg, prompt, cwd=repo, review=True, on_box=True))[1:]]
 
 
+
+def test_grok_login_copies_auth_and_optional_token_and_keeps_refresh_writeback_to_auth(box, tmp_path):
+    admin = tmp_path.joinpath("home", "swarm", ".grok")
+    home = tmp_path.joinpath("jobs", "job1", "home", ".grok")
+    assert box("acquire", "swarm", "60", "aa", "-", "grok") == "job1"
+    for name in ("auth.json", "auth-xai-subscription-token.json"):
+        assert (home / name).read_text() == "fixture"
+        assert (home / name).stat().st_mode & 0o777 == 0o600
+    (home / "auth.json").write_text("refreshed")
+    (home / "auth-xai-subscription-token.json").write_text("short-lived")
+    box("release", "job1", "aa")
+    assert (admin / "auth.json").read_text() == "refreshed"
+    assert (admin / "auth-xai-subscription-token.json").read_text() == "fixture"
+    assert not home.exists()
+    token = admin / "auth-xai-subscription-token.json"
+    token.unlink()
+    assert box("acquire", "swarm", "60", "bb", "-", "grok") == "job1"
+    assert (home / "auth.json").read_text() == "refreshed" and not (home / "auth-xai-subscription-token.json").exists()
+    (home / "auth.json").write_text("stale")
+    box("release", "job1", "bb", GROK_STATUS="You are not authenticated.")
+    assert (admin / "auth.json").read_text() == "refreshed"
 
 def test_hamster_login_copy_skips_refresh_code_and_never_writes_back(box, tmp_path):
     admin = tmp_path.joinpath("home", "swarm", "secrets", "hamster")

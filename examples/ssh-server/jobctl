@@ -1,6 +1,6 @@
 #!/bin/bash
 # Root helper for a job server (see README.md). Installed as /usr/local/sbin/jobctl, settings in /etc/jobctl.conf.
-# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude|hamster] prints a free, wiped job user; release <user> <token> (a no-op unless the
+# acquire <pool> <ttl_s> <token> [mirror|-] [devin|codex|claude|hamster|grok] prints a free, wiped job user; release <user> <token> (a no-op unless the
 # token still holds the user); check <user> <token> (exit 0 only while the token holds it); wipe <user> (admin override); reap (expired leases and idle desk users).
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -21,11 +21,12 @@ as_user() { local user=$1; shift; timeout -k 2s 12s setpriv --reuid="$user" --re
 admin_user=${ADMIN_USER:-swarm}
 admin_home=${ADMIN_HOME:-/home/$admin_user}
 login_paths() {
-  LOGIN_PATHS=()
+  LOGIN_PATHS=() LOGIN_OPTIONAL=()
   case "$1" in
     devin) return 2 ;;   # Devin stays on the host: never copy its sign-in to a box
     codex) LOGIN_PATHS=(.codex/auth.json) ;;
     claude) LOGIN_PATHS=(.claude/.credentials.json) ;;
+    grok) LOGIN_PATHS=(.grok/auth.json); LOGIN_OPTIONAL=(.grok/auth-xai-subscription-token.json) ;;
     hamster) LOGIN_PATHS=(secrets/hamster/instance.json secrets/hamster/token.json) ;;
     *) return 2 ;;
   esac
@@ -39,6 +40,11 @@ login_status() (
     devin) as_user "$2" devin auth status | grep -Ei '^[[:space:]]*Logged in([ .]|$)' ;;
     codex) as_user "$2" codex login status ;;
     claude) as_user "$2" claude auth status | grep -E '"loggedIn":[[:space:]]*true' ;;
+    grok)
+      local out
+      out=$(as_user "$2" grok models 2>/dev/null) || return 1
+      printf '%s' "$out" | grep -Eiq 'not authenticated|not signed in|using XAI_API_KEY|not logged in|logged out|unauthenticated|authentication failed|authenticated[^a-z]*:[[:space:]]*false|logged in[^a-z]*:[[:space:]]*false' && return 1
+      printf '%s' "$out" | grep -Eiq 'logged in|authenticated|available models' ;;
     hamster)
       local rel; local files=()
       login_paths "$1" || exit 1
@@ -70,6 +76,13 @@ grant_login() (
     as_user "$admin_user" cat "$src" | as_user "$u" dd of="$dst" status=none || exit 1
     [ -s "$dst" ] || exit 1
     issued+="${issued:+,}$(stamp "$dst")"
+  done
+  for rel in "${LOGIN_OPTIONAL[@]}"; do
+    src=$admin_home/$rel
+    [ -s "$src" ] || continue
+    dst=/jobs/$u/home/$rel
+    as_user "$u" mkdir -p "${dst%/*}" || exit 1
+    as_user "$admin_user" cat "$src" | as_user "$u" dd of="$dst" status=none || exit 1
   done
   printf '%s\n%s\n%s\n' "$tool" "$original" "$issued" > "$S/$u.login"
 )
