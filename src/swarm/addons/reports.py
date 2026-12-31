@@ -13,7 +13,7 @@ import statistics
 from typing import Any
 
 from swarm.addons import rework as _rework
-from swarm.core import paths as _paths, settings
+from swarm.core import paths as _paths, settings, telemetry_views as _tv
 
 PULSE: dict = {}   # what this package may not import; swarm.cli fills it
 UTC = dt.timezone.utc
@@ -259,7 +259,7 @@ def provider_collect(con, now=None, tele=None, lanes=None):
     tele = tele or PULSE.get("telemetry")
     now = now or dt.datetime.now(dt.timezone.utc); since = iso_minute(now - dt.timedelta(days=7))
     rows = dict_rows(con, tele.agg(f"ended>='{since}'", "'7d'"))
-    extra = {r[0]: r[1:] for r in con.execute(f"SELECT lane, median(CASE WHEN {tele.success_sql()}=1 THEN tps END), sum(landed), sum(fail_cause='restart') FROM jobs WHERE ended>=? GROUP BY lane", (since,))}
+    extra = {r[0]: r[1:] for r in con.execute(f"SELECT lane, median(CASE WHEN {tele.success_sql()}=1 THEN tps END), sum(landed), sum({_tv.restart_sql()}) FROM jobs WHERE ended>=? GROUP BY lane", (since,))}
     plan = {r[0]: r[1:] for r in con.execute("SELECT lane, plan_usd, plan_period FROM lane_hist h WHERE ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)")}
     conc = {r[0]: r[1:] for r in con.execute("SELECT lane, ok_parallel, onset_parallel FROM lane_conc")}; out = []
     for r in rows:
@@ -858,12 +858,12 @@ def daily_rows(root=None, now=None, days=4, land_hours=6, tz=None, tele=None, ro
         st = bstat.setdefault(b, {"day": day, "ok": False})
         st["day"] = max(st["day"], day)
         okv = r.get("success") if r.get("success") is not None else r.get("ok")
-        if (r.get("fail_cause") or "") != "restart" and okv: st["ok"] = True
+        if (r.get("fail_cause") or "") not in _tv.RESTART_CAUSES and okv: st["ok"] = True
     for r in jobs:
         et = pt(r.get("ended")); day = D(r.get("ended"))
         if not et or day not in keep_set: continue
         a = A[day]; a["jobs"] += 1
-        if (r.get("fail_cause") or "") != "restart":
+        if (r.get("fail_cause") or "") not in _tv.RESTART_CAUSES:
             a["base"] += 1
             if r.get("ok") if r.get("ok") is not None else r.get("success"): a["ok"] += 1
         f, o, cr, rec = job_token_parts(r)

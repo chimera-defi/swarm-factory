@@ -223,7 +223,7 @@ def frame_ab(st, con, since, *, env):
     When off beats every arm the status session hears the frames-lose outcome (turn frames off) instead of silence."""
     try:
         rows = con.execute("SELECT j.lane, coalesce(j.kind,'') kind, coalesce(nullif(s.frame,''),'off') arm, count(*) n, sum(j.ok) ok, sum(j.landed) landed, "
-                           "sum(coalesce(j.fail_cause='restart',0)) rst, sum(coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0)) tok, median(j.dur_s) med_s "
+                           f"sum(CASE WHEN {_telemetry.restart_sql('j')} THEN 1 ELSE 0 END) rst, sum(coalesce(j.tokens_in,0)+coalesce(j.tokens_out,0)) tok, median(j.dur_s) med_s "
                            "FROM job_settings s JOIN jobs j ON j.id=s.id WHERE j.ended>=? GROUP BY 1, 2, 3", (since,)).fetchall()
     except Exception: return ""
     groups = {}

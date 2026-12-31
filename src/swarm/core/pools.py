@@ -136,6 +136,23 @@ def zdr_env(L):
     zdr_guard(L)
     return {ZDR_ENV: "1"} if zdr_lane(L) else {}
 
+RETRY_TAIL = re.compile(r"(-cont|-retry|-rq\d*|-again\d*|-r\d+)+$")
+
+
+def fw_lane(L):
+    """True for the Fireworks lane itself: its requests reach api.fireworks.ai straight from opencode.
+    A lane through the local gateway or a native provider path carries no provider headers upstream."""
+    if L.get("via_gateway") or L.get("native"): return False
+    if "api.fireworks.ai" in str(L.get("base_url") or ""): return True
+    m = str(L.get("model") or "")
+    return L.get("gateway") == "fireworks" or m.split("/", 1)[0] == "fireworks"
+
+
+def fw_session_id(tid):
+    """The job's stable session id: one job, one conversation, retries and continuations of it keep it."""
+    t = str(tid or "").strip()
+    return RETRY_TAIL.sub("", t) or t
+
 ZDR_ERROR = re.compile(r"(?:\berror(?:\.error)?\s*[=:]|level=ERROR\b|AI_APICallError|providerID=|\bHTTP 422\b|\bstatus(?:[ _]?code)?\W{0,8}422\b|\binvalid\b)", re.I)
 
 def zdr_refused(log_name):
@@ -349,8 +366,8 @@ def model_options(L):
         o["reasoningEffort"] = v
     return o
 
-def pool_config(L, codemode=False):
-    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header. A lane `limit` {context, output} adds OpenCode's model limit so auto-compaction can fire; absent it is off. codemode adds only the OpenCode 2 Code Mode flags."""
+def pool_config(L, codemode=False, tid=None):
+    """Inline opencode config: JOB_CONFIG, plus for a keyed lane its provider at its base_url (the local gateway when gateway: true) with its models; the key is read from OPENCODE_POOL_KEY, never written here. A ZDR lane also carries the zero-retention header. A lane `limit` {context, output} adds OpenCode's model limit so auto-compaction can fire; absent it is off. codemode adds only the OpenCode 2 Code Mode flags. tid pins a Fireworks lane's requests to one replica per job (x-session-affinity), so its prompt cache stops being re-sent uncached."""
     pid = L["model"].split("/", 1)[0]
     lim, mo = model_limit(L), model_options(L)
     def entry():
@@ -361,21 +378,24 @@ def pool_config(L, codemode=False):
     if "base_url" not in L: cfg = {**JOB_CONFIG, "provider": {pid: {"models": models}}} if (mo or lim) else dict(JOB_CONFIG)
     else:
         base = _run.gateway_conf()[0] if L.get("via_gateway") and not L.get("native") else L["base_url"]
-        options = {"baseURL": base, "apiKey": "{env:OPENCODE_POOL_KEY}", **({"headers": _run.zdr_headers(L)} if _run.zdr_lane(L) else {})}
+        headers = dict(_run.zdr_headers(L)) if _run.zdr_lane(L) else {}
+        if tid is not None and fw_lane(L): headers["x-session-affinity"] = fw_session_id(tid)
+        options = {"baseURL": base, "apiKey": "{env:OPENCODE_POOL_KEY}"}
+        if headers: options["headers"] = headers
         prov = {"npm": "@ai-sdk/openai-compatible", "name": pid, "options": options, "models": models}
         if L.get("native"): prov["npm"] = "@ai-sdk/anthropic"   # native Messages path (anthropic_lane.py): caching and effort survive
         cfg = {**JOB_CONFIG, "enabled_providers": [pid], "small_model": L["model"], "provider": {pid: prov}}
     if codemode: cfg["experimental"] = dict(CODEMODE_EXPERIMENTAL); cfg["websearch"] = {"provider": "exa"}
     return cfg
-
-def pool_env(L, codemode=False):
+def pool_env(L, codemode=False, tid=None):
     """Env additions of an opencode lane: its config, and for a keyed pool lane the key (plus the ZDR flag when the lane requires it)."""
-    config = {"OPENCODE_CONFIG_CONTENT": json.dumps(pool_config(L, codemode))}
+    config = {"OPENCODE_CONFIG_CONTENT": json.dumps(pool_config(L, codemode, tid))}
     return {"OPENCODE_POOL_KEY": _run.pool_key(L), **config, **_run.zdr_env(L)} if "key" in L else config
 
-def pool_env_attempt(L, ta=None, codemode=False):
+
+def pool_env_attempt(L, ta=None, codemode=False, tid=None):
     """pool_env plus the attempt's request body (e.g. a service tier) on that model's opencode config entry."""
-    env = pool_env(L, codemode)
+    env = pool_env(L, codemode, tid)
     if ta and ta.get("body") and "key" in L:
         try:
             cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])

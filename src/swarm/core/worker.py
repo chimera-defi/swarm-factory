@@ -343,7 +343,7 @@ def _opencode_attempt(L, ta, env, task, cwd, brief):
     sp = None if cm else pools.spotlight_arm(L, task.get("id"), repo, jtype, box=box)
     task["spotlight"] = 1 if sp else 0
     if "key" in L: env.pop("OPENCODE_API_KEY", None); env.setdefault("XDG_CONFIG_HOME", _paths.job_config_home())   # public-only jobs keep their clean one
-    env.update(pools.pool_env_attempt(L, ta, codemode=bool(cm)))
+    env.update(pools.pool_env_attempt(L, ta, codemode=bool(cm), tid=task.get("id")))
     if not (task.get("box_only") or task.get("box_id") or opts.get("where") in ("box", "sandbox", "agent37")): _job_pair_dedupe(env, task, cwd)   # an identical CLAUDE.md/AGENTS.md pair loads once, never twice; an Agent37 box cannot see host paths
     if sp:
         env.update(_spotlight_env(cwd))

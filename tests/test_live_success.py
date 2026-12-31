@@ -20,7 +20,8 @@ def test_live_success_daily_and_flag():
     for i in range(10):
         rows.append(("2026-12-25T10:00Z", "deepseek", "low", 1, 0, None, 1 if i < 2 else 0))
         rows.append(("2026-12-25T10:00Z", "deepseek", "high", 1, 1, None, 1 if i < 2 else 0))
-    rows.append(("2026-12-25T10:00Z", "deepseek", "low", 0, 0, "restart", 0))
+    rows.append(("2026-12-25T10:00Z", "deepseek", "low", 0, 0, "restart_stopped", 0))
+    rows.append(("2026-12-25T10:00Z", "deepseek", "low", 0, 0, "stopped_requeued", 0))
     con.executemany("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)", rows)
     out = V.live_success(con, now=dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc))
     today = {(r["lane"], r["effort"]): r for r in out if r["day"] == "2026-12-25"}

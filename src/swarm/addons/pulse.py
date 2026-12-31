@@ -12,7 +12,7 @@ import sys
 import subprocess
 from swarm.boxes import providers
 from swarm.core import history as sr
-from swarm.core import release, settings, tools as _tools
+from swarm.core import release, settings, tools as _tools, telemetry_views as _tv
 from swarm.core.landing.restack import _active_holds, _branch_aliases
 
 from .reports import PLAN_PERIOD_DAYS, PULSE, UTC, columns, flat_lane, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, plan_renewal, quota_report_rows, quota_row, row, rows, scalar, study_lines
@@ -181,14 +181,14 @@ def ready_count(root):
     return len(ready_rows(root))
 def _provider_top_rows(con, top):
     """The busiest 7-day v_provider rows, aggregated once over jobs in the window (the view ranks every window and key)."""
-    return con.execute("""SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM (
+    return con.execute(f"""SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM (
       SELECT coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan, coalesce(j.model_key,'unknown') model,
         j.lane, coalesce(j.brief_type,'') brief_type, count(*) attempts,
-        count(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END) n,
-        round(100.0*sum(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END)
-              /nullif(count(CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END),0),1) success_pct,
-        round(100.0*sum(CASE WHEN j.attempt_no=1 AND coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END)
-              /nullif(count(CASE WHEN j.attempt_no=1 AND coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END),0),1) first_try_success_pct,
+        count(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END) n,
+        round(100.0*sum(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END)
+              /nullif(count(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END),0),1) success_pct,
+        round(100.0*sum(CASE WHEN j.attempt_no=1 AND {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END)
+              /nullif(count(CASE WHEN j.attempt_no=1 AND {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END),0),1) first_try_success_pct,
         count(net_tok_s) n_tok_s, round(avg(CASE WHEN rn_tok_s IN ((cnt_tok+1)/2,(cnt_tok+2)/2) THEN net_tok_s END),2) med_tok_s
       FROM (
         SELECT j.provider_key, j.plan_name, j.model_key, j.lane, j.brief_type, j.attempt_no, j.fail_cause, j.success, j.ok, j.gen_s, j.speed_basis, j.gen_tokens,
@@ -205,7 +205,7 @@ def _provider_top_rows(con, top):
 
 def _plan_use_rows(con):
     """The v_plan_use rows, aggregating the 7-day jobs once instead of scanning them per correlated subquery."""
-    return con.execute("""WITH p AS (SELECT DISTINCT provider_key, plan_usd, plan_period,
+    return con.execute(f"""WITH p AS (SELECT DISTINCT provider_key, plan_usd, plan_period,
           provider_key||' $'||printf('%g',plan_usd)||'/'||coalesce(plan_period,'month') plan FROM lane_hist h
           WHERE billing='plan' AND plan_usd>0 AND ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)),
         pj AS (SELECT provider_key, plan_name,
@@ -215,7 +215,7 @@ def _plan_use_rows(con):
         a AS (SELECT provider, plan, round(100.0*sum(sx)/nullif(count(sx),0),1) success_pct_7d,
           round(avg(CASE WHEN rn IN ((n+1)/2,(n+2)/2) THEN net_tok_s END),2) med_tok_s_7d FROM (
           SELECT coalesce(provider_key,'unknown') provider, coalesce(plan_name,'unknown') plan,
-            CASE WHEN coalesce(fail_cause,'')!='restart' THEN coalesce(success,ok) END sx,
+            CASE WHEN {_tv.not_restart_sql()} THEN coalesce(success,ok) END sx,
             CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END net_tok_s,
             row_number() OVER (PARTITION BY coalesce(provider_key,'unknown'), coalesce(plan_name,'unknown')
               ORDER BY CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END IS NULL,

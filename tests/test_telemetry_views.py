@@ -29,6 +29,8 @@ def test_pure_helpers():
     assert V._eff_ok(1, 1, "build", None) is True
     assert V._eff_ok(0, 1, "build", "noop") is False               # ok no-change build is not a success
     assert V._eff_ok(1, 1, "build", "restart") is False
+    assert V._eff_ok(1, 1, "build", "restart_stopped") is False
+    assert V._eff_ok(1, 1, "build", "stopped_requeued") is False
     assert V._class_of("rb-x", "build") == "rebase"
     assert V._class_of("rv-1", "review") == "review"
     assert V.class_sql().startswith("CASE WHEN jobs.job LIKE 'rb-%'")
@@ -53,7 +55,7 @@ def test_moved_reports_read_a_temp_db_and_flat_module_reexports():
             add("a1", "A", 1, 0, "timeout")             # replaced by a2 -> waiting in a lone attempt view, replaced here
             add("a2", "A", 2, 1, None)                  # complete
             add("b1", "B", 1, 0, "noop")                # finished without work -> not done
-            add("c1", "C", 1, None, "restart")          # killed by a restart -> waiting
+            add("c1", "C", 1, None, "restart_stopped")   # killed by a restart -> waiting
             con.commit()
             split = V.results_split(con, iso(60))
             assert split["total"] == {"complete": 1, "waiting": 1, "replaced": 1, "not done": 1, "n": 4}, split
@@ -87,7 +89,7 @@ def _lane_table_db():
                     (f"{lane}|{ts}", f"j-{ts}", lane, "work", "build", ts, ok, cause, ti, to, landed))
     job("vercel", "2026-12-21T10:00Z", 1, landed=1)          # ok, landed
     job("vercel", "2026-12-21T11:30Z", 0, "timeout")         # failed
-    job("vercel", "2026-12-21T11:31Z", 0, "restart")         # restart kill, apart in fail%
+    job("vercel", "2026-12-21T11:31Z", 0, "restart_stopped")  # restart kill, apart in fail%
     job("omp", "2026-12-21T11:00Z", 0, "quota")              # failed lane with a stopped_requeued receipt
     con.execute("INSERT INTO failures (job, lane, model, ts, cause, detail, brief_id, submitter, repo, brief_bytes, brief_type, kind, has_lane_pin, attempt, parent, blame, brief_head) VALUES ('x','omp','m','2026-12-21T11:00Z','stopped_requeued','d','b','s','r',10,'build','work',0,1,NULL,'restart','h')")
     con.commit()
@@ -101,7 +103,7 @@ def test_lane_rows_split_and_apart():
         t = T.lane_rows(con, now, 24)
         v = t["vercel"]
         assert (v["jobs"], v["ok_n"], v["failed_n"]) == (3, 1, 2)          # FAILED = jobs.ok=0
-        assert "restart:1" in v["causes"] and "timeout:1" in v["causes"]  # split by fail_cause
+        assert "restart_stopped:1" in v["causes"] and "timeout:1" in v["causes"]  # split by fail_cause
         assert v["stopped_rq"] == 0
         assert v["fail_pct"] == 50.0                                       # restart kill out of base and numerator
         assert v["ktok_ok"] == 1.5 and v["ktok_land"] == 1.5               # ktokens per ok / per LANDED job

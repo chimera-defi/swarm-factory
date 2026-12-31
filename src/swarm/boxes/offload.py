@@ -922,7 +922,7 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
     t2 = None
     try:
         stall = _run.sandbox_a37.REVIEW_STALL_S if read_only_job(task["id"]) else _run.sandbox_a37.STALL_S
-        job_env = {} if login else pools.pool_env_attempt(L, ta)
+        job_env = {} if login else pools.pool_env_attempt(L, ta, tid=task.get("id"))
         if not login and tree and len(tree) > 1 and tree[1] and pools.pair_drop_all(tree[1]):   # box-safe: drop the relative CLAUDE.md entry outright, no host paths a box cannot see
             try:
                 cfg = json.loads(job_env["OPENCODE_CONFIG_CONTENT"]); ins = cfg.get("instructions")

@@ -3,7 +3,7 @@ import datetime as dt, os, pathlib, sqlite3
 
 from swarm.core.config import NOOP_EXPECTED_KINDS
 from swarm.core.paths import CHAIN
-from swarm.core.telemetry_views import success_sql
+from swarm.core.telemetry_views import not_restart_sql, restart_sql, success_sql
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, job TEXT, lane TEXT, provider TEXT, model TEXT, kind TEXT, repo TEXT, brief_type TEXT,
@@ -45,7 +45,7 @@ def agg(where="1", day="substr(ended,1,10)", keys="lane", label="day", group="1,
     c = ",".join(f"coalesce(sum(fail_cause='{k}'),0) {k}" for k in CAUSES)
     t = ",".join(f"coalesce(sum(brief_type='{k}'),0) {k}" for k in ("build", "review", "scan", "plan"))
     sx, nc = success_sql(), nochange_sql()
-    base = "max(1,count(*)-coalesce(sum(fail_cause='restart'),0))"
+    base = f"max(1,count(*)-coalesce(sum({restart_sql()}),0))"
     return (f"SELECT {day} {label}, {keys}, count(*) jobs, coalesce(sum(ok),0) ok, round(100.0*sum(ok)/{base},1) ok_pct, "
             f"coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0) success, round(100.0*coalesce(sum(CASE WHEN {sx} THEN 1 ELSE 0 END),0)/{base},1) success_pct, "
             f"coalesce(sum({nc}),0) nochange, round(100.0*coalesce(sum({nc}),0)/{base},1) nochange_pct, {c}, "
@@ -102,7 +102,7 @@ CREATE VIEW IF NOT EXISTS failure_by_submitter AS
 
 # settings_summary: lane x configured model x lever x value for 24 h and 7 d, over job_settings levers boost/speed/variant/model_pin/frame/surge plus the job's thinking level.
 # Grouped by jobs.model (stable across levers) so on vs off is one query; `models` lists each row's effective models.
-SETTINGS_VIEW = """
+SETTINGS_VIEW = f"""
 CREATE VIEW IF NOT EXISTS settings_summary AS
 WITH lever(lever) AS (SELECT 'boost' UNION ALL SELECT 'speed' UNION ALL SELECT 'variant' UNION ALL SELECT 'model_pin' UNION ALL SELECT 'frame' UNION ALL SELECT 'surge' UNION ALL SELECT 'codemode' UNION ALL SELECT 'spotlight' UNION ALL SELECT 'thinking'),
 x AS (
@@ -119,12 +119,12 @@ x AS (
   FROM job_settings s JOIN jobs j ON j.id=s.id CROSS JOIN lever l
   WHERE j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days'))
 SELECT '24h' win, lane, lever, value, model, group_concat(DISTINCT model_eff) models, count(*) jobs,
-  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum(fail_cause='restart'),0)),1) ok_pct,
+  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum({restart_sql('x')}),0)),1) ok_pct,
   round(median(tps),2) med_tps, round(sum(cost_usd)/max(1,sum(ok)),4) cost_per_ok, round(avg(tokens)) tokens_per_job
   FROM x WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') GROUP BY lane, model, lever, value
 UNION ALL
 SELECT '7d', lane, lever, value, model, group_concat(DISTINCT model_eff), count(*),
-  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum(fail_cause='restart'),0)),1),
+  round(100.0*sum(ok)/max(1,count(*)-coalesce(sum({restart_sql('x')}),0)),1),
   round(median(tps),2), round(sum(cost_usd)/max(1,sum(ok)),4), round(avg(tokens))
   FROM x GROUP BY lane, model, lever, value
 ORDER BY win, lane, lever, value, model;
@@ -160,12 +160,12 @@ def _grouped(name, keys, aggs, med=(), p90=()):
 def _pct(x, alias): return f"round(100.0*sum({x})/nullif(count({x}),0),1) {alias}"
 
 # v_attempts_all is the one row-per-attempt projection the views and export share (plain SQL over jobs, usable as a CTE on a read-only db).
-V_ATTEMPTS_ALL = """SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan,
+V_ATTEMPTS_ALL = f"""SELECT j.id, j.job, j.lane, coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan,
       coalesce(j.model_key,'unknown') model, coalesce(j.brief_type,'') brief_type, j.brief_id, j.attempt_no, j.effort, j.fast, j.boost, j.where_run, j.speed_basis,
       j.ended, j.fail_cause, j.landed, j.cost_usd, j.cost_source, j.list_usd, j.prov, j.tokens_in, j.tokens_out, j.wait_s, j.provider_key, j.model_res, j.billing,
-      j.tok_in_fresh, j.tok_cache_read, j.tok_cache_write, j.tok_output, j.tok_reasoning, j.gen_s, j.success, j.head_sha, CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN coalesce(j.success,j.ok) END sx,
+      j.tok_in_fresh, j.tok_cache_read, j.tok_cache_write, j.tok_output, j.tok_reasoning, j.gen_s, j.success, j.head_sha, CASE WHEN {not_restart_sql('j')} THEN coalesce(j.success,j.ok) END sx,
       CASE WHEN j.gen_s>0 THEN j.gen_tokens/j.gen_s END tok_s, CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s, CASE WHEN j.dur_s>0 THEN j.tokens_out/j.dur_s END wall_tok_s,
-      CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN j.dur_s END run_s,
+      CASE WHEN {not_restart_sql('j')} THEN j.dur_s END run_s,
       CASE WHEN coalesce(j.success,j.ok)=1 AND row_number() OVER (PARTITION BY coalesce(j.brief_id,j.id) ORDER BY coalesce(j.success,j.ok)=1 DESC, j.ended DESC, j.rowid DESC)=1
         THEN strftime('%s',j.ended)-strftime('%s',(SELECT min(q.queued) FROM jobs q WHERE q.brief_id=j.brief_id)) END brief_s,
       CASE WHEN json_extract(j.prov,'$.provider_key')='inferred' THEN CASE WHEN j.where_run='box' THEN 'row predates capture (box db destroyed)' ELSE 'row predates capture' END END old_why,
@@ -553,7 +553,15 @@ def _m39(con, T=None):
     """ASKS 830: v_box_group covers every box provider (box, agent37, devin and configured own providers), not only rows with a group id and setup time; it adds covered_jobs and coverage_pct so setup/token figures say how much of the box population they rest on."""
     con.execute("DROP VIEW IF EXISTS v_box_group"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_box_group ")))
 
-MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38, _m39]
+def _m40(con, T=None):
+    """Restart interruptions are restart_stopped/stopped_requeued in current telemetry; rebuild lane-quality views so every restart spelling leaves success denominators."""
+    for name in ("lane_day", "lane_model_day", "lane_hour", "settings_summary", "v_attempts", "v_attempts_all"):
+        con.execute(f"DROP VIEW IF EXISTS {name}")
+    con.execute(VIEW); con.execute(MODEL_DAY_VIEW); con.execute(HOUR_VIEW); con.execute(SETTINGS_VIEW)
+    con.execute(f"CREATE VIEW v_attempts_all AS {V_ATTEMPTS_ALL}")
+    con.execute(f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut")
+
+MIGRATIONS = [_m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8, _m9, _m10, _m11, _m12, _m13, _m14, _m15, _m16, _m17, _m18, _m19, _m20, _m21, _m22, _m23, _m24, _m25, _m26, _m27, _m28, _m29, _m30, _m31, _m32, _m33, _m34, _m35, _m36, _m37, _m38, _m39, _m40]
 
 
 def _init_task_schema(con):

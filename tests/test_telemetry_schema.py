@@ -20,11 +20,11 @@ for _p in (str(REPO / "src"), str(REPO)):
 from swarm.core import telemetry as T
 from swarm.core import telemetry_schema as S
 
-EXPECTED_VERSION = 39
+EXPECTED_VERSION = 40
 EXPECTED_MASTER_ROWS = 75
 # sha256 of json.dumps(rows, separators=(",", ":"), sort_keys=True), where rows are the sorted
 # (type, name, tbl_name, sql) sqlite_master rows. This pins every table, index and view byte for byte.
-EXPECTED_MASTER_SHA256 = "481e099f5435115086382a5a5c5dfaeb92987ef61b20c1f40c252daef3339be8"
+EXPECTED_MASTER_SHA256 = "2ae657cfae526f84588fc7f32b55016a0d36e3ea3ffc9828677ecb15a88f3ee9"
 
 
 def master_snapshot(db):
@@ -107,6 +107,8 @@ def test_metric_views_have_per_hour_and_per_lane_model_day_granularity(isolated_
         ("b2|fw|1", "b2", "fw", "m2", "2026-12-20T09:40Z", 600, 120, 1, 1, None, 200, 100, 0.02, 0),
         ("b3|fw|1", "b3", "fw", "m1", "2026-12-20T10:15Z", 100, 0, 0, 0, "timeout", None, None, None, 0),
         ("b4|fw|1", "b4", "fw", "m1", "2026-12-21T09:05Z", 50, 10, 1, 1, None, 10, 5, 0.01, 1),
+        ("r1|rst|1", "r1", "rst", "m1", "2026-12-20T09:05Z", 300, 60, 1, 1, None, 100, 50, 0.01, 1),
+        ("r2|rst|1", "r2", "rst", "m1", "2026-12-20T09:06Z", 300, 60, 0, 0, "restart_stopped", 100, 50, 0.01, 0),
     ]
     con.executemany("INSERT INTO jobs (id,job,lane,model_key,ended,dur_s,wait_s,ok,success,fail_cause,tokens_in,tokens_out,cost_usd,landed,brief_type) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,'build')", rows)
@@ -121,6 +123,25 @@ def test_metric_views_have_per_hour_and_per_lane_model_day_granularity(isolated_
     assert day[("2026-12-21", "fw", "m1")][3:] == (1, 1, 10.0, 50.0, 10, 0.01)
     lane_day = con.execute("SELECT jobs, lands, avg_wait_s, avg_run_s FROM lane_day WHERE day='2026-12-20' AND lane='fw'").fetchone()
     assert lane_day == (3, 1, 60.0, 333.0)
+    rst = con.execute("SELECT jobs, ok, ok_pct, success_pct FROM lane_day WHERE day='2026-12-20' AND lane='rst'").fetchone()
+    assert rst == (2, 1, 100.0, 100.0), rst
+    assert con.execute("SELECT sx, run_s FROM v_attempts_all WHERE job='r2'").fetchone() == (None, None)
+    con.close()
+
+
+def test_settings_summary_excludes_restart_interrupted_rows(isolated_root):
+    con = T.connect()
+    ended = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    rows = [
+        ("r1|rst|1", "r1", "rst", "m", ended, 1, 1, None),
+        ("r2|rst|1", "r2", "rst", "m", ended, 0, 0, "stopped_requeued"),
+    ]
+    con.executemany("INSERT INTO jobs (id,job,lane,model,ended,ok,success,fail_cause,brief_type) VALUES (?,?,?,?,?,?,?,?,'build')", rows)
+    con.executemany("INSERT INTO job_settings (id,job,lane,started,model_eff) VALUES (?,?,?,?,?)",
+                    [(rid, job, lane, ended, model) for rid, job, lane, model, *_ in rows])
+    con.commit()
+    got = con.execute("SELECT DISTINCT jobs, ok_pct FROM settings_summary WHERE win='24h' AND lane='rst'").fetchall()
+    assert got == [(2, 100.0)], got
     con.close()
 
 

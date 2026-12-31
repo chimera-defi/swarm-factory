@@ -26,7 +26,7 @@ from swarm.core import telemetry_ingest as _ingest
 from swarm.core import task as _task
 from swarm.core.flat import forward as _forward
 from swarm.core.telemetry_views import (RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
-    success_sql, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
+    success_sql, not_restart_sql, restart_sql, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
     coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows, waste_day, WASTE_CAUSES)
 
 OCDB = routing.site_path("opencode_db")
@@ -522,7 +522,7 @@ def burn_block(root, cfg, lane, now=None, rec=None):
             try: return con.execute(sql, args).fetchall()
             finally: con.close()
         except sqlite3.Error: return []
-    row = q("SELECT count(*) FROM jobs WHERE lane=? AND ended>=? AND ended<=? AND coalesce(fail_cause,'')<>'restart'", (lane, stamp(start), stamp(read_at)))
+    row = q(f"SELECT count(*) FROM jobs WHERE lane=? AND ended>=? AND ended<=? AND {_tv.not_restart_sql()}", (lane, stamp(start), stamp(read_at)))
     n = int(row[0][0]) if row else 0
     pts = (pct / n) if n else None
     jobs_left = None if not pts else max(0, int((100.0 - pct) / pts))

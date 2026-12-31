@@ -35,6 +35,19 @@ def success_sql(a="jobs"):
     """SQL expression for the shared success definition (success column, or legacy ok rows in direct inserts)."""
     return f"coalesce({a}.success,{a}.ok)"
 
+RESTART_CAUSES = ("restart", "restart_stopped", "stopped_requeued")
+_RESTART_IN = ", ".join(f"'{cause}'" for cause in RESTART_CAUSES)
+
+def restart_sql(a="jobs"):
+    """SQL true when a job row is a swarm-restart interruption, never a lane/provider failure."""
+    col = f"{a}.fail_cause" if a else "fail_cause"
+    return f"coalesce({col},'') IN ({_RESTART_IN})"
+
+def not_restart_sql(a="jobs"):
+    """SQL true for rows lane-quality percentages may count; restart-interrupted rows stay outside those denominators."""
+    col = f"{a}.fail_cause" if a else "fail_cause"
+    return f"coalesce({col},'') NOT IN ({_RESTART_IN})"
+
 def _gw(lane, L):
     g = (L or {}).get("gateway"); return f"gw-{lane}" if g is True else g
 
@@ -75,7 +88,7 @@ def _nochange(ok, success, brief_type, fail_cause):
 def _eff_ok(success, ok, brief_type, fail_cause):
     """Shared success (sw-success-metric): success column/legacy ok, never a no-change build or restart kill."""
     sx = success if success is not None else ok
-    return bool(sx) and not _nochange(ok, success, brief_type, fail_cause) and fail_cause != "restart"
+    return bool(sx) and not _nochange(ok, success, brief_type, fail_cause) and fail_cause not in RESTART_CAUSES
 
 def _job_keys(con, lanes, cut=None):
     """{job: (provider, model)} from the jobs table; the first row of a job wins, lane config is the fallback."""
@@ -117,7 +130,7 @@ def results_split(con, since, until=None, lane=None):
     where, args = "j.ended>=?", [since]
     if until: where += " AND j.ended<=?"; args.append(until)
     if lane: where += " AND j.lane=?"; args.append(lane)
-    sx = f"CASE WHEN coalesce(j.fail_cause,'')!='restart' THEN {success_sql('j')} END"
+    sx = f"CASE WHEN {not_restart_sql('j')} THEN {success_sql('j')} END"
     rows = con.execute(f"SELECT coalesce(j.provider_key,'unknown'), j.brief_id, j.attempt_no, {sx}, j.fail_cause FROM jobs j WHERE {where}", args).fetchall()
     last = dict(con.execute("SELECT brief_id, max(coalesce(attempt_no,1)) FROM jobs WHERE brief_id IS NOT NULL GROUP BY brief_id"))
     total, by_provider = collections.Counter(), collections.defaultdict(collections.Counter)
@@ -147,7 +160,7 @@ def lane_rows(con, now, hours=24):
     tot, jc = "coalesce(tokens_in,0)+coalesce(tokens_out,0)", class_sql()
     sif = lambda cond, val="1": f"coalesce(sum(CASE WHEN {cond} THEN {val} ELSE 0 END),0)"
     extra = "".join(f", {sif(f'landed=1 AND ({jc})=\'{c}\'')} landed_{c}, {sif(f'landed=1 AND ({jc})=\'{c}\'', tot)} tok_landed_{c}" for c in TOKEN_CLASSES)
-    restart, failed = "ok=0 AND fail_cause='restart'", "ok=0 AND coalesce(fail_cause,'')<>'restart'"
+    restart, failed = f"ok=0 AND {restart_sql()}", f"ok=0 AND {not_restart_sql()}"
     q = (f"SELECT lane, count(*) jobs, {sif('ok=1')} ok_n, {sif('ok=0')} failed_n, {sif(restart)} restart_kills,"
          f" {sif('1', tot)} tok_all, {sif(failed, tot)} tok_failed, {sif('ok=1', tot)} tok_ok,"
          f" {sif('landed=1')} landed_n, {sif('landed=1', tot)} tok_landed, {sif('tokens_in IS NULL AND tokens_out IS NULL')} notok_n"
@@ -218,7 +231,7 @@ def live_success(con, now=None, days=7, lane=None):
     today = now.astimezone(dt.timezone.utc).date()
     shown = [(today - dt.timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
     start = (today - dt.timedelta(days=days + 6)).isoformat()
-    where, args = "j.ended>=? AND coalesce(j.fail_cause,'')<>'restart'", [start]
+    where, args = f"j.ended>=? AND {not_restart_sql('j')}", [start]
     if lane: where += " AND j.lane=?"; args.append(lane)
     has_frame = any(r[0] == "job_settings" for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'"))
     join = " LEFT JOIN job_settings s ON s.id=j.id" if has_frame else ""

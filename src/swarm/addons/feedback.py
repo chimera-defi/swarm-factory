@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime, fcntl, hashlib, itertools, os, pathlib, re, statistics, subprocess, sys, time
 
 from swarm.boxes.hamster import git
-from swarm.core import brief as _brief, config, derived as _derived, history, secrets, settings, telemetry_parse as _tp
+from swarm.core import brief as _brief, config, derived as _derived, history, secrets, settings, telemetry_parse as _tp, telemetry_views as _tv
 from swarm.core import paths as _paths
 from swarm.core.landing import proof
 from swarm.core.paths import ROOT as _ROOT   # private: ops_loop forwards this module, and a public ROOT would shadow its own
@@ -856,13 +856,13 @@ def lane_silent(st, now=None, *, env):
     if not db.exists(): return ""
     con = tm.connect(ro=True)
     try:
-        for lane, n, lands in con.execute("SELECT lane, count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='build' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
+        for lane, n, lands in con.execute(f"SELECT lane, count(*), coalesce(sum(landed),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='build' AND {_tv.not_restart_sql()} GROUP BY lane", (since,)):
             build[lane] = (n, lands)
         try:
             for lane, n in con.execute("SELECT j.lane, count(DISTINCT l.brief_id) FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.brief_type='build' AND l.ts>=? GROUP BY j.lane", (since,)):
                 landed_now[lane] = n
         except Exception: pass
-        for lane, n, ok in con.execute("SELECT lane, count(*), coalesce(sum(success),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='review' AND coalesce(fail_cause,'')!='restart' GROUP BY lane", (since,)):
+        for lane, n, ok in con.execute(f"SELECT lane, count(*), coalesce(sum(success),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='review' AND {_tv.not_restart_sql()} GROUP BY lane", (since,)):
             review[lane] = (n, ok)
         tracked = st.get("lane_silent") if isinstance(st.get("lane_silent"), dict) else {}
         fb = getattr(env, "fb", None) or sys.modules[__name__]

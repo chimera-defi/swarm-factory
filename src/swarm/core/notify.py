@@ -275,11 +275,19 @@ def job_repo(text):
     m = re.search(r"^cwd:[ \t]*(.+)$", text or "", re.M)
     return pathlib.Path(m[1].strip()).name if m else ""
 
+def repo_owner_keys(xs):
+    """Canonical basenames and real paths a site.owners entry covers (a repo may be listed by basename or path)."""
+    out = set()
+    for x in ([xs] if isinstance(xs, (str, os.PathLike)) else xs or []):
+        s = os.path.expanduser(str(x))
+        if s: out.add(os.path.basename(s.rstrip("/"))); out.add(os.path.realpath(s))
+    return out
+
 def owner_for_job(tid, text, brief_owner):
     """Repo owner a failed job belongs to: the brief's repo when listed, else its by:/source owner; '' when unknown."""
     if repo := job_repo(text):
         for owner, repos in OWNER.items():
-            if repo in repos: return owner
+            if repo in repo_owner_keys(repos): return owner
     o = brief_owner(tid, text)
     return "" if o in ("", "unknown") else o
 
@@ -415,9 +423,10 @@ def nudge_main(ctx):
     sig = {b: sig_of(b, r, branch_sha(b, repos, by_name, r[0])) for b, r in ready.items()}
     for b, (row, sha) in ctx.tested_prs_fn().items():
         if row[0] not in held: ready[b], sig[b] = row, sig_of(b, row, sha)
-    mapped = {x for v in OWNER.values() for x in v}
+    own_keys = {owner: repo_owner_keys(repos) for owner, repos in OWNER.items()}
+    mapped = {x for v in own_keys.values() for x in v}
     orphans = sorted({r[0] for r in ready.values()} - mapped)   # a repo with no owner here would wait for ever: the lander takes it
-    for owner, owner_repos in [*OWNER.items(), *([(FALLBACK, orphans)] if orphans else [])]:
+    for owner, owner_repos in [*own_keys.items(), *([(FALLBACK, set(orphans))] if orphans else [])]:
         waiting = [b for b, r in ready.items() if r[0] in owner_repos]
         st = owners.get(owner); st = dict(st) if isinstance(st, dict) else {}
         prev = set(st.get("branches") or [])
@@ -1258,7 +1267,7 @@ def _repo_owner(text):
         if os.path.basename(common) == ".git": cwd = os.path.dirname(common)
     name = os.path.basename(os.path.realpath(cwd))
     for owner, repos in OWNER.items():
-        if name in repos:
+        if name in repo_owner_keys(repos):
             return (resolve_base(owner, live_sessions()) or owner) if owner in BASE_OWNERS else owner
     return ""
 

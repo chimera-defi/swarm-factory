@@ -19,14 +19,19 @@ def _tested_owner_pr(root):
         st = recipient.notify_load(_landing_state.train_path(root), {})
         if not isinstance(st, dict) or "auto_repos" not in st: return {}
         dropped = _branch._dropped(root)
-    except (OSError, ValueError):
+        landing = (_config.load() or {}).get("landing") or {}
+    except BaseException:
         return {}
+    local = tuple(os.path.realpath(os.path.expanduser(str(x))) + os.sep for x in (landing.get("local_auto") or []))
+    def in_auto(repo):
+        p = os.path.realpath(repo)
+        return p in st["auto_repos"] or (p.startswith(local) and not recipient.git(p, "remote")[1])
     out = {}
     for branch, v in st.get("branches", {}).items():
         repo = v.get("repo")
-        if v.get("state") != "tested" or branch in dropped or not repo or os.path.realpath(repo) in st["auto_repos"]: continue
+        if v.get("state") != "tested" or branch in dropped or not repo or in_auto(repo): continue
         vs = _branch._tested_verdicts(root, branch, v)
-        if "land" not in vs and ("drop" in vs or not any(_branch._review_none(root, t) for t in _branch._tested_tids(branch, v))): continue
+        if "land" not in vs and ("drop" in vs or not any(_branch._review_none(root, t) or not _branch._review_header(root, t) for t in _branch._tested_tids(branch, v))): continue
         train = v.get("train") or f"lane/{_branch._tested_tids(branch, v)[0]}-train"
         sha = recipient.branch_sha(branch, {}, {"r": [repo]}, "r") or v.get("src") or ""
         out[branch] = ([os.path.basename(repo), branch, "", "land", "owner PR from " + train, "READY"], sha)
