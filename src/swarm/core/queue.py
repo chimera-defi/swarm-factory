@@ -1054,8 +1054,8 @@ def _landed_equivalent(repo, sha):
     return bool(msha and (_proof.same_tree(repo, main, sha) or _proof.copied(repo, sha, msha)))
 
 
-def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extra=()):
-    """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed. `header` is the brief's parsed header, `place_of` says where an id's brief is now."""
+def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extra=(), listed=()):
+    """Move queued brief `tid` to done/ and write its dropped STATUS row; a job that already ended is just closed. `header` is the brief's parsed header, `place_of` says where an id's brief is now. `listed` names the branches swarm unlanded lists under tid: with no brief at all, those are dropped in dropped.tsv and kept."""
     who = _history.current_session()
     def record():   # the status line, the branch trace and the task row; dropping one round (-r2, -cont) leaves its task open
         _history.append(_history.status_file(root), _history.ts_stamp(), tid, "-", "dropped", why, *([f"by={who}"] if who else []))
@@ -1080,7 +1080,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
     stem = re.sub(r"-(train|rs|fix|land)$", "", tid)
     branches = sorted({f"lane/{tid}-swarm", *(f"lane/{stem}-{s}" for s in ("train", "rs", "fix", "land")),
                        *(f"lane/{p}{x}-swarm" for x in (tid, stem) for p in ("rv-", "rv2-")),
-                       *([header["branch"]] if header.get("branch") else []), *extra})
+                       *([header["branch"]] if header.get("branch") else []), *extra, *listed})
     if kind in ("dup-of", "superseded-by", "carried-by", "landed") and os.path.isdir(repo := header.get("repo") or cwd):   # the work moved or landed; a reviewer's own fix did not move with it
         for b in [b for b in branches if b.startswith(("lane/rv-", "lane/rv2-")) and b not in (f"lane/{tid}-swarm", *extra) and _proof.unlanded_review_fix(repo, b, _history.default_branch(repo))]:
             branches.remove(b)
@@ -1089,9 +1089,10 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
         place = place_of(tid)
         if place: sys.exit(f"drop: {tid} is {'running' if place == 'taken' else 'parked'} ({place}/), not queued" + (f"; a running job stops with: swarm cancel {tid} --why '<why>'" if place == "taken" else ""))
         c = _history.latest_rows_all(root, 0).get(tid)
-        if not c: sys.exit(f"drop: no brief {tid} in the queue")
-        if c[3] == "dropped": sys.exit(f"drop: {tid} already closed")
-        record(); print(f"closed {tid} (already ended {c[3]})" + _history.ahead_note(_history.ahead_counts(cwd, branches)))
+        if not c and not listed: sys.exit(f"drop: no brief {tid} in the queue")
+        if c and c[3] == "dropped": sys.exit(f"drop: {tid} already closed")
+        record()
+        print((f"closed {tid} (already ended {c[3]})" if c else f"dropped {tid} (no brief; swarm unlanded lists its branch, kept)") + _history.ahead_note(_history.ahead_counts(cwd, branches)))
         if kind in ("void", "rejected", "operator", "carried-by"):   # the job is not wanted or carried elsewhere: neither is the brief that continues it
             for p in sorted(p for d in ("queue", "taken") for p in (root / d).glob(f"{tid}-*.md") if _history.CHAIN_RE.fullmatch(p.stem[len(tid):])):
                 if p.parent.name == "taken": print(f"{p.stem} continues it and is running: swarm cancel {p.stem}")

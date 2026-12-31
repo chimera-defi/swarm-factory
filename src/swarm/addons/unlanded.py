@@ -485,6 +485,13 @@ def _stored_rows(path, now):
     return d["rows"], max(0.0, now - at)
 
 
+def listed_branches(root, tid):
+    """Branches the stored `swarm unlanded` scans list under id tid (any scan age; `swarm unlanded --fresh` refreshes them)."""
+    root = pathlib.Path(root)
+    return {r["branch"] for p in [root / ROWS_FILE, *root.glob("unlanded_rows-*.json")] for r in ((_stored_rows(p, time.time()) or ([],))[0])
+            if r.get("id") == tid and r.get("branch")}
+
+
 def _cached_rows(path, now):
     got = _stored_rows(path, now)
     if got is None or got[1] >= ROWS_TTL: return None

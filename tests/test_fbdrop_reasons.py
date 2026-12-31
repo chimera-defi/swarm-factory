@@ -87,6 +87,22 @@ def test_drop_records_any_branch_name_given_with_branch_for_queued_and_ended_job
     assert r.returncode != 0 and "--branch takes a branch name" in r.stderr, r.stderr
 
 
+def test_drop_records_a_branch_unlanded_lists_when_it_has_no_brief_and_keeps_the_branch(swarm_stack, tmp_path):
+    import json, time
+    root = _root(swarm_stack, tmp_path)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "branch", "lane/rv-part-scripts-train-swarm", "main")
+    (root / "unlanded_rows.json").write_text(json.dumps({"at": time.time(), "rows": [
+        {"id": "rv-part-scripts-train", "repo": "repo", "branch": "lane/rv-part-scripts-train-swarm", "age": "2.0h", "verdict": "land", "reason": "x"}]}))
+    r = _drop(root, "rv-part-scripts-train", "void: reviewer branch holds no unlanded code")
+    assert r.returncode == 0 and "dropped rv-part-scripts-train (no brief" in r.stdout, (r.stdout, r.stderr)
+    assert "lane/rv-part-scripts-train-swarm\tvoid: reviewer branch holds no unlanded code" in (root / "dropped.tsv").read_text()
+    assert "rv-part-scripts-train" in (root / "STATUS.tsv").read_text()
+    assert git(repo, "rev-parse", "--verify", "-q", "lane/rv-part-scripts-train-swarm").strip()
+    r = _drop(root, "rv-not-listed-1231", "void: nothing")
+    assert r.returncode != 0 and "no brief rv-not-listed-1231 in the queue" in r.stderr, r.stderr
+
+
 def test_report_reason_needs_an_existing_file_and_running_or_unknown_drops_say_what_to_do(swarm_stack, tmp_path):
     root = _root(swarm_stack, tmp_path)
     repo = mkrepo(tmp_path / "repo")

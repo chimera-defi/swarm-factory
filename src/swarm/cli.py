@@ -1333,7 +1333,8 @@ def cmd_drop(a):
     _d, _p, text = brief_lookup(tid, "queue", "done", "queue-parked", "taken")
     _queue.drop(ROOT, tid, why, header=header(text)[0] if text else {}, place_of=brief_place,
                 db_path=lambda: _telemetry.db_path(ROOT), tidy_reap=lambda *a, **k: _ops().tidy_reap(*a, **k),
-                repos=_archive.configured_repos(ROOT) if "landed:" in why else (), extra=extra)
+                repos=_archive.configured_repos(ROOT) if "landed:" in why else (), extra=extra,
+                listed=unlanded.listed_branches(ROOT, tid) if not text else ())
 
 def spawn_state(tid):
     """State of an existing job id ('queued' | 'running' | 'done' | 'dropped' | its last STATUS word), else None."""
