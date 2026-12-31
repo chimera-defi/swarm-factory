@@ -119,6 +119,7 @@ def pin(kind, rel, at, clean=None, prior_scan=None):
     p = HOME / rel
     if p.is_symlink() or not (p.is_dir() if kind == "repo" else p.is_file()): return "not there, or a link", None
     if kind == "file":
+        if sandbox_ssh.denied(p): return "on the box deny list", None
         shutil.copy2(p, at)
         text = at.read_text(errors="replace")
         why = "scrub changes it" if scrub(text) != text else leaks("--no-git", "-s", str(at))

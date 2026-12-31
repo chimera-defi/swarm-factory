@@ -140,6 +140,20 @@ def test_a_dropped_row_with_an_empty_reason_still_retires_the_branch(swarm_stack
     assert items[0]["how"] == "dropped" and not items[0]["landing"]
 
 
+def test_an_empty_reason_drop_row_counts_as_dropped_for_finish_and_backlog(swarm_stack):
+    root = _swarm(swarm_stack)
+    _job(root, "drf", merge=False)
+    sha_a = _job(root, "dra", merge=False)
+    (root / "dropped.tsv").write_text("lane/drf-swarm\t\t\nlane/dra-swarm\t\t\n")
+    A.finish_branches(root, {"id": "drf", "cwd": str(root), "tree": (), "opts": {}, "box_refs": []})
+    assert "lane/drf-swarm\t" in (root / proof.LEDGER).read_text() and "\tdropped\t" in (root / proof.LEDGER).read_text()
+    git(root, "update-ref", "-d", "refs/heads/lane/drf-swarm")
+    git(root, "update-ref", "refs/archive/lane/dra-swarm", sha_a)
+    git(root, "update-ref", "-d", "refs/heads/lane/dra-swarm")
+    b = A.backlog(root, now=time.time(), R={})
+    assert b["unmerged"] == 0, b
+
+
 def test_cap_defers_overflow_and_keep_protects(swarm_stack):
     root = _swarm(swarm_stack)
     for tid in ("a", "b", "kept"):

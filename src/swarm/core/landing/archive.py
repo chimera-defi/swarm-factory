@@ -841,8 +841,10 @@ def _finish_one(root, task, name, job, status, dropped):
                 _record(root, {"repo": repo, "name": name, "sha": tip, "how": how or "landed",
                                "landing": commit, "job": job or "-", "trained": False, "keep": ()}, ref="refs/heads/" + name)
         else:
-            reason = dropped.get(name) or dropped.get(job) or ""
-            if reason:
+            keys = (name, job) if job else (name,)
+            hit = next((k for k in keys if k in dropped), None)
+            if hit is not None:
+                reason = dropped[hit] or "dropped"
                 if not any(r[1:4] == [key, name, tip] for r in ledger):
                     _record(root, {"repo": repo, "name": name, "sha": tip, "how": reason,
                                    "landing": "", "job": job or "-", "trained": False, "keep": ()}, ref="refs/heads/" + name)
@@ -853,8 +855,10 @@ def _finish_one(root, task, name, job, status, dropped):
         ash = lp._rev(repo, arch)
         ok, how = lp.landed_proof(repo, name, main, status_file=status)
         commit = lp.landing(root, repo, name, ash, main)[0] if ok else ""
-        reason = dropped.get(name) or dropped.get(job) or ""
-        if not reason and not any(r[2] == name and str(r[5] or "").strip() for r in ledger):
+        keys = (name, job) if job else (name,)
+        hit = next((k for k in keys if k in dropped), None)
+        reason = dropped[hit] if hit is not None else ""
+        if hit is None and not any(r[2] == name and str(r[5] or "").strip() for r in ledger):
             msg = ""
             try:
                 lines = (_git(repo, "reflog", "show", arch) or "").splitlines()
@@ -1058,7 +1062,7 @@ def backlog(root=ROOT, now=None, R=None):
             if old is None or int(ts) > int(old[2]): best[name] = (ref, sha, ts)
         for name, (ref, sha, ts) in best.items():
             if name in why: continue   # archived with a recorded reason
-            if (dm.get(name) or "").strip(): continue                            # or with a reason in dropped.tsv
+            if name in dm: continue                                             # or a dropped.tsv row, even with an empty reason
             if lp.landing(root, repo, name, sha, main)[0]: continue
             ages.append(now - int(ts)); by_repo[rname] += 1; by_kind[kind(name)] += 1
     return None if not seen else {"unmerged": len(ages), "oldest_days": round(max(ages, default=0) / 86400, 1), "superseded": superseded, "by_repo": dict(by_repo), "by_kind": dict(by_kind)}

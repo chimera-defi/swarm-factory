@@ -446,6 +446,16 @@ def test_the_last_manifest_stands_when_the_box_is_full_or_re_read(world, monkeyp
     assert mirror.manifest(sandbox_ssh) == {}, "an empty manifest read stays empty"
 
 
+def test_a_listed_file_on_the_box_deny_list_is_refused(sync, tmp_path, monkeypatch):
+    configure(monkeypatch, tmp_path, deny=["secrets"])
+    home = tmp_path / "home"; (home / "secrets").mkdir(parents=True)
+    (home / "secrets" / "notes.txt").write_text("hello\n")
+    monkeypatch.setattr(sync, "HOME", home)
+    monkeypatch.setattr(sync, "leaks", lambda *a: "")
+    why, info = sync.pin("file", "secrets/notes.txt", tmp_path / "pin")
+    assert why and info is None and not (tmp_path / "pin").exists()
+
+
 def test_mirror_admin_commands_quote_the_root_and_manifest_content(sync, tmp_path, monkeypatch):
     injected = tmp_path / "INJECTED"
     evil_root = f"{tmp_path / 'mirror'};touch {injected};#"
