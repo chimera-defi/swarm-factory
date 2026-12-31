@@ -224,11 +224,11 @@ def test_threads_that_ask_together_read_a_main_once(tmp_path, monkeypatch):
     for name in ("one", "two"):
         git(repo, "checkout", "-qb", name, "main"); (repo / f"{name}.txt").write_text(name); git(repo, "add", "-A"); git(repo, "commit", "-qm", name)
     git(repo, "checkout", "-q", "main"); git(repo, "cherry-pick", "one"); git(repo, "commit", "--amend", "-qm", "one, rebased")
-    main, reads, real = git(repo, "rev-parse", "main"), [], P._numstats
+    main, reads, real = git(repo, "rev-parse", "main"), [], P._numstat_digests
     def slow(repo, *revs):
         if revs == (main,): reads.append(revs); time.sleep(0.2)
         return real(repo, *revs)
-    monkeypatch.setattr(P, "_numstats", slow)
+    monkeypatch.setattr(P, "_numstat_digests", slow)
     got = {}
     asks = [threading.Thread(target=lambda n=n: got.update({n: P.copied(str(repo), git(repo, "rev-parse", n), main)})) for n in ("one", "two")]
     for t in asks: t.start()
@@ -243,11 +243,11 @@ def test_main_numstats_reuse_a_snapshot_of_the_same_tip_without_git(tmp_path, mo
     P._read_main_numstats.cache_clear()
     cold = P._read_main_numstats(str(repo), main)
     assert cold == P._digests(P._numstats(str(repo), main))
-    calls, real = [], P._numstats
+    calls, real = [], P._numstat_digests
     def spy(repo_, *revs):
         calls.append(revs)
         return real(repo_, *revs)
-    monkeypatch.setattr(P, "_numstats", spy)
+    monkeypatch.setattr(P, "_numstat_digests", spy)
     P._read_main_numstats.cache_clear()
     again = P._read_main_numstats(str(repo), main)
     assert again == cold
@@ -263,11 +263,11 @@ def test_main_numstats_are_cached_incrementally_and_fall_back_when_rewritten(tmp
     assert cold == P._digests(P._numstats(str(repo), first))
     (repo / "b.txt").write_text("b\nb\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "second")
     second = git(repo, "rev-parse", "main")
-    calls, real = [], P._numstats
+    calls, real = [], P._numstat_digests
     def spy(repo_, *revs):
         calls.append(revs)
         return real(repo_, *revs)
-    monkeypatch.setattr(P, "_numstats", spy)
+    monkeypatch.setattr(P, "_numstat_digests", spy)
     P._read_main_numstats.cache_clear()
     inc = P._read_main_numstats(str(repo), second)
     assert calls == [(f"{first}..{second}",)]

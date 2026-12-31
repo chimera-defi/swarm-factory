@@ -440,7 +440,6 @@ def _mark_siblings(root, item):
         if name in dropped or name in waiting or name in checked and _worktree_skip(*checked[name], root): continue
         if {name, short, *filter(None, (other, fam))} & names: continue
         if short in keep or _CHAIN.sub("", short) in keep or fam in keep: continue
-        if lp.landed_proof(repo, name, main, status_file=history.status_file(root))[0]: continue   # its own landing records it
         k = kind(name)
         if other:
             state = done.get(other)
@@ -453,6 +452,7 @@ def _mark_siblings(root, item):
                     or _git(repo, "merge-base", "--is-ancestor", sha, src) is not None): continue
         elif _copy_source(name, repo, known, fam_norm) != item["name"]: continue   # a copy with no job of its own closes only with its source
         if sha != src and k not in ("review", "resolver") and not name.endswith("-train") and any(_git(repo, "merge-base", "--is-ancestor", x, sha) is not None for x in (src, closed)): continue   # follow-up work on top of it
+        if lp.landed_proof(repo, name, main, status_file=history.status_file(root))[0]: continue   # its own landing records it
         if not history.validate_why(f"superseded-by:{job}", repo)[0]: continue
         history.append_dropped(root, [name], f"superseded-by:{job}", successor=job)
         dropped.add(name)

@@ -321,6 +321,24 @@ def test_mark_siblings_keeps_a_review_copy_whose_verdict_is_not_saved(swarm_stac
     assert not _archived(root, "lane/rv-tgt-swarm")
 
 
+def test_mark_siblings_skips_the_landing_proof_for_a_review_copy_it_keeps(swarm_stack, monkeypatch):
+    root = _swarm(swarm_stack)
+    _wire(monkeypatch)
+    _branch(root, "lane/tgt-swarm", "main", "tgt")
+    git(root, "merge", "-q", "--no-ff", "-m", "land tgt", "lane/tgt-swarm")
+    _status(root, "tgt")
+    _branch(root, "lane/rv-tgt-swarm", "lane/tgt-swarm", "rv")
+    _status(root, "rv-tgt")
+    seen, real = [], A.lp.landed_proof
+    def spy(repo, branch, main, **kw):
+        seen.append(branch)
+        return real(repo, branch, main, **kw)
+    monkeypatch.setattr(A.lp, "landed_proof", spy)
+    A.sweep(root, R={})
+    assert "lane/rv-tgt-swarm" not in seen
+    assert git(root, "rev-parse", "-q", "--verify", "lane/rv-tgt-swarm", check=False).strip()
+
+
 def test_mark_siblings_closes_rb_and_res_copies_of_a_landed_target(swarm_stack, monkeypatch):
     root = _swarm(swarm_stack)
     seen = _wire(monkeypatch)

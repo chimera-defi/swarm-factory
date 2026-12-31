@@ -1,7 +1,7 @@
 """Proof that a swarm branch really landed.
 landed_proof(repo, branch, main) -> (ok, how): the tip must be an ancestor of main AND have independent evidence (a merge
 second parent, an ok status row with commits>0, or commits past its reflog creation base). `landed.txt` is never evidence."""
-import bisect, collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, threading, time, uuid
+import bisect, collections, contextlib, contextvars, fcntl, fnmatch, functools, hashlib, os, pathlib, re, subprocess, threading, time, uuid
 
 from swarm.core import history, state as _state
 from swarm.core import settings
@@ -133,6 +133,37 @@ def _numstats(repo, *revs):
     return None if rc else [b.strip() for b in out.split("\0") if b.strip()]
 
 
+def _numstat_digests(repo, *revs):
+    """Digests of each non-merge commit's numstat block, streamed from git log; None when git cannot answer.
+    A whole-history log can be large; streaming keeps only one commit's block in memory, never the full output."""
+    cmd = ["git", "-C", str(repo), "log", "--no-merges", "--no-renames", "--numstat", "--format=%x00", *revs]
+    try:
+        pr = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, errors="replace")
+    except OSError:
+        return None
+    timer = threading.Timer(60, pr.kill)
+    timer.start()
+    out, buf = set(), ""
+    try:
+        while True:
+            block = pr.stdout.read(65536)
+            if not block: break
+            buf += block
+            parts = buf.split("\0")
+            buf = parts.pop()
+            for part in parts:
+                part = part.strip()
+                if part: out.add(hashlib.sha256(part.encode()).hexdigest())
+        part = buf.strip()
+        if part: out.add(hashlib.sha256(part.encode()).hexdigest())
+    finally:
+        timer.cancel()
+        try: pr.stdout.close()
+        finally: rc = pr.wait()
+    return out if rc == 0 else None
+
+
 _READING = {}   # (repo, main sha): lock; threads that ask together wait for one whole-history read
 
 
@@ -186,15 +217,14 @@ def _read_main_numstats(repo, main_sha):
     old, seen = (saved.get("main"), saved.get("digests")) if isinstance(saved, dict) else (None, None)
     if (isinstance(old, str) and re.fullmatch(r"[0-9a-f]{40,64}", old) and isinstance(seen, list)
             and all(isinstance(x, str) for x in seen) and _run(repo, "merge-base", "--is-ancestor", old, main_sha)[0] == 0):
-        got = _numstats(repo, f"{old}..{main_sha}")
+        got = _numstat_digests(repo, f"{old}..{main_sha}")
         if got is not None:
-            got = set(seen) | _digests(got)
+            got = set(seen) | got
             _save_stats(path, main_sha, got)
             _save_snap(repo, main_sha, got)
             return frozenset(got)
-    got = _numstats(repo, main_sha)
+    got = _numstat_digests(repo, main_sha)
     if got is None: return None
-    got = _digests(got)
     _save_stats(path, main_sha, got)
     _save_snap(repo, main_sha, got)
     return frozenset(got)
@@ -250,8 +280,8 @@ def _copied_result(repo, tip, main_sha):
     if isinstance(got, list) and len(got) == 2 and got[1] is True:
         return str(got[0] or ""), True
     # A copy touches the same files by the same line counts, so one tip commit without such a twin settles it; cherry-mark took seconds per lane.
-    mine, theirs = _numstats(repo, f"{main_sha}..{tip}"), _main_numstats(repo, main_sha)
-    if mine is not None and theirs is not None and not theirs.issuperset(_digests(mine)):
+    mine, theirs = _numstat_digests(repo, f"{main_sha}..{tip}"), _main_numstats(repo, main_sha)
+    if mine is not None and theirs is not None and not theirs.issuperset(mine):
         _copied_note(root, key, ["", True])
         return "", True
     rc, out = _run(repo, "rev-list", "--cherry-mark", "--left-right", "--no-merges", f"{main_sha}...{tip}")
