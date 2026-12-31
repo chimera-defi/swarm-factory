@@ -70,6 +70,19 @@ def _verdict(root, job):
     return best[1]
 
 
+def _current_verdict(root, job, name, pairs):
+    """Newest review verdict, unless a land verdict reads an older state of the branch than its present tip."""
+    v = _verdict(root, job)
+    if v != "land": return v
+    checked = False
+    for r, f in pairs:
+        if not proof.lane_ref(r, name): continue
+        checked = True
+        vs, _ = ready.standing(r, f["main"], name, job, root)
+        if "land" in vs: return v
+    return "stale" if checked else v
+
+
 def _same_subject_and_author_every_commit(repo, main_sha, tip):
     """True when every commit of main..tip has a main commit with the same subject and author time."""
     ids = landing_state.main_identities(repo, main_sha)
@@ -295,9 +308,9 @@ def _done_unlanded(root, now, last=None, after_h=6, days=3, every_s=3600, cwd_ca
             ss = sc.identity_ok(full) if sc is not None else None
             if (_same_subject_and_author_every_commit(r, f["main"], sha) if ss is None else ss): counted = False; break
         if not counted: seen.add(f"{job} {sha}"); continue
-        v = _verdict(root, job)
+        v = _current_verdict(root, job, name, pairs)
         rows.append(dict(id=job, repo=os.path.basename(pairs[0][0]), branch=name, age=_age(now, ended.get(job, "")), verdict=v,
-                         reason={"fix": "review asks for fix", "land": "verdict land, not merged"}.get(v, "no landed proof")))
+                         reason={"fix": "review asks for fix", "land": "verdict land, not merged", "stale": "stale review verdict"}.get(v, "no landed proof")))
     return dict(n=len(rows), unread=unread, after_h=after_h, at=now.timestamp(), landed=sorted(seen)), rows, read, dropped
 
 

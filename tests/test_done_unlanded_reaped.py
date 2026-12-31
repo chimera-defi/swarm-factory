@@ -320,3 +320,40 @@ def test_cherry_picks_with_conflict_edits_match_subject_and_author_time_for_ever
     assert f"picked {shas['picked']}" in got["landed"]
     assert f"partial {shas['partial2']}" not in got["landed"]
     assert f"subjectonly {shas['subjectonly']}" not in got["landed"]
+
+
+def test_a_land_verdict_for_an_older_branch_tip_is_stale_not_verdict_land(swarm_stack, tmp_path, monkeypatch):
+    swarm_stack({"a": lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import telemetry as T
+    from swarm.addons import pulse, reports as rep
+    root = tmp_path / "swarm"; root.mkdir()
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setitem(rep.PULSE, "ROOT", root)
+    monkeypatch.setattr(pulse, "PULSE", rep.PULSE)
+    repo, now = mkrepo(tmp_path / "repo"), dt.datetime.now(dt.timezone.utc)
+    when = now.timestamp() - 8 * 3600
+    (root / "done").mkdir(); (root / "out").mkdir()
+    shas = {}
+    for job in ("stale", "fresh"):
+        git(repo, "checkout", "-q", "-b", f"lane/{job}-swarm", "main")
+        old = _commit_files(repo, {f"{job}.txt": "one\n"}, "first", when)
+        if job == "stale":
+            shas[job] = _commit_files(repo, {"stale2.txt": "two\n"}, "second", when + 60)
+        else:
+            shas[job] = old
+        git(repo, "checkout", "-q", "main")
+        (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\nDo the work.\n")
+        (root / "done" / f"rv-{job}.md").write_text(f"cwd: {repo}\nlane: any\ncommit: {old}\nReview.\n")
+        p = root / "out" / f"rv-{job}.x.log"
+        p.write_text("VERDICT: land\n")
+        os.utime(p, (when, when))
+    con = T.connect()
+    ended = pulse.iso_minute(now - dt.timedelta(hours=8))
+    for job, sha in shas.items():
+        con.execute("INSERT INTO jobs (job, lane, brief_type, ok, head_sha, base_sha, ended) VALUES (?, 'a', 'build', 1, ?, '', ?)", (job, sha, ended))
+    con.commit(); con.close()
+    from swarm.addons import unlanded as U
+    rows = {r["id"]: r for r in U.unlanded_rows(root, now)}
+    assert rows["stale"]["verdict"] == "stale" and rows["stale"]["reason"] == "stale review verdict", rows["stale"]
+    assert rows["fresh"]["verdict"] == "land" and rows["fresh"]["reason"] == "verdict land, not merged", rows["fresh"]
