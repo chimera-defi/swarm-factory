@@ -274,10 +274,11 @@ def review_id_collision(root, tid, cwd, repo=""):
     other = _explicit_repo(other, target, _text, hh.get("repo") or "")
     if here and other and _proof.repo_key(other) == _proof.repo_key(here):
         br = _landing_state.git_text(here, "rev-parse", "--abbrev-ref", "HEAD")
-        own = br == f"lane/{target}-swarm" or not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/rv2-", "lane/train-", "lane/land-"))
+        own = br == f"lane/{target}-swarm" or not br.startswith("lane/") or br.startswith(("lane/rv-", "lane/rv2-", "lane/train-", "lane/land-", "lane/landhost-"))
         if not own:
             m2 = re.match(r"lane/(.+)-swarm$", br or "")
             if m2 and _history.CHAIN_RE.sub("", m2[1].removesuffix("-nodiff")) == target: own = True
+        if not own and os.path.basename(os.path.realpath(str(here))).startswith("landhost-"): own = True
         if own: return ""
     return (f"review id {tid} collides with {target} held in {place} (cwd {other}, by {hh.get('by') or 'unknown'}); "
             "rename it or review that job in its repo")

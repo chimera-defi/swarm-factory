@@ -222,3 +222,24 @@ def test_review_retry_id_never_emits_a_double_dash_for_a_trailing_dash_family():
         rid = paths.review_retry_id(fam)
         assert not sw.id_err(rid), (fam, rid)
         assert paths.review_stem_matches(rid, fam) and paths.review_retry_tail(rid, fam) == "-rq", (fam, rid)
+
+
+def test_a_landhost_folder_of_the_same_repo_does_not_collide(swarm_stack, tmp_path):
+    """Feedback ced4d7 bus 51505/51510: the lander reviews from its work/landhost-* folder of the same repo."""
+    from swarm import cli as sw
+    st = swarm_stack({"free": lane()})
+    sw.ROOT = st.root
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/hunt-x-swarm")
+    (repo / "a.txt").write_text("change\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "change")
+    git(repo, "checkout", "-q", "main")
+    (st.root / "done" / "hunt-x.md").write_text(f"cwd: {repo}\nlane: free\nby: alice\nBuild the change.\n")
+    landhost = tmp_path / "work" / "landhost-repo"
+    landhost.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "-q", "-b", "lane/landhost-repo-20261229-swarm", str(landhost), "main")
+    f = tmp_path / "rv2-hunt-x.md"
+    f.write_text(f"cwd: {landhost}\nlane: free\nIndependent review of branch lane/hunt-x-swarm. Report the verdict.\n")
+    sw.cmd_add(_ns(f, "rv2-hunt-x"))
+    assert (st.root / "queue" / "rv2-hunt-x.md").exists(), "the lander's own folder must not collide with the job's review namespace"

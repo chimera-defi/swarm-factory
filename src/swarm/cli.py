@@ -1275,7 +1275,7 @@ def cmd_add(a):
         scope = tid.split("-")[0] if _config.review_rule()[0] else ""
         seen, shas = _history.review_verdict_shas(_history.status_file(ROOT), _reviews._cli_target(tid), scope)
         sha = _brief.review_sha(text)
-        if seen and (not sha or not shas or any(_brief.same_commit(sha, x) for x in shas)):
+        if seen and (not sha or any(_brief.same_commit(sha, x) for x in shas)):
             errs.append(f"review verdict already exists for {_reviews._cli_target(tid)}" + (f" at {shas[0]}" if shas else ""))
     cwd0 = (h.get("cwd") or "").strip()
     if cwd0 and pathlib.Path(cwd0).is_dir():

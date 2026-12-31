@@ -493,6 +493,9 @@ def re_review_due(tid, cwd, body):
         reviewed = next((s for tok in re.findall(r"\b[0-9a-f]{40}\b", body) if (s := _run.git(cwd, "rev-parse", "-q", "--verify", tok + "^{commit}"))), "")
     got, changed0 = _run.land_ready.standing(repo, _run.land_ready.base_of(repo), head, rv_target(tid), _run.ROOT, dir_names(_run.OUT))
     if not own:
+        _vseen2, _vshas2 = _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), "")
+        _rev2 = (hm[1] if hm else "") or named
+        if _rev2 and _vshas2 and not any(_brief.same_commit(_rev2, x) for x in _vshas2): return True
         if got: return False
         changed = changed0
     else:
@@ -500,7 +503,11 @@ def re_review_due(tid, cwd, body):
         same, other = _run.land_ready.reviewed_as_is(repo, base, head, rv_target(tid), _run.ROOT)
         only = same if other else None
         covered = [p for p in ("rv", "rv2") if [x for x in _run.land_ready.verdict(p, rv_target(tid), _run.ROOT, names, only).split(",") if x != "none"]]
-        if tid.split("-")[0] in covered: return False
+        if tid.split("-")[0] in covered:
+            _vseen, _vshas = _history.review_verdict_shas(_history.status_file(_run.ROOT), rv_target(tid), tid.split("-")[0])
+            _rev = (hm[1] if hm else "") or named
+            if _rev and _vshas and not any(_brief.same_commit(_rev, x) for x in _vshas): return True
+            return False
         changed = bool(other)
     return bool(reviewed and reviewed != head) or changed
 

@@ -374,3 +374,51 @@ def test_add_allows_a_follow_up_review_id_on_its_own_chain_branch(swarm_stack, t
         _add(sw, tmp_path, "rv-jobx-rq", _brief(repo, "Independent review of branch lane/jobx-cont-swarm again. Report the verdict.\n"))
     assert "collides" in str(e.value)
     assert not (st.root / "queue" / "rv-jobx-rq.md").exists()
+
+
+def test_a_review_of_a_changed_commit_with_no_recorded_sha_is_queued(swarm_stack, tmp_path):
+    """Feedback ced4d7: a re-review of a new commit (header commit:) is queued even when the old verdict names no sha."""
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/build-swarm")
+    (repo / "a.txt").write_text("old\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "old")
+    git(repo, "checkout", "-q", "main")
+    (st.root / "out" / "rv-build.p.log").write_text("VERDICT: land\n")
+    (st.root / "STATUS.tsv").write_text("06:34Z\tplain\trv-build\treviewed\tland 9s rv-build.p.log\n")
+    (st.root / "done" / "rv-build.md").write_text(_brief(repo, "Independent review. Report the verdict.\n"))
+    import time as _t
+    _t.sleep(1.1)
+    git(repo, "checkout", "-q", "lane/build-swarm")
+    (repo / "a.txt").write_text("new\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "new")
+    newsha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    body = f"cwd: {repo}\nlane: free\ncommit: {newsha}\nIndependent review of the new commit. Report the verdict.\n"
+    _add(sw, tmp_path, "rv2-build-rq", body)
+    assert (st.root / "queue" / "rv2-build-rq.md").exists(), "the re-review of the new commit is queued, not refused as already reviewed"
+    from swarm.app import runner
+    run = runner()
+    point_root(st.root, run)
+    assert run.skip_reason("rv2-build-rq", str(repo), body) is None
+
+
+def test_an_identical_review_with_no_recorded_sha_is_still_skipped(swarm_stack, tmp_path):
+    st, sw = _cli(swarm_stack)
+    repo = mkrepo(tmp_path / "repo")
+    git(repo, "checkout", "-q", "-b", "lane/build-swarm")
+    (repo / "a.txt").write_text("old\n")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-qm", "old")
+    oldsha = git(repo, "rev-parse", "HEAD").strip()
+    git(repo, "checkout", "-q", "main")
+    (st.root / "out" / "rv-build.p.log").write_text("VERDICT: land\n")
+    (st.root / "STATUS.tsv").write_text("06:34Z\tplain\trv-build\treviewed\tland 9s rv-build.p.log\n")
+    (st.root / "done" / "rv-build.md").write_text(_brief(repo, "Independent review. Report the verdict.\n"))
+    from swarm.app import runner
+    run = runner()
+    point_root(st.root, run)
+    same = f"cwd: {repo}\nlane: free\ncommit: {oldsha}\nIndependent review again. Report the verdict.\n"
+    assert run.skip_reason("rv2-build-rq", str(repo), same) == "review verdict already exists", "a truly identical review is still skipped"
