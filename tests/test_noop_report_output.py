@@ -115,3 +115,90 @@ def test_no_commit_verdict_and_report_answers_are_not_lane_noops(swarm_stack):
         task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
         assert run.build_noop(task, "no-change", f"{jid}.free.log") is True, jid
         assert T.ok_noop_row(jid, brief, log_text=log) is True, jid
+
+
+def test_compact_and_final_message_output_contracts_are_not_lane_noops(swarm_stack, tmp_path):
+    """Compact report budgets, exact-line judging contracts, final-message operational reports and no-commit-required
+    verdicts are explicit answers: they are not lane noops when the job delivers them. Empty or wrong-shaped output stays noop."""
+    stack = swarm_stack({"free": lane(cap=3)})
+    root = stack.root
+    run = stack.load("run")
+    from swarm.core import telemetry as T
+    point_root(root, run); point_root(root, T)
+
+    repo = mkrepo(tmp_path / "repo")
+    start = git(repo, "rev-parse", "HEAD").strip()
+    table = repo / "data" / "tables" / "PERP_DEXES.md"
+    table.parent.mkdir(parents=True)
+    table.write_text("tradeXYZ deposits: new official URL\n")
+    git(repo, "add", "data/tables/PERP_DEXES.md"); git(repo, "commit", "-q", "-m", "fix dead link")
+    sha = git(repo, "rev-parse", "HEAD").strip()
+
+    wallet = ("# Fix dead external links on walletradar.org\n"
+              "Run bun scripts/check_external_links.js --tsv /tmp/external-links.tsv.\n"
+              "For each dead or moved link replace it in data/tables or docs/site with the current official URL.\n"
+              "Commit. Verdict: 15 lines, links fixed and links left with the reason. Do not commit the tsv.\n")
+    wallet_log = (f"**Commit:** `{sha[:12]}` on `lane/walletradar-deadlinks-1231-swarm`.\n"
+                  "**Links fixed (1):** tradeXYZ deposits moved to the current official URL.\n"
+                  "**Tests run:** `bun vitest run tests/` -> 793 passed. The tsv was not committed.\n")
+
+    landpass = ("You own landing for this repo now. Branches may already be merged, waiting on review, or blocked.\n"
+                "Report in your final message, not in a file or commit: opened PR and head SHA, merged branch and sha per line, "
+                "dropped with reason, left with what it waits for.\n")
+    landpass_log = ("- Merged PR #598, branch lane/bugs-walletradar-swarm, merge commit `0b2a3f491`.\n"
+                    "- Left PR #599: CI is still pending.\n"
+                    "- Local `origin/main` checkout fast-forwarded; no commit was made in this lander worktree.\n")
+
+    row = ("Finish ASKS 696. If its measure is met, close it; if not, do the next open step now, then add an asks note "
+           "saying what is left and why. Verdict: at most 8 lines.\n")
+    row_log = ("ASK 696 is not closed: its measure is not met, so I left a note instead of a receipt.\n"
+               "- **Recorded:** added the note to row 696 and set its next check.\n"
+               "- **Commits:** none. No code or REQUIREMENTS.md change, so the branch has no commit from this run.\n")
+
+    judge = ("Score three answers to the same task. Do not commit. End with exactly three lines, then stop:\n"
+             "X accept|reject repairs=N one-line reason\nY accept|reject repairs=N one-line reason\nZ accept|reject repairs=N one-line reason\n")
+    judge_log = ("I checked the three candidates against the start commit and ran the repair tests.\n"
+                 "X accept repairs=0 correct merge and passing tests.\n"
+                 "Y accept repairs=0 same correct merge; wording is slightly ambiguous.\n"
+                 "Z reject repairs=2 wrong file:line refs and absent branch handling.\n"
+                 "box-speed tps=25.6\nbox-resources mem_kb=1700 cpu_s=211\n")
+
+    wf = ("Review the supplied bay opening commit. Check node --test test/waterfront-opening.test.mjs.\n"
+          "REPORT <=12 lines with SHA, findings and timings.\n")
+    wf_log = ("SHA 50ab65ab56e79a655934eff453e085898576ec14 (base 146c807).\n"
+              "Finding: brief does not reproduce here; commit 134c377 absent.\n"
+              "Report committed as REPORT-wf-bay-read-1231.md.\n")
+
+    positive = {
+        "walletradar-deadlinks-1231": (wallet, wallet_log, f"commits=1 sha={sha[:7]} dirty=0", {"cwd": str(repo), "start": start}),
+        "landpass2-walletradar-1231": (landpass, landpass_log, "no-change", {"cwd": "/w/repo"}),
+        "row-696-finish-1231": (row, row_log, "no-change", {"cwd": "/w/repo"}),
+        "judge1178b-repair-scan": (judge, judge_log, "no-change", {"cwd": "/w/repo"}),
+        "wf-bay-read-1231": (wf, wf_log, f"commits=1 sha={sha[:7]} dirty=0", {"cwd": str(repo), "start": start}),
+    }
+    for jid, (brief, log, detail, extra) in positive.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "opts": {}, **extra}
+        assert run.build_noop(task, detail, f"{jid}.free.log") is False, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is False, jid
+
+    commit_bounded = "Fix the parser bug and commit. Report under 5 lines: cause and proof.\n"
+    exact_commit = "Fix the parser bug and commit. End with exactly two lines, then stop.\n"
+    output_uncommitted = "Fix what is in this repo, with a test. Output: at most 20 lines: cause, what changed.\n"
+    final_uncommitted = "Fix the parser bug. Report in your final message what changed.\n"
+    negative = {
+        "build-output-uncommitted": (output_uncommitted, "I inspected the parser.\nNo change was made.\n", "no-change"),
+        "build-final-uncommitted": (final_uncommitted, "I inspected the parser.\nNo change was made.\n", "no-change"),
+        "landpass2-empty-1231": (landpass, "", "no-change"),
+        "judge1178b-short": (judge, "X accept repairs=0 correct.\nY accept repairs=0 correct.\n", "no-change"),
+        "row-696-bare": (row, "The row holds.\n", "no-change"),
+        "build-commit-missing": (commit_bounded, "I inspected the parser.\nNo change was made.\n", "no-change"),
+        "walletradar-no-commit": (wallet, "I checked the dead links.\nNo commit was made.\n", "no-change"),
+    }
+    for jid, (brief, log, detail) in negative.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+        assert run.build_noop(task, detail, f"{jid}.free.log") is True, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is True, jid

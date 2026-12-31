@@ -492,7 +492,14 @@ def save_table(root, cfg=None):
         got = [r for r in got if r not in held]
         text = "".join("\t".join(str(x) for x in r[:7]) + "\n" for r in got)
         if held: text += f"# held (nothing may land): {len(held)}\n"
-        landing_state.ready_path(root).write_text(text)
+        p = landing_state.ready_path(root)
+        tmp = config._tmp_write(p, text)
+        try:
+            os.chmod(tmp, 0o644); os.replace(tmp, p)
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
         return len(got)
     finally:
         globals()["ROOT"], globals()["LANDED_F"], globals()["LANDED"] = old

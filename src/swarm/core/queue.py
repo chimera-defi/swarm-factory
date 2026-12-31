@@ -638,6 +638,17 @@ def sweep_repos(R):
     return [n for n in dict.fromkeys(names) if n not in unowned(R)]
 
 
+def ensure_dirs(root):
+    """Create the state directories queue, out and work under root; returns (name, existed, path) rows."""
+    rows = []
+    for name in ("queue", "out", "work"):
+        d = pathlib.Path(root) / name
+        had = d.is_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        rows.append((name, had, d))
+    return rows
+
+
 def sweep_states(st, now=None, *, env):
     """Resolve the last run of every per-repo sweep loop; no model call, so it keeps running while loops back off."""
     now = time.time() if now is None else now

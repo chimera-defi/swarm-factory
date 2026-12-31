@@ -991,11 +991,6 @@ def active_readers(cfg):
     return out
 
 
-def configured_providers(cfg):
-    """{provider: reads its key} of the active spend readers that call a usage API."""
-    return {name: entry["key"] for name, entry in active_readers(cfg).items() if entry.get("reader") != "zen"}
-
-
 def _read_go(entry, name, ctx):
     url = entry["url"]
     return [(name, url, lambda: go_rows(ctx["get"](url, ctx["key"]())["usage"]))]

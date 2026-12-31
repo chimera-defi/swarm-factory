@@ -5,9 +5,9 @@ import argparse
 from swarm.commands.options import FLAG, INT, TEMPLATE
 from swarm.core import config as _config
 
-ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fill", "fw-meter", "groom", "hamster-feed", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
+ACTS = {"a37-watch", "add", "ask", "caps", "cancel", "costbench", "doctor", "flyrouter-guard", "fill", "fw-meter", "groom", "hamster-feed", "init", "landed-verify", "meter", "model", "nudge", "reap", "restart", "run", "send", "spawn", "tick", "tidy", "train", "tune"}
 
-READS = {"config", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top", "trace", "regress"}
+READS = {"config", "init", "search", "land-ready", "lint-brief", "sql", "ab", "stats", "fails", "study", "news", "wait", "peek", "queue", "ls", "show", "bench", "top", "trace", "regress"}
 
 READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "regress", "sql", "stats", "study", "tokens", "top", "trace"}   # unlanded asks for it only without fresh cached rows
 
@@ -72,6 +72,7 @@ _SPECS = [
     ("model", "set a lane's model: swarm model LANE=MODEL", "cmd_model", ("pair", "--no-restart!", "--json!")),
     ("restart", "the one graceful restart after batched edits (drain: no new starts, waits for running jobs; never kills them)", "cmd_restart",
      (("--now", FLAG(help="restart at once, no drain and schedule.restart_min_gap_s does not hold it (kills running jobs; work is kept)")), "--json!")),
+    ("init", "set up a new install: config from the example, the state dirs (queue, out, work), what is missing, next command", "cmd_init", ()),
     ("config", "every optional setting with its value and meaning: swarm config [WORD] filters, --check validates the file", "cmd_config",
      (("prefix", {"nargs": "?", "default": ""}), "--check!", "--json!", "--reference!")),
     ("doctor", "outside programs, found or missing (--install, --all, --dry-run); with a lane, one real call that quotes the exact error", "cmd_doctor", ("lanes*", "--json!", "--install!", "--all!", "--dry-run!")),

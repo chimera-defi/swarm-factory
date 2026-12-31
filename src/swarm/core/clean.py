@@ -268,10 +268,6 @@ def _facts_flush(env):
 
 
 
-def _proof_neg_path(env):
-    return env.root / PROOF_NEG
-
-
 _NEG = None   # per root: {root: {key: {"ok": false, "how": str}}}
 _NEG_DIRTY = {}
 

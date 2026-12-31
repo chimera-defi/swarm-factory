@@ -429,8 +429,9 @@ def restart_row(lane, task, tree):
     n = (_run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") or "0") if tree else "0"; pp = OUT / f"{tid}.patch"
     saved = " ".join(([f"commits={n}"] if n != "0" else []) + ([f"patch={pp}"] if pp.exists() else []))
     box = (f" box={_run.BOXED[tid]}" if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
+    why = "; ".join((["runner stopped"] if pools.STOPPING[0] else []) + ([m] if (m := _run.missing_output_detail(task)) else []))
     reason = "parked cont cap" if parked else ("cont queued" if cont else "requeued"); target = None if parked else (DONE if cont else QUEUE)
-    close_job(lane, task, "stopped", reason, row_extra=(f"saved: {saved or 'none'}{box}",), receipt=False, task_state=False, move_to=target)
+    close_job(lane, task, "stopped", reason, row_extra=(f"saved: {saved or 'none'}{box}" + (f" ({why})" if why else ""),), receipt=False, task_state=False, move_to=target)
 _stop_lock = threading.Lock()
 def stop_job(lane, task, tree):
     with _stop_lock:   # one owner: a job's own thread and the service stop may both arrive here

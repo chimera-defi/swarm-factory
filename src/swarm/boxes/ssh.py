@@ -4,6 +4,7 @@ Config: the sandbox.ssh block of the routing config (host, admin, port, key, slo
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
 import base64, contextlib, fcntl, logging, math, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 from swarm.boxes import agent37 as sandbox_a37
+from swarm.boxes.agent37 import _done, _marked
 from swarm.core import settings, tools
 
 JOBCTL = "/usr/local/sbin/jobctl"
@@ -561,15 +562,6 @@ def _pid(n):
 
 def _reap(n):
     return f"p=$({_pid(n)} | head -1); s=$(ps -o sid= -p ${{p:-0}} | tr -d ' '); [ -z \"$s\" ] || pkill -9 -s $s; "
-
-
-def _done(out):
-    return _marked(out[11:]) if out.startswith("swarm-done\n") else None
-
-
-def _marked(out, code=0):
-    m = re.findall(r"<<<(.*?)>>>", out, re.S)
-    return code, (m[-1] if m else out)
 
 
 def _bg_code(did, n):

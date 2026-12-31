@@ -1516,6 +1516,60 @@ def cmd_config(a):
     for k, v, d, why in rows: print(f"{k} = {json.dumps(d if v is None else v)}{' (default)' if v is None else ''}\n    {why}")
 
 
+def _init_key_missing(label, ref, missing):
+    ref = str(ref or "").strip()
+    if not ref: return
+    if ref.startswith(("env:", "file:")):
+        from swarm.core import secrets
+        ok = secrets.get(ref) is not None
+    else:
+        p = pathlib.Path(os.path.expanduser(ref))
+        try: ok = p.is_file() and bool(p.read_text(errors="replace").strip())
+        except OSError: ok = False
+    if not ok: missing.append(f"key missing: {label} ({ref})")
+
+def cmd_init(_a=None):
+    """Set up a new install here: config from the example when missing (never overwritten), the state dirs,
+    then print what is still missing (programs, keys, systemd) and the next command to run."""
+    cfg_path = _config.active_path()
+    example = CODE / "examples/routing.example.json"
+    if cfg_path.exists():
+        print(f"config: kept {cfg_path} (already exists)")
+    else:
+        text = example.read_text()
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(cfg_path, "x") as f: f.write(text)
+            print(f"config: created {cfg_path} from {example}")
+        except FileExistsError:
+            print(f"config: kept {cfg_path} (already exists)")
+    for name, had, d in _queue.ensure_dirs(ROOT):
+        print(f"{name}/: {'kept' if had else 'created'} {d}")
+    try: conf = json.loads(cfg_path.read_text(errors="replace"))
+    except (OSError, ValueError): conf = {}
+    if not isinstance(conf, dict): conf = {}
+    for r in needs.report():
+        if r["name"] == "systemd-session" or r["found"]: continue
+        print(f"cli: {needs.line(r)}")
+    missing = []
+    lanes = conf.get("lanes") or {}
+    site = conf.get("site") or {}
+    for name, L in lanes.items():
+        if not isinstance(L, dict): continue
+        if L.get("key"): _init_key_missing(f"lane {name} key", L["key"], missing)
+        elif L.get("tool") == "opencode": _init_key_missing(f"lane {name} opencode key", site.get("opencode_key") or _config.SITE_NEUTRAL["opencode_key"], missing)
+    gateway = conf.get("gateway") or {}
+    if isinstance(gateway, dict) and gateway.get("url"):
+        _init_key_missing("gateway key", gateway.get("key_file") or _settings.get("gateway.key_file", conf), missing)
+    prov = (conf.get("sandbox") or {}).get("provider") or []
+    if "agent37" in ([prov] if isinstance(prov, str) else prov):
+        _init_key_missing("Agent37 key", site.get("agent37_key") or _config.SITE_NEUTRAL["agent37_key"], missing)
+    for m in dict.fromkeys(missing): print(m)
+    if not needs.systemd_user_ok():
+        print("systemd missing: no working user session (systemd-run --user failed); run: loginctl enable-linger $USER, log in again")
+    print("next: ./swarm doctor")
+    print(f"then edit {cfg_path} for your lane tool and model and run: ./swarm deploy HEAD")
+
 def cmd_doctor(a):
     """No lane: every outside program, found or missing with its install command (--install installs the missing ones here).
     With lanes: one real call each, 3 s apart; prints ok or the exact error tail."""
@@ -2072,7 +2126,8 @@ def acts(a):
     directory, and everything but a read when that directory (SWARM_ROOT) belongs to an installed swarm."""
     if (ROOT / "current").exists() and a.cmd not in READS and not getattr(a, "dry_run", False) and not getattr(a, "dry", False): return True
     return {"caps": lambda: bool(a.pairs), "wait": lambda: a.on_done, "ops": lambda: not a.dry, "deploy": lambda: (CODE / ".git").is_file(),
-            "landed-verify": lambda: a.apply, "doctor": lambda: bool(a.lanes), "drops": lambda: a.requeue and not a.dry_run}.get(a.cmd, lambda: a.cmd in ACTS and not getattr(a, "dry_run", False))()
+            "landed-verify": lambda: a.apply, "doctor": lambda: bool(a.lanes), "drops": lambda: a.requeue and not a.dry_run,
+            "init": lambda: False}.get(a.cmd, lambda: a.cmd in ACTS and not getattr(a, "dry_run", False))()
 
 
 def _unmet(cmd):

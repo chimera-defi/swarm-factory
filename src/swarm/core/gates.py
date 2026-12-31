@@ -388,6 +388,21 @@ def output_path(task, where):
     return p
 
 
+def missing_output_detail(task):
+    """The missing named output file reason for a task, else ""."""
+    o, tree = task.get("opts") or {}, task.get("tree")
+    where = tree[1] if tree else task.get("cwd", "")
+    try:
+        if o.get("output"):
+            p, asked, start = output_path(task, where), pathlib.Path(where) / os.path.expanduser(o["output"]), task.get("t_start")
+            if p.exists() or (start and asked.is_file() and asked.stat().st_mtime > start): return ""
+            return f"output file {o['output']} is missing"
+        name = named_report_file(task)
+        if name and not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where): return f"output file {name} is missing"
+    except (OSError, KeyError, TypeError): pass
+    return ""
+
+
 def output_gate(task, state):
     """Why an ok job's contract is unmet (missing `output:` file, failing `check:` command or a blocked report), else None. The check runs in the worktree."""
     if state != "ok": return None
@@ -397,10 +412,16 @@ def output_gate(task, state):
     if o.get("output"):
         p, asked, start = output_path(task, where), pathlib.Path(where) / os.path.expanduser(o["output"]), task.get("t_start")
         if not p.exists() and start and asked.is_file() and asked.stat().st_mtime > start: p = asked   # written this run at the exact live path the brief names
-        if not p.exists() and (p := committed_report(task, p)) is None: return "fail missing_output"
-        if start and p.stat().st_mtime <= start: return "fail stale_output"
+        if not p.exists() and (p := committed_report(task, p)) is None:
+            task["check_tail"] = f"output file {o['output']} is missing"
+            return "fail missing_output"
+        if start and p.stat().st_mtime <= start:
+            task["check_tail"] = f"output file {o['output']} is older than the job start"
+            return "fail stale_output"
     elif named_report_file(task):
-        if not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where): return "fail missing_output"
+        if not _run.telemetry.report_present(_run.ROOT, task["id"], task.get("brief", ""), where):
+            task["check_tail"] = f"output file {named_report_file(task)} is missing"
+            return "fail missing_output"
     if (cmd := o.get("check")):
         env = check_env(); t0 = time.time(); rc, text = run_check_box(cmd, where, env)
         task["tests_started"] = _stamp_iso(t0); task["tests_ended"] = _stamp_iso(time.time())

@@ -155,8 +155,6 @@ def mention_unread(text, raw):
         before = re.split(r"[.;\n!?]", text[:m.start()])[-1][-60:]
         if not rx.search(before): return False
     return True
-def named_paths(text):
-    for orig, p, _ in named_mentions(text): yield orig, p
 def box_ships_report(p, orig=None):
     try:
         if _via_symlink(orig or p) or p.suffix != ".md" or not p.is_file(): return False

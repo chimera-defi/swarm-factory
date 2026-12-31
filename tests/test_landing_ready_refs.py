@@ -162,3 +162,26 @@ def test_save_table_leaves_out_repos_nothing_may_land(tmp_path, monkeypatch):
     ready.save_table(root, {})
     text = (root / "LAND_READY.tsv").read_text()
     assert "READY" in text and "# held" not in text, text
+
+
+def test_save_table_swaps_land_ready_in_one_replace(tmp_path, monkeypatch):
+    """LAND_READY.tsv is written beside itself and swapped in with one os.replace; the old table stays whole until then."""
+    fake = [("repo", "lane/x-swarm", "1", "land", "none", "READY", "", str(tmp_path), "x")]
+    monkeypatch.setattr(ready, "rows", lambda repos, skip_no_code=True: fake)
+    root = tmp_path / "root"
+    root.mkdir()
+    target = landing_state.ready_path(root)
+    target.write_text("OLD\n")
+    seen = []
+    real = os.replace
+
+    def spy(src, dst):
+        seen.append((pathlib.Path(dst).read_text(), pathlib.Path(src).read_text()))
+        real(src, dst)
+
+    monkeypatch.setattr(ready.os, "replace", spy)
+    ready.save_table(root, {})
+    assert len(seen) == 1, seen
+    old, new = seen[0]
+    assert old == "OLD\n" and "READY" in new
+    assert target.read_text() == new

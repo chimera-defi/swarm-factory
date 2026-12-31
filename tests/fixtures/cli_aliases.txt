@@ -23,6 +23,7 @@ cmd	flyrouter-guard	cmd_flyrouter_guard
 cmd	fw-meter	cmd_fw_meter
 cmd	groom	cmd_groom
 cmd	hamster-feed	cmd_hamster_feed
+cmd	init	cmd_init
 cmd	land	cmd_land
 cmd	land-ready	cmd_land_ready
 cmd	landed-verify	cmd_landed_verify

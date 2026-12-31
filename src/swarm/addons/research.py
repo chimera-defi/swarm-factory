@@ -429,14 +429,11 @@ def seal_doc(ledger: dict) -> str:
 
 
 def write_artifacts(root, qid: str | None = None) -> dict[str, pathlib.Path]:
-    """Write the readable MAP/LEDGER/HILL_CLIMB/SEAL artifacts for the track (or one question)."""
+    """Write the readable MAP/LEDGER/HILL_CLIMB/SEAL artifacts for the track; qid only checks the question exists."""
     ledger = load_ledger(root)
     if qid is not None:
         _question(ledger, qid)
-        view = {**ledger, "questions": {qid: ledger["questions"][qid]},
-                "lineage": [e for e in ledger.get("lineage", []) if e.get("question") == qid]}
-    else:
-        view = ledger
+    view = ledger
     d = research_dir(root)
     d.mkdir(parents=True, exist_ok=True)
     out = {}

@@ -253,10 +253,6 @@ def _run_tests_where(cmd, wt):
     if ok and confirm: return ok, f"{tail} (host files){box}"
     return ok, tail if ok else f"{tail} (host){box}"   # the host's word first: callers read how it starts
 
-def _review_changes_code(repo, ref, tip):
-    rc, paths = _run(repo, "diff", "--no-renames", "--name-only", ref, tip)
-    return rc or any(not landing_state.REPORT_FILE.search(f) for f in paths.splitlines())
-
 def _row_cell(line):
     """First cell of a markdown table row, or None for a header, separator or prose line."""
     s = line.strip()

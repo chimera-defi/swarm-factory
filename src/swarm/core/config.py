@@ -753,13 +753,20 @@ VERDICT_BRIEF_TEXT = re.compile(
     r"|verify the receipt is still on main|\bverdict\b[^\n]{0,15}\(?\s*max(?:imum)?\s+\d+\s+lines?"
     r"|first line\s+verdict:\s*land\s*\|\s*drop)")
 
+_LINE_BUDGET = (r"(?:\b(?:at most|under|in at most|of at most|of|in|within|max(?:imum)?)\b[^\n]{0,15}(?:\d+|N)\s+lines?"
+    r"|\(?\s*max(?:imum)?\s+(?:\d+|N)\s+lines?"
+    r"|[:=]?\s*(?:<=|=<|≤)\s*(?:\d+|N)\s+lines?"
+    r"|[:=]\s*(?:(?:at most|up to|within|max(?:imum)?)\s+)?(?:\d+|N)\s+lines?)\b")
 REPORT_OUTPUT_ASK = re.compile(
-    r"(?i)\b(?:report|output|verdict)\b[^\n]{0,60}(?:\b(?:at most|under|in at most|of at most|of|in|within|max(?:imum)?)\b[^\n]{0,15}(?:\d+|N)\s+lines?"
-    r"|\(?\s*max(?:imum)?\s+(?:\d+|N)\s+lines?)\b"
-    r"|\b(?:final|answer|verdict|message|report|output)\b[^\n]{0,30}\bone line per (?:row|branch|item)\b")
+    r"(?i)(?:\b(?:report|output|verdict)\b[^\n]{0,60}" + _LINE_BUDGET +
+    r"|\b(?:final|answer|verdict|message|report|output)\b[^\n]{0,30}\bone line per (?:row|branch|item)\b)")
+FINAL_MESSAGE_ASK = re.compile(r"(?i)\breport\b[^\n]{0,60}\bin\s+(?:your\s+)?final\s+(?:message|response)\b[^\n]{0,80}\bnot\s+in\s+a\s+(?:file|commit)\b")
+VERDICT_OUTPUT_ASK = re.compile(r"(?i)\bverdict\b[^\n]{0,60}" + _LINE_BUDGET)
+EXACT_LINES_ASK = re.compile(r"(?i)\bend\s+with\s+exactly\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+lines?\b")
 COMMIT_GIVEN = re.compile(r"(?i)(?:\bcommit(?:ted)?\b[^\n]{0,40}(?:\b[0-9a-f]{7,40}\b|\breport\b|\w\.md\b)|\b(?:commit|sha)\s*[:=]\s*[0-9a-f]{7,})")
+COMMIT_ASK = re.compile(r"(?im)(?:(?:^|[.;,:]\s+)(?:and\s+|then\s+)?|\b(?:and|then)\s+)commit\b(?!\s+(?:by|trailer|sha|hash|message)\b)")
+NO_COMMIT_BRIEF = re.compile(r"(?i)(?:\bno commit(?:ted)?\b(?=\s*(?:[.;,]|$))|\b(?:do not|don't|never)\s+commit\b(?=\s*(?:[.;,]|$))|\bwithout\s+commit(?:ting)?\b)")
 NEGATED_COMMIT = re.compile(r"(?i)(?:\b(?:could not|couldn't|cannot|can't|did not|didn't|failed to|unable to|not|never)\b[^\n]{0,25}\bcommit(?:ted)?\b|\bno commit(?:ted)?\b)")
-NO_COMMIT_BRIEF = re.compile(r"(?i)(?:\bno commit(?:ted)?\b|\b(?:do not|don't|never)\s+commit\b|\bwithout\s+commit(?:ting)?\b)")
 CRASH_ENDING = re.compile(r"(?i)(?:\bcrashed\b|^\s*(?:error|fatal|traceback|exception)\s*:|\b(?:box|agent|job)\s+error\b|\b(?:timed|time)\s*out\b)", re.M)
 
 
@@ -770,6 +777,13 @@ def _closing(text):
     """The last few non-blank lines of a job's final message, where its own outcome sits, not quoted earlier checks."""
     lines = [l for l in (text or "").splitlines() if l.strip()]
     return "\n".join(lines[-3:])
+
+
+_LINE_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+
+
+def _line_count(word):
+    return int(word) if word.isdigit() else _LINE_WORDS[word.lower()]
 
 
 def verdict_answer(brief, log_text):
@@ -826,14 +840,23 @@ def allow_nochange_answered(brief, log_text=""):
 
 
 def output_answer(brief, log_text=""):
-    """True when a brief that asks for a bounded report/output/verdict answer got one: a committed report or a verdict
-    is the answer, not a lane no-op. An empty, failed or crashed ending is not an answer."""
-    if not REPORT_OUTPUT_ASK.search(brief or ""): return False
+    """True when a brief's explicit answer contract was delivered: a bounded report/verdict, an exact-line answer or a
+    final-message operational report is the answer, not a lane no-op. An empty, failed or crashed ending is not an answer."""
+    brief = brief or ""
+    exact = EXACT_LINES_ASK.search(brief)
+    final_report = FINAL_MESSAGE_ASK.search(brief)
+    if not (exact or final_report or REPORT_OUTPUT_ASK.search(brief)): return False
     if verdict_answer(brief, log_text): return True
     final = "\n".join(l for l in (log_text or "").rsplit("\x1b[0m", 1)[-1][-6000:].splitlines() if l.strip() and not l.startswith("box-"))
     if not final or CRASH_ENDING.search(_closing(final)): return False
-    if NEGATED_COMMIT.search(final) and not NO_COMMIT_BRIEF.search(brief or ""): return False
-    return bool(COMMIT_GIVEN.search(final) or (NO_COMMIT_BRIEF.search(brief or "") and len(final.splitlines()) >= 2))
+    lines = final.splitlines()
+    commit_required = bool(COMMIT_ASK.search(brief)) and not bool(NO_COMMIT_BRIEF.search(brief))
+    commit_given = bool(COMMIT_GIVEN.search(final))   # positive commit evidence stands; an excluded artifact "not committed" is not a failed job commit
+    if commit_required and not commit_given: return False
+    if exact: return len(lines) >= _line_count(exact[1])
+    if final_report: return len(lines) >= 2
+    if commit_given: return True
+    return bool(len(lines) >= 2 and (NO_COMMIT_BRIEF.search(brief) or VERDICT_OUTPUT_ASK.search(brief)))
 
 
 def rulings_wanted(jid, brief):

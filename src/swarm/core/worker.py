@@ -275,6 +275,7 @@ def job_tail(limit, public_only=False, tree=None, brief=""):
     return job_local(limit, tree, brief) + job_fixed(public_only)
 def job_prompt(framed, cwd, tree, limit, public_only, brief, fixed_tail=None, output="", kind=""):
     """Assemble a job prompt with fixed text first (search rules, fixed tail) and job-specific text last (brief, context, clock/path)."""
+    output = output or _run.telemetry.report_name(brief or "") or ""
     fixed = _run.search_hygiene() + (job_fixed(public_only) if fixed_tail is None else fixed_tail)
     text = fixed + framed + _run.frame_context(cwd, tree) + job_local(limit, tree, brief, output)
     if kind == "review":
@@ -817,7 +818,10 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
         _route_other_lane(lane, task, state, log, start, row + " -> {next}", row, why); return
     pretry = _run.provider_retry(tid, state, cfg.get("tool"), log, lane=lane, model=task.get("model_eff"))
     noop = state == "ok" and _run.build_noop(task, got, log)
-    if noop: state = "no_work" if _run.no_work_brief(task, got) else "noop"
+    if noop:
+        state = "no_work" if _run.no_work_brief(task, got) else "noop"
+        if missing := _run.missing_output_detail(task):
+            got = f"{got}; {missing}" if got and got != "-" else missing
     elif state == "ok" and got.startswith("no-change") and log != "-" and not task.get("reported_nochange"):   # telemetry takes this answer over its own guess; a phrase match alone is not one
         try: _patch_settings(tid, lane, nochange_ok=1)
         except Exception: pass

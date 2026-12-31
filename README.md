@@ -27,6 +27,7 @@ You talk to your agent. Your agent talks to the swarm. The command is `swarm`.
 
 ```sh
 git clone https://github.com/chimera-defi/swarm-factory swarm && cd swarm
+./swarm init                  # config from the example (never overwritten), queue/out/work dirs, what is missing, next command
 ./swarm doctor                # every outside program: found, or missing with its install command and what is off without it
 ./swarm doctor --install      # install the missing needed ones and those of your configured lanes (--dry-run shows them, --all takes every one)
 ```
@@ -57,6 +58,16 @@ Prefer to do it by hand? The same steps are in [the setup page](docs/AGENT_SETUP
 ![Terminal recording: install, queue one job, review it, merge it](docs/demo.gif)
 
 This goes from a clean install to a merged branch. A small script plays the model in it, so it shows the pipeline, not a model's coding skill. Waits are cut to two seconds; the full run took about a minute.
+
+## 🖼️ The screens
+
+![Swarm observatory web page in its dark theme: queue funnel, landing train, disk, lane health, recent jobs and recent events](docs/images/ui-dark.png)
+
+`swarm ui` serves this read-only local web page (dark theme only) with the queue funnel, landing train, disk, lane health, recent jobs and live events; run `swarm ui` and open http://127.0.0.1:8765.
+
+![swarm top output: stops, running jobs, pulse, lanes, servers, landing, backfill and evals on one terminal screen](docs/images/top.png)
+
+`swarm top` prints the whole swarm on one terminal screen, stops first, with running jobs, pulse, lanes, servers, landing, backfill and evals; run `swarm top`.
 
 ## ✨ What it does
 
