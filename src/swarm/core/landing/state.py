@@ -37,9 +37,10 @@ REPORT_FILE = re.compile(REPORT_PATTERN, re.I)   # a report unless the build cha
 REPORT_DIFF = re.compile(r"^(?:reports|out)/|^[^/]+\.(?:md|tsv|png|jpe?g|webp|gif|bmp|avif)$", re.I)   # where a report-only brief leaves its report; docs/ holds real pages
 _REPORT_NOTE = re.compile(REPORT_PATTERN, re.I)  # canonical notes classifier
 
-# A job's own report at the repo root or in a dated folder: NAME_MMDD.md, REPORT.md, name-MMDD/ screenshots.
-# Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
-JOB_REPORT_PATTERN = r"^(?:REPORT\.md|[^/]+_\d{4}\.md|\d{8}\.md|unlanded-\d{8}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif))$"
+# A job's own report at the repo root or in a dated folder: NAME_MMDD.md, REPORT.md, name-MMDD/ screenshots,
+# the reviewer/report prefixes a job writes at the root (REPORT-pr943.md, REVIEW-rv-<tid>.md, FIX_*.md) and
+# their copies under reports/. Narrower than REPORT_PATTERN on purpose: an ordinary docs/audit/ change is not a job report.
+JOB_REPORT_PATTERN = r"^(?:REPORT[^/]*\.md|[^/]+_\d{4}\.md|\d{8}\.md|unlanded-\d{8}\.md|[^/]+-\d{4}/.*\.(?:png|jpe?g|webp|gif|bmp|avif)|(?:REVIEW|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md|reports/(?:REVIEW|REPORT|FIX|AUDIT|RV\d?)(?:[-_][^/]*)?\.md)$"
 JOB_REPORT = re.compile(JOB_REPORT_PATTERN, re.I)
 
 

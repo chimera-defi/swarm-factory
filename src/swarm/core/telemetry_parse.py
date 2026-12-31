@@ -579,6 +579,11 @@ def classify(e, det, tail, job, brief_bytes=0, sigterm_self=False):
     if e in ("fail missing_output", "fail stale_output", "fail no_receipt"): return "missing_output", "brief"
     if e == "fail check_failed": return "check_failed", "brief"
     if e == "fail blocked": return "blocked", "brief"   # a blocked gate verdict, not a tool failure quoted in its report
+    if e == "fail zdr_refused": return "zdr_refused", "provider"   # fail-closed by design (no zero-retention path): a route refusal, not a tool error
+    if e.startswith("fail missing tool "): return "missing_tool", "host"   # the lane's program is absent on this machine: env, before the tool ran
+    if e.startswith("fail no systemd"): return "missing_systemd", "host"   # systemd-run --user refused every checkout lane: env refusal, no tool ran, no log
+    if e == "fail token_cap": return "token_cap", "lane"   # the job hit its own token cap: work kept and parked by design
+    if e == "fail cost_cap": return "cost_cap", "lane"   # the job hit its lane's job_usd cap: stopped by design before any tool error
     if e.startswith("fail preflight:"): return e.removeprefix("fail ").split()[0], "brief"
     if e == "fail shared-checkout": return "shared_checkout", "swarm"   # before the text rules: the log's prose would blame a provider
     if e == "fail priv-report-in-diff": return "priv_report_in_diff", "brief"   # the job committed a private report itself; swarm no longer asks for it and drops a committed one

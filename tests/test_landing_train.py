@@ -499,6 +499,23 @@ def test_audit_report_branch_is_report_only_but_a_mixed_branch_lands_its_code_no
     assert "OTHER_AUDIT_1225.md" in out, "one clear line must name the file kept off main"
 
 
+def test_unrequested_report_prefix_and_reports_copies_stay_off_main(swarm_stack, tmp_path):
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "pf", [("feature.txt", "feature\n"),
+                               ("REVIEW-rv-merged-sw-dispatchbench-641613.md", "rv\n"),
+                               ("REPORT-pr943.md", "rep\n"),
+                               ("reports/FIX_band.md", "fix\n"),
+                               ("reports/REVIEW_merged-sw-x.md", "rv\n")])
+    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(root, "lane/pf-swarm")["state"] == "merged"
+    names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
+    assert "feature.txt" in names
+    for f in ("REVIEW-rv-merged-sw-dispatchbench-641613.md", "REPORT-pr943.md",
+              "reports/FIX_band.md", "reports/REVIEW_merged-sw-x.md"):
+        assert f not in names, f
+    assert "REVIEW-rv-merged-sw-dispatchbench-641613.md" in out, "one clear line must name the file kept off main"
+
+
 def test_a_real_docs_change_under_docs_audit_is_not_sunk(swarm_stack, tmp_path):
     M, root, repo = _train(swarm_stack, tmp_path)
     _branch(root, repo, "da", [("docs/audit/overview.md", "# Audit\n"), ("docs/audit/diagram-1224/flow.png", "png\n")])
@@ -651,7 +668,7 @@ def test_report_only_build_still_takes_its_review_code_commits(swarm_stack, tmp_
     M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
     assert train_state(root, "lane/rpv-swarm")["state"] == "merged"
     names = git(repo, "ls-tree", "-r", "--name-only", "main").splitlines()
-    assert "tests/test_fix.py" in names and "reports/RV_rpv.md" in names
+    assert "tests/test_fix.py" in names and "reports/RV_rpv.md" not in names
 
 
 def test_a_report_only_brief_committing_a_root_report_file_is_skipped(swarm_stack, tmp_path):

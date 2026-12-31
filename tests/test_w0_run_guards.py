@@ -418,7 +418,7 @@ def test_the_prompt_names_the_exact_output_path(swarm_stack, monkeypatch):
     run = swarm_stack(LANES).load("run")
     tree = ("/r", "/r/work/x", "lane/x-swarm", "HEAD")
     say = lambda out: run.job_prompt("task", "/r", tree, 3600, False, "Write the report to the output path.", output=out)
-    assert "/srv/owner/R.md: write the file there" in say("/srv/owner/R.md") and "reports/R.md" in say("/srv/owner/R.md")
+    assert "/srv/owner/R.md: write the file only there" in say("/srv/owner/R.md") and "reports/R.md" not in say("/srv/owner/R.md")
     for inside in ("docs/R.md", "/r/docs/R.md", "/r/work/x/docs/R.md"):
         assert "is /r/work/x/docs/R.md:" in say(inside), inside
     assert "no commit" in say("~/memory/agents/me/private/R.md")

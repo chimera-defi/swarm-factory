@@ -155,6 +155,16 @@ def test_a_blocked_gate_failure_is_not_a_tool_error_quoted_in_its_report():
     assert P.classify("fail blocked", "No such file or directory", "provider related report prose\n", "j") == ("blocked", "brief")
 
 
+def test_a_prerun_refusal_is_not_a_tool_error():
+    """A pre-run refusal (no tool ran, no out log) keeps its own cause and blame instead of tool_error/swarm."""
+    assert P.classify("fail zdr_refused", "-", "", "j") == ("zdr_refused", "provider")
+    assert P.classify("fail missing tool opencode: npm install -g opencode-ai", "-", "", "j") == ("missing_tool", "host")
+    assert P.classify("fail no systemd user session: `systemd-run --user` does not work here", "-", "", "j") == ("missing_systemd", "host")
+    assert P.classify("fail token_cap", "30 >= 30 tokens", "", "j") == ("token_cap", "lane")
+    assert P.classify("fail cost_cap", "$1.20 > job_usd $1", "", "j") == ("cost_cap", "lane")
+    assert P.classify("fail rc=2", "", "command not found\n", "j") == ("tool_error", "swarm")   # a real tool failure keeps its class
+
+
 def test_a_box_header_with_job_output_does_not_hide_the_real_cause():
     """A box header marks a delivery failure only when the log has no job output; quota output and test results keep their own cause."""
     assert P.classify("quota", "no-change", "sandbox ssh job1 rc=1\nrunning the brief hit its quota\n", "j") == ("billing_402", "provider")

@@ -259,6 +259,11 @@ def cause(ev, det, seen, tail):
     if any(w in ev for w in ("missing_output", "stale_output", "no_receipt")): return "missing_output"
     if "check_failed" in ev: return "check_failed"
     if ev == "fail blocked": return "blocked"
+    if ev == "fail zdr_refused": return "zdr_refused"
+    if ev.startswith("fail missing tool "): return "missing_tool"
+    if ev.startswith("fail no systemd"): return "missing_systemd"
+    if ev == "fail token_cap": return "token_cap"
+    if ev == "fail cost_cap": return "cost_cap"
     txt = f"{ev} {det} {' '.join(seen)} {tail}".lower()
     for pat, lab in _CAUSE_RULES:
         if (lab == "timeout" and "rc=124" in ev) or re.search(pat, txt): return lab

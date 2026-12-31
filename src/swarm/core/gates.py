@@ -251,7 +251,7 @@ def output_line(tree, output):
         if rel is None and _run.routing.privacy_scan(p):
             return f"\nThe output path of this job is {p}. It is private: write the file only there, with no copy and no commit in this worktree."
         if rel is None:
-            return f"\nThe output path of this job is {p}: write the file there, and commit the same text in this worktree as reports/{pathlib.Path(p).name} with `git add -f`. Never commit in any other checkout."
+            return f"\nThe output path of this job is {p}: write the file only there, outside this repo's tree, with no copy and no commit in this worktree."
         p = rel
     if tree: return f"\nThe output path of this job is {tree[1]}/{p}: write the file there under exactly that name and commit it with `git add -f`. Never commit in the brief's cwd or any other checkout."
     return f"\nThe output path of this job is {p}: write the file there under exactly that name."
@@ -265,8 +265,9 @@ def report_commit_line(tree, brief="", output=""):
     if private in f"{brief}\n{output or ''}":
         return lead + (f"\nThe output path of this job is {output}." if output else "") + f"\nA report under {private} is private: write it only to that full path, with no copy and no commit in this worktree. Commit any other report with `git add -f`."
     if output: return lead + output_line(tree, output)
-    if tree:
-        return lead + f"\nA read-only audit/report brief must commit its report with `git add -f` inside this worktree only: {tree[1]}; never commit in the brief's cwd or any other checkout."
+    if tree:   # a box sends back only commits and named files; landing keeps a REPORT* name off main
+        name = f"REPORT-{tree[2].removeprefix('lane/').removesuffix('-swarm')}.md"
+        return lead + f"\nA read-only audit/report brief must commit its report, as {name} unless the brief names a file, with `git add -f` inside this worktree only: {tree[1]}; never commit in the brief's cwd or any other checkout."
     return lead + "\nA read-only audit/report brief must commit its report with `git add -f` so tidy can remove the worktree."
 
 
