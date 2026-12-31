@@ -79,10 +79,11 @@ def rewrite_brief_paths(brief, shared, wt):
     return done
 def shared_snapshot(shared):
     """{path: content hash} of the main checkout's dirty tracked and untracked non-ignored files (None when unreadable), to find edits made during a job.
-    An untracked file's value starts with "new:" and holds size and mtime, never its contents."""
+    An untracked file's value starts with "new:" and holds size and mtime, never its contents. A wholly untracked folder is one "dir/" entry:
+    listing every file in it took 47 s and the whole interpreter on a checkout with 1.2 million of them, and an untracked change only ever warns."""
     if not shared: return None
     tracked = _git(shared, "diff", "HEAD", "--name-only", "-z")
-    untracked = _git(shared, "ls-files", "--others", "--exclude-standard", "-z")
+    untracked = _git(shared, "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z")
     if tracked is None or untracked is None: return None
     def digest(p, untracked_file=False):
         path = pathlib.Path(shared) / p
