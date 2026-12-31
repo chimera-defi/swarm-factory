@@ -316,6 +316,8 @@ def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stac
     ("drop: adds only the asks-open.new script; its reviews already ruled drop", "closed"),
     ("drop: only adds a root asks-open.new data file and no code or test; not landable", "closed"),
     ("rejected: result recorded, do not use; branch kept", "closed"),
+    ("rejected:rv-hunt-kimi-delegate-skill-t123005 verdict drop", "closed"),
+    ("rejected:hamster-rv-hunt-example-123 verdict drop", "closed"),
 ])
 def test_a_terminal_closeout_reason_is_not_requeued_as_lost(swarm_stack, tmp_path, monkeypatch, reason, cls):
     root, repo = _root(swarm_stack, tmp_path)
@@ -407,6 +409,33 @@ def test_read_dropped_keeps_newest_swarm_row_and_indexes_briefs(tmp_path):
     parsed, byraw = dropped._read_dropped(tmp_path)
     assert [(r["brief"], r["reason"]) for r in parsed] == [("a", "rejected: new"), ("b", "rejected: other")]
     assert byraw["a"]["reason"] == "rejected: new" and byraw["b"]["successor"] == "b-again"
+
+
+def test_read_dropped_maps_fix_and_land_artifact_rows_to_the_base_job(tmp_path):
+    from swarm.core import dropped
+    (tmp_path / "dropped.tsv").write_text(
+        "lane/job-fix\tsuperseded-by:replacement\treplacement\n"
+        "lane/job-land\tsuperseded-by:replacement\treplacement\n"
+        "lane/job-swarm\tsuperseded-by:replacement\treplacement\n")
+    parsed, byraw = dropped._read_dropped(tmp_path)
+    assert [r["brief"] for r in parsed] == ["job", "job", "job"]
+    assert byraw["job"]["branch"] == "lane/job-swarm"
+
+
+def test_collision_letter_reviews_join_their_base_target_family():
+    from swarm.core import dropped
+    idx = dropped._index({
+        "rv-combined-agent-skills-bus-20261230",
+        "rv-combined-agent-skills-bus-20261230c",
+        "rv-combined-agent-skills-bus-20261230c-retry",
+        "res-combined-agent-skills-bus-20261230c",
+        "rv-merged-sw-film-kit-80307f",
+    })
+    fam = dropped._family(idx, "combined-agent-skills-bus-20261230")
+    assert "rv-combined-agent-skills-bus-20261230c" in fam
+    assert "rv-combined-agent-skills-bus-20261230c-retry" in fam
+    assert "res-combined-agent-skills-bus-20261230c" in fam
+    assert "rv-merged-sw-film-kit-80307f" not in dropped._family(idx, "merged-sw-film-kit-80307")
 
 
 def test_status_summary_and_drop_events_split_status_rows():
@@ -510,6 +539,32 @@ def test_a_drop_superseded_by_work_outside_the_queue_is_closed_not_lost(swarm_st
         "mid": ("closed", "successor outside-two is not a queue job"),
     }
     assert dropped_counts(rows)["LOST"] == 0
+
+
+def test_a_collision_letter_retry_of_the_replacement_review_keeps_the_drop_waiting(swarm_stack, tmp_path):
+    root, repo = _root(swarm_stack, tmp_path)
+    for tid in ("old", "chain"):
+        _brief(root, "done", tid, repo)
+    for tid in ("rv-combined-20261230", "rv-combined-20261230c", "res-combined-20261230c", "rv-land-combine-20261230"):
+        _brief(root, "done", tid, repo)
+    git(repo, "checkout", "-qb", "lane/combined-20261230-swarm")
+    (repo / "replacement").write_text("replacement")
+    git(repo, "add", "replacement")
+    git(repo, "commit", "-qm", "replacement")
+    git(repo, "checkout", "-q", "main")
+    (root / "STATUS.tsv").write_text(
+        f"2026-12-30T23:39Z\tplain\trv-combined-20261230\tstopped\tcancelled\n"
+        f"2026-12-30T23:40Z\tplain\trv-land-combine-20261230\tdropped\tsuperseded-by:lane/combined-20261230-swarm\n"
+        f"2026-12-31T02:30Z\tplain\tres-combined-20261230c\tok\tcommits=1 sha=abc123\n")
+    (root / "dropped.tsv").write_text(
+        "lane/old-swarm\tsuperseded-by:lane/combined-20261230-swarm\tlane/combined-20261230-swarm\n"
+        "lane/chain-swarm\tsuperseded-by:lane/land-combine-20261230\tlane/land-combine-20261230\n"
+        "lane/rv-land-combine-20261230-swarm\tsuperseded-by:lane/combined-20261230-swarm\tlane/combined-20261230-swarm\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert [(r["brief"], r["class"]) for r in rows] == [("old", "replaced-waiting"), ("chain", "replaced-waiting"), ("rv-land-combine-20261230", "replaced-waiting")], rows
+    assert all(r["detail"].startswith(("successor", "review job")) for r in rows), rows
 
 
 def test_classify_dropped_scans_each_branch_landed_state_once_per_pass(swarm_stack, tmp_path, monkeypatch):

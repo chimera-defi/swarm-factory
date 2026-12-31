@@ -59,6 +59,143 @@ def _git(repo, *a):
     return out if rc == 0 else None
 
 
+# ---- the apply memo: identical read-only git answers repeat inside one repo's archive pass ----
+_APPLY_GIT = {}
+_APPLY_STABLE = {}
+_STABLE_ARGV = (("rev-parse", "--path-format=absolute"), ("rev-parse", "--git-dir"), ("rev-parse", "--absolute-git-dir"),
+                ("symbolic-ref",), ("rev-parse", "--show-toplevel"))
+_APPLY_GIT_SAVED = {}    # the unwrapped functions, restored when the memo window ends
+
+
+def _apply_memo_begin():
+    _APPLY_GIT.clear()
+    _APPLY_STABLE.clear()
+
+
+def _stable_key(a):
+    a = tuple(a or ())
+    for p in _STABLE_ARGV:
+        p = (p,) if isinstance(p, str) else tuple(p)
+        if a[: len(p)] == p: return True
+    return False
+
+
+def _apply_writes(a):
+    """True when this argv mutates refs or worktrees; a read-only symbolic-ref --short never does."""
+    try:
+        from swarm.core.config import git_writes as _gw
+        if a:
+            if a[0] == "symbolic-ref" and "--short" in a: return False
+            if a[0] == "worktree" and "list" in a: return False
+        return _gw(a)
+    except Exception: return True
+
+
+_REF_TOKEN = re.compile(r"refs/[\w./-]+")
+
+
+def _k_touched(k, names, pats):
+    """A memo entry answers stale when the write names its ref, shares its pattern, or lists refs wholesale."""
+    r = repr(k)
+    if any(n in r for n in names): return True
+    if any(p in r for p in pats): return True
+    if "for-each-ref" not in r: return False
+    args = next((x for x in k if isinstance(x, tuple) and x and isinstance(x[0], str)), None) or ()
+    for x in args:
+        x = str(x)
+        if not (x.endswith("/") and x.startswith("refs/")): continue
+        if any(n.startswith(x) for n in names) or any(x.startswith(n) for n in names): return True
+    return False
+
+
+def _apply_drop_touched(a, input_text):
+    """A write invalidates only the memo entries its refs answer for; unrelated reads stay cached."""
+    names = set()
+    try:
+        for x in list(a) + ([input_text] if isinstance(input_text, str) else []):
+            names.update(_REF_TOKEN.findall(str(x)))
+    except Exception:
+        _APPLY_GIT.clear(); _APPLY_STABLE.clear(); return
+    if not names:
+        _APPLY_GIT.clear(); _APPLY_STABLE.clear(); return
+    pats = {str(x) for x in a if (str(x).endswith("/") or "*" in str(x) or "?" in str(x)) and len(str(x)) > 1}
+    for bag in (_APPLY_GIT, _APPLY_STABLE):
+        for k in [k for k in bag if _k_touched(k, names, pats)]:
+            bag.pop(k, None)
+
+
+def _apply_memo_wrap():
+    """Memo read-only git calls for one repo's archive pass; a write drops only the entries it makes stale."""
+    if _APPLY_GIT_SAVED: return
+    import sys
+    saved = _APPLY_GIT_SAVED
+    st = __import__("swarm.core.landing.state", fromlist=["x"])
+    orig_out, orig_proc = st.git_output, __import__("swarm.core.config", fromlist=["x"]).git_process
+    saved["git_output"] = orig_out
+    saved["orig_process"] = orig_proc
+
+    def git_output(repo, *a, **kw):
+        key = (str(repo), a, repr(sorted(kw.items())))
+        stable = _stable_key(a)
+        hit = _APPLY_STABLE.get(key) if stable else _APPLY_GIT.get(key)
+        if hit is not None: return hit
+        got = orig_out(repo, *a, **kw)
+        try:
+            if not _apply_writes(a) and got[0] != 124:
+                bag = _APPLY_STABLE if stable else _APPLY_GIT
+                if len(bag) < 4096: bag[key] = got
+        except Exception: pass
+        return got
+
+    def git_process(repo, *a, **kw):
+        key = ("p", str(repo), a, repr(sorted(kw.items())))
+        stable = _stable_key(a)
+        hit = _APPLY_STABLE.get(key) if stable else _APPLY_GIT.get(key)
+        if hit is not None: return hit
+        bypass = False
+        try:
+            bypass = kw.get("check") or kw.get("env") is not None or _apply_writes(a)
+        except Exception: bypass = True
+        if bypass:
+            _apply_drop_touched(a, kw.get("input") if kw.get("input") is not None else kw.get("stdin"))
+            return orig_proc(repo, *a, **kw)
+        got = orig_proc(repo, *a, **kw)
+        if got.returncode != 124:
+            bag = _APPLY_STABLE if stable else _APPLY_GIT
+            if len(bag) < 4096: bag[key] = got
+        return got
+
+    for name, mod in list(sys.modules.items()):
+        if getattr(mod, "__name__", "").startswith("swarm.") and hasattr(mod, "git_process") and mod.git_process is orig_proc:
+            saved.setdefault("mods", []).append((mod, mod.git_process))
+            mod.git_process = git_process
+    import swarm.core.config as _cfg
+    _cfg.git_process = git_process   # the loop above already saved (_cfg, orig_proc) before replacing it
+    st.git_output = git_output
+    saved["wrapper"] = (git_process, git_output)
+
+
+def _apply_memo_unwrap():
+    saved = _APPLY_GIT_SAVED
+    if not saved: return
+    gp, gw = saved.get("wrapper", (None, None))
+    orig_proc, orig_out = saved.get("orig_process"), saved.get("git_output")
+    import sys
+    for mod, fn in saved.pop("mods", []):
+        try: mod.git_process = fn
+        except Exception: pass
+    for name, mod in list(sys.modules.items()):   # a module imported inside the window bound the wrapper: put the original back
+        try:
+            if gp is not None and getattr(mod, "git_process", None) is gp: mod.git_process = orig_proc
+            if gw is not None and getattr(mod, "git_output", None) is gw: mod.git_output = orig_out
+        except Exception: pass
+    st = __import__("swarm.core.landing.state", fromlist=["x"])
+    if gw is not None and st.git_output is gw: st.git_output = orig_out
+    saved.clear()   # every key, so the next wrap is a real wrap again
+    _APPLY_GIT.clear()
+    _APPLY_STABLE.clear()
+
+
 def _tidy_scope_repos(root, R):
     """The repos tidy sweeps, so a branch in any of them has the same archive path as in the archive.repos list."""
     try: return _TIDY_REPOS(root, R)
@@ -586,7 +723,7 @@ def _move(root, repo, item):
     if why := _stale(root, repo, item): return why
     _record(root, item, "refs/heads/" + name)
     mark_siblings(root, item)
-    if name in checked_out(repo): _TIDY_REAP(repo, [name], root=root)
+    if name in checked_out(repo): _TIDY_REAP(repo, [name], root=root); _APPLY_GIT.clear()
     if why := _stale(root, repo, item): return why
     if name in checked_out(repo): return "checked-out"
     ref, have = _target(repo, item)
@@ -613,6 +750,7 @@ def apply(root, repo, items):
         why = _move(root, repo, item)
         if why: skips[why] += 1
         else: moved.append(item["name"])
+    _apply_memo_begin()
     return moved, skips
 
 
@@ -661,9 +799,12 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
             if not dry and items:
                 from swarm.core.config import GIT_CACHE, _PASS_GIT_TTL as ttl_cv
                 tok = ttl_cv.set(0.0)   # move-time checks read live state, never the pass cache
+                _APPLY_STABLE.clear()
+                _apply_memo_wrap()
                 try:
                     moved, skips = apply(root, repo, items)
                 finally:
+                    _apply_memo_unwrap()
                     ttl_cv.reset(tok)
                     GIT_CACHE.clear()   # the moves above rewrote refs this cache still answers for
                 res["moved"] += moved; res["skips"] += skips; stayed += skips

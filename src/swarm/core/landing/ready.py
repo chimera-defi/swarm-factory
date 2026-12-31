@@ -1,5 +1,5 @@
 """List swarm branches with commits ahead of the default branch and their review verdicts (repo, branch, ahead, v1, v2, READY, warning)."""
-import bisect, functools, os, pathlib, re, time
+import bisect, concurrent.futures, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
 from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
@@ -9,6 +9,7 @@ _CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) 
 
 
 RX = re.compile(r"VERDICT\s*:", re.I)
+RV_ROW_WORKERS = 4   # reviewer branches checked at once per repo: git waits on the host, so four overlap on two cores
 
 
 def parse_verdict(text):
@@ -520,13 +521,13 @@ def rv_land_candidates(root, repos, out_names, *, kept_only=False):
         if not git(rp, "rev-parse", "--verify", "-q", base): continue
         names = [n for n in landing_state.git_output(rp, "for-each-ref", "--format=%(refname:short)", "refs/heads/lane/rv*")[1].split()
                  if n.startswith(("lane/rv-", "lane/rv2-"))]
-        for br in names:
-            if br in dropped or tstates.get(br) in ("merged", "empty") or br in lp.landed_set(root): continue
+        def row(br):
+            if br in dropped or tstates.get(br) in ("merged", "empty") or br in lp.landed_set(root): return None
             got = _rv_job(br)
-            if not got: continue
+            if not got: return None
             target, vtid, cands = got
-            if kept_only and not dropped.intersection(cands): continue
-            if landing_state.git_output(rp, "merge-base", "--is-ancestor", br, base)[0] == 0: continue
+            if kept_only and not dropped.intersection(cands): return None
+            if landing_state.git_output(rp, "merge-base", "--is-ancestor", br, base)[0] == 0: return None
             parent = next((c for c in cands if landing_state.git_output(rp, "rev-parse", "--verify", "-q", c + "^{commit}")[0] == 0), cands[0])
             gone = landing_state.git_output(rp, "rev-parse", "--verify", "-q", parent + "^{commit}")[0] != 0
             merged_parent = gone or landing_state.git_output(rp, "merge-base", "--is-ancestor", parent, base)[0] == 0
@@ -535,9 +536,11 @@ def rv_land_candidates(root, repos, out_names, *, kept_only=False):
                 warning = "review fix needs separating from dropped build"
             elif newest_verdict(vtid, root, out_names) != "land":
                 warning = "review fix lacks a land verdict"
-            if warning and not kept_only: continue
-            if not lp.unlanded_review_fix(rp, br, base): continue
+            if warning and not kept_only: return None
+            if not lp.unlanded_review_fix(rp, br, base): return None
             ahead = landing_state.git_output(rp, "rev-list", "--count", f"{base}..{br}")[1] or "?"
-            rows.append((pathlib.Path(rp).name, br, ahead, verdict("rv", vtid, root, out_names), verdict("rv2", vtid, root, out_names),
-                         "" if warning else "READY", warning, rp, target))
+            return (pathlib.Path(rp).name, br, ahead, verdict("rv", vtid, root, out_names), verdict("rv2", vtid, root, out_names),
+                    "" if warning else "READY", warning, rp, target)
+        with concurrent.futures.ThreadPoolExecutor(RV_ROW_WORKERS) as pool:   # each branch's checks are git subprocesses: they wait on the host, not on each other
+            rows.extend(r for r in pool.map(row, names) if r)
     return rows

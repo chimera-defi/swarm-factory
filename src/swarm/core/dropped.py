@@ -20,6 +20,8 @@ _GENERATED = re.compile(
 _CHAINX = re.compile(r"(?:-cont|-retry|-rq|-again\d*)+$")
 _PREFX = re.compile(r"^(?:rv\d*|resb?|rbb?)-")
 _SNIP = re.compile(r"(?:-(?:swarm|train|rs))+$")
+_DROP_ROW_SFX = re.compile(r"-(?:fix|land)$")
+_COLLISION_SUFFIX = re.compile(r"^(.*\d)-?[a-z]$")
 _HEX = re.compile(r"(?=[0-9a-f]*\d)[0-9a-f]{7,40}")
 _MERGED = re.compile(r"\b(?:merged|landed)(?: as| at| in)? (" + _HEX.pattern + r")\b")
 _NEGATED = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)|n['’]t)(?:\s+\w+){0,2}\s+$")
@@ -38,7 +40,7 @@ _REPLACEMENT_SHA = re.compile(r"(?i)\b(?:replaced|superseded|covered)\s+by\b[^.;
 _LANDED_VIA_SHA = re.compile(r"(?i)\b(?:landed|merged)\s+via\s+commits?\s+(" + _HEX.pattern + r")\b")
 _CLOSED_RESULT = re.compile(
     r"(?i)\breport[- ]only\b|\bnot landable\b|\bnothing to land\b|\bdo not use\b"
-    r"|\breviews?\s+(?:already\s+)?(?:ruled|said)\s+drop\b|\brv2?\s+verdict\s+drop\b"
+    r"|\breviews?\s+(?:already\s+)?(?:ruled|said)\s+drop\b|\b(?:hamster-)?rv2?(?:-[\w.-]+)?\s+verdict\s+drop\b"
 )
 
 
@@ -299,6 +301,10 @@ def _index(ids):
         p = c.split("-")
         for k in range(1, len(p) + 1):
             suf.setdefault("-".join(p[k - 1 :]), set()).add(i)
+    for c, members in list(can.items()):
+        m = _COLLISION_SUFFIX.match(c)
+        if m and m[1] in can:
+            can[m[1]] |= members
     return can, suf
 
 
@@ -365,6 +371,8 @@ def _read_dropped(root):
             continue
         br, reason, succ = (x.strip() for x in (line.split("\t") + ["", "", ""])[:3])
         raw = _brief_id(br) if br and br != "-" else ""
+        if raw and not re.search(r"-(?:swarm|train|rs)$", br):
+            raw = _DROP_ROW_SFX.sub("", raw)
         rec = dict(branch=br, reason=reason, successor=succ, brief=raw)
         parsed.append(rec)
         if raw:
@@ -457,7 +465,7 @@ def _judge_dropped(ctx, raw, origin, seen, no_code, drow):
     )
 
 
-def _judge_status(ctx, raw, origin, mrecs, brs, no_code):
+def _judge_status(ctx, raw, origin, mrecs, brs, no_code, seen):
     sids = [j for j in _family(ctx.sidx, raw) if j != origin]
     state, detail, _tm = max((ctx.last[j] for j in sids if j in ctx.last), key=lambda x: x[2], default=("", "", 0))
     if state:
@@ -468,6 +476,9 @@ def _judge_status(ctx, raw, origin, mrecs, brs, no_code):
         if state.startswith(("start", "claimed", "offloaded")):
             return "replaced-waiting", f"successor live {state}"
         if state.startswith(("fail", "stopped", "dropped", "noop", "no_work", "skipped", "bad brief", "oom", "quota", "outage", "killed")):
+            subs = [s for s in _succs(detail, "") if _brief_id(s) != raw] if state in ("dropped", "skipped") else []
+            if subs and (r := best([_evaluate(ctx, s, origin, seen, no_code) for s in subs]))[0] != "LOST":
+                return r
             return "LOST", f"successor {state} {detail}".strip()
     if have := [b for b in brs if ctx.exists(b)]:
         return "replaced-waiting", f"successor branch {have[0]} exists"
@@ -502,7 +513,7 @@ def _judge(ctx, node, origin, seen, no_code):
         return "replaced-waiting", f"successor {live[0]['id']} {live[0]['place']}"
     if any(b in ctx.ready for b in brs):
         return "replaced-waiting", "successor tested READY"
-    return _judge_status(ctx, raw, origin, mrecs, brs, no_code)
+    return _judge_status(ctx, raw, origin, mrecs, brs, no_code, seen)
 
 
 def _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr):
