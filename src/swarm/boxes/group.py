@@ -39,7 +39,8 @@ def _entry(f):
 
 def _plain(tid, opts):
     tid = str(tid or "")
-    return tid == _run.base(tid) and not _risky(tid) and _queue.box_groupable_options(opts)
+    base = _run.base(tid)
+    return bool(base) and not _risky(base) and not _risky(tid) and _queue.box_groupable_options(opts)
 
 
 def _eligible(lane, f, key0, stuck=False):

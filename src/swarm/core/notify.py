@@ -793,7 +793,15 @@ def _quiet(fn, ids, now):
         try: HOOKS["note"]("-", ids[0] if ids else "-", "completion push failed", f"{type(e).__name__}: {e}"[:160])
         except Exception: pass
 
-def _completion_push(ids=None, now=None):
+class _PushState:
+    pass
+
+
+class _CampaignCtx:
+    pass
+
+
+def _cp_load(ids, now):
     now = time.time() if now is None else now   # before the rows are read: a job that ends during this push counts as later
     rows = latest_rows()
     last = {_base(t): t for t in rows}   # the last attempt of a job posts its own line
@@ -804,215 +812,260 @@ def _completion_push(ids=None, now=None):
     pending = pending_bases()
     try: live = crss_live()
     except Exception: live = None
-    posted, skipped, failed, deferred, chain_skipped = [], [], [], 0, False
-    campaign_posted, waiting, held = set(), {}, {}   # held: job notices per asker, sent after the loop (routine ones together)
-    campaign, landed_info, scan = HOOKS["campaign"], HOOKS["landed_info"], ()
-    proc = set(ids) if ids else set(rows)
+    st = _PushState()
+    st.now, st.ids, st.rows, st.last = now, ids, rows, last
+    st.f, st.seen_all, st.stale, st.pending, st.live = f, seen_all, stale, pending, live
+    st.posted, st.skipped, st.failed, st.deferred, st.chain_skipped = [], [], [], 0, False
+    st.campaign_posted, st.waiting, st.held = set(), {}, {}   # held: job notices per asker, sent after the loop (routine ones together)
+    st.campaign, st.landed_info, st.scan = HOOKS["campaign"], HOOKS["landed_info"], ()
+    st.proc = set(ids) if ids else set(rows)
+    return st
+
+
+def _cp_save_seen(st): notify_save(st.f, st.seen_all, indent=1)
+
+
+def _cp_drop_skip(st, base, text, automated):
+    if automated: return True   # sweeps/fills/groom/rv nobody asked for stay silent
+    reason = "missing by:" if not (by_of(text) or source_of(text)) else "no mailbox"
+    st.skipped.append(f"{base} ({reason})"); return True
+
+
+def _cp_replay_pending(st):
     for (r, mb), pend_items in list(PEND.items()):
         if r != ROOT: continue
         for tid, entry in list(pend_items.items()):
-            if tid in proc: continue
+            if tid in st.proc: continue
             base = _base(tid)
-            later = last.get(base, tid)
-            if later != tid and rows[later][3] != "dropped": pend_items.pop(tid, None); continue
-            if isinstance(seen_all.get(tid), dict): pend_items.pop(tid, None); continue
-            try: batch.add(held, *entry)
+            later = st.last.get(base, tid)
+            if later != tid and st.rows[later][3] != "dropped": pend_items.pop(tid, None); continue
+            if isinstance(st.seen_all.get(tid), dict): pend_items.pop(tid, None); continue
+            try: batch.add(st.held, *entry)
             except Exception: pass
 
-    def save_seen(): notify_save(f, seen_all, indent=1)
 
-    def drop_skip(tid, base, text, automated):
-        if automated: return True   # sweeps/fills/groom/rv nobody asked for stay silent
-        reason = "missing by:" if not (by_of(text) or source_of(text)) else "no mailbox"
-        skipped.append(f"{base} ({reason})"); return True
+def _cp_prev_delivered(rec):
+    return bool(rec.get("wake") or rec.get("gave_up") or (rec.get("bus") and not rec.get("tries")))   # bus with wake tries left is not delivered yet
 
-    for tid in ids or list(rows):
-        cells = rows.get(tid)
+
+def _cp_member_of(campaign, mem, j):
+    o = getattr(campaign, "owner", lambda jj, _m: _base(jj))(j, set(mem))
+    if o in mem: return o
+    return next((m for m in mem if j == m or j.startswith(m + "-") or j.startswith("split-" + m) or j.startswith(m + "-s")), o)
+
+
+def _cp_told(seen_all, t): return "to" in (seen_all.get(t) or {})   # a job already named alone (mark() records its delivery): the campaign does not name it again
+
+
+def _cp_listed(ctx, who):
+    """Jobs this notice still owes who: only the new ones when the last list reached them, the missed list plus the new ones when it did not."""
+    if who in ctx.prev_to:
+        if _cp_prev_delivered(ctx.prev_to[who]): return list(ctx.new)
+        keep = set(ctx.retry_mem) | set(ctx.new); return [m for m in ctx.mem if m in keep]
+    return list(ctx.new) or list(ctx.retry_mem)
+
+
+def _cp_summary(ctx, listed):
+    out = [f"campaign {ctx.cid} done: {len(ctx.mem)} job(s)" + (f", {len(listed)} new" if ctx.since else "")]
+    out += [ctx.member_line[m] for m in listed[:18] if m in ctx.member_line]
+    if len(listed) > 18: out.append(f"... and {len(listed) - 18} more: {', '.join(listed[18:])}")
+    return "\n".join(out[:20])
+
+
+def _cp_member_quiet(ctx, mid):
+    mi, t = ctx.infos.get(mid), ctx.runs.get(mid, mid)
+    if not mi or mi["verdict"] not in GOOD: return False
+    cells = ctx.rows.get(t) or []
+    if ctx.refill_camp and mi["verdict"] == "ok": return True
+    return batch.quiet(mi["verdict"], _rv(_base(t)), " ".join(str(c) for c in cells[4:]))
+
+
+def _cp_quiet_for(ctx, listed):
+    return bool(listed) and all(_cp_member_quiet(ctx, m) for m in listed) and not ctx.waits
+
+
+def _cp_campaign(st, tid, cells, base, cid, ep, info):
+    rows, seen_all, now, posted = st.rows, st.seen_all, st.now, st.posted
+    campaign = st.campaign
+    nk = re.sub(r'(?i)^asks?[-_ #]*', '', (cid or '').strip()).lower() or cid
+    ck = f"campaign:{nk}"
+    if nk in st.campaign_posted:
+        if nk in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); st.chain_skipped = True
+        return   # not delivered: left unmarked, so the retry still names it
+    prev = seen_all.get(ck) if isinstance(seen_all.get(ck), dict) else next((v for k, v in seen_all.items() if isinstance(k, str) and k.startswith("campaign:") and re.sub(r"(?i)^asks?[-_ #]*", "", k[9:].strip()).lower() == nk and isinstance(v, dict)), {})
+    since = (prev.get("at") or 0) - 60 if prev.get("verdict") in ("campaign-done", "campaign-part") else None   # rows are stamped to the minute; a part delivery still announced its list to the targets it reached
+    prev_to = {k: dict(v) for k, v in prev["to"].items() if isinstance(v, dict)} if isinstance(prev.get("to"), dict) else {}
+    if since and ep < since and all(_cp_prev_delivered(r) for r in prev_to.values()): return   # the campaign was announced after this job ended (a failed target still retries its missed list)
+    if nk not in st.waiting:
+        try: st.scan = st.scan or campaign.scan(ROOT); st.waiting[nk] = campaign.pending(cid, ROOT, *st.scan)   # read once per push: it took 113 s with a read per campaign
+        except FileNotFoundError: st.skipped.append(tid); return
+    if st.waiting[nk]: return   # wait for the last job of the campaign
+    if len(posted) >= MAX_POSTS: st.deferred += 1; return
+    try: mem = campaign.members(cid, ROOT, *st.scan)
+    except FileNotFoundError: st.skipped.append(tid); return
+    runs = {m: st.last.get(m, m) for m in mem}
+    if miss := [m for m in mem if runs[m] not in rows]:   # old member rows age out of the 6000-row tail, not the ledger
+        lastall = {_base(r.job_id): r for r in HOOKS["history"].rows(HOOKS["history"].status_file(ROOT)) if r.job_id != "-"}
+        for m in miss:
+            if r := lastall.get(m): runs[m] = r.job_id; rows[r.job_id] = list(r.cells)
+    infos = {m: st.landed_info(t, rows[t]) for m, t in runs.items() if t in rows}
+    prev_mem = set(prev.get("members") or ())
+    prev_jobs = set(prev.get("jobs") or ())
+    if not prev_mem and prev_jobs:
+        prev_mem = {_cp_member_of(campaign, mem, j) for j in prev_jobs}
+    prev_fin = set(prev.get("finals", prev_mem))
+    cand = mem if not since else [m for m, t in runs.items()
+        if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
+    new = [m for m in cand if not _cp_told(seen_all, runs.get(m, m))]
+    unsent_prev = [w for w, r in prev_to.items() if not _cp_prev_delivered(r)]
+    retry_mem = [m for m in mem if m in prev_mem]
+    if not new and not unsent_prev:
+        seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); st.chain_skipped = True; return
+    quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
+                asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]
+    if new and len(quiet) == len(new) and not unsent_prev:
+        for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
+        seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
+                        "finals": sorted(m for m in mem if infos.get(m))}
+        st.chain_skipped = True; return
+    member_line, member_tgt, bad = {}, {}, False
+    for mid in dict.fromkeys([*new, *retry_mem] if unsent_prev else new):
+        mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
+        if mi:
+            mb = "" if not mi.get("branch") or "no branch" in " ".join(mc[4:]) else f"lane/{runs.get(mid, mid)}-swarm"
+            member_line[mid] = _line(mid, {**mi, "branch": mb})
+        else: member_line[mid] = f"{mid} state={mc[3] if len(mc) > 3 else '?'}"
+        auto, failed_m = is_automated(mid), bool(mi and mi["verdict"] not in GOOD)
+        if failed_m:
+            s_m = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
+            if s_m and failscript_quiet(ROOT, s_m, now): auto = True
+        bad = bad or bool(mi and not auto and failed_m)
+        try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), st.live)
+        except FileNotFoundError: member_tgt[mid] = None
+    loud_camp = bool(bad) or any(LOUD_CAMP_RX.search(re.sub(r"(?i)\blog=\S*", "", l)) for l in member_line.values())
+    targets, seen_who = [], set()   # (who key in the seen record, target) per recipient
+    for mid in new[:18]:
+        tgt = member_tgt.get(mid)
+        if tgt and tgt["who"] not in seen_who:
+            seen_who.add(tgt["who"]); targets.append((tgt["who"], tgt))
+    for who in unsent_prev:   # a target the last notice never reached is retried here, whatever it asks for now
+        if who in seen_who: continue
+        try: tgt = _target(who, st.live)
+        except FileNotFoundError: tgt = None
+        if not tgt:
+            fwd = _config.successor(who)
+            tgt = {"who": fwd, "bus_to": fwd, "live_s": None} if mailboxes() is None or is_mailbox(fwd) else {"who": fwd, "bus_to": None, "live_s": fwd}
+        seen_who.add(who); targets.append((who, {**tgt, "who": who}))
+    ctx = _CampaignCtx()
+    ctx.rows, ctx.cid, ctx.mem, ctx.runs, ctx.infos = rows, cid, mem, runs, infos
+    ctx.prev_to, ctx.since, ctx.new, ctx.retry_mem, ctx.member_line = prev_to, since, new, retry_mem, member_line
+    refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
+    waits = waits_on(ROOT, tid, base) or any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
+    ctx.refill_camp, ctx.waits = refill_camp, waits
+    if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
+        targets.append((INTAKE_FALLBACK, {"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None}))
+    if not targets: st.skipped.append(f"{tid} (no mailbox)"); return
+    jobs = sorted(runs.values())
+    stamp = max((HOOKS["history"].row_stamp(rows[t])[0] or 0 for t in jobs if t in rows), default=0)
+    base_key = nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16]
+    record_done = {k: dict(v) for k, v in prev_to.items()}
+    ok_all, attempted = True, False
+    hold_s = float(settings.get("ops.campaign_hold_s") or 0)
+    for who, tgt in targets:
+        listed = _cp_listed(ctx, who)
+        if not listed: continue
+        prev_rec = prev_to.get(who) or {}
+        if not loud_camp and prev_rec and (prev_rec.get("wake") or prev_rec.get("bus") or prev_rec.get("gave_up")) and prev_rec.get("at") and now - float(prev_rec["at"]) < hold_s:
+            record_done[who] = dict(prev_rec)   # already told within the hold: the next notice carries the current totals
+            continue
+        if _cp_quiet_for(ctx, listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
+        # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
+        key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
+        td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
+        ok_all = _deliver(_cp_summary(ctx, listed), key, [tgt], td, now, loud_camp) and ok_all
+        attempted = True
+        record_done[who] = td.get(tgt["who"], td.get(who, {}))
+    if not attempted: return
+    if not ok_all:
+        if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in record_done.values()):
+            seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": record_done,
+                            "members": mem, "finals": sorted(m for m in mem if infos.get(m))}; _cp_save_seen(st)
+        st.campaign_posted.add(nk); st.failed.append(tid); return
+    seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": record_done,
+                    "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
+    for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked
+    _cp_save_seen(st); st.campaign_posted.add(nk); posted.append(nk)
+
+
+def _cp_job(st, tid, cells):
+    rows, seen_all, now = st.rows, st.seen_all, st.now
+    old = seen_all.get(tid)
+    if old is not None and not (isinstance(old, dict) and isinstance(old.get("to"), dict)): return
+    ep, _, _ = HOOKS["history"].row_stamp(cells)
+    if ep is None or now - ep > (DROP_CATCHUP_S if cells[3] in ("dropped", "reviewed") or tid.startswith(("rv-", "rv2-")) else CATCHUP_S): return
+    base, automated = _base(tid), is_automated(tid)
+    try: text, cid = _text_of(tid, base), st.campaign.brief_campaign(tid, ROOT) or st.campaign.brief_campaign(base, ROOT)
+    except FileNotFoundError: st.skipped.append(tid); return
+    quiet_fail = False
+    if cells[3].startswith("fail"):
+        s = failscript_note(ROOT, tid, text or brief_text_of(tid) or brief_text_of(base), now)
+        quiet_fail = bool(s) and failscript_quiet(ROOT, s, now) and not waits_on(ROOT, tid, base)
+    if not cid and tid.startswith(("rv-", "rv2-")) and base.split("-", 1)[1] in st.last: return   # the build's own completion woke the asker; a review with no build is a job of its own
+    if base in st.pending:
+        if chain_pending(tid) and st.landed_info(tid, cells):
+            seen_all[tid] = {"at": time.time(), "skipped": "retry-pending"}; st.chain_skipped = True
+        return
+    if (later := st.last.get(base, tid)) != tid and rows[later][3] != "dropped": return   # a later try posts its own line, unless it was dropped by hand
+    info = st.landed_info(tid, cells)
+    if not info: return
+    nobr = not info.get("branch") or "no branch" in " ".join(cells[4:])
+    log = cells[6] if len(cells) > 6 and cells[6] not in ("", "-") else ""
+    info = {**info, "branch": "" if nobr else f"lane/{tid}-swarm", "log": info.get("log") or log}
+    if cid:
+        _cp_campaign(st, tid, cells, base, cid, ep, info)
+        return
+    if len(st.posted) >= MAX_POSTS: st.deferred += 1; return
+    who = asker_of(tid, base, failed=info["verdict"] not in GOOD, automated=automated, text=text)
+    if info["verdict"] == "dropped" and _drop_quiet(cells, who):
+        seen_all[tid] = {"at": now, "verdict": "dropped"}; st.chain_skipped = True
+        return
+    tgt = _target(who, st.live) if who else None
+    if not tgt: _cp_drop_skip(st, base, text, automated); return
+    if info["verdict"] == "ok" and tgt["bus_to"] and not waits_on(ROOT, tid, base):
+        tgt = {**tgt, "live_s": None}   # bus row only: mailbox-watch batches the wake
+    done = old["to"] if isinstance(old, dict) and isinstance(old.get("to"), dict) else {}
+    if sent(tgt, done.get(tgt["who"], {})): return
+    if quiet_fail:
+        seen_all[tid] = {"at": now, "verdict": "failscript-quiet"}; st.chain_skipped = True; return
+    batch.add(st.held, tid, base, info, tgt, done, ep, _rv(base), " ".join(cells[4:]))
+
+
+def _cp_mark(st, items, done):
+    seen_all = st.seen_all
+    for t, _b, i, *_ in items:
+        seen_all[t] = {"at": time.time(), **{k: i[k] for k in ("verdict", "branch", "sha", "commits")}, "to": {k: dict(v) for k, v in done.items()}}
+        drop_on_done(ROOT, t)
+        for (r, mb), pend_items in list(PEND.items()):
+            if r == ROOT: pend_items.pop(t, None)
+    _cp_save_seen(st)
+
+
+def _completion_push(ids=None, now=None):
+    st = _cp_load(ids, now)
+    _cp_replay_pending(st)
+    for tid in st.ids or list(st.rows):
+        cells = st.rows.get(tid)
         if not cells: continue
-        old = seen_all.get(tid)
-        if old is not None and not (isinstance(old, dict) and isinstance(old.get("to"), dict)): continue
-        ep, _, _ = HOOKS["history"].row_stamp(cells)
-        if ep is None or now - ep > (DROP_CATCHUP_S if cells[3] in ("dropped", "reviewed") or tid.startswith(("rv-", "rv2-")) else CATCHUP_S): continue
-        base, automated = _base(tid), is_automated(tid)
-        try: text, cid = _text_of(tid, base), campaign.brief_campaign(tid, ROOT) or campaign.brief_campaign(base, ROOT)
-        except FileNotFoundError: skipped.append(tid); continue
-        quiet_fail = False
-        if cells[3].startswith("fail"):
-            s = failscript_note(ROOT, tid, text or brief_text_of(tid) or brief_text_of(base), now)
-            quiet_fail = bool(s) and failscript_quiet(ROOT, s, now) and not waits_on(ROOT, tid, base)
-        if not cid and tid.startswith(("rv-", "rv2-")) and base.split("-", 1)[1] in last: continue   # the build's own completion woke the asker; a review with no build is a job of its own
-        if base in pending:
-            if chain_pending(tid) and landed_info(tid, cells):
-                seen_all[tid] = {"at": time.time(), "skipped": "retry-pending"}; chain_skipped = True
-            continue
-        if (later := last.get(base, tid)) != tid and rows[later][3] != "dropped": continue   # a later try posts its own line, unless it was dropped by hand
-        info = landed_info(tid, cells)
-        if not info: continue
-        nobr = not info.get("branch") or "no branch" in " ".join(cells[4:])
-        log = cells[6] if len(cells) > 6 and cells[6] not in ("", "-") else ""
-        info = {**info, "branch": "" if nobr else f"lane/{tid}-swarm", "log": info.get("log") or log}
-        if cid:
-            nk = re.sub(r'(?i)^asks?[-_ #]*', '', (cid or '').strip()).lower() or cid
-            ck = f"campaign:{nk}"
-            if nk in campaign_posted:
-                if nk in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True
-                continue   # not delivered: left unmarked, so the retry still names it
-            prev = seen_all.get(ck) if isinstance(seen_all.get(ck), dict) else next((v for k, v in seen_all.items() if isinstance(k, str) and k.startswith("campaign:") and re.sub(r"(?i)^asks?[-_ #]*", "", k[9:].strip()).lower() == nk and isinstance(v, dict)), {})
-            since = (prev.get("at") or 0) - 60 if prev.get("verdict") in ("campaign-done", "campaign-part") else None   # rows are stamped to the minute; a part delivery still announced its list to the targets it reached
-            prev_to = {k: dict(v) for k, v in prev["to"].items() if isinstance(v, dict)} if isinstance(prev.get("to"), dict) else {}
-            def _prev_delivered(rec):
-                return bool(rec.get("wake") or rec.get("gave_up") or (rec.get("bus") and not rec.get("tries")))   # bus with wake tries left is not delivered yet
-            if since and ep < since and all(_prev_delivered(r) for r in prev_to.values()): continue   # the campaign was announced after this job ended (a failed target still retries its missed list)
-            if nk not in waiting:
-                try: scan = scan or campaign.scan(ROOT); waiting[nk] = campaign.pending(cid, ROOT, *scan)   # read once per push: it took 113 s with a read per campaign
-                except FileNotFoundError: skipped.append(tid); continue
-            if waiting[nk]: continue   # wait for the last job of the campaign
-            if len(posted) >= MAX_POSTS: deferred += 1; continue
-            try: mem = campaign.members(cid, ROOT, *scan)
-            except FileNotFoundError: skipped.append(tid); continue
-            runs = {m: last.get(m, m) for m in mem}
-            if miss := [m for m in mem if runs[m] not in rows]:   # old member rows age out of the 6000-row tail, not the ledger
-                lastall = {_base(r.job_id): r for r in HOOKS["history"].rows(HOOKS["history"].status_file(ROOT)) if r.job_id != "-"}
-                for m in miss:
-                    if r := lastall.get(m): runs[m] = r.job_id; rows[r.job_id] = list(r.cells)
-            infos = {m: landed_info(t, rows[t]) for m, t in runs.items() if t in rows}
-            prev_mem = set(prev.get("members") or ())
-            prev_jobs = set(prev.get("jobs") or ())
-            if not prev_mem and prev_jobs:
-                def _member_of(j):
-                    o = getattr(campaign, "owner", lambda jj, _m: _base(jj))(j, set(mem))
-                    if o in mem: return o
-                    return next((m for m in mem if j == m or j.startswith(m + "-") or j.startswith("split-" + m) or j.startswith(m + "-s")), o)
-                prev_mem = {_member_of(j) for j in prev_jobs}
-            prev_fin = set(prev.get("finals", prev_mem))
-            told = lambda t: "to" in (seen_all.get(t) or {})   # a job already named alone (mark() records its delivery): the campaign does not name it again
-            cand = mem if not since else [m for m, t in runs.items()
-                if m not in prev_mem or (infos.get(m) and (m not in prev_fin or (t not in prev_jobs and t not in seen_all and (HOOKS["history"].row_stamp(rows[t])[0] or 0) >= since)))]
-            new = [m for m in cand if not told(runs.get(m, m))]
-            unsent_prev = [w for w, r in prev_to.items() if not _prev_delivered(r)]
-            retry_mem = [m for m in mem if m in prev_mem]
-            if not new and not unsent_prev:
-                seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); chain_skipped = True; continue
-            quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
-                        asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]
-            if new and len(quiet) == len(new) and not unsent_prev:
-                for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
-                seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
-                                "finals": sorted(m for m in mem if infos.get(m))}
-                chain_skipped = True; continue
-            member_line, member_tgt, bad = {}, {}, False
-            for mid in dict.fromkeys([*new, *retry_mem] if unsent_prev else new):
-                mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
-                if mi:
-                    mb = "" if not mi.get("branch") or "no branch" in " ".join(mc[4:]) else f"lane/{runs.get(mid, mid)}-swarm"
-                    member_line[mid] = _line(mid, {**mi, "branch": mb})
-                else: member_line[mid] = f"{mid} state={mc[3] if len(mc) > 3 else '?'}"
-                auto, failed_m = is_automated(mid), bool(mi and mi["verdict"] not in GOOD)
-                if failed_m:
-                    s_m = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
-                    if s_m and failscript_quiet(ROOT, s_m, now): auto = True
-                bad = bad or bool(mi and not auto and failed_m)
-                try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
-                except FileNotFoundError: member_tgt[mid] = None
-            loud_camp = bool(bad) or any(LOUD_CAMP_RX.search(re.sub(r"(?i)\blog=\S*", "", l)) for l in member_line.values())
-            targets, seen_who = [], set()   # (who key in the seen record, target) per recipient
-            for mid in new[:18]:
-                tgt = member_tgt.get(mid)
-                if tgt and tgt["who"] not in seen_who:
-                    seen_who.add(tgt["who"]); targets.append((tgt["who"], tgt))
-            for who in unsent_prev:   # a target the last notice never reached is retried here, whatever it asks for now
-                if who in seen_who: continue
-                try: tgt = _target(who, live)
-                except FileNotFoundError: tgt = None
-                if not tgt:
-                    fwd = _config.successor(who)
-                    tgt = {"who": fwd, "bus_to": fwd, "live_s": None} if mailboxes() is None or is_mailbox(fwd) else {"who": fwd, "bus_to": None, "live_s": fwd}
-                seen_who.add(who); targets.append((who, {**tgt, "who": who}))
-            def _listed(who):
-                """Jobs this notice still owes who: only the new ones when the last list reached them, the missed list plus the new ones when it did not."""
-                if who in prev_to:
-                    if _prev_delivered(prev_to[who]): return list(new)
-                    keep = set(retry_mem) | set(new); return [m for m in mem if m in keep]
-                return list(new) or list(retry_mem)
-            def _summary(listed):
-                out = [f"campaign {cid} done: {len(mem)} job(s)" + (f", {len(listed)} new" if since else "")]
-                out += [member_line[m] for m in listed[:18] if m in member_line]
-                if len(listed) > 18: out.append(f"... and {len(listed) - 18} more: {', '.join(listed[18:])}")
-                return "\n".join(out[:20])
-            refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
-            def _member_quiet(mid):
-                mi, t = infos.get(mid), runs.get(mid, mid)
-                if not mi or mi["verdict"] not in GOOD: return False
-                cells = rows.get(t) or []
-                if refill_camp and mi["verdict"] == "ok": return True
-                return batch.quiet(mi["verdict"], _rv(_base(t)), " ".join(str(c) for c in cells[4:]))
-            waits = waits_on(ROOT, tid, base) or any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
-            def _quiet_for(listed):
-                return bool(listed) and all(_member_quiet(m) for m in listed) and not waits
-            if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
-                targets.append((INTAKE_FALLBACK, {"who": INTAKE_FALLBACK, "bus_to": INTAKE_FALLBACK, "live_s": None}))
-            if not targets: skipped.append(f"{tid} (no mailbox)"); continue
-            jobs = sorted(runs.values())
-            stamp = max((HOOKS["history"].row_stamp(rows[t])[0] or 0 for t in jobs if t in rows), default=0)
-            base_key = nk + "-" + hashlib.sha1((nk + "|" + ",".join(jobs)).encode()).hexdigest()[:16]
-            record_done = {k: dict(v) for k, v in prev_to.items()}
-            ok_all, attempted = True, False
-            hold_s = float(settings.get("ops.campaign_hold_s") or 0)
-            for who, tgt in targets:
-                listed = _listed(who)
-                if not listed: continue
-                prev_rec = prev_to.get(who) or {}
-                if not loud_camp and prev_rec and (prev_rec.get("wake") or prev_rec.get("bus") or prev_rec.get("gave_up")) and prev_rec.get("at") and now - float(prev_rec["at"]) < hold_s:
-                    record_done[who] = dict(prev_rec)   # already told within the hold: the next notice carries the current totals
-                    continue
-                if _quiet_for(listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
-                # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
-                key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
-                td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
-                ok_all = _deliver(_summary(listed), key, [tgt], td, now, loud_camp) and ok_all
-                attempted = True
-                record_done[who] = td.get(tgt["who"], td.get(who, {}))
-            if not attempted: continue
-            if not ok_all:
-                if any(r.get("bus") or r.get("wake") or r.get("gave_up") or r.get("tries") for r in record_done.values()):
-                    seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": record_done,
-                                    "members": mem, "finals": sorted(m for m in mem if infos.get(m))}; save_seen()
-                campaign_posted.add(nk); failed.append(tid); continue
-            seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": record_done,
-                            "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
-            for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked
-            save_seen(); campaign_posted.add(nk); posted.append(nk); continue
-        if len(posted) >= MAX_POSTS: deferred += 1; continue
-        who = asker_of(tid, base, failed=info["verdict"] not in GOOD, automated=automated, text=text)
-        if info["verdict"] == "dropped" and _drop_quiet(cells, who):
-            seen_all[tid] = {"at": now, "verdict": "dropped"}; chain_skipped = True
-            continue
-        tgt = _target(who, live) if who else None
-        if not tgt: drop_skip(tid, base, text, automated); continue
-        if info["verdict"] == "ok" and tgt["bus_to"] and not waits_on(ROOT, tid, base):
-            tgt = {**tgt, "live_s": None}   # bus row only: mailbox-watch batches the wake
-        done = old["to"] if isinstance(old, dict) and isinstance(old.get("to"), dict) else {}
-        if sent(tgt, done.get(tgt["who"], {})): continue
-        if quiet_fail:
-            seen_all[tid] = {"at": now, "verdict": "failscript-quiet"}; chain_skipped = True; continue
-        batch.add(held, tid, base, info, tgt, done, ep, _rv(base), " ".join(cells[4:]))
-    def mark(items, done):
-        for t, _b, i, *_ in items:
-            seen_all[t] = {"at": time.time(), **{k: i[k] for k in ("verdict", "branch", "sha", "commits")}, "to": {k: dict(v) for k, v in done.items()}}
-            drop_on_done(ROOT, t)
-            for (r, mb), pend_items in list(PEND.items()):
-                if r == ROOT: pend_items.pop(t, None)
-        save_seen()
-    deferred += batch.flush(ROOT, held, now, room=MAX_POSTS - len(posted), send=_deliver, mark=mark, line=_line, mailbox_of=mailbox_of, by_of=by_of, posted=posted, failed=failed,
+        _cp_job(st, tid, cells)
+    st.deferred += batch.flush(ROOT, st.held, st.now, room=MAX_POSTS - len(st.posted), send=_deliver, mark=lambda items, done: _cp_mark(st, items, done), line=_line, mailbox_of=mailbox_of, by_of=by_of, posted=st.posted, failed=st.failed,
                             needs=lambda who, tids: any(waits_on(ROOT, t, _base(t)) for t in tids), pend=PEND,
                             quiet=lambda i: _drop_quiet_entry(i))
-    if chain_skipped or stale: save_seen()
+    if st.chain_skipped or st.stale: _cp_save_seen(st)
     nudge_mod = HOOKS["nudge"]
     if not notice_blocked([nudge_mod.CRSS], strict=True):   # job end: wake a failed job's repo owner now, not in 2 h
-        try: nudge_mod.wake_failures(live, nudge_mod.parked_names(), now)
+        try: nudge_mod.wake_failures(st.live, nudge_mod.parked_names(), st.now)
         except Exception: pass
-    return f"pushed {len(posted)}: {', '.join(sorted(posted))}" + (f"; no mailbox {', '.join(sorted(skipped))}" if skipped else "") + (f"; post failed, retry later {', '.join(sorted(failed))}" if failed else "") + (f"; {deferred} deferred to the next tick" if deferred else "")
-
+    return f"pushed {len(st.posted)}: {', '.join(sorted(st.posted))}" + (f"; no mailbox {', '.join(sorted(st.skipped))}" if st.skipped else "") + (f"; post failed, retry later {', '.join(sorted(st.failed))}" if st.failed else "") + (f"; {st.deferred} deferred to the next tick" if st.deferred else "")
 
 def wait_rows(root, ids, place_of):
     """swarm wait --json: one object per job, keys id, state (final STATUS state, or queued/running/parked), lane, verdict ("" while unfinished)."""

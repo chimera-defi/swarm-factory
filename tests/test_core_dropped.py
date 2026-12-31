@@ -376,6 +376,32 @@ def test_a_test_failure_on_main_does_not_count_as_the_work_landed(swarm_stack, t
     assert rows[0]["class"] == "LOST"
 
 
+@pytest.mark.parametrize("reason,cls", [
+    ("superseded: its port merged to master", "replaced-landed"),
+    ("rejected: fixed upstream on main, nothing left", "replaced-landed"),
+    ("rejected: already landed elsewhere on main", "replaced-landed"),
+    ("drop: duplicate of landed work on main", "replaced-landed"),
+    ("superseded: main got it in abc1234", "replaced-landed"),
+    ("rejected: covered by its port on main", "replaced-landed"),
+    ("rejected: ported already, on main", "replaced-landed"),
+    ("drop: redo unnecessary: on main", "replaced-landed"),
+    ("rejected: fix cannot be merged on main yet", "LOST"),
+    ("rejected: merged never on main", "LOST"),
+    ("rejected: branch not merged to master", "LOST"),
+    ("rejected: nothing merged to master", "LOST"),
+    ("rejected: no work landed upstream on main", "LOST"),
+    ("rejected: nothing is carried already into main", "LOST"),
+])
+def test_an_on_main_claim_with_words_between_still_closes_and_negations_do_not(swarm_stack, tmp_path, reason, cls):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "fx-closeout-1229", repo)
+    (root / "dropped.tsv").write_text(f"lane/fx-closeout-1229-swarm\t{reason}\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    rows = classify_dropped(root, cache={})
+    assert rows[0]["class"] == cls
+
+
 def test_one_dropped_job_is_counted_once():
     from swarm.core import dropped
     rows = [{"class": "LOST", "branch": "lane/a-swarm", "brief": "a"}, {"class": "LOST", "branch": "lane/a-swarm"}, {"class": "LOST", "branch": "lane/b-swarm"}]

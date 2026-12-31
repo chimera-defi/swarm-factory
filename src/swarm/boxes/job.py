@@ -692,6 +692,16 @@ def _merge_group_refs(dst, src, skip):
         if src.get(key) and key not in dst: dst[key] = src[key]
 
 
+def _reset_base_of(spec, attach, cur_att, st, tid=""):
+    """A member's box reset base: its own start commit when its worktree branched off a prior job's branch (a -cont/-retry resume),
+    else the group's boot base as before; the primary and a resumed member keep the old base."""
+    stx = attach["run"] if cur_att else st
+    if cur_att or str(spec.get("id") or "") == str(tid or ""): return stx.get("base") or st.get("head")
+    base = stx.get("base") or st.get("head")
+    start = ((spec.get("task") or {}).get("start")) or ""
+    return start if start and start != base else base
+
+
 def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None,
               collect_patch=True, lane_refs=None, snapshot=None, before_run=None, routing_cfg=None, transcript=None, on_result=None, public_only=False, key_b64=None,
               attach=None, on_start=None):
@@ -750,8 +760,9 @@ def run_group(did, tid, tree_path, jobs, timeout, paths="", backend=None, branch
             member_on_start = (lambda st_, mid=ids[n]: on_start(st_, mid)) if on_start and not cur_att and detach else None
             rc, log, patch, files, refs = _run_box_job(b, did, run_st, ids[n], tree_path, spec["cmd"], spec.get("collect", ""),
                                                         secs, branches=branches, env=env, collect_patch=collect_patch,
-                                                        lane_refs=one_refs, before_run=br, attach=cur_att, on_start=member_on_start,
-                                                        include_setup=include_setup and i == 0, reset_base=(attach["run"] if cur_att else st).get("base") or st["head"], cleanup=False,
+                                            lane_refs=one_refs, before_run=br, attach=cur_att, on_start=member_on_start,
+                                            include_setup=include_setup and i == 0,
+                                            reset_base=_reset_base_of(spec, attach, cur_att, st, tid), cleanup=False,
                                                         routing_cfg=routing_cfg, transcript=transcript if n == main else None, key_b64=key_b64 if i == 0 else None)
             _merge_group_refs(lane_refs, refs, skip)
             done[n] = {"id": ids[n], "branch": branch, "rc": rc, "log": log, "patch": patch, "files": files, "refs": refs}

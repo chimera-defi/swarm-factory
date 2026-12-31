@@ -19,6 +19,84 @@ def test_box_test_stack_writes_proof_numstats_in_its_temp_root(swarm_stack, tmp_
     assert proof.ROOT == st.root and proof._stats_file(str(tmp_path / "repo")).is_relative_to(st.root / "numstats")
 
 
+def test_a_retry_suffixed_brief_joins_the_box_group_and_shares_one_setup(swarm_stack, tmp_path, monkeypatch):
+    """Chain-suffixed jobs (-cont/-retry reruns of a failed job) are same-project briefs too: they share the box setup."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "rc-one", repo, "Make one.txt RCONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "rc-two-cont", repo, "Make two.txt RCTWO.", extra="review: none\n", age=110)
+
+    boots = {"n": 0}
+    real_boot = job._boot
+
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "RCONE" in prompt: return "echo one > one.txt; echo VERDICT: land"
+        if "RCTWO" in prompt: return "echo two > two.txt; echo VERDICT: land"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+
+    state, detail = _drive(st, r, worker, "rc-one")
+
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served the retry-suffixed member too"
+    assert (st.root / "done" / "rc-one.md").exists() and (st.root / "done" / "rc-two-cont.md").exists()
+    assert git(repo, "show", "lane/rc-one-swarm:one.txt") == "one\n"
+    assert git(repo, "show", "lane/rc-two-cont-swarm:two.txt") == "two\n"
+
+
+def test_a_retry_member_with_a_prior_failed_branch_patch_applies(swarm_stack, tmp_path, monkeypatch):
+    """A -cont member resumes its predecessor's branch: the box resets it to that branch tip, not the group boot head, so its patch applies."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "seed.txt").write_text("a\nb\nc\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "base")
+    git(repo, "checkout", "-qb", "lane/rc-two-swarm"); (repo / "seed.txt").write_text("A\nb\nc\n")
+    git(repo, "add", "-A"); git(repo, "commit", "-qm", "prior failed work"); git(repo, "checkout", "-q", "main")
+
+    put_brief(st.root / "queue", "rc-one", repo, "Make one.txt RCONE.", extra="review: none\n", age=120)
+    put_brief(st.root / "queue", "rc-two-cont", repo, "Make two.txt RCTWO.", extra="review: none\n", age=110)
+
+    boots = {"n": 0}
+    real_boot = job._boot
+
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "RCONE" in prompt: return "echo one > one.txt; echo VERDICT: land"
+        if "RCTWO" in prompt: return "head -n1 seed.txt > two.txt; echo VERDICT: land"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+
+    state, detail = _drive(st, r, worker, "rc-one")
+
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served the retry member too"
+    assert (st.root / "done" / "rc-one.md").exists() and (st.root / "done" / "rc-two-cont.md").exists()
+    assert git(repo, "show", "lane/rc-one-swarm:one.txt") == "one\n"
+    assert git(repo, "show", "lane/rc-two-cont-swarm:two.txt") == "A\n"
+    assert git(repo, "show", "lane/rc-two-cont-swarm:seed.txt") == "A\nb\nc\n", "the retry resumed its predecessor's branch"
+    assert not any("fail box-patch" in c for row in rows_for(r, "rc-two-cont") for c in row), rows_for(r, "rc-two-cont")
+
+
 def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})

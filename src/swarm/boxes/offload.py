@@ -1028,7 +1028,8 @@ def _offload_job(lane, task, tree, brief, limit, fresh=False):
         if att: t2["_attach"] = att
         head = _run.git(tree[1], "rev-parse", "HEAD"); t_box = att["t0"] if att else time.time(); group_done = False
         try:
-            found = providers.load()[0]; r = sandbox_once(lane, t2, tree, log, fresh, timeout=limit, only=[n for n in provider_names() if n not in found or found[n].OFFLOAD], **({"login": login} if login else {}), branches=_run.box_branches(brief, tree[1], strict=_run.base(task["id"]).startswith("rv")))
+            found = providers.load()[0]; member_branches = [gt["tree"][2] for gt in (same_base if claimed else ()) if gt.get("tree") and gt["tree"][2] and gt["tree"][2] != tree[2]]
+            r = sandbox_once(lane, t2, tree, log, fresh, timeout=limit, only=[n for n in provider_names() if n not in found or found[n].OFFLOAD], **({"login": login} if login else {}), branches=list(dict.fromkeys([*_run.box_branches(brief, tree[1], strict=_run.base(task["id"]).startswith("rv")), *member_branches])))
         finally:
             box_text = _run.log_text(log)
             if not pools.STOPPING[0]: BOXED.pop(task["id"], None)

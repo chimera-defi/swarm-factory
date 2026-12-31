@@ -25,11 +25,15 @@ _COLLISION_SUFFIX = re.compile(r"^(.*\d)-?[a-z]$")
 _HEX = re.compile(r"(?=[0-9a-f]*\d)[0-9a-f]{7,40}")
 _MERGED = re.compile(r"\b(?:merged|landed)(?: as| at| in)? (" + _HEX.pattern + r")\b")
 _NEGATED = re.compile(r"(?i)(?:\b(?:not|never|be|cannot)|n['’]t)(?:\s+\w+){0,2}\s+$")
+_NEG_WORD = r"(?:not|never|no|none|nothing|neither|nor|without|nowhere|cannot|can['’]t|won['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|hasn['’]t|haven['’]t|didn['’]t|doesn['’]t|don['’]t)"
+_ON_MAIN_PRE = re.compile(r"(?i)\b" + _NEG_WORD + r"\b(?:\s+[^\s.;,:]+){0,3}\s*$")
 _ON_MAIN = re.compile(
-    r"(?i)\b(?:already\s+)?(?:landed|merged|ported|fixed|present|carried|reworked)\s+(?:on|in|into)\s+(?:main|master)\b"
+    r"(?i)\b(?:already\s+)?(?:landed|merged|ported|fixed|present|carried|reworked|covered)\b(?:\s+(?![^\s]*\b" + _NEG_WORD + r"\b)\S+){0,3}?\s+(?:on|in|into|to)\s+(?:main|master)\b"
     r"|\b(?:is|are|was|were|already)\s+(?:already\s+)?(?:on|in)\s+(?:main|master)\b"
     r"|\b(?:main|master)\s+(?:already\s+)?(?:has|keeps|carries|contains|holds|lends)\b"
+    r"|\b(?:main|master)\s+(?:already\s+)?(?:got|received|took|merged|landed|fixed|ported)\s+(?:it|this|the|that|these|those|them|its|her|his|our|their|all|every)\b"
     r"|\bon\s+(?:main|master)\s*:"
+    r"|:\s*on\s+(?:main|master)\s*$"
 )
 _NEG_MAIN = re.compile(
     r"(?i)\b(?:has|keeps|carries|contains|holds|lends)\s+(?:no|none|nothing|not|never)\b"
@@ -239,7 +243,7 @@ def _on_main_hit(reason):
     t = reason or ""
     negs = list(_NEG_MAIN.finditer(t))
     for m in _ON_MAIN.finditer(t):
-        if _NEGATED.search(t[: m.start()]):
+        if _NEGATED.search(t[: m.start()]) or _ON_MAIN_PRE.search(t[: m.start()]):
             continue
         a, b = m.span()
         if any(n.start() < b and n.end() > a for n in negs):
