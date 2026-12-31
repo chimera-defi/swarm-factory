@@ -104,6 +104,71 @@ def _read_status():
     try: return _history.status_file(_T["ROOT"]).read_text()
     except OSError: return ""
 
+_CLAUDE_CACHE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS file (path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, ino INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS record (path TEXT NOT NULL, line_no INTEGER NOT NULL, dedup TEXT NOT NULL, day TEXT, model TEXT, ts REAL,
+  input_tokens INTEGER, output_tokens INTEGER, cache_read INTEGER, cache_write INTEGER, explicit_cost REAL,
+  cwd TEXT, project TEXT, session TEXT, message TEXT, PRIMARY KEY (path, line_no));
+"""
+_CLAUDE_RECORD_COLS = ("path", "line_no", "dedup", "day", "model", "ts", "input_tokens", "output_tokens", "cache_read", "cache_write", "explicit_cost", "cwd", "project", "session", "message")
+
+
+def _claude_records_cached(root, max_age_d=None, keys=None):
+    """_claude_records for the ingest root, re-parsing only transcript files whose mtime/size/inode changed.
+
+    The cache is derived data in the swarm root: token fields are stored raw and prices are applied when records are read,
+    so a price-table edit does not invalidate unchanged transcripts. A missing or unreadable cache falls back to the direct scan.
+    """
+    root = pathlib.Path(root)
+    pdir = _tp._claude_projects()
+    if not pdir or not pathlib.Path(pdir).is_dir(): return []
+    pp = pathlib.Path(pdir); scan_rates = {}
+    files = list(_tp._claude_files(pp, max_age_d))
+    keys = [keys] if isinstance(keys, str) else (keys or []); keys = [str(k).lower() for k in keys if k]
+    try:
+        cache = sqlite3.connect(root / ".claude_records_cache.db")
+        try:
+            cache.executescript(_CLAUDE_CACHE_SCHEMA)
+            known = {p: tuple(v) for p, *v in cache.execute("SELECT path, mtime_ns, size, ino FROM file")}
+            for f, st in files:
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                if known.get(str(f)) == sig: continue
+                entries = _tp._claude_file_records(f, pp, st, scan_rates)
+                cache.execute("DELETE FROM record WHERE path=?", (str(f),))
+                cache.executemany(f"INSERT INTO record ({', '.join(_CLAUDE_RECORD_COLS)}) VALUES ({','.join('?' * len(_CLAUDE_RECORD_COLS))})",
+                    [(str(f), line, json.dumps(key, separators=(",", ":")), r["day"], r["model"], r["ts"], r["input_tokens"], r["output_tokens"],
+                      r["cache_read"], r["cache_write"], explicit, r["cwd"], r["project"], r["session"], r["message"])
+                     for key, line, r, explicit in entries])
+                cache.execute("INSERT OR REPLACE INTO file (path, mtime_ns, size, ino) VALUES (?,?,?,?)", (str(f), *sig))
+            old = dt.datetime.now(dt.timezone.utc).timestamp() - 30 * 86400
+            gone = [p for p in known if not pathlib.Path(p).exists()]
+            for p in gone:
+                cache.execute("DELETE FROM file WHERE path=?", (p,)); cache.execute("DELETE FROM record WHERE path=?", (p,))
+            cache.execute("DELETE FROM record WHERE path IN (SELECT path FROM file WHERE mtime_ns<?)", (int(old * 1e9),))
+            cache.execute("DELETE FROM file WHERE mtime_ns<?", (int(old * 1e9),))
+            wanted = [str(f) for f, _st in files if not keys or any(k in str(f).lower() for k in keys)]
+            rows = []
+            for i in range(0, len(wanted), 500):
+                part = wanted[i:i + 500]
+                if part: rows += cache.execute(f"SELECT {', '.join(_CLAUDE_RECORD_COLS)} FROM record WHERE path IN ({','.join('?' * len(part))}) ORDER BY path, line_no", part).fetchall()
+            cache.commit()
+        finally:
+            cache.close()
+    except (OSError, sqlite3.Error):
+        return _tp._claude_records(max_age_d=max_age_d, keys=keys)
+    by_path = collections.defaultdict(list)
+    for row in rows: by_path[row[0]].append(row)
+    out, seen, rates = [], set(), {}
+    for path in wanted:
+        for _p, _line, dedup, day, model, ts, tin, tout, cr, cw, explicit, cwd, project, session, message in by_path.get(path, []):
+            if dedup in seen: continue
+            seen.add(dedup)
+            out.append(dict(day=day, model=model, ts=ts, input_tokens=tin, output_tokens=tout, cache_read=cr, cache_write=cw,
+                            cost_usd=_tp._claude_cost(model, tin, tout, cw, cr, explicit or 0.0, rates), cwd=cwd, path=path,
+                            project=project, session=session, message=message))
+    return out
+
+
 def _tlog(ts, lane, job, msg):
     try:
         with open(_T["ROOT"] / "TELEMETRY.log", "a") as fh: fh.write(f"{_tp.iso(ts)}\t{lane}\t{job}\t{msg}\n")
@@ -686,25 +751,51 @@ def _stamp_start(rec):
     try: return dt.datetime.fromtimestamp(float(rec.get("started")), dt.timezone.utc)
     except (TypeError, ValueError, AttributeError): return None
 
+def _scan_sig(path):
+    try:
+        st = pathlib.Path(path).stat()
+        return [st.st_mtime_ns, st.st_size, st.st_ino]
+    except OSError:
+        return None
+
+
 def backfill_stamps(con, cut):
     """NULL-only fill of the stage stamps from the job's own settings record when ingest missed it."""
-    root = _T["ROOT"]; n = 0; reads = []
-    for rid, job, lane, ended in con.execute("SELECT id, job, lane, ended FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
-        try:
-            rec = json.loads((pathlib.Path(root) / "out" / f"{job}.{lane}.json").read_text())
-        except (OSError, ValueError):
-            continue
-        vals = {k: rec.get(k) for k in ("first_edit_ts", "tests_started", "tests_ended") if rec.get(k) is not None}
-        st0 = _stamp_start(rec)
-        try: en_r = _epoch(ended) if ended else None
-        except ValueError: en_r = None
-        if not ended or en_r is None: en_r = False   # no parsable end: the window cannot be bounded, stamp nothing
-        if not vals.get("first_edit_ts") and st0 is not None and en_r is not False and (ts := _tp.session_edit_ts(job, lane, st0, en_r, root=root)):
-            vals["first_edit_ts"] = ts
-        if vals: reads.append((rid, vals))
-    for rid, vals in reads:
-        n += enrich(con, rid, vals, "settings file")
-    con.commit()
+    root = pathlib.Path(_T["ROOT"]); n = 0; reads = []
+    try:
+        cache = sqlite3.connect(root / ".stamp_scan_cache.db")
+        cache.execute("CREATE TABLE IF NOT EXISTS scan (id TEXT PRIMARY KEY, sig TEXT NOT NULL)")
+        seen = dict(cache.execute("SELECT id, sig FROM scan").fetchall())
+    except (OSError, sqlite3.Error):
+        cache, seen = None, {}
+    try:
+        code_sig = [str(_scan_sig(pathlib.Path(__file__))), str(_scan_sig(pathlib.Path(_tp.__file__)))]
+        scanned = []
+        for rid, job, lane, ended in con.execute("SELECT id, job, lane, ended FROM jobs WHERE ended>=? AND (first_edit_ts IS NULL OR tests_started IS NULL OR tests_ended IS NULL)", (cut,)).fetchall():
+            settings_p = root / "out" / f"{job}.{lane}.json"; session_p = root / "out" / f"{job}.{lane}.session.json"
+            sig = json.dumps([code_sig, _scan_sig(settings_p), _scan_sig(session_p)], separators=(",", ":"))
+            if seen.get(rid) == sig: continue
+            try:
+                rec = json.loads(settings_p.read_text())
+            except (OSError, ValueError):
+                scanned.append((sig, rid)); continue
+            vals = {k: rec.get(k) for k in ("first_edit_ts", "tests_started", "tests_ended") if rec.get(k) is not None}
+            st0 = _stamp_start(rec)
+            try: en_r = _epoch(ended) if ended else None
+            except ValueError: en_r = None
+            if not ended or en_r is None: en_r = False   # no parsable end: the window cannot be bounded, stamp nothing
+            if not vals.get("first_edit_ts") and st0 is not None and en_r is not False and (ts := _tp.session_edit_ts(job, lane, st0, en_r, root=root)):
+                vals["first_edit_ts"] = ts
+            if vals: reads.append((rid, vals))
+            scanned.append((sig, rid))
+        for rid, vals in reads:
+            n += enrich(con, rid, vals, "settings file")
+        con.commit()
+        if cache is not None:
+            cache.executemany("INSERT OR REPLACE INTO scan (sig, id) VALUES (?,?)", scanned)
+            cache.commit()
+    finally:
+        if cache is not None: cache.close()
     return n
 
 
@@ -774,17 +865,29 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         cx_files = _tp.codex_rollout_files(home=cx_homes)   # one scan per pass, not one per codex job
     job_cwd, _cr = {}, []
     def claude_recs():
-        if not _cr: _cr.append(_tp._claude_records(max_age_d=hours / 24 + 1))
+        if not _cr: _cr.append(_claude_records_cached(root, max_age_d=hours / 24 + 1))
         return _cr[0]
     try:
         _T["sync_lanes"](con, lanes, now); con.commit()
         claimed, used = _claimed(con), set()   # used: a row stands for one STATUS end, so a retry 2 minutes later is its own attempt
+        near_cols = "id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls, ok, success, fail_cause"
+        near_cut = _tp.iso(now - dt.timedelta(seconds=hours * 3600 + 300))
+        near_ix = collections.defaultdict(list)
+        for r in con.execute(f"SELECT {near_cols}, job, lane, strftime('%s', ended) FROM jobs WHERE ended>=?", (near_cut,)).fetchall():
+            near_ix[(r[-3], r[-2])].append((r[:17], float(r[-1] or 0)))
+        def near_rows(job, lane, t):
+            x = t.timestamp()
+            rows = [(r, abs(ep - x)) for r, ep in near_ix.get((job, lane), []) if abs(ep - x) <= 120]
+            return [r for r, _d in sorted(rows, key=lambda z: z[1])]
+        def remember_near(sid, job, lane):
+            r = con.execute(f"SELECT {near_cols}, job, lane, strftime('%s', ended) FROM jobs WHERE id=?", (sid,)).fetchone()
+            if r: near_ix[(r[-3], r[-2])].append((r[:17], float(r[-1] or 0)))
         def record(own, st, t, lane, job, e, det, dur, sn, nxt):
             mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
             if e in _TOKEN_ONLY_EVENTS and not mm and not any((root / "out" / f"{job}.{lane}{suf}").exists() for suf in (".log", ".box.log")): return
             ts = _tp.iso(t)
             L0 = lanes.get(lane)
-            near = con.execute("SELECT id, session_ids, gen_s, tok_output, tok_cache_read, tok_reasoning, model_res, base_sha, head_sha, mem_peak_kb, cpu_s, box_mem_peak_kb, box_cpu_s, tool_calls, ok, success, fail_cause FROM jobs WHERE job=? AND lane=? AND abs(strftime('%s', ended)-strftime('%s', ?))<=120 ORDER BY abs(strftime('%s', ended)-strftime('%s', ?))", (job, lane, ts, ts)).fetchall()
+            near = near_rows(job, lane, t)
             row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
             if row:
                 used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
@@ -863,7 +966,8 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
                 con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason, codemode, spotlight) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                             (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge", "codemode", "spotlight") else rec.get(c) for c in js_cols)))
             fill(con, lanes, [sid], rec, live=True)
-            enrich(con, sid, _merge_vals(sv, bv, cv, ov)); con.commit()   # every source is read: a partial one never hides the rest
+            enrich(con, sid, _merge_vals(sv, bv, cv, ov)); remember_near(sid, job, lane)
+            con.commit()   # every source is read: a partial one never hides the rest
         for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
             try:
                 for attempt in range(2):   # one busy-timeout expiry is retried; the row is not dropped for a passing writer
@@ -887,9 +991,9 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         stamp = root / ".claude_usage_ts"   # the day/model table is rebuilt at most hourly: a scan reads recent multi-GB transcripts (~20 s)
         if has_claude and not (stamp.exists() and _time.time() - stamp.stat().st_mtime < 3600):
             cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
-            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3)])
+            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3, records=_claude_records_cached(root, max_age_d=4))])
             con.commit()
-            prows, psess = _tp.claude_usage_proj()   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
+            prows, psess = _tp.claude_usage_proj(records=_claude_records_cached(root, max_age_d=2))   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
             cp_cols = ("day", "project", *cu_cols[1:])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
             con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
@@ -921,6 +1025,7 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         except Exception: pass
         try: fill_after_lands(con, _T["ROOT"])
         except Exception: pass
+        _T["lp"].copied_cache_flush()
         con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
         try:
             if TOKEN_USAGE:

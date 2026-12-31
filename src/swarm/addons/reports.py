@@ -609,6 +609,32 @@ def _meter_history(root, conf, route, nts):
         if not used: continue
         out[lane].append(dict(at=float(m["at"]), used=used, resets=dict(m.get("resets") or {}),
                               plan=pm.group(1) if pm else "", line=line))
+    browser = {str((L or {}).get("gateway") or name).lower(): name for name, L in lanes.items()
+               if isinstance(L, dict) and L.get("meter") == "browser"}
+    if browser:
+        try: usage = (pathlib.Path(root) / "POOL_USAGE.tsv").read_text(errors="replace").splitlines()
+        except OSError: usage = []
+        pool = collections.defaultdict(list)
+        for line in usage:
+            parts = line.split()
+            if len(parts) < 4 or not parts[0].isdigit() or parts[1].lower() not in browser: continue
+            lane = browser[parts[1].lower()]
+            used = {}
+            for tok in parts[3:]:
+                k, sep, v = tok.partition("=")
+                if not sep: continue
+                low = k.lower()
+                kind = window_kind(low) or {"session": "daily", "rolling5h": "5h", "weekly7d": "weekly",
+                                            "window5h": "5h"}.get(low)
+                if not kind: continue
+                try: x = float(v)
+                except ValueError: continue
+                if 0 <= x <= 1: used[kind] = x * 100.0
+            if used:
+                pool[lane].append(dict(at=float(parts[0]), used=used, resets={}, plan="", line=line))
+        for lane, rs in pool.items():
+            keep = [m for m in out.get(lane, []) if not any(abs(m["at"] - r["at"]) <= 300 for r in rs)]
+            out[lane] = rs + keep
     return out
 
 

@@ -591,7 +591,8 @@ def snapshot_lines(root=None, cfg=None, now=None):
     cfg = cfg or (_r.load() if _r else {}); LC = cfg.get("lanes", {})
     out = []
     def o(x=""): out.append(x)
-    snap = sr.snapshot(root, cfg, now.timestamp())
+    snap = sr.snapshot(root, cfg, now.timestamp(), ready_rows=lambda *a, **k: [], train_line=lambda *a, **k: "",
+                       git_text=lambda *a, **k: "", notify_load=lambda *a, **k: {})
     q = snap.get("queue") or {}
     o(f"queue: {q.get('total', '?')} queued" + ("" if not q.get("by_lane") else " (" + ", ".join(f"{k} {v}" for k, v in sorted(q["by_lane"].items(), key=lambda kv: -kv[1])) + ")"))
     lanes = snap.get("lanes") or {}

@@ -146,3 +146,23 @@ def test_model_voice_and_audio_synthesis_briefs_are_heavy():
                   "Document the audio file names in the notes.",
                   "Check the rendered proof screenshot on the built page."):
         assert offload.brief_heavy({"brief": brief}) == "", brief
+
+
+def test_renders_and_repo_tests_worded_with_an_article_or_after_the_noun_are_heavy():
+    from swarm.boxes import offload
+    for brief in ("render a video of the scene and commit it",
+                  "render an animation for the ask",
+                  "render a clip, then commit the mp4",
+                  "renders the film with ffmpeg"):
+        assert offload.brief_heavy({"brief": brief}) == "heavy render", brief
+    for brief in ("rerun the unit tests of the repo before merging",
+                  "run the repository's tests",
+                  "run repository tests, then commit",
+                  "run the tests of the project on this branch",
+                  "run the touched test_*.py with python3"):
+        assert offload.brief_heavy({"brief": brief}), brief
+    for brief in ("Do not render a video here; only update the notes.",
+                  "Do not run test_*.py on this host.",
+                  "Run pytest tests/test_a.py -q",
+                  "run the failing test once and report"):
+        assert offload.brief_heavy({"brief": brief}) == "", brief

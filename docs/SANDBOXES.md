@@ -33,7 +33,7 @@ For a `where:` box job, `sandbox.provider` names the providers to try, in order 
 - the name of your own provider file, see [Add a provider](#add-a-provider).
 
 A Hamster lane is its own provider and sandbox: its builds run in Hamster's delivery sandbox when
-`lanes.<name>.sandbox` is true and the repo and brief are public; reviews and edits use the normal ask path (see [Hamster](#hamster)).
+`lanes.<name>.sandbox` is true and the repo and brief are public; reviews and edits use the normal ask path (see [Hamster](#hamster-provider-sandbox)).
 
 A box job gets a second try on a fresh box. Once your command has started, no other provider runs it again.
 

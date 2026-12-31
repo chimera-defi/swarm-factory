@@ -2,6 +2,7 @@
 import bisect
 import collections
 import datetime as dt
+import hashlib
 import pathlib
 import re
 
@@ -42,14 +43,43 @@ def _repair_base(name):
         x = y
 
 
+def _reverter_file(root, cwd):
+    h = hashlib.sha256(str(pathlib.Path(cwd).resolve()).encode()).hexdigest()[:32]
+    return pathlib.Path(root) / "reverters" / f"{h}.json"
+
+
+def _merge_reverters(old, new):
+    """Merge newer incremental revert rows into an older {reverted: revert} map with the same newest-first semantics."""
+    out = dict(new)
+    for gone, rev in (old or {}).items():
+        if rev not in new: out.setdefault(gone, rev)   # a newer revert of the old revert removes the old revert's effect
+    return out
+
+
 def _reverters(repo, root, cache):
-    """{reverted commit: revert commit} on repo's default branch, read once per repo; {} when git cannot answer."""
-    from swarm.core.landing import proof as _proof, restack as _rebase
+    """{reverted commit: revert commit} on repo's default branch, incrementally cached by immutable main-tip state."""
+    from swarm.core.landing import proof as _proof, restack as _rebase, state as _lstate
     cwd = repo if repo and pathlib.Path(repo).exists() else str(root)
     if cwd not in cache:
         try:
             main = _rebase.default_branch(cwd) or ""
-            cache[cwd] = _proof.reverters(_git_log_pairs(cwd, f"refs/heads/{main}")) if main else {}
+            tip = _rebase.git(cwd, "rev-parse", "--verify", "-q", f"refs/heads/{main}") if main else ""
+            if not tip: raise ValueError("no main tip")
+            path = _reverter_file(root, cwd)
+            saved = _lstate.json_read(path, {})
+            oldmain, oldmap = (saved.get("main"), saved.get("reverts")) if isinstance(saved, dict) else (None, None)
+            oldmap = oldmap if isinstance(oldmap, dict) else {}
+            incremental = bool(oldmain and oldmain != tip and _rebase._g(cwd, "merge-base", "--is-ancestor", oldmain, tip)[0] == 0)
+            if oldmain == tip:
+                got = dict(oldmap)
+            else:
+                rev_range = f"{oldmain}..{tip}" if incremental else f"refs/heads/{main}"
+                new = _proof.reverters(_git_log_pairs(cwd, rev_range))
+                got = _merge_reverters(oldmap, new) if incremental else new
+            if oldmain != tip:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _lstate.json_write(path, {"main": tip, "reverts": got})
+            cache[cwd] = got
         except Exception:
             cache[cwd] = {}
     return cache[cwd]

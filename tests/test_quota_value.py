@@ -104,6 +104,28 @@ def test_provider_value_marks_unmeasured_on_no_meter_one_reading_reset_and_plan_
     assert text.count("unmeasured") == 4 and "command code" in text and "opencode go" in text
 
 
+def test_provider_value_reads_browser_meter_history_from_pool_usage(tmp_path, monkeypatch):
+    monkeypatch.setitem(R.PULSE, "ROOT", tmp_path)
+    monkeypatch.setitem(R.PULSE, "routing", Route())
+    con = _db(tmp_path)
+    con.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)",
+                ("fireworks", "2026-12-31T07:30Z", 1, 1, 1, 1000, 500, 200, 0))
+    con.commit()
+    t1, t2 = 1798700400, 1798704030
+    (tmp_path / "POOL_USAGE.tsv").write_text(
+        f"{t1}\tfireworks\t0\tmonthly=0.3200 session=0.0100\n"
+        f"{t2}\tfireworks\t0\tmonthly=0.3400 session=0.0200\n")
+    (tmp_path / "METERS.md").write_text(
+        "fireworks monthly=34 daily=2 reset_monthly=2027-01-21T00:00Z reset_daily=2026-12-31T11:16Z at=2026-12-31 08:00Z\n")
+    conf = {"lanes": {"fireworks": {"gateway": "fireworks", "meter": "browser", "provider": "fireworks",
+                                    "plan_usd": 80, "plan_period": "month"}}}
+    rows = R.provider_value_rows(conf, tmp_path, con=con, route=Route())
+    row = rows[0]
+    assert row["status"] == "measured" and row["window"] == "monthly" and row["jobs"] == 1
+    assert abs(row["delta_pct"] - 2.0) < 1e-9
+    assert abs(row["plan_spend"] - 80 * 0.02) < 1e-9
+
+
 def test_save_provider_value_opens_with_the_result_table(tmp_path, monkeypatch):
     monkeypatch.setitem(R.PULSE, "ROOT", tmp_path)
     monkeypatch.setitem(R.PULSE, "routing", Route())

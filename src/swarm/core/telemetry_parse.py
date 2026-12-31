@@ -162,54 +162,73 @@ def _claude_ts(d, fallback):
             except ValueError: pass
     return fallback
 
+def _claude_files(pp, max_age_d=None):
+    """(path, stat) of transcript files inside the age window, in the same order _claude_records reads them."""
+    age_cut = time.time() - (max_age_d if max_age_d is not None else CLAUDE_MAX_AGE_D) * 86400
+    for f in sorted(pp.rglob("*.jsonl")):
+        try: st = f.stat()
+        except OSError: continue
+        if st.st_mtime >= age_cut: yield f, st
+
+
+def _claude_cost(model, inp, outp, cw, cr, explicit, rates):
+    """Transcript cost: an explicit positive cost wins, else the current price table estimate."""
+    ri, ro, rw, rr = rates.get(model) or rates.get("default") or (None,) * 4
+    if ri is None: ri, ro, rw, rr = rates[model] = claude_rate(model) or (0,) * 4   # no price: the cost stays 0, which reads as unknown
+    return explicit if explicit > 0 else (inp * ri + outp * ro + cw * rw + cr * rr) / 1e6
+
+
+def _claude_file_records(f, pp, st, rates):
+    """(dedup key, line number, record, explicit cost) tuples of one transcript, before cross-file dedupe."""
+    try: fh = f.open(errors="replace")
+    except OSError: return []
+    rel = f.relative_to(pp).parts; project = rel[0] if len(rel) > 1 else f.parent.name   # nested transcripts belong to the project dir
+    out = []
+    with fh:
+      for i, line in enumerate(fh):
+        if '"usage"' not in line: continue   # cheap pre-filter: only usage-bearing lines parse (most transcript lines are tool output)
+        try: d = json.loads(line)
+        except ValueError: continue
+        if not isinstance(d, dict): continue
+        msg = d.get("message") if isinstance(d.get("message"), dict) else {}; typ = d.get("type")
+        if msg.get("role") not in (None, "assistant") or (typ and typ not in ("assistant", "message")): continue
+        usage = msg.get("usage") or d.get("usage") or {}
+        if not isinstance(usage, dict) or not usage: continue
+        model = msg.get("model") or d.get("model") or "unknown"
+        if str(model).startswith("<"): continue   # synthetic/placeholder assistant rows carry no spend
+        mid = msg.get("id") or d.get("message_id") or d.get("requestId") or d.get("uuid")
+        key = ("m", mid) if mid else ("l", str(f), i)
+        inp = int(_claude_num(usage.get("input_tokens", usage.get("input", 0)))); outp = int(_claude_num(usage.get("output_tokens", usage.get("output", 0))))
+        cr = usage.get("cache_read_input_tokens", usage.get("cache_read_tokens", 0))
+        if not cr and isinstance(usage.get("cache_read"), dict): cr = sum(_claude_num(x) for x in usage["cache_read"].values())
+        cw = usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", usage.get("cache_write_tokens", 0)))
+        for k in ("cache_creation", "cache_write"):
+            if not cw and isinstance(usage.get(k), dict): cw = sum(_claude_num(x) for x in usage[k].values())
+        cr, cw = int(_claude_num(cr)), int(_claude_num(cw))
+        explicit = d.get("costUSD", d.get("cost_usd"))
+        try: explicit = float(explicit) if explicit is not None else 0.0
+        except (TypeError, ValueError): explicit = 0.0
+        ts = _claude_ts(d, st.st_mtime); day = dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d")
+        cwd = d.get("cwd") or msg.get("cwd") or ""; sid = d.get("sessionId") or d.get("session_id") or f.stem
+        rec = dict(day=day, model=model, ts=ts, input_tokens=inp, output_tokens=outp, cache_read=cr, cache_write=cw,
+                   cost_usd=None, cwd=cwd, path=str(f), project=project, session=str(sid), message=str(mid or ""))
+        rec["cost_usd"] = _claude_cost(model, inp, outp, cw, cr, explicit, rates)
+        out.append((key, i, rec, explicit))
+    return out
+
+
 def _claude_records(projects=None, home=None, root=None, path=None, claude_dir=None, rates=None, max_age_d=None, keys=None):
     """Parsed assistant usage records from Claude Code JSONL transcripts (files modified within max_age_d days, default CLAUDE_MAX_AGE_D), deduped by message id."""
     pdir = _claude_projects(home=home, projects=projects, root=root, path=path, claude_dir=claude_dir)
     out, seen = [], set()
     if not pdir or not pathlib.Path(pdir).is_dir(): return out
     rates = dict(rates or {}); keys = [keys] if isinstance(keys, str) else (keys or []); keys = [str(k).lower() for k in keys if k]
-    age_cut = time.time() - (max_age_d if max_age_d is not None else CLAUDE_MAX_AGE_D) * 86400; pp = pathlib.Path(pdir)
-    for f in sorted(pp.rglob("*.jsonl")):
+    pp = pathlib.Path(pdir)
+    for f, st in _claude_files(pp, max_age_d):
         if keys and not any(k in str(f).lower() for k in keys): continue
-        try: fallback = f.stat().st_mtime
-        except OSError: fallback = 0.0
-        if fallback < age_cut: continue
-        rel = f.relative_to(pp).parts; project = rel[0] if len(rel) > 1 else f.parent.name   # nested transcripts belong to the project dir
-        try: fh = f.open(errors="replace")
-        except OSError: continue
-        with fh:
-          for i, line in enumerate(fh):
-            if '"usage"' not in line: continue   # cheap pre-filter: only usage-bearing lines parse (most transcript lines are tool output)
-            try: d = json.loads(line)
-            except ValueError: continue
-            if not isinstance(d, dict): continue
-            msg = d.get("message") if isinstance(d.get("message"), dict) else {}; typ = d.get("type")
-            if msg.get("role") not in (None, "assistant") or (typ and typ not in ("assistant", "message")): continue
-            usage = msg.get("usage") or d.get("usage") or {}
-            if not isinstance(usage, dict) or not usage: continue
-            model = msg.get("model") or d.get("model") or "unknown"
-            if str(model).startswith("<"): continue   # synthetic/placeholder assistant rows carry no spend
-            mid = msg.get("id") or d.get("message_id") or d.get("requestId") or d.get("uuid")
-            key = ("m", mid) if mid else ("l", str(f), i)
+        for key, _line, rec, _explicit in _claude_file_records(f, pp, st, rates):
             if key in seen: continue
-            seen.add(key)
-            inp = int(_claude_num(usage.get("input_tokens", usage.get("input", 0)))); outp = int(_claude_num(usage.get("output_tokens", usage.get("output", 0))))
-            cr = usage.get("cache_read_input_tokens", usage.get("cache_read_tokens", 0))
-            if not cr and isinstance(usage.get("cache_read"), dict): cr = sum(_claude_num(x) for x in usage["cache_read"].values())
-            cw = usage.get("cache_creation_input_tokens", usage.get("cache_write_input_tokens", usage.get("cache_write_tokens", 0)))
-            for k in ("cache_creation", "cache_write"):
-                if not cw and isinstance(usage.get(k), dict): cw = sum(_claude_num(x) for x in usage[k].values())
-            cr, cw = int(_claude_num(cr)), int(_claude_num(cw))
-            ri, ro, rw, rr = rates.get(model) or rates.get("default") or (None,) * 4
-            if ri is None: ri, ro, rw, rr = rates[model] = claude_rate(model) or (0,) * 4   # no price: the cost stays 0, which reads as unknown
-            est = (inp * ri + outp * ro + cw * rw + cr * rr) / 1e6
-            explicit = d.get("costUSD", d.get("cost_usd"))
-            try: explicit = float(explicit) if explicit is not None else 0.0
-            except (TypeError, ValueError): explicit = 0.0
-            ts = _claude_ts(d, fallback); day = dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d")
-            cwd = d.get("cwd") or msg.get("cwd") or ""; sid = d.get("sessionId") or d.get("session_id") or f.stem
-            out.append(dict(day=day, model=model, ts=ts, input_tokens=inp, output_tokens=outp, cache_read=cr, cache_write=cw,
-                            cost_usd=explicit if explicit > 0 else est, cwd=cwd, path=str(f), project=project, session=str(sid), message=str(mid or "")))
+            seen.add(key); out.append(rec)
     return out
 
 def claude_stream_totals(days, age_days, projects=None):
@@ -294,9 +313,9 @@ def _claude_group(recs, keys, ti, to, sess_key=None):
     return g, sess
 
 
-def claude_usage(home=None, projects=None, root=None, path=None, claude_dir=None, now=None, days=None, since=None, rates=None):
+def claude_usage(home=None, projects=None, root=None, path=None, claude_dir=None, now=None, days=None, since=None, rates=None, records=None):
     """Claude spend from ~/.claude/projects transcripts per UTC day/model (explicit costUSD wins over the estimate)."""
-    recs = _claude_since(_claude_records(projects=projects, home=home, root=root, path=path, claude_dir=claude_dir, rates=rates, max_age_d=_claude_age(days, since)), now, days, since)
+    recs = _claude_since(records if records is not None else _claude_records(projects=projects, home=home, root=root, path=path, claude_dir=claude_dir, rates=rates, max_age_d=_claude_age(days, since)), now, days, since)
     g, _ = _claude_group(recs, ("day", "model"), "input_tokens", "output_tokens")
     rows = []
     for d in sorted(g.values(), key=lambda x: (x["day"], x["model"])):
@@ -310,9 +329,9 @@ def claude_usage(home=None, projects=None, root=None, path=None, claude_dir=None
         rows.append(d)
     return rows
 
-def claude_usage_proj(home=None, projects=None, root=None, path=None, now=None, days=None, since=None, rates=None, max_age_d=2):
+def claude_usage_proj(home=None, projects=None, root=None, path=None, now=None, days=None, since=None, rates=None, max_age_d=2, records=None):
     """Per (UTC day, project dir, model) Claude usage (usage fields and dir name only; files touched within max_age_d days); returns (rows, sessions)."""
-    recs = _claude_since(_claude_records(projects=projects, home=home, root=root, path=path, rates=rates, max_age_d=_claude_age(days, since, max_age_d)), now, days, since)
+    recs = _claude_since(records if records is not None else _claude_records(projects=projects, home=home, root=root, path=path, rates=rates, max_age_d=_claude_age(days, since, max_age_d)), now, days, since)
     g, sess = _claude_group(recs, ("day", "project", "model"), "tokens_in", "tokens_out", ("day", "project"))
     rows = []
     for k in sorted(g): d = g[k]; d["cost_usd"] = round(d["cost_usd"], 6); rows.append(d)

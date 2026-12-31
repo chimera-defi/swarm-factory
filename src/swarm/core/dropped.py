@@ -610,21 +610,22 @@ def classify_dropped(root=None, now=None, cache=None, conf=None, days=None):
     global _IDX
     _IDX = idx
     try:
-        last, oks = _status_summary(events)
-        parsed, byraw = _read_dropped(root)
-        recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
-        drop_ev = _drop_events(events)
-        cache = {} if cache is None else cache
-        lmemo = {}   # _landed per branch for this pass: rows, successors and refs share one snapshot scan
-        _pooled(lambda b: _landed(b, snaps, cache, root, lmemo), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
-        all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
-        exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
-        ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, lmemo)
-        for rec in parsed:
-            kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
-            cls, detail = _initial_class(ctx, rec, kind, target)
-            rec["class"], rec["detail"] = _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev)
-        _prune_cache(cache, snaps)
+        with lp.ref_pass():
+            last, oks = _status_summary(events)
+            parsed, byraw = _read_dropped(root)
+            recidx, allidx, sidx, dropidx = _index(briefs), _index(set(briefs) | set(last) | oks | set(byraw)), _index(set(last) | oks), _index(byraw)
+            drop_ev = _drop_events(events)
+            cache = {} if cache is None else cache
+            lmemo = {}   # _landed per branch for this pass: rows, successors and refs share one snapshot scan
+            _pooled(lambda b: _landed(b, snaps, cache, root, lmemo), sorted({r["branch"] for r in parsed} - {"", "-"}))   # the costly rows, answered into cache
+            all_tips = set().union(*(x[2] for x in snaps.values())) if snaps else set()
+            exists = functools.lru_cache(maxsize=None)(lambda b: _exists(b, snaps, root))
+            ctx = _Ctx(root, lp, dr, briefs, last, oks, byraw, folded, recidx, allidx, sidx, snaps, cache, ready, all_tips, exists, lmemo)
+            for rec in parsed:
+                kind, target, src = _annotate_record(rec, briefs, bmap, recidx, dropidx, drop_ev, dr)
+                cls, detail = _initial_class(ctx, rec, kind, target)
+                rec["class"], rec["detail"] = _adjust_class(ctx, rec, cls, detail, kind, src, drop_ev)
+            _prune_cache(cache, snaps)
     finally:
         _IDX = None
     cutoff = now - days * 86400

@@ -101,12 +101,13 @@ def job_slice():
     try: r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", _run.JOB_SLICE, f"CPUQuota={pct}%"], capture_output=True, text=True)
     except OSError as e: return _run.note("host", "-", "job CPU ceiling not set", str(e)[:160])   # no systemctl: jobs then say what is missing themselves
     if r.returncode: _run.note("host", "-", "job CPU ceiling not set", r.stderr.strip()[:160])
-_TEST_FILE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*test_[\w.-]+\.py\b")
+_TEST_FILE = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*test_[\w.*-]+\.py\b")
+_TEST_GLOB = re.compile(r"(?<![\w/.-])(?:[\w.-]+/)*test_\*\.py\b")
 _BIG_SUITE = re.compile(r"(?i)\b(?:whole|entire|full)\s+(?:test\s+)?suite\b|\ball\s+(?:the\s+)?tests\b|\bevery\s+test\b")
 _RUN_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:tests|test\s+suite)\b(?![/_-]|\.\w)")
 _BARE_PYTEST = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b")
-_HOST_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:repo(?:'s|s)?|project(?:'s|s)?|codebase(?:'s|s)?|suite(?:'s)?|whole\s+(?:repo|project|codebase)(?:'s)?)\s+(?:unit\s+|regression\s+|integration\s+|whole\s+|full\s+)?tests?\b(?![/_-]|\.\w)")
-_HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing)?\s+(?:the\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
+_HOST_TESTS = re.compile(r"(?i)\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:repo(?:'s|s)?|repository(?:'s|s)?|project(?:'s|s)?|codebase(?:'s|s)?|suite(?:'s)?|whole\s+(?:repo|project|codebase|repository)(?:'s)?)\s+(?:unit\s+|regression\s+|integration\s+|whole\s+|full\s+)?tests?\b(?![/_-]|\.\w)|\b(?:run|running|rerun|execute)\s+(?:the\s+)?(?:[\w-]+\s+){0,2}?tests?\s+(?:of|for|in)\s+(?:the\s+)?(?:repo(?:'s|s)?|repository(?:'s|s)?|project(?:'s|s)?|codebase(?:'s|s)?)\b(?![/_-]|\.\w)")
+_HEAVY_RENDER = re.compile(r"(?i)\b(?:ffmpeg|swiftshader|chrome-headless|headless\s+(?:chrome|chromium)|playwright|puppeteer)\b|\brender(?:ing|s)?\s+(?:the\s+|a\s+|an\s+)?(?:film|video|animation|frames?|mp4|webm|clip)\b|\b(?:film|video|animation|frames?|mp4|webm|clip)\s+render(?:ing)?\b")
 _HEAVY_COMPUTE = re.compile(r"(?i)\b(?:torch|pytorch|tensorflow|cuda|whisper|chatterbox|comfyui|ollama|diffusers)\b|\bstable[- ]diffusion\b|\b(?:voice|speech|audio)\s+(?:synthesis|generation|cloning|clone|render(?:ing)?)\b|\b(?:synthesi[sz]e|generate|render|clone)\s+(?:the\s+|a\s+)?(?:voice|speech|audio|narration|mp3|wav)\b|\bfine-?tun(?:e|ing)\s+(?:a\s+|the\s+)?(?:model|network|diffusion|classifier|checkpoint)\b|\b(?:model|diffusion)\s+training\b|\btrain(?:ing)?\s+(?:a\s+|the\s+)?(?:model|checkpoint|network|diffusion|classifier)\b")
 _PYTEST_WITH_FILE = re.compile(r"(?i)\b(?:python3?\s+-m\s+pytest|(?:uv\s+run(?:\s+--\S+)*\s+)?pytest)\b(?:\s+--?[\w-]+(?:\s*=\S+)?)*(?:\s+(?:on|in|for|with|of)\s+)?\s*((?:[\w.-]+/)*test_[\w.-]*\.py)")
 _FULL_PYTEST = re.compile(r"(?i)\b(?:full|whole|entire)\s+pytest\b")
@@ -122,6 +123,7 @@ def brief_heavy(task):
     text = without_retry_note((task or {}).get("brief") or "")
     files = {m.group(0).rsplit("/", 1)[-1] for m in _TEST_FILE.finditer(text) if not _negated(text, m.start())}
     if len(files) > 1 or any(not _negated(text, m.start()) for m in _BIG_SUITE.finditer(text)): return "big brief"
+    if any(not _negated(text, m.start()) for m in _TEST_GLOB.finditer(text)): return "big brief"
     untargeted = [m for m in _BARE_PYTEST.finditer(text) if not _negated(text, m.start()) and not _PYTEST_WITH_FILE.match(text, m.start()) and _pytest_command(text, m)]
     if any(not _negated(text, m.start()) for m in _FULL_PYTEST.finditer(text)) or untargeted: return "big brief"
     if not files and any(not _negated(text, m.start()) for rx in (_RUN_TESTS, _BARE_PYTEST) for m in rx.finditer(text)): return "big brief"

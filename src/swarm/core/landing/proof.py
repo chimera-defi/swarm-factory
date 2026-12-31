@@ -249,22 +249,43 @@ def _copied_cache(root):
     return path, _copied_file_at(str(path), *stamp)
 
 
+_COPIED_PENDING = {}
+_COPIED_PENDING_LOCK = threading.Lock()
+_COPIED_FLUSH_AT = 64
+
+
+def copied_cache_flush():
+    """Write pending copied-proof cache entries, one locked JSON rewrite per root instead of one per proof."""
+    global _COPIED_PENDING
+    with _COPIED_PENDING_LOCK:
+        pending, _COPIED_PENDING = _COPIED_PENDING, {}
+    for path_s, entries in pending.items():
+        try:
+            path = pathlib.Path(path_s)
+            with open(path.with_name(path.name + ".lock"), "a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    cur = landing_state.json_read(path, {})
+                    cur = cur if isinstance(cur, dict) else {}
+                    cur.update(entries)
+                    while len(cur) > _COPED_KEEP: cur.pop(next(iter(cur)))
+                    landing_state.json_write(path, cur)
+                finally:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
 def _copied_note(root, key, value):
     try:
         path, got = _copied_cache(root)
         if got.get(key) == value: return
         got[key] = value
         while len(got) > _COPED_KEEP: got.pop(next(iter(got)))
-        with open(path.with_name(path.name + ".lock"), "a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            try:
-                cur = landing_state.json_read(path, {})
-                cur = cur if isinstance(cur, dict) else {}
-                cur[key] = value
-                while len(cur) > _COPED_KEEP: cur.pop(next(iter(cur)))
-                landing_state.json_write(path, cur)
-            finally:
-                fcntl.flock(lock, fcntl.LOCK_UN)
+        with _COPIED_PENDING_LOCK:
+            _COPIED_PENDING.setdefault(str(path), {})[key] = value
+            due = len(_COPIED_PENDING[str(path)]) >= _COPIED_FLUSH_AT
+        if due: copied_cache_flush()
     except OSError:
         pass
 
@@ -646,6 +667,7 @@ def ref_pass():
         try:
             _neg_flush(view)
             _holds_flush(view)
+            copied_cache_flush()
         finally:
             _PASS_REFS.reset(token)
             _pass_ttl_cv.reset(ttl_tok)
@@ -677,9 +699,14 @@ def lane_ref(repo, branch):
 
 def repo_key(repo):
     """One name for a repo however it was reached (checkout, worktree, subdirectory)."""
-    view, name = _PASS_REFS.get(), str(repo)
+    return _repo_key_cached(str(repo))
+
+
+@functools.lru_cache(maxsize=4096)
+def _repo_key_cached(name):
+    view = _PASS_REFS.get()
     if view is not None and name in view.repo_keys: return view.repo_keys[name]
-    rc, out = _run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    rc, out = _run(name, "rev-parse", "--path-format=absolute", "--git-common-dir")
     got = os.path.realpath(out) if rc == 0 and out else os.path.realpath(name)
     if view is not None:
         view.repo_keys[name] = got
