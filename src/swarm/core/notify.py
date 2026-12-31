@@ -68,6 +68,7 @@ def _has_key(crss, run_notice):
 
 UNVERIFIED = "unverified"   # truthy: pasted and Enter pressed, the turn not seen yet; not delivery either, so the bus row stays unread
 LOUD_RX = re.compile(r"(?i)(?<![\w-])(?:(?:fail(?:ed)?|stuck|fix first)(?![\w-])|operator:)")   # a notice that names a failed, stuck, fix-first or operator-dropped job pastes at once
+LOUD_CAMP_RX = re.compile(r"(?i)(?:\bstuck\b|fix first|operator:|fail(?:ed)?:)")   # campaign rows: the same loud tokens, punctuated or attached
 
 def box_holds(crss, run_notice, session, msg, timeout):
     """True when msg is still unsent in the input box (a swallowed Enter): the next send then presses Enter only."""
@@ -902,7 +903,7 @@ def _completion_push(ids=None, now=None):
                 bad = bad or bool(mi and not auto and failed_m)
                 try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), live)
                 except FileNotFoundError: member_tgt[mid] = None
-            loud_camp = bool(bad) or any(re.search(r"(?i)(?:\bstuck\b|fix first|operator:)", re.sub(r"(?i)\blog=\S*", "", l)) for l in member_line.values())
+            loud_camp = bool(bad) or any(LOUD_CAMP_RX.search(re.sub(r"(?i)\blog=\S*", "", l)) for l in member_line.values())
             targets, seen_who = [], set()   # (who key in the seen record, target) per recipient
             for mid in new[:18]:
                 tgt = member_tgt.get(mid)

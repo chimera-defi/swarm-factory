@@ -19,7 +19,7 @@ def safe_key(kind, ident, stamp=""):
 def quiet(verdict, rv="", why=""):
     """True when the notice can wait. A failed or stuck job, a review that did not say land, and an operator's drop cannot."""
     if verdict not in QUIET or any(v != "land" for v in rv.split(",") if v): return False
-    return not (verdict == "dropped" and re.search(r"\boperator:", why))
+    return not (verdict == "dropped" and re.search(r"(?i)operator:|fail(?:ed)?:", why))
 
 def add(held, tid, base, info, tgt, done, ended, rv, why):
     """Hold one notice. Urgent ones get their own group; a notice already on the bus keeps apart so only its wake is retried.

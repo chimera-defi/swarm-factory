@@ -12,6 +12,8 @@ import swarm.core.notify_batch as batch
     ("ok", "", "", True), ("ok", "land,land", "", True), ("no-change", "", "", True), ("noop", "", "", True),
     ("dropped", "", "lane=- void: repeat", True),
     ("ok", "drop", "", False), ("dropped", "", "lane=- operator: leave it", False),
+    ("dropped", "", "operator:xyz failed: retry", False), ("dropped", "", "failed: retry", False),
+    ("dropped", "", "xoperator:xyz", False), ("dropped", "", "superseded failed: once", False),
     ("fail rc=1", "", "", False), ("stuck", "", "", False), ("stopped", "", "", False),
 ])
 def test_only_routine_verdicts_wait(verdict, rv, why, waits):

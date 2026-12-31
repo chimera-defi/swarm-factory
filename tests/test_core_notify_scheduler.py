@@ -962,3 +962,15 @@ def test_post_bus_forwards_a_retired_recipient_and_sender(tmp_path, monkeypatch)
     flat = " ".join(str(x) for x in argv[-1])
     i = flat.index("--recipient"); assert flat[i:].split()[1] == "swarm-newseat"
     j = flat.index("--sender"); assert flat[j:].split()[1] == "swarm-newseat"
+
+
+def test_loud_token_regexes_catch_punctuated_and_attached_tokens():
+    import re
+    for line in ("swarm job fx-1 dropped operator:xyz failed: retry",
+                 "swarm job fx-1 ok detail=operator:xyz failed: once",
+                 "campaign c done: 2 job(s)\nfx-1 ok lane=free operator:xyz failed: retry"):
+        base = re.sub(r"(?i)\blog=\S*", "", line)
+        assert notify.LOUD_RX.search(base), line
+        assert notify.LOUD_CAMP_RX.search(base), line
+    assert not notify.LOUD_CAMP_RX.search("swarm job fx-1 ok commits=1 sha=abc")
+    assert notify.LOUD_CAMP_RX.search("campaign c done\nfx-1 ok detail failed: retry")
