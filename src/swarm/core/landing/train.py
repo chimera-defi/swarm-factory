@@ -2,7 +2,7 @@
 bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
-import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types
+import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types, uuid
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
@@ -28,6 +28,21 @@ OPERATIONAL = ("res-", "resb-", "rb-", "rbb-", "req-", "prep-land", "surge-prep-
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
 DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
+
+
+@contextlib.contextmanager
+def _read_cache():
+    """One landing pass's git read cache: argv-keyed repeats reuse the first answer, emptied before any mutating call."""
+    from swarm.core.config import GIT_CACHE, _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
+    tok_t, tok_i = ttl_cv.set(86400.0), pid_cv.set(uuid.uuid4().hex)
+    try:
+        yield
+    finally:
+        pid = pid_cv.get()
+        ttl_cv.reset(tok_t)
+        pid_cv.reset(tok_i)
+        for k in [k for k in GIT_CACHE if len(k) > 1 and k[1] == pid]:
+            GIT_CACHE.pop(k, None)
 
 def _deleted_tests(repo, base, sha):
     """Test function names the landing removes, so the merge message can name them (CODE_QUALITY_1224)."""
@@ -365,9 +380,19 @@ class Pass:
 
     def _fan(self, repos, serve):
         """serve(repo) for each repo in order, landing.parallel_tests at once. The pass lock covers everything but the test runs."""
+        from swarm.core.config import _PASS_GIT_ID as pid_cv
+        main_pid = pid_cv.get()
         def one(group):
-            for repo in group:
-                with self.lock: serve(repo)
+            from swarm.core.config import _PASS_GIT_ID as pid_cv, _PASS_GIT_TTL as ttl_cv
+            tok_t = ttl_cv.set(86400.0)
+            tok_p = None
+            if pid_cv.get() is None and main_pid: tok_p = pid_cv.set(main_pid)
+            try:
+                for repo in group:
+                    with self.lock: serve(repo)
+            finally:
+                ttl_cv.reset(tok_t)
+                if tok_p is not None: pid_cv.reset(tok_p)
         workers = self.opt("landing.parallel_tests")
         if workers <= 1: return one(repos)
         named = {}   # repos of one folder name share the train worktree, so one thread takes them in turn
@@ -1072,13 +1097,14 @@ def run_pass(root, cfg=None, now=None, only_repo=None, only_branch=None):
     if cfg is None: cfg = _ROUTING_LOAD().get("landing", {})
     cfg = cfg if isinstance(cfg, dict) else {}
     p = Pass(root, cfg, now)
-    _refresh_tested(root, p.st, only_repo, only_branch)
-    p.mark("refresh")
-    p.gather(only_repo, only_branch)
-    p.mark("gather")
-    p.run()
-    out = p.finish()
-    p.mark("finish")
+    with _read_cache():
+        _refresh_tested(root, p.st, only_repo, only_branch)
+        p.mark("refresh")
+        p.gather(only_repo, only_branch)
+        p.mark("gather")
+        p.run()
+        out = p.finish()
+        p.mark("finish")
     return out
 
 

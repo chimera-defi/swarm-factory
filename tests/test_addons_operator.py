@@ -1230,6 +1230,18 @@ def test_an_hourly_wake_that_failed_goes_to_the_bus_every_hour():
     assert calls == ["wake", "post"] * 2
 
 
+def test_due_rows_with_the_same_key_for_different_who_do_not_collide():
+    rows = "*\tdesk-a\trule-5\tcheck-a\n*\tdesk-b\trule-5\tcheck-b\n"
+    posts = []
+    env = SimpleNamespace(ROOT=Path("."), DRY=False, sw=SimpleNamespace(load=lambda: {"ops": {"due_duties": ["rule-5"]}}),
+                          read=lambda path: rows, run=lambda *a, **kw: (0, "a" if "check-a" in a[-1] else "b"),
+                          wake=lambda *a, **k: False, post=lambda st, who, msg: posts.append((who, msg)), flag=lambda *a: None)
+    st = {}
+    out = operator.due(st, now="2026-12-26T12:05Z", env=env)
+    assert [who for who, _ in posts] == ["desk-a", "desk-b"], out
+    assert "rule-5: a" in out and "rule-5: b" in out
+
+
 def test_fill_loads_structured_holds_and_holds_only_live_repo_wide_ones(tmp_path):
     hold = lambda repo, **kw: {"repo": repo, "owner": "o", "why": "w", "until": "2999-01-01T00:00:00Z", **kw}
     code = (

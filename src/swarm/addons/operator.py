@@ -308,12 +308,13 @@ def due(st, now=None, *, env):
     for line in env.read(env.ROOT / "DUE.tsv").splitlines():
         if not line.strip() or line.startswith("#"): continue
         when, who, key, cmd = line.split("\t", 3)
-        if env.DRY or (when != "*" and (now < when or fired.get(key) == when)): continue
+        row = f"{who}|{key}"
+        if env.DRY or (when != "*" and (now < when or fired.get(row, fired.get(key)) == when)): continue
         if key not in allowed:
             env._due_ask(st, key); continue
         rc, text = env.run("bash", "-c", cmd, cwd=env.ROOT)
         if rc: env.flag(st, f"DUE {key}: check failed rc={rc} {text[-120:]}"); continue
-        if when != "*": fired[key] = when
+        if when != "*": fired[row] = when
         if who == "operator":
             if not text:
                 asked.pop(key, None)
@@ -322,15 +323,16 @@ def due(st, now=None, *, env):
             needs.append(text)
             if key not in asked:   # once per episode: a ticked line is not re-added until the check has passed again
                 asked[key] = now; out.append(f"{key}: {env.todo(key, text)}: {text}")
-        elif key in hourly and when == "*" and now < gaps.get(key, [""])[0]: continue   # told, and still inside its gap
-        elif not text: gaps.pop(key, None)
-        elif fired.get(key) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
-            if when == "*": fired[key] = slot
+        elif key in hourly and when == "*" and now < gaps.get(row, gaps.get(key, [""]))[0]: continue   # told, and still inside its gap
+        elif not text: gaps.pop(row, None); gaps.pop(key, None)
+        elif fired.get(row, fired.get(key)) != ((slot := now[:13 if key in hourly else 10]) if when == "*" else None):
+            if when == "*": fired[row] = slot
             idle_dup = key in hourly and bool(re.search(r"no starts in last 12 ?h", text or "")) and not re.search(r"(?i)not updated|missing|disabled|is not active|unreadable|\brc=|stuck|fix first|operator:|\bfail|\bdisk\b", text or "")   # the queue condition alone: the queue-low wake already tells it once
             woke = key in hourly and not idle_dup and env.wake(who, f"ops-loop due {key}: {text}"[:900], no_bus_mirror=True)
             if woke and when == "*":
-                h = min(24, 2 * gaps[key][1]) if key in gaps else 1
-                gaps[key] = [(datetime.datetime.strptime(now, "%Y-%m-%dT%H:%MZ") + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%MZ"), h]
+                g = gaps.get(row) or gaps.get(key)
+                h = min(24, 2 * g[1]) if g else 1
+                gaps[row] = [(datetime.datetime.strptime(now, "%Y-%m-%dT%H:%MZ") + datetime.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%MZ"), h]
             if who != "-" and not woke and not idle_dup: env.post(st, who, f"ops-loop due {key}: {text}")
             out.append(f"{key}: {text[:200]}")
     st["needs"] = needs
