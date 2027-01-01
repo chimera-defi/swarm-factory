@@ -533,3 +533,32 @@ def test_settle_cut_by_the_pass_budget_defers_without_caching_a_verdict(tmp_path
     assert calls and calls[-1][1] is not None and calls[-1][1] <= 300, calls   # the settle wait is bounded by the budget left
     assert run.pending == [] and pend.item in run.approved, "a budget cut unstackes instead of landing"
     assert p.st["branches"] == {}, "a budget cut caches no verdict"
+
+
+def test_box_timeout_token_follows_the_test_limit(tmp_path, repo, monkeypatch):
+    """The box kill must match the pass's test limit: a fixed 900 s token cut runs before their verdict."""
+    from types import SimpleNamespace
+    from swarm.core import settings
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "ROOT", repo)
+    monkeypatch.setitem(settings.SETTINGS, "landing.remote_tests_cmd",
+                        (["env", "BOXRUN_TIMEOUT=900", "BOXRUN_WAIT=120", "boxrun", "{dir}", "{cmd}"], ""))
+    monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/boxrun" if name == "boxrun" else None)
+    seen = []
+    real_run = testrun.subprocess.run
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")
+
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    try:
+        testrun._run_tests_remote("python3 -m pytest tests -q", repo)
+    finally:
+        monkeypatch.setattr(testrun.subprocess, "run", real_run)
+    assert seen, "the box command ran"
+    argv = seen[0]
+    assert any(a == "BOXRUN_TIMEOUT=70" for a in argv), argv
+    assert not any(a.startswith("BOXRUN_TIMEOUT=900") for a in argv)

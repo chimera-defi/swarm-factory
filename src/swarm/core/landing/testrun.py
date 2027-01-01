@@ -140,6 +140,7 @@ def _remote_cmd(wt):
 def _run_tests_remote(cmd, wt, cap=None):
     """landing.remote_tests_cmd: it exits as the test did, 124 on a timeout; 2, 3, 75, 126, 127 and signals mean it could not run the test."""
     argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in _remote_cmd(wt)], _limit(cap)
+    argv = [re.sub(r"(?<=BOXRUN_TIMEOUT=)\d+", str(int(limit)), a) for a in argv]   # the box kill matches the test limit, not a fixed 900 s cut before the verdict
     try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())   # a full machine falls back to the host
     except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
