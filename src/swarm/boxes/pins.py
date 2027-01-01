@@ -341,7 +341,7 @@ def box_brief(text, files, tree="", writes=None, cwd="", home=None):
         try:
             import pwd as _pwd
             rh = _pwd.getpwuid(0).pw_dir or rh
-        except Exception: pass
+        except (ImportError, KeyError, OSError): pass
         _add(os.path.abspath(rh).rstrip("/"))
     def sub(m):
         raw = m.group(0).rstrip(PATH_END); suffix = m.group(0)[len(raw):]

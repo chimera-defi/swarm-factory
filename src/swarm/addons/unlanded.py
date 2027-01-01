@@ -1,5 +1,6 @@
 """The done-but-not-landed count shown by swarm pulse and swarm status, and `swarm unlanded`."""
 from __future__ import annotations
+import logging
 
 import datetime as dt
 import functools
@@ -526,7 +527,7 @@ def _scan_in_background(root, state, repo):
             fd = os.open(os.devnull, os.O_RDWR)
             for target in (0, 1, 2): os.dup2(fd, target)
             try: _scan_store(root, state, repo)
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("background scan store failed: %s", type(exc).__name__)
         finally: os._exit(0)
     try: os.waitpid(pid, 0)
     except OSError: pass

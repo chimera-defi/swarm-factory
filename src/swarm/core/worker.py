@@ -1,4 +1,5 @@
 """One job's execution and the lane worker loop: sessions, media, prompt/framing, host and box runs, receipts, closing; runner helpers and moved finish code arrive through configure(); never imports the runner."""
+import logging
 import datetime as dt, functools, itertools, json, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
 from swarm.core import brief as _brief_mod
 from swarm.core import causes as _causes
@@ -47,12 +48,13 @@ def write_settings(lane, task, model=None, variant=None, where_run="local"):
             think = tm.thinking_level(L, variant, model, L.get("tool"))
             rec.update({k: meta[k] for k in ("provider_key", "route", "billing", "plan_usd")}, plan_name=tm.plan_name(meta["provider_key"], meta["billing"], meta["plan_usd"], meta["plan_period"]),
                        effort=think, fast=int("fast" in (rec["speed"], variant) or str(model or "").endswith("-fast")))
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("settings telemetry meta failed: %s", type(exc).__name__)
         _write_json(OUT / f"{task['id']}.{lane}.json", rec)
-    except Exception: pass   # a settings write must never end a job (nor be caught as a sandbox provider failure)
+    except Exception as exc: logging.getLogger(__name__).debug("settings write failed: %s", type(exc).__name__)
 
 def _write_json(p, rec):
-    tmp = p.with_name(p.name + ".tmp"); tmp.write_text(json.dumps(rec)); os.replace(tmp, p)
+    from swarm.core.config import write_atomic
+    write_atomic(p, json.dumps(rec))
 def _scrub_files(tid):
     """Scrub every text file a finished job left in OUT: log, session export, record, receipt, patch and outputs."""
     for top in (f for f in OUT.iterdir() if f.name.startswith(f"{tid}.")):
@@ -66,16 +68,16 @@ def _patch_settings(tid, lane, **fields):
     p = OUT / f"{tid}.{lane}.json"; rec = json.loads(p.read_text()); rec.update(fields); _write_json(p, rec)
 def note_shas(tid, lane, base, head):
     try: _patch_settings(tid, lane, base_sha=base, head_sha=head)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("note shas failed: %s", type(exc).__name__)
 def _stamp_tests(lane, task):
     """Copy the gate's tests stamps from the task into the job's settings record (ingest fills jobs from it)."""
     if not task.get("tests_started") and not task.get("tests_ended"): return
     try: _patch_settings(task["id"], lane, tests_started=task.get("tests_started"), tests_ended=task.get("tests_ended"))
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("stamp tests failed: %s", type(exc).__name__)
 def note_resources(tid, lane, mem_kb, cpu_s, cwd):
     if not mem_kb and not cpu_s: return
     try: _patch_settings(tid, lane, mem_peak_kb=int(mem_kb) or None, cpu_s=round(cpu_s, 3) or None, cwd=None if str(cwd) in _run.SHARED else str(cwd), ended=time.time())
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("note resources failed: %s", type(exc).__name__)
 def _release(lane, task, *, look=True, move_to=None):
     with pools.lock:
         pools.active[lane] -= 1
@@ -453,7 +455,7 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                         task["_fe_done"] = True
                         task["first_edit_ts"] = _tp.iso(dt.datetime.fromtimestamp(now, dt.timezone.utc))
                         try: _patch_settings(task["id"], lane, first_edit_ts=task["first_edit_ts"])
-                        except Exception: pass
+                        except Exception as exc: logging.getLogger(__name__).debug("first edit settings write failed: %s", type(exc).__name__)
                 try: lsz = log.stat().st_size
                 except OSError: lsz = 0
                 if lsz != last_sz: last_sz, last_grow = lsz, now
@@ -510,7 +512,7 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                 pools.held_at[key] = now; pools.paused[key] = max(pools.paused.get(key, 0), now + wait); pools.hold_causes[key] = "rate"
                 (ROOT / "live" / lane).unlink(missing_ok=True)
                 try: pools.save_pauses()
-                except Exception: pass
+                except Exception as exc: logging.getLogger(__name__).debug("save pauses failed: %s", type(exc).__name__)
                 note(lane, tid, "rate limit, lane paused", f"{wait}s"); rate_waited = True; break
             note(lane, tid, "rate limit, retrying", f"in {wait}s (try {attempt + 1}/{_run.RATE_ATTEMPTS - 1})"); time.sleep(wait); attempt += 1; continue
         break
@@ -519,7 +521,7 @@ def _release_pre_group(task):
     pre = task.pop("pre_group", None) or []
     if pre:
         try: _run.group_release(pre)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("pre group release failed: %s", type(exc).__name__)
 def run(lane, task):
     """Run one taken brief: worktree/media/sandbox, prompt, offload/session/host gates, command, attempts, closing state."""
     tid = task["id"]; opts = task.get("opts") or {}; cfg = _lane_conf(lane)
@@ -628,7 +630,7 @@ def _emit_receipt(lane, task, result, detail, start, end, log, out_dir=None):
             cause=cause, tokens=f["tokens"], cost_usd=f["cost_usd"], cost_source=f["cost_source"],
             base_sha=str(tree[3]) if has_tree else "", head_sha=str(head), git_repo=str(task.get("git_repo") or ""), files_changed=files, verdict=pools.scrub(str(detail)) if result == "reviewed" else "", mem_kb=f["mem_kb"], cpu_s=f["cpu_s"], frame=str(task.get("frame_name") or task.get("frame") or ""), templates=dict(task.get("template_arms") or {}), hooks=hook_result, preflight=dict(task.get("preflight") or {}))
         _receipt_mod.write_receipt(_receipt_mod.receipt_path(out_dir or OUT, job), rec)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("receipt write failed: %s", type(exc).__name__)
 def all_lanes_tried(tid, lanes=None):
     """Every lane that can take this job (all lanes when none named) has already tried it."""
     b = base(tid); t = {*tried.get(b, ()), *fast_tried.get(b, ())}
@@ -731,13 +733,13 @@ def _observe(lane, task):
                 killed = True
             if s := _run.SESSIONS.pop(t["id"], None):   # no process or box to kill: the session is the job
                 try: _crss("reap", s[3], "--force", capture_output=True)
-                except Exception: pass
+                except Exception as exc: logging.getLogger(__name__).debug("crss reap failed: %s", type(exc).__name__)
             if (did := (t.get("box_id") or _run.BOXED.get(t["id"]))) and did not in done:
                 done.add(did)
                 try:
                     if did.startswith("devin-"): _run.sandbox.devin.drs(did, f"pkill -f '[/]tmp/job-{t['id']}-'", 30)
                     else: _run.stop_box(did)
-                except Exception: pass
+                except Exception as exc: logging.getLogger(__name__).debug("stop box failed: %s", type(exc).__name__)
     threading.Thread(target=watch, daemon=True).start()
     try: return run(lane, task)
     except _execute.CommitError as e: return "fail commit", str(e)[:160], "-"
@@ -802,7 +804,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     if state == "fail rc=-15":   # outside SIGTERM is a stop, not a failure: WIP-commit, then requeue or continue exactly like on_term
         _execute.stop_job(lane, task, task.get("tree")); release(); return
     try: pools.boost_failure(lane, task.get("model_eff"), state, log)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("boost failure record failed: %s", type(exc).__name__)
     if task.pop("parked_cont", None):
         _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state=state); release(look=False); return
     if state == "subq_over":
@@ -824,7 +826,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             got = f"{got}; {missing}" if got and got != "-" else missing
     elif state == "ok" and got.startswith("no-change") and log != "-" and not task.get("reported_nochange"):   # telemetry takes this answer over its own guess; a phrase match alone is not one
         try: _patch_settings(tid, lane, nochange_ok=1)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("nochange settings write failed: %s", type(exc).__name__)
     review = _run.report_review(task, log) if state == "ok" and not pretry and (base(tid).startswith("rv") or task.get("review_verdict")) else None
     if pretry:
         _execute.close_job(lane, task, state, got, log, start=start, row=False, receipt=False, task_state="requeued", task_detail=review or got)
@@ -838,7 +840,14 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
                                    row_state="requeued" if rv_retry else None, row_detail="review ended without VERDICT" if rv_retry else None,
                                    receipt_detail=review or got, task_detail=review or got, clean_empty=got)
     _stamp_tests(lane, task)
-    release(); cont_f = queue / f"{_paths.fit_id('', tid, '-cont')}.md"; target = None
+    release()
+    target = _finish_target(lane, task, state, got, log, start, why, review, rv_retry, ltext, shared_error, noop)
+    if target is not None: _run.move(file, target)
+
+def _finish_target(lane, task, state, got, log, start, why, review, rv_retry, ltext, shared_error, noop):
+    provider = pools.LANES[lane][1]; tid = task["id"]; file = task["file"]; queue, done_dir = QUEUE, DONE; cfg = _lane_conf(lane)
+    cont_f = queue / f"{_paths.fit_id('', tid, '-cont')}.md"
+    target = None
     if why is not None:
         _drop_reviews(tid)
         if _run.gate_requeue(task, why): note(lane, tid, "requeued", why, (task.get("check_tail") or "")[:160])
@@ -899,7 +908,7 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
                 pools.backoff.pop(k, None); pools.backoff.pop(k + "-outage", None); pools.conc_backoff.pop(k, None)
                 pools.paused.pop(k, None); pools.hold_causes.pop(k, None)
             try: _run.ops_todo(f"{provider} credit")
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("ops todo failed: %s", type(exc).__name__)
         elif state != "ok": _run.tried.setdefault(_run.base(task["id"]), set()).add(lane)
         retry = False
         if state == "ok" and tid.startswith("split-"): _run.split_done(task, lane, state, log)
@@ -910,7 +919,8 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
             _run.revise_failed(task, lane, state, shared_error or _retry_error(ltext, lane, task.get("model_eff")))
             retry = True
         target = queue if retry else done_dir
-    if target is not None: _run.move(file, target)
+    return target
+
 def worker(lane):
     while not (ROOT / "STOP").exists():
         provider = pools.LANES[lane][1]
@@ -1181,13 +1191,13 @@ def live_jobs():
 def job_unit(lane, task):
     try:
         if not tools.of(pools.R["lanes"].get(lane, {})).checkout: return None
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("tool lookup failed: %s", type(exc).__name__)
     if not has_scopes(): return None
     return scope_name(task["id"]) if task and task.get("id") else None
 def kill_job(p, unit=None):
     if unit:
         try: subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", f"{unit}.scope"], capture_output=True, timeout=30)
-        except Exception: pass
+        except (OSError, subprocess.SubprocessError): pass
     try:
         if not unit and os.getpgid(p.pid) == p.pid: os.killpg(p.pid, signal.SIGKILL)   # its children too: no scope holds them
     except (OSError, TypeError): pass

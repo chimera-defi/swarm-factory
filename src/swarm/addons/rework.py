@@ -3,14 +3,15 @@ from __future__ import annotations
 import re
 import subprocess
 
-from swarm.core.config import default_branch, git_process
+from swarm.core.config import default_branch
 
 GIT = None   # addons.reports points this at its own _git_out so git-call spies see every call
 
 def _git_default(repo, *a):
     """Keep stdout even on nonzero exits for the history walk."""
-    try: return git_process(repo or ".", *a, text=True, timeout=120).stdout
-    except (OSError, subprocess.TimeoutExpired): return ""
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(repo or ".", *a, text=True, timeout=120, unavailable=subprocess.CompletedProcess(a, 124, "", "git unavailable"))
+    return r.stdout
 
 def _git_out(repo, *a):
     return (GIT or _git_default)(repo, *a)

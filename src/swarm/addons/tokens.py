@@ -1,5 +1,6 @@
 """Token and quota reports: swarm tokens (spend by lane, model, session and owner) and opencode tokens/s into SPEED.tsv. Read-only on every source."""
 from __future__ import annotations
+import logging
 
 import argparse
 import collections
@@ -299,7 +300,7 @@ def write_tsv(db=None, out=None, now=None):
                         [[ts, WINDOW_H, r["provider"], r["model"], r["n"], f2(r["med_tps"]), f2(r["p90_tps"]), f2(r["med_s"]), r["tokens"], f"{r['cost']:.6f}"] for r in rs]))
     try:
         if out.parent == telemetry.ROOT: telemetry.log_speed(rs, ts)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("speed log failed: %s", type(exc).__name__)
     return rs
 
 def run_summary(db=None, out=None):

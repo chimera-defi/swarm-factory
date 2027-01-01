@@ -408,10 +408,9 @@ def repo_root(cwd):
     """Canonical owning repo directory, including when cwd sits in a linked worktree."""
     def git(*a):
         if _run is not None: return _run.git(str(cwd), *a)
-        try:
-            r = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), *a], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-            return r.stdout.strip() if r.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError): return None
+        from swarm.core.landing import state as landing_state
+        r = landing_state.git_proc(cwd, "--no-optional-locks", *a, timeout=30, stdin=subprocess.DEVNULL, unavailable=subprocess.CompletedProcess(a, 124, "", "git unavailable"))
+        return r.stdout.strip() if r.returncode == 0 else None
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
     if common and pathlib.Path(common).name == ".git": return os.path.realpath(str(pathlib.Path(common).parent))
     return os.path.realpath(git("rev-parse", "--show-toplevel") or str(cwd))

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import logging
 
 import collections
 import contextlib
@@ -589,7 +590,7 @@ def _meter_history(root, conf, route, nts):
             if tok: aliases[str(tok).lower()] = name
     if callable(getattr(route, "_lane_aliases", None)):
         try: aliases.update({str(k).lower(): v for k, v in route._lane_aliases(conf).items()})
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("lane aliases failed: %s", type(exc).__name__)
     out = collections.defaultdict(list)
     for line in _meter_lines(root):
         parts = line.split()
@@ -687,7 +688,7 @@ def provider_value_rows(conf=None, root=None, now=None, con=None, route=None):
         usd, period = L.get("plan_usd"), L.get("plan_period")
         if not usd and lane not in history: continue
         try: usd, period = lane_price(lane, conf, con, PULSE.get("routing_source")) if con is not None else (usd, period)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("lane price failed: %s", type(exc).__name__)
         usd = float(usd) if usd else None
         provider = provider_name(L) or lane
         plan_label = f"${usd:g}/{period or 'month'}" if usd else "-"
@@ -849,7 +850,7 @@ def operator_tz(tz=None, routing_load=None):
     if name:
         from zoneinfo import ZoneInfo
         try: return ZoneInfo(str(name))
-        except Exception: pass
+        except (ValueError, KeyError): pass
     return dt.datetime.now().astimezone().tzinfo or dt.timezone.utc
 
 

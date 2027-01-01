@@ -1,4 +1,5 @@
 """Telemetry database schema, view SQL and versioned migrations; migrations reach flat row-fill helpers through the `T` mapping."""
+import logging
 import datetime as dt, os, pathlib, sqlite3
 
 from swarm.core.config import NOOP_EXPECTED_KINDS
@@ -574,7 +575,7 @@ def _init_task_schema(con):
     try:
         from swarm.core import task
         task.init_schema(con); con.commit()
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("task schema init failed: %s", type(exc).__name__)
 
 def migrate(con, path=None, T=None):
     """Bring the db to the newest user_version; False when the write lock cannot be had. path is backed up first."""

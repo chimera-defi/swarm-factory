@@ -1,4 +1,5 @@
 """Standing landing pass: landed share, waiting branches, owner briefs and lagging lanes from STATUS, git and telemetry."""
+import logging
 import collections, contextlib, datetime as dt, functools, os, pathlib, re, shutil
 from swarm.core import telemetry as T
 from swarm.core.landing import archive, branch as land_branch, proof as lp, ready
@@ -392,7 +393,7 @@ def triage_ready(root=None, branches=None, owners=None, repos=()):
         try:
             for rp in ready.listed_repos((config.load() or {}).get("landing", {}) or {}, root):
                 known.setdefault(os.path.basename(str(rp).rstrip("/")), str(rp))
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("listed repos read failed: %s", type(exc).__name__)
         branches = []
         for c in landing_state.ready_rows(root):
             if len(c) > 5 and c[5] == "READY":

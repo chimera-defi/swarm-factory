@@ -404,22 +404,7 @@ def _locked(path):
 
 
 def _atomic_write(path, data, mode=0o644):
-    path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmpname = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    tmp = pathlib.Path(tmpname)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data); fh.flush(); os.fsync(fh.fileno())
-        os.chmod(tmp, mode); os.replace(tmp, path)
-        try:
-            dfd = os.open(str(path.parent), os.O_RDONLY)
-            try: os.fsync(dfd)
-            finally: os.close(dfd)
-        except OSError: pass
-    finally:
-        try: tmp.unlink()
-        except FileNotFoundError: pass
+    core_config.write_atomic(path, data, mode=mode, fsync_dir=True)
 
 
 def _file_sha(path):

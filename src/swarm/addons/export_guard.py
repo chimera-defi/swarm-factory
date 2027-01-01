@@ -305,7 +305,8 @@ def check(out, env_text="", strict=False):
 
 def _git(repo, *args):
     """Read archive bytes and turn nonzero exits into export refusals."""
-    r = config.git_process(repo, *args)
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(repo, *args, text=False)
     if r.returncode: raise Refused("git " + args[0] + ": " + r.stderr.decode("utf-8", "replace").strip()[-300:])
     return r.stdout
 

@@ -1,4 +1,5 @@
 """Trace helpers on the landing side: after-landing outcomes for landed rows and hand-merged branch proof."""
+import logging
 import bisect
 import collections
 import datetime as dt
@@ -172,9 +173,9 @@ def landed_by_git(root, brief, rows):
             branch = f"lane/{job}-swarm"
             try:
                 if _proof.landed_proof(str(repo), branch, main)[0]: return tip or head
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("landed proof failed: %s", type(exc).__name__)
             try:
                 if _gg(repo, "merge-base", "--is-ancestor", head, main)[0] == 0: return tip or head
-            except Exception: pass
-    except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("merge-base check failed: %s", type(exc).__name__)
+    except Exception as exc: logging.getLogger(__name__).debug("landed_by_git failed: %s", type(exc).__name__)
     return None

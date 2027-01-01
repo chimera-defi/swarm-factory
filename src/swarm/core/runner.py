@@ -145,10 +145,11 @@ def serve():
 def _take_runner_lock():
     """One runner per queue. The kernel frees the lock when this process ends, and Python opens files close-on-exec, so no job keeps it."""
     ROOT.mkdir(parents=True, exist_ok=True)   # a first start on a new state folder
-    lock = open(ROOT / "runner.lock", "a")
-    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    from swarm.core.landing import state as landing_state
+    try:
+        lock = landing_state.hold_lock(ROOT / "runner.lock", wait=False)
     except BlockingIOError:
-        lock.close(); raise SystemExit("swarm run: a runner is already active")
+        raise SystemExit("swarm run: a runner is already active")
     return lock
 
 

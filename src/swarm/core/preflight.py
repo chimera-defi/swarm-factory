@@ -15,11 +15,11 @@ import time
 from dataclasses import dataclass, field
 
 from swarm.core import brief as _brief
-from swarm.core import config as _config
 from swarm.core import prompt as _prompt
 from swarm.core import privacy
 from swarm.core import settings as _settings
 from swarm.core.landing import leaks
+from swarm.core.landing import state as _landing_state
 
 
 _MAX_FILE_CHARS = 1 << 20
@@ -106,10 +106,7 @@ def repair_used(brief_text):
 
 def _git(wt, args, timeout):
     """Preserve whitespace for diff checks and report timeouts as status 124."""
-    try:
-        done = _config.git_process(wt, *args, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired):
-        return 124, ""
+    done = _landing_state.git_proc(wt, *args, text=True, timeout=timeout, unavailable=subprocess.CompletedProcess(args, 124, "", "git unavailable"))
     return done.returncode, done.stdout
 
 

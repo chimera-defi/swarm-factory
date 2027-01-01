@@ -2,6 +2,7 @@
 the provider concurrency clamp, and lending idle slots from lanes with no eligible work to healthy lanes with work.
 Pay-as-you-go, parked, held, spent and off lanes never receive extra slots. `allocate()` reads no file and no clock;
 it returns `(new_caps, moves_with_reasons, unplaceable_slots)`."""
+import logging
 import calendar, collections, contextlib, fcntl, json, math, re, sqlite3, sys, time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -324,8 +325,7 @@ def provider_park(st, now=None, *, env):
                     changes[lane] = (cap, 0, f"{PROVIDER_PARK_N} consecutive provider failures; parked 30m")
                     out.append(f"{lane} {cap}->0 (provider park 30m)")
             con.close()
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("allocator telemetry read failed: %s", type(exc).__name__)
     if changes and not env.DRY: env.save_caps(changes, _iso(now))
     if not env.DRY:
         if parked: st["provider_park"] = parked
@@ -486,8 +486,7 @@ def cap_events(st, R, now, cfg, *, env):
             for r in env.sw.status_rows(max(1.0, float(cfg.get("landed_hours") or 24))):
                 if len(r) > 3 and r[1] in entries and r[2] not in ("", "-"):
                     if r[3] == "ok": add(r[1], "fin", str(r[2]))
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("status rows read failed: %s", type(exc).__name__)
     for lane, events in ev.items():
         e = entries[lane]
         cooldown = float(cfg.get("reversal_s") or 0)
@@ -642,7 +641,7 @@ def save_caps(new, ts=None, *, env):
         if fh.tell() == 0: fh.write("ts\tlane\told\tnew\treason\n")
         fh.writelines(f"{ts}\t{k}\t{o}\t{c}\t{w}\n" for k, (o, c, w) in new.items())
     try: [env.tele().log_tune(k, o, c, w, ts) for k, (o, c, w) in new.items()]
-    except Exception: pass   # the TSV stays the record if the telemetry store is unavailable
+    except Exception as exc: logging.getLogger(__name__).debug("telemetry tune log failed: %s", type(exc).__name__)
 
 
 TUNE_KEYS = ("pool_tune", "knob", "pool_base", "provider_park", "provider_park_after", "routing", "cap_mult")

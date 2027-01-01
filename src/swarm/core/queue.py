@@ -1,4 +1,5 @@
 """Intake, backfill, surge, requeue and ask reconciliation duties for the ops loop. Every runtime hook arrives in `env`; duties tests monkeypatch (add_brief, backfill, standing_fill, surge, requeue, reconcile, edit_ledger, close_row) run as `env.<name>(...)`."""
+import logging
 import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
 from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
@@ -177,7 +178,7 @@ def row_busy(base, *, env):
     ids = _stems(env.ROOT, ("queue", "taken"))
     try:
         ids.update(_row_status(env)["busy"])
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("busy row status failed: %s", type(exc).__name__)
     return any(rx.search(j) for j in ids)
 
 
@@ -325,8 +326,7 @@ def add_brief(bid, text, *, env):
             for r0, _t, _c, line in env.open_rows():
                 if str(r0) == str(rid) and (why := ask_step_blocked(rid, line, env=env)):
                     print(f"add: {why}; not queued", file=sys.stderr); return False
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("ask block check failed: %s", type(exc).__name__)
     R = env.sw.load()
     cwd = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", text)
     if cwd and (skip := unowned(R)) and (skip & set(pathlib.Path(cwd[1]).parts) or repo_name(cwd[1], env=env) in skip): return False   # no work of any kind on code with no live owner
@@ -441,7 +441,7 @@ def lanes_with_room(R, now=None, *, env, rows=None):
         if cap <= 0 or running.get(lane, 0) >= cap: continue
         try:
             if env.pool_held(R, lane, rows, now): continue
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("pool held check failed: %s", type(exc).__name__)
         try: q = env.routing.lane_quota(R, lane, env.ROOT, now)
         except Exception: q = {"held": False, "windows": []}
         if q.get("held"): continue
@@ -973,7 +973,7 @@ def pinned_watchdog(st, now=None, *, env):
                 for probe in (lambda: env.sw.host_hold_line(conf, root, len(q)), lambda: env.sw.queue_waits_line(root, "; ".join(why))):
                     try:
                         if (line := probe()): why.append(line)
-                    except Exception: pass
+                    except Exception as exc: logging.getLogger(__name__).debug("queue wait probe failed: %s", type(exc).__name__)
                 try:
                     idle = (env.jload(root / "live" / "idle_lanes.json", {}) or {}) if hasattr(env, "jload") else json.loads((root / "live" / "idle_lanes.json").read_text())
                 except Exception: idle = {}
@@ -1153,7 +1153,7 @@ def drop(root, tid, why, *, header, place_of, db_path, tidy_reap, repos=(), extr
             text = dst.read_text(errors="replace")
             cwd = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:1] if l.startswith("cwd:")), "")
             if cwd: tidy_reap(cwd, branches, root=root)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("tidy reap failed: %s", type(exc).__name__)
     if (chain := _history.CHAIN_RE.sub("", tid)) != tid:
         f = root / "pushed.json"
         if f.exists():

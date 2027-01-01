@@ -2,7 +2,6 @@
 What it may not import arrives in _CAMPAIGN_HOOKS, set by swarm.cli."""
 import json, os, pathlib, re, shutil, subprocess, tempfile
 
-from swarm.core.config import git_process
 from swarm.core.paths import ROOT, fit_id  # noqa: F401 (swarm.cli and the tests set it here)
 from swarm.core.queue import CHAIN, _asks_cells, asks_table_file, base  # noqa: F401 (CHAIN is read by its callers)
 
@@ -182,8 +181,8 @@ def landed(root=None):
 def git(d, *a, timeout=120):
     """Skip absent checkouts and return stripped output on success."""
     if not d: return ""
-    try: r = git_process(d, *a, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired): return ""
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(d, *a, text=True, timeout=timeout, unavailable=subprocess.CompletedProcess(a, 124, "", "git unavailable"))
     return r.stdout.strip() if r.returncode == 0 else ""
 
 

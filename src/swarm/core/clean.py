@@ -1,5 +1,6 @@
 """Worktree, scratch, stale-log and leftover cleanup for the ops loop."""
 from __future__ import annotations
+import logging
 
 import contextlib
 import datetime as dt
@@ -39,7 +40,7 @@ def _step_log(env, name):
         took, cpu_s = time.monotonic() - wall, sum(os.times()[:4]) - cpu
         if took > STEP_LOG_S or cpu_s > STEP_LOG_S:
             try: env.log_line("tidy", f"tidy step {name} took {took:.1f}s cpu {cpu_s:.1f}s")
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("tidy step log failed: %s", type(exc).__name__)
 # ---- 8a tidy: worktrees, declared scratch paths, old out logs and leftovers; disk guard halves age limits
 SWEEP_EVERY, TIDY_PRESSURE_MIN = 3600, 20 * 60
 TMP = os.path.realpath("/tmp")

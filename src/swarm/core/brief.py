@@ -13,6 +13,7 @@ it changed. It never touches the filesystem except to test a cwd when asked.
 Named reasons, fixes, causes and the removed-worktree repair also live here.
 """
 from __future__ import annotations
+import logging
 
 import os
 import pathlib
@@ -570,7 +571,7 @@ def _repo_candidates(conf, cwd):
     if REPO_CANDIDATES is not None:
         try:
             for p in REPO_CANDIDATES(conf): add(p)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("repo candidates failed: %s", type(exc).__name__)
     R = conf.get("repos") or {}
     roots = [os.path.expanduser(str(R.get("workspace") or "")), os.path.expanduser("~"), *map(os.path.expanduser, _config.site("workspace_roots"))]
     for root in dict.fromkeys(x for x in roots if x):

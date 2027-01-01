@@ -1,5 +1,6 @@
 """Devin cloud sandbox commands and chunked file transfers."""
 from __future__ import annotations
+import logging
 
 import base64, json, re, subprocess, time
 
@@ -31,7 +32,7 @@ def pick(state, host_repo, fresh=False):
     for did in ([] if fresh else ids):
         try:
             if drs(did, "echo '<<<ok>>>'", 30)[1] == "ok": return did
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("devin probe failed: %s", type(exc).__name__)
     r = subprocess.run(["devin", "cloud", "drs", "sandbox-create", "--repo", host_repo], capture_output=True, text=True, timeout=120)
     try: did = "devin-" + json.loads(r.stdout)["session_id"]
     except Exception: raise RuntimeError("sandbox-create: " + ((r.stderr or r.stdout or "no output").strip()[:200] or f"rc={r.returncode}").replace("\n", " ")) from None

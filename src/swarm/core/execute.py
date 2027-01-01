@@ -1,4 +1,5 @@
 """A job's finish and close: git result, WIP, restarts, recovery, stop hooks and close_job for every end (a cancel still uses end_cancelled); runner helpers and state arrive through configure(); never imports the runner."""
+import logging
 import hashlib, logging, os, pathlib, re, subprocess, threading, time
 from swarm.core import config as _config
 from swarm.core import paths as _paths
@@ -10,6 +11,7 @@ from swarm.core import preflight as _preflight
 from swarm.core import settings, tools
 from swarm.core import task as _task_mod
 from swarm.core import telemetry_parse as _telemetry_parse
+from swarm.core.landing import state as landing_state
 _run = None
 def configure(run_module=None):
     global _run, ROOT, OUT, QUEUE, DONE, TAKEN, WORK
@@ -64,7 +66,7 @@ def commit_all(path, task, msg):
     e = settings.get("git.commit_email")
     cfg = ["-c", f"user.email={e}"] if e else []
     def git(*a):
-        try: return subprocess.run(["git", "-C", path, *a], capture_output=True, text=True, env=env, timeout=COMMIT_S)
+        try: return landing_state.git_proc(path, *a, text=True, env=env, timeout=COMMIT_S)
         except subprocess.TimeoutExpired: raise CommitError(f"git {next(x for x in a if x in ('commit', 'hook'))} did not end in {COMMIT_S} s (a hook of the repo?)") from None
     r = git(*cfg, "commit", "-m", msg)
     nothing = lambda p: "nothing to commit" in p.stdout.lower() or "nothing added to commit" in p.stdout.lower()
@@ -128,7 +130,8 @@ def search_hint(L):
     return f"\nWeb search (use it when a fact is not in the repo): {_run.tool('swarm')} search QUERY. Put no code or private names in the query."
 def _git(path, *a, env=None, inp=None):
     """Pass commit input and environment through and let launch errors propagate."""
-    return _config.git_process(path, *a, text=True, input=inp, env=env)
+    from swarm.core.landing import state as landing_state
+    return landing_state.git_proc(path, *a, text=True, input=inp, env=env)
 
 # One canonical model trailer per swarm commit. A commit that already carries one canonical trailer keeps it,
 # so a -cont job does not re-attribute an earlier lane's work.
@@ -199,7 +202,7 @@ def _post_stuck(task, key, text, resolve=False):
     else: cmd = settings.alert_cmd(key, text[:900])
     if not cmd: return
     try: _run.recipient.run_notice(cmd, capture_output=True, text=True, timeout=30)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("notice send failed: %s", type(exc).__name__)
 def notify_stuck_owner(task, lane):
     """One bus line to the brief's owner after a second no-op (idempotency key: once per brief base)."""
     _post_stuck(task, f"noop-stuck-{_run.base(task['id'])}", f"swarm STUCK: {task['id']} no-op twice (last lane {lane}); see swarm/STUCK.md", resolve=True)
@@ -286,8 +289,7 @@ def receipt(task, tree, lane=None, state="ok"):
     try:
         pf = _preflight_job(task, tree, lane, ok)
         if pf is not None: task["preflight"] = pf
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("preflight job failed: %s", type(exc).__name__)
     if n == "0" and status == "":
         if _run.owns_worktree(path) and not task.get("kept") and not task.get("_preflight_gate") and (not ok or not (o.get("output") or o.get("check"))):
             _run.git(top, "worktree", "remove", str(path)); _run.git(top, "branch", "-d", branch)
@@ -299,7 +301,7 @@ def receipt(task, tree, lane=None, state="ok"):
         _run.note_shas(tid, lane, base, _run.git(path, "rev-parse", "HEAD"))
     if ok and moved and (src := resolver_src(task)):
         try: point_resolver_src(top, src, path)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("resolver src point failed: %s", type(exc).__name__)
     if ok and moved and not task.get("_preflight_gate") and not tid.startswith("rv") and (tid.startswith("landhost-") or o.get("review") not in ("none", "owner")) and _run.reviewable_diff(path, base, tid=tid):
         _run.queue_branch_review(_paths.job_of(ROOT, tid), path, branch, top, spawn_by_line(task))
     return f"commits={n} sha={_run.git(path, 'rev-parse', '--short', 'HEAD')} dirty={dirty}" + (f" model={model}" if model else "") + (f" patch={pp}" if pp.exists() else "") + (f" {brought}" if brought else "")
@@ -455,7 +457,7 @@ def stop_all(budget=None):
         try: _run.kill_job(p, _run.job_unit(lane, task))
         except ProcessLookupError: pass
         try: p.wait(timeout=5)
-        except Exception: pass
+        except (OSError, subprocess.TimeoutExpired): pass
         stop_job(lane, task, tree)
     def end_session(lane, task, tree, name):
         if _run.keeps_session(task):
@@ -526,7 +528,7 @@ def _task_open(lane, task):
         _task_mod.set_step(db, tid, "running")
     except Exception as e:
         try: _run.note("-", tid or "-", "task row skipped", f"{type(e).__name__}: {e}"[:160])
-        except Exception: pass
+        except OSError: pass
 
 _TASK_STEPS = {"ok": "built", "reviewed": "done", "no_work": "done", "no-change": "done",
                "requeued": "queued", "outage": "queued", "quota": "queued", "subq_over": "queued", "stopped": "queued", "cancelled": "cancelled"}
@@ -546,7 +548,7 @@ def _task_end(lane, task, state, detail, start, end):
         _task_mod.set_step(db, tid, step)
     except Exception as e:
         try: _run.note("-", tid or "-", "task row skipped", f"{type(e).__name__}: {e}"[:160])
-        except Exception: pass
+        except OSError: pass
 
 def tier_line(task):
     o = task.get("opts", {}); t, p = o.get("tier"), o.get("priority")

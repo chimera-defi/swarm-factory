@@ -3,6 +3,7 @@
 accept() asks here whether an ok job met its output/check contract, and the runner asks whether a finished job
 really changed nothing; the runner reaches it through configure(). Landed and review checks come from core.reviews."""
 from __future__ import annotations
+import logging
 
 import os, pathlib, re, shutil, subprocess, tempfile, time
 
@@ -480,8 +481,7 @@ def target_landed_or_dropped(task, root=None):
     try:
         if repo and os.path.isdir(repo) and (_reviews.branch_landed(tgt, repo) or _run.lp.landed_proof(repo, f"lane/{tgt}-swarm", _run.rebase.default_branch(repo), status_file=_history.status_file(root))[0]):
             return f"target {tgt} already landed"
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("landed proof check failed: %s", type(exc).__name__)
     return f"target {tgt} already dropped" if dropped_target(task.get("id") or "", tgt, task.get("brief"), root) else ""
 
 

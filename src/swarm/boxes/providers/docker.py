@@ -193,8 +193,7 @@ def _force_rm(rt, name):
     """Remove the container and everything in it; never raises."""
     try:
         subprocess.run([rt, "rm", "-f", str(name)], capture_output=True, timeout=30)
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError): pass
     return True
 
 

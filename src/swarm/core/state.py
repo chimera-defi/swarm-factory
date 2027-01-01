@@ -1,4 +1,5 @@
 """The ops loop duty bodies; every hook arrives in env."""
+import logging
 from swarm.core import brief as _brief, config as _config, settings as _settings, task as _task
 from swarm.core.paths import CHAIN, fit_id, review_retry_id, review_retry_tail, review_stem_matches
 import datetime, fcntl, hashlib, itertools, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
@@ -56,7 +57,7 @@ def land_table(*, env):
     """Ready count, landed in 24 h and res-/rb- job count."""
     ready = 0
     try: ready = sum(1 for l in env.read(env.land_ready_file(env.ROOT)).splitlines() if l.split("\t")[5:6] == ["READY"])
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("ready count failed: %s", type(exc).__name__)
     landed24 = 0
     try:
         if env.telemetry_file(env.ROOT).exists():
@@ -65,7 +66,7 @@ def land_table(*, env):
                 since = datetime.datetime.fromtimestamp(time.time() - 86400, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
                 landed24 = con.execute("SELECT coalesce(sum(landed),0) FROM jobs WHERE ended>=?", (since,)).fetchone()[0] or 0
             finally: con.close()
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("landed24 query failed: %s", type(exc).__name__)
     resrb = 0
     for d in ("queue", "taken"):
         try: resrb += sum(1 for p in (env.ROOT / d).glob("*.md") if p.name.startswith(("res-", "rb-")))
@@ -90,7 +91,7 @@ def invariants(*, env):
                 t = env.git(env.ROOT / "work" / r[1].removeprefix("lane/").removesuffix("-swarm"), "log", "-1", "--format=%ct")
                 if t and time.time() - int(t) > hours * 3600: old += 1
         if max_old and old >= max_old: out["ready-old"] = f"LAND_READY {old} READY rows older than {hours:g} h, cap {max_old}"
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("ready-old invariant failed: %s", type(exc).__name__)
     try:
         min_m = _settings.get("ops.land_target")
         mt = env.merge_train._state(env.ROOT).get("merged_today", {}) or {}
@@ -98,7 +99,7 @@ def invariants(*, env):
         p = env.landed_file(env.ROOT)
         if p.exists() and time.time() - p.stat().st_mtime <= 86400: merges += 1
         if merges < min_m: out["merges"] = f"merges 24 h {merges} < {min_m} (train merged_today + {_LANDED_TXT} mtime)"
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("merges invariant failed: %s", type(exc).__name__)
     try:
         max_d, dropped, rows24 = 0, [], list(env.sw.status_rows(24))
         for r in rows24:
@@ -113,7 +114,7 @@ def invariants(*, env):
             back = any((env.ROOT / d / f"{name}.md").exists() for name in names for d in ("queue", "taken", "done"))
             if not back: dropped.append(r[2])
         if len(dropped) > max_d: out["dropped-restart"] = f"dropped on restart 24 h {len(dropped)} > {max_d}: {', '.join(dropped[:3])}"
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("dropped-restart invariant failed: %s", type(exc).__name__)
     return out
 
 def boxload_read(runner=None):
@@ -220,14 +221,17 @@ def sync_docs(st, *, env):
 
 def land(*, env):
     """The landing pass (swarm-train.timer): box tests take minutes each, no other duty waits for them."""
-    with open(env.ROOT / ".land.lock", "w") as lock:
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError: return
+    from swarm.core.landing import state as landing_state
+    try: lock = landing_state.hold_lock(env.ROOT / ".land.lock", wait=False)
+    except OSError: return
+    try:
         st = {**env.jload(env.ROOT / "train_state.json", {}), "exceptions": []}
         for duty in (env.train, env.restack):
             if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
             env.keep_recent(st)
             env.put("train_state.json", json.dumps(st))
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN); lock.close()
 
 def training(*, env):
     with open(env.ROOT / ".train.lock", "a") as lock:
@@ -646,8 +650,8 @@ def pin_dirty(repo, name, d, *, env):
         at = f"@{(env.gq(d, 'log', '-1', '--format=%ct') or '0').strip()} +0000"   # fixed dates: the same tree gives the same pin
         senv = {**os.environ, "GIT_INDEX_FILE": os.path.join(t, "index"), "GIT_AUTHOR_DATE": at, "GIT_COMMITTER_DATE": at}
         def g(*a, inp=""):
-            r = subprocess.run(["git", "-c", "user.name=swarm", "-c", "user.email=swarm@localhost", "-C", str(d), *a],
-                               capture_output=True, text=True, errors="surrogateescape", input=inp, env=senv)
+            from swarm.core.landing import state as landing_state
+            r = landing_state.git_proc(d, *a, config=("user.name=swarm", "user.email=swarm@localhost"), text=True, errors="surrogateescape", input=inp, env=senv, unavailable=subprocess.CompletedProcess(a, 124, "", "git unavailable"))
             return r.stdout.strip() if r.returncode == 0 else None
         commit = lambda tree, *parents: tree and g("commit-tree", tree, *(x for p in parents for x in ("-p", p)), "-m", f"tidy: working tree of {name}")
         try: shutil.copy2(os.path.join(gitdir, "index"), os.path.join(t, "index"))

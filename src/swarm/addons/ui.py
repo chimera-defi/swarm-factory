@@ -1,6 +1,7 @@
 """Read-only local web observatory: JSON snapshot, job detail, SSE events and one self-contained dashboard.
 Every state read goes through its owner module; nothing here writes live state."""
 from __future__ import annotations
+import logging
 
 import argparse
 import collections
@@ -256,8 +257,7 @@ def job_detail(root, tid, lines=80):
                     continue
                 state = "dropped" if row.status.startswith("drop") else "gone"
                 break
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("history row lookup failed: %s", type(exc).__name__)
     return {
         "id": tid,
         "state": state,
@@ -471,8 +471,7 @@ class SnapshotService:
                         due = self._stale()
                     if due:
                         self._compute_once()
-            except Exception:
-                pass
+            except Exception as exc: logging.getLogger(__name__).debug("ui compute failed: %s", type(exc).__name__)
             with self._cond:
                 self._cond.wait(timeout=self.interval_s)
 

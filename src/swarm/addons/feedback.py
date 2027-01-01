@@ -1,6 +1,7 @@
 """Problems found, turned into briefs: the FEEDBACK.tsv intake (`swarm feedback`) and its walk, the failure-to-fix loop,
 and the hamster lane's review briefs. Duties take the injected ``env``, like addons/operator.py."""
 from __future__ import annotations
+import sqlite3
 
 import datetime, fcntl, hashlib, itertools, os, pathlib, re, statistics, subprocess, sys, time
 
@@ -839,7 +840,7 @@ def _lane_recovered(con, lane, kind, opened):
     if kind == "build":
         try:
             if con.execute("SELECT 1 FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.lane=? AND j.brief_type='build' AND l.ts>=? LIMIT 1", (lane, at)).fetchone(): return True
-        except Exception: pass
+        except sqlite3.Error: pass
         return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='build' AND coalesce(landed,0)=1 AND ended>=? LIMIT 1", (lane, at)).fetchone())
     return bool(con.execute("SELECT 1 FROM jobs WHERE lane=? AND brief_type='review' AND coalesce(success,0)=1 AND ended>=? LIMIT 1", (lane, at)).fetchone())
 
@@ -861,7 +862,7 @@ def lane_silent(st, now=None, *, env):
         try:
             for lane, n in con.execute("SELECT j.lane, count(DISTINCT l.brief_id) FROM lands l JOIN jobs j ON j.id=l.job_row_id WHERE j.brief_type='build' AND l.ts>=? GROUP BY j.lane", (since,)):
                 landed_now[lane] = n
-        except Exception: pass
+        except sqlite3.Error: pass
         for lane, n, ok in con.execute(f"SELECT lane, count(*), coalesce(sum(success),0) FROM jobs WHERE ended>=? AND ended IS NOT NULL AND brief_type='review' AND {_tv.not_restart_sql()} GROUP BY lane", (since,)):
             review[lane] = (n, ok)
         tracked = st.get("lane_silent") if isinstance(st.get("lane_silent"), dict) else {}

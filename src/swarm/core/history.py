@@ -1,5 +1,6 @@
 """Canonical STATUS.tsv reader/writer and its time and drop-reason helpers."""
 from __future__ import annotations
+import logging
 
 import calendar
 import datetime as dt
@@ -417,7 +418,7 @@ def snapshot(root, conf=None, now=None, hours=2, *, routing_load=None, ready_row
     train = ""
     if train_line:
         try: train = train_line(root, len(ready))
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("train line failed: %s", type(exc).__name__)
     g = git_text or (lambda *a, **k: "")
     return {"generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
             "queue": {"total": sum(by_lane.values()), "by_lane": dict(by_lane)},

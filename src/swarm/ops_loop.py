@@ -1,4 +1,5 @@
 """ops_loop: hourly maintenance duties with receipts in OPS_LOOP.log; --dry changes nothing."""
+import logging
 import collections, contextlib, datetime, fcntl, hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 from swarm import app, cli as sw
 from swarm.app import routing
@@ -248,7 +249,7 @@ _guard = _LazyBound("swarm.addons.operator", "guard_duty")
 SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
 TICK_BUDGET_S = float(os.environ.get("SWARM_OPS_TICK_BUDGET_S", "540") or 0)   # one tick's soft wall budget; slow duties resume next tick
-TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest", "quota_probe_tick"))
+TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest", "quota_probe_tick", "tidy"))   # tidy keeps its hourly schedule even when slow duties eat the budget
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     def streaks():
@@ -269,7 +270,7 @@ def guard_duty(st, duty, day=None):
                 tele().log_step(duty.__name__, took, cpu_s)
                 telemetry.record_usage("duty", duty.__name__, took, raised or streaks() > before)   # the guard swallows the error and lengthens its streak
                 if took > SLOW_DUTY_S or cpu_s > CPU_DUTY_S: log_line(duty.__name__, f"took {took:.1f}s cpu {cpu_s:.1f}s")
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("step log failed: %s", type(exc).__name__)
 
 _queued = []
 OWNER = recipient.OWNER
@@ -294,8 +295,8 @@ def _gr(repo, *a, timeout=60):
 
 def gq(d, *a):
     """One read-only git call (no index refresh, no optional locks); stdout, or None on failure."""
-    from swarm.core.config import git_process
-    r = git_process(d, "--no-optional-locks", *a, text=True, errors="surrogateescape", stdin=subprocess.DEVNULL)
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(d, "--no-optional-locks", *a, text=True, errors="surrogateescape", stdin=subprocess.DEVNULL)
     return r.stdout if r.returncode == 0 else None
 def du(p):
     """Disk bytes under p; du does not follow symlinks."""
@@ -321,8 +322,9 @@ def duties():
     """The duties of one tick, in order: persist finished jobs before grooming, landing or tidy can exhaust the pass.
 
     The PULSE refreshes (status_snap, pulse_snapshot) run first, before even the possibly long
-    telemetry_tick, and telemetry_tick and digest run before the slow grooming/landing/tidy/drops
-    steps, so a long step cannot leave telemetry or PULSE.md stale.
+    telemetry_tick, and telemetry_tick and digest run before the slow grooming/landing/drops
+    steps, so a long step cannot leave telemetry or PULSE.md stale; tidy is always too, so slow
+    duties cannot defer its hourly sweep off its schedule.
     quota_probe_tick (the job-server reading, taken each tick, and the hourly quota probe) is also always and runs before the
     possibly slow pulse/telemetry passes, so a budget-starved or long tick still takes the reading."""
     on = settings.get("ops.addons")
@@ -342,6 +344,7 @@ def regress(st):
 
 def run_duties(st, ds=None, budget=None, day=None):
     """Run one tick's duties: refresh and core duties always run first, then the rest up to the soft wall budget.
+    tidy is always too, so its hourly sweep keeps its schedule even when earlier duties exhaust the budget.
     A tick that runs out of budget logs which duty comes next and resumes there on the next tick, so one long pass
     cannot starve the duties behind it and telemetry/PULSE stay fresh."""
     ds = list(duties() if ds is None else ds)

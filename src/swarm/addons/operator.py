@@ -6,6 +6,7 @@ supplies a live view of its compatibility globals), which keeps the duties
 testable and keeps ownership of state in the composition layer.
 """
 from __future__ import annotations
+import logging
 
 import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys, tempfile, time, urllib.request
 
@@ -496,8 +497,7 @@ def pulse_snapshot(st, *, env):
     if not env.DRY:
         try:
             env.reports.save_daily(root=env.ROOT)
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("daily scorecard refresh failed: %s", type(exc).__name__)
     return "dry: would refresh PULSE.md" if env.DRY else ""
 
 
@@ -599,7 +599,7 @@ def reload_touched(e, *, env):
         m = sys.modules.get(n)
         if m is None or n in skip or n.split(".")[0] in skip or getattr(m, "__spec__", None) is None: continue
         try: importlib.reload(m)
-        except BaseException: pass
+        except Exception as exc: logging.getLogger(__name__).debug("module reload failed: %s", type(exc).__name__)
 
 
 def _mtimes(files, *, env):

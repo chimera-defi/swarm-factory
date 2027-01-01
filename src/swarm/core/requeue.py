@@ -1,5 +1,6 @@
 """Requeue lost work: class terminal STATUS rows over a window, reconcile them against the landed ledger, live queue files and later ok rows,
 rebuild a missing brief and queue one continuation through `swarm add`."""
+import logging
 
 import collections, datetime as dt, os, pathlib, re, subprocess, sys, tempfile, time
 from swarm.core import history as _history
@@ -432,8 +433,7 @@ def repair_legacy(text):
     if len(lines := (text or "").splitlines()) > 2 and lines[0].strip() == "---":
         try:
             return _HOOKS["claim"].normalize_text(text)
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("brief normalize failed: %s", type(exc).__name__)
     return text
 
 

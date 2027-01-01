@@ -1,5 +1,6 @@
 """Queue groom: drop dead briefs, dedupe, batch rb-* per repo, merge fill-kind sweeps, park stale chains, bump rbb priority.
 Run from ops_loop after restack or `swarm groom [--dry-run]`; idempotent and safe under live queue moves."""
+import logging
 
 import hashlib, os, pathlib, re, sqlite3, statistics, time
 from swarm.core import brief as _cbrief
@@ -55,8 +56,7 @@ def _reap(root, cwd, branches, dry=False):
         return
     try:
         _HOOKS["reap"](root, cwd, branches)
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("reap hook failed: %s", type(exc).__name__)
 
 
 def _skip(p, now, sw, rm, touched=None, rv=False):
@@ -356,8 +356,7 @@ def _rbb_config(sw):
     try:
         cfg = sw.load()
         cfg = cfg if isinstance(cfg, dict) else {}
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("routing load failed: %s", type(exc).__name__)
     lanes = cfg.get("lanes", {}) if isinstance(cfg.get("lanes"), dict) else {}
     try:
         limit_s = float((cfg.get("schedule") or {}).get("limit_s", 3600))

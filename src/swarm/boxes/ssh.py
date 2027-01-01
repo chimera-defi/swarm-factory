@@ -2,6 +2,7 @@
 runs there over ssh with a private /tmp, and the user is wiped on release.
 Config: the sandbox.ssh block of the routing config (host, admin, port, key, slots, lease_s); off while host is unset.
 Keys in env travel only in the remote shell's stdin, never in argv, a file or a log. Reuses sandbox.run_job and sandbox_a37."""
+import logging
 import base64, contextlib, fcntl, logging, math, os, pathlib, re, secrets, shlex, subprocess, sys, threading, time
 from swarm.boxes import agent37 as sandbox_a37
 from swarm.boxes.agent37 import _done, _marked
@@ -446,8 +447,7 @@ def _retry_pending():
             continue
         try:
             _jobctl("release", user, token, timeout=60); done += 1; ok.add((user, token))
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("jobctl release failed: %s", type(exc).__name__)
     try:
         with _edit_pending(p) as now:
             now[:] = [r for r in now if tuple(r[:2]) not in ok]

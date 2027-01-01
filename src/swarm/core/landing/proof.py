@@ -1036,8 +1036,7 @@ def landed_lock(root):
     """Exclusive lock serializing every landed.txt rewrite/append (stable .landed.lock inode, never replaced)."""
     p = pathlib.Path(root) / ".landed.lock"
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+    with landing_state.hold_lock(p) as f:
         try:
             yield
         finally:

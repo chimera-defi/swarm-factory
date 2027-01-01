@@ -1,6 +1,7 @@
 """Archive lane branches on proven land: refs/heads/lane/X moves to refs/archive/lane/X, never deleted outright.
 Proof is per branch (on main and its job finished and not live, or a merged train row whose src is the tip); run by the merge
 train after a merge and by the tidy sweep. `python3 -m swarm.core.landing.archive [--root DIR]` is a dry run."""
+import logging
 import argparse, collections, contextlib, contextvars, functools, logging, os, pathlib, re, select, sqlite3, subprocess, time
 
 from swarm.core import brief, config, derived as _derived, history, settings, task as task_store
@@ -143,7 +144,7 @@ def _apply_memo_wrap():
             if not _apply_writes(a) and got[0] != 124:
                 bag = _APPLY_STABLE if stable else _APPLY_GIT
                 if len(bag) < 4096: bag[key] = got
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("apply memo cache failed: %s", type(exc).__name__)
         return got
 
     def git_process(repo, *a, **kw):
@@ -182,12 +183,12 @@ def _apply_memo_unwrap():
     import sys
     for mod, fn in saved.pop("mods", []):
         try: mod.git_process = fn
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("apply memo restore failed: %s", type(exc).__name__)
     for name, mod in list(sys.modules.items()):   # a module imported inside the window bound the wrapper: put the original back
         try:
             if gp is not None and getattr(mod, "git_process", None) is gp: mod.git_process = orig_proc
             if gw is not None and getattr(mod, "git_output", None) is gw: mod.git_output = orig_out
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("apply memo restore failed: %s", type(exc).__name__)
     st = __import__("swarm.core.landing.state", fromlist=["x"])
     if gw is not None and st.git_output is gw: st.git_output = orig_out
     saved.clear()   # every key, so the next wrap is a real wrap again
@@ -782,7 +783,7 @@ def _finish_repo_of(root, task, name):
     try:
         top = landing_state.git_text(cwd, "rev-parse", "--show-toplevel") if os.path.isdir(str(cwd)) else ""
         if top: cands.append(top)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("archive repo top failed: %s", type(exc).__name__)
     cands += [r for r in conf(root)[0] if r not in cands]
     for repo in cands:
         if lp._rev(repo, "refs/heads/" + name) or lp._rev(repo, (lp.ARCHIVE_REF + name)): return repo
@@ -864,7 +865,7 @@ def _finish_one(root, task, name, job, status, dropped):
                 for line in reversed(lines):
                     if ": archive: " in line:
                         msg = line.split(": archive: ", 1)[1].strip(); break
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("archive reflog read failed: %s", type(exc).__name__)
             reason = msg or "archived"
         if not any(r[1:4] == [key, name, ash] for r in ledger):
             _record(root, {"repo": repo, "name": name, "sha": ash, "how": reason or "archived",
@@ -877,8 +878,7 @@ def _archive_task(root, item):
         why = item.get("reason") or item.get("how") or "archived"
         if task_id and why:
             task_store.archive_task(pathlib.Path(root) / ("telemetry" + ".db"), task_id, why=why)
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("archive task failed: %s", type(exc).__name__)
 
 
 def _move(root, repo, item):

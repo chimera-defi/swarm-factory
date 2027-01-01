@@ -1,4 +1,5 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
+import logging
 import concurrent.futures, contextlib, shlex, tempfile
 import os, pathlib, re, shutil, subprocess, threading, time
 
@@ -119,7 +120,7 @@ def _run_tests_ssh(cmd, wt):
     finally:
         for clean in (lambda: did and _SSH.cleanup(did), lambda: prepared and prepared["snap"].cleanup()):   # a lease is not recorded in the train process, so always clean it up; one failed cleanup does not skip the other
             try: clean()
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("sandbox cleanup failed: %s", type(exc).__name__)
         _SSH.release_slot()
 
 def _remote_cmd(wt):
@@ -169,7 +170,7 @@ def _run_tests_sandbox(cmd, wt):
                 last = active.get(did, started) if active is not None else started
                 if time.time() - max(started, last) >= stall:
                     try: _A37.delete(did)
-                    except Exception: pass
+                    except Exception as exc: logging.getLogger(__name__).debug("sandbox delete failed: %s", type(exc).__name__)
                     return None, f"box test no progress for {stall} s (not tested)"
             if "err" in res: raise res["err"]
             rc, text, _, _ = res["ok"]
@@ -179,12 +180,12 @@ def _run_tests_sandbox(cmd, wt):
         if prepared: prepared["snap"].cleanup()
         if did:
             try: _A37.delete(did)
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("sandbox delete failed: %s", type(exc).__name__)
         raise
     try: _A37.release(did)
     except Exception:
         try: _A37.delete(did)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("sandbox delete failed: %s", type(exc).__name__)
     return _box_verdict(rc, text)
 
 def _host_slots():
@@ -207,7 +208,7 @@ def _run_tests_host(cmd, wt):
 def _sandbox_drain():
     try:
         if _A37.POOL: _A37._pool_drain()
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("sandbox pool drain failed: %s", type(exc).__name__)
 
 def _box_gap(note):
     """A failure that says the box lacks a module, tool or git ref; the host's word (marked) is final.
@@ -295,6 +296,47 @@ def _narrow(cmd, files):
     """The stack's pytest command with its `tests` directory argument swapped for the named files, or None when it has no such argument."""
     return cmd.replace(" tests ", " " + " ".join(shlex.quote(f) for f in files) + " ", 1) if files and " tests " in cmd else None
 
+def _side_by_side(repo, wt, jobs, run_probe, unlocked, red, workers):
+    """Test each (head, cmd) on its own detached worktree at the same time; returns [(ok, tail)] in order."""
+    parent = pathlib.Path(wt).parent; parent.mkdir(parents=True, exist_ok=True)
+    dirs = []
+    for i, (head, cmd) in enumerate(jobs):
+        d = pathlib.Path(tempfile.mkdtemp(prefix=f".{pathlib.Path(wt).name}-probe-{i}-", dir=str(parent))) / "wt"
+        if _run(repo, "worktree", "add", "-q", "--detach", str(d), head)[0]:
+            shutil.rmtree(d.parent, ignore_errors=True); dirs.append(None)
+        else: dirs.append(d)
+    from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL as ttl_cv
+    pid, ttl = _PASS_GIT_ID.get(), ttl_cv.get()
+    def one(i):
+        if dirs[i] is None: return None, ""
+        if pid is not None and ttl:
+            _PASS_GIT_ID.set(pid); ttl_cv.set(ttl)
+        head, cmd = jobs[i]
+        if _git(dirs[i], "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
+            return None, ""
+        ok, tail = run_probe(dirs[i], cmd, red0_copy)
+        if _git(dirs[i], "rev-parse", "HEAD") != head: return None, "the test command moved HEAD"
+        return ok, tail
+    red0_copy = list(red)
+    try:
+        with unlocked():
+            with concurrent.futures.ThreadPoolExecutor(max(1, min(workers, len(jobs)))) as pool:
+                results = list(pool.map(one, range(len(jobs))))
+    finally:
+        for d in dirs:
+            if d is not None:
+                _run(repo, "worktree", "remove", "--force", str(d))
+                shutil.rmtree(d.parent, ignore_errors=True)
+    return results
+
+def _test_against(sl, n, wt, repo, run_probe, unlocked, red):
+    if _run(wt, "checkout", "-q", "--detach", sl[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None, ""
+    cmd = " && ".join(dict.fromkeys(c for _, _, c, *_ in sl[:n]))
+    with unlocked():
+        ok, tail = run_probe(wt, cmd, red)
+    if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != sl[n - 1][1]: return None, tail
+    return ok, tail
+
 def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext, req_file="", untested_sources=None, run_tests=None, workers=1):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
     Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test.
@@ -348,38 +390,6 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         if ok: ran.add(_git(repo, "rev-parse", f"{stack[n - 1][1]}^{{tree}}"))
         else: red[:] = _red_files(tail)
         return ok
-    def side_by_side(jobs):
-        """Test each (head, cmd) on its own detached worktree at the same time; returns [(ok, tail)] in order."""
-        parent = pathlib.Path(wt).parent; parent.mkdir(parents=True, exist_ok=True)
-        dirs = []
-        for i, (head, cmd) in enumerate(jobs):
-            d = pathlib.Path(tempfile.mkdtemp(prefix=f".{pathlib.Path(wt).name}-probe-{i}-", dir=str(parent))) / "wt"
-            if _run(repo, "worktree", "add", "-q", "--detach", str(d), head)[0]:
-                shutil.rmtree(d.parent, ignore_errors=True); dirs.append(None)
-            else: dirs.append(d)
-        from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL as ttl_cv
-        pid, ttl = _PASS_GIT_ID.get(), ttl_cv.get()
-        def one(i):
-            if dirs[i] is None: return None, ""
-            if pid is not None and ttl:
-                _PASS_GIT_ID.set(pid); ttl_cv.set(ttl)
-            head, cmd = jobs[i]
-            if _git(dirs[i], "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
-                return None, ""
-            ok, tail = run_probe(dirs[i], cmd, red0_copy)
-            if _git(dirs[i], "rev-parse", "HEAD") != head: return None, "the test command moved HEAD"
-            return ok, tail
-        red0_copy = list(red)
-        try:
-            with unlocked():
-                with concurrent.futures.ThreadPoolExecutor(max(1, min(workers, len(jobs)))) as pool:
-                    results = list(pool.map(one, range(len(jobs))))
-        finally:
-            for d in dirs:
-                if d is not None:
-                    _run(repo, "worktree", "remove", "--force", str(d))
-                    shutil.rmtree(d.parent, ignore_errors=True)
-        return results
     def parallel_red():
         """A red stack with workers > 1: test every member on its own tree side by side, then the green ones as one stack in order."""
         def build(pairs, cumulative=True):
@@ -398,7 +408,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
             return out
         solo = build(meta, cumulative=False)
         if not solo: return [], {}
-        results = side_by_side([(h, c) for _, h, c, _ in solo])
+        results = _side_by_side(repo, wt, [(h, c) for _, h, c, _ in solo], run_probe, unlocked, red, workers)
         green = [(b, h, t, r) for (b, h, c, (t, r)), (ok, _) in zip(solo, results) if ok is True]
         if not green: return [], {}
         if len(green) == 1:
@@ -409,27 +419,20 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         def trees(sl, last):
             lt = _git(repo, "rev-parse", f"{last}^{{tree}}")
             return {t: t == lt for _, h, _, _ in sl if (t := _git(repo, "rev-parse", f"{h}^{{tree}}"))}
-        ok, tail = test_against(combined, len(combined))
+        ok, tail = _test_against(combined, len(combined), wt, repo, run_probe, unlocked, red)
         if ok is True:
             return [b for b, _, _, _ in combined], trees(combined, combined[-1][1])
         if ok is None: return [], {}
         red[:] = _red_files(tail)
         good, bad, n = 1, len(combined), (1 + len(combined)) // 2
         while bad - good > 1 and time.monotonic() < deadline:
-            ok2, tail2 = test_against(combined, n)
+            ok2, tail2 = _test_against(combined, n, wt, repo, run_probe, unlocked, red)
             if ok2 is None: break
             if ok2: good = n
             else: bad = n; red[:] = _red_files(tail2)
             n = (good + bad) // 2
         if good: return [b for b, _, _, _ in combined[:good]], trees(combined[:good], combined[good - 1][1])
         return [], {}
-    def test_against(sl, n):
-        if _run(wt, "checkout", "-q", "--detach", sl[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None, ""
-        cmd = " && ".join(dict.fromkeys(c for _, _, c, *_ in sl[:n]))
-        with unlocked():
-            ok, tail = run_probe(wt, cmd, red)
-        if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != sl[n - 1][1]: return None, tail
-        return ok, tail
     good, bad, n = 0, len(stack) + 1, len(stack)
     while len(stack) > 1 and bad - good > 1 and (n == len(stack) or time.monotonic() < deadline):
         ok = test(n)

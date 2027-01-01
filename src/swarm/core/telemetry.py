@@ -3,6 +3,7 @@ Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day/lane_m
 Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v<N>.bak); `swarm telemetry backfill` fills old rows NULL-only.
 ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and the runner's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
+import sqlite3
 import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
 
 from swarm.core import brief as _brief
@@ -285,7 +286,7 @@ def record_usage(kind, verb, seconds=0.0, failed=False):
                         (day, kind, str(verb)[:64], 1, float(seconds or 0), int(bool(failed))))
             con.commit()
         finally: con.close()
-    except Exception: pass
+    except sqlite3.Error: pass
 
 def usage_rows(days=30):
     """Daily command and duty totals over the last days, most used first; empty when the db has no usage table yet."""
@@ -389,8 +390,7 @@ def finish_open_owner(root, name, job):
             con.commit()
         finally:
             con.close()
-    except Exception:
-        pass
+    except sqlite3.Error: pass
 
 def query(sql, args=()):   # read-only: the `swarm sql` path
     con = connect(ro=True); con.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)   # ATTACH would create a file even here

@@ -1,4 +1,5 @@
 """Outgoing message filter, READY-branch nudge and completion push."""
+import logging
 import contextlib
 import fcntl
 import hashlib
@@ -22,8 +23,7 @@ from swarm.core.paths import ROOT, json_load, json_save
 
 def git(cwd, *args, timeout=30):
     """(returncode, stdout.strip()) for git; (124, "") when git cannot run."""
-    try: r = _history._run_git(cwd, args, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired): return 124, ""
+    r = landing_state.git_proc(cwd, *args, timeout=timeout, errors="strict", stdin=subprocess.DEVNULL, unavailable=subprocess.CompletedProcess(args, 124, "", "git unavailable"))
     return r.returncode, r.stdout.strip()
 
 def git_text(cwd, *args, timeout=30):
@@ -323,7 +323,7 @@ def chain_alive(tid, latest, root, base_of, pending_bases):
     base = base_of(tid)
     try:
         if base in pending_bases(): return True
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("pending bases failed: %s", type(exc).__name__)
     def carries(k): return k != tid and not tid.startswith(k) and base_of(k) == base
     if any(carries(k) for k in latest): return True
     return any(carries(s) for d in ("done", "queue-merged") for s in (p.stem for p in (pathlib.Path(root) / d).glob(base + "-*.md")))
@@ -792,17 +792,17 @@ def completion_push(ids=None, wait=True, background=False, flush=False, now=None
         return "push scheduled"
     try: fd = open(ROOT / LOCK_F, "a+")
     except OSError: return _completion_push(ids, now)
-    try:
-        try: fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError: return "push busy, deferred to the next tick"
-        return _completion_push(ids, now)
-    finally: fcntl.flock(fd, fcntl.LOCK_UN); fd.close()
+    fd.close()
+    try: fh = landing_state.hold_lock(ROOT / LOCK_F, wait=wait)
+    except BlockingIOError: return "push busy, deferred to the next tick"
+    try: return _completion_push(ids, now)
+    finally: fcntl.flock(fh, fcntl.LOCK_UN); fh.close()
 
 def _quiet(fn, ids, now):
     try: fn(ids, False, False, False, now)   # non-blocking: a busy lock defers to the next tick instead of piling up threads
     except Exception as e:
         try: HOOKS["note"]("-", ids[0] if ids else "-", "completion push failed", f"{type(e).__name__}: {e}"[:160])
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("completion failure note failed: %s", type(exc).__name__)
 
 class _PushState:
     pass
@@ -852,7 +852,7 @@ def _cp_replay_pending(st):
             if later != tid and st.rows[later][3] != "dropped": pend_items.pop(tid, None); continue
             if isinstance(st.seen_all.get(tid), dict): pend_items.pop(tid, None); continue
             try: batch.add(st.held, *entry)
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("pending batch add failed: %s", type(exc).__name__)
 
 
 def _cp_prev_delivered(rec):
@@ -1075,7 +1075,7 @@ def _completion_push(ids=None, now=None):
     nudge_mod = HOOKS["nudge"]
     if not notice_blocked([nudge_mod.CRSS], strict=True):   # job end: wake a failed job's repo owner now, not in 2 h
         try: nudge_mod.wake_failures(st.live, nudge_mod.parked_names(), st.now)
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("wake failures failed: %s", type(exc).__name__)
     return f"pushed {len(st.posted)}: {', '.join(sorted(st.posted))}" + (f"; no mailbox {', '.join(sorted(st.skipped))}" if st.skipped else "") + (f"; post failed, retry later {', '.join(sorted(st.failed))}" if st.failed else "") + (f"; {st.deferred} deferred to the next tick" if st.deferred else "")
 
 def wait_rows(root, ids, place_of):

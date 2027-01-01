@@ -3,7 +3,6 @@ and `swarm deploy --back` undoes one. State stays in ROOT. The release a process
 A release also carries a routing.snapshot.json of the live routing config, so `--back` can put it back only while nobody edited it since."""
 import calendar, contextlib, fcntl, hashlib, io, os, pathlib, shutil, subprocess, sys, tarfile, time
 
-from swarm.core.config import git_process
 from swarm.core.paths import CODE, ROOT
 
 KEEP = 5
@@ -20,7 +19,9 @@ def _smoke(dst):
 
 def _git(root, *a, **k):
     """Return stdout and raise on a failed release command."""
-    return git_process(root, *a, check=True, **k).stdout
+    from swarm.core.landing import state as landing_state
+    kw = {kk: vv for kk, vv in k.items() if kk in ("timeout", "env", "input", "stdin", "text", "errors", "config")}
+    return landing_state.git_proc(root, *a, check=True, text=False, **kw).stdout
 
 
 def current(root=ROOT):
@@ -173,9 +174,10 @@ def upgrade_lines(root=ROOT, now=None):
 
 @contextlib.contextmanager
 def lock(root=ROOT):
+    from swarm.core.landing import state as landing_state
     (pathlib.Path(root) / "releases").mkdir(exist_ok=True)
-    with open(pathlib.Path(root) / "releases" / ".lock", "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX); yield
+    with landing_state.hold_lock(pathlib.Path(root) / "releases" / ".lock"):
+        yield
 
 
 def _as_timer(cmd, cwd):

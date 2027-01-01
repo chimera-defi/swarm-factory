@@ -1,4 +1,5 @@
 """One chunking, overlap and bundle path for reviews, rebases and conflict fixes: group queued briefs, fold or publish the batch, undo it."""
+import logging
 import os, pathlib, re, subprocess, tempfile, time
 from swarm.core import brief as _cbrief
 from swarm.core import history, settings, state_store as _store
@@ -227,8 +228,7 @@ def _publish(root, merged_dir, bid, text, ids, sw):
     """Queue a batch of already moved briefs and index it; on failure the originals go back, unless a runner has the batch."""
     try:
         _add(root, bid, text, sw)
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("batch publish add failed: %s", type(exc).__name__)
     if any((root / d / f"{bid}.md").exists() for d in ("queue", "taken", "done")):
         try:
             _index_add(root, bid, ids, "groom")

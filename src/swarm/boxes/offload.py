@@ -1,4 +1,5 @@
 """Host load, box choice and the box job path: when a brief goes to a box, which box slot it takes, and how its job, reports and result move. The runner module arrives through configure(); the box providers and job machinery are called directly."""
+import logging
 import base64, contextlib, functools, json, os, pathlib, re, shlex, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from swarm.core import config as _config, history, pools, secrets as _secrets, settings, tools
 from swarm.core.execute import CommitError
@@ -469,7 +470,7 @@ def _drop_box(tid, did, delete=True, prov=None):
     _box_file(tid).unlink(missing_ok=True)
     back = _run.sandbox_ssh if (prov == "ssh" or (prov is None and ssh_did(did))) else agent37
     try: (back.delete if delete else back.release)(did)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("box drop failed: %s", type(exc).__name__)
 def _free_box(tid, did, prov=None): _drop_box(tid, did, True, prov)
 def _release_group_members(rec, skip=()):
     """A group record is gone or gave up: put every member brief still in taken/ back in the queue (the primary is restart_row's)."""
@@ -480,7 +481,7 @@ def _release_group_members(rec, skip=()):
         f = _run.TAKEN / f"{mid}.md"
         if f.exists():
             try: _run.group_release([{"file": f}])
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("group release failed: %s", type(exc).__name__)
 def reattach_boxes():
     """After a restart: each recorded box job gets its slots back at once and a thread that waits for it like the worker that started it."""
     records = _box_records()
@@ -651,6 +652,19 @@ def _sandbox_collect(lane, task, tree, log, o, writes, got, p, did, rc, text, pa
         return state, "kept", log.name
     return state, _run.receipt(task, tree, lane, state), log.name
 
+def _member_lands(lane, task, res, sec, p, did, delivered):
+    """One grouped member ended: refuse a result holding a key before anything is written or applied, else finish it at once."""
+    pb, fb = res.get("patch") or b"", res.get("files") or b""
+    said = str(((res.get("refs") or {}).get("own") or {}).get("message") or "").encode()   # becomes the host commit message
+    if any(s.encode() in x for s in sec for x in (pb, fb, said)) or _tar_has_secret(fb, sec): raise outputs.KeyInResult("key in box result")
+    specs = task.get("group") or []
+    primary = next((s for s in specs if str(s.get("id")) == task["id"]), None)
+    one = next((s for s in specs if str(s.get("id")) == str(res.get("id"))), None)
+    if primary is None or one is None or one is primary: return
+    _run.group_finish(lane, [primary, one], [res], p, did, skip=frozenset(delivered), keys=sec)
+    delivered.add(str(res.get("id")))
+
+
 def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches=(), login=None):
     o = task["opts"]; att = task.pop("_attach", None); found = providers.load()[0]; setup_box = bool(att and att.get("setup"))
     timeout = timeout or (int(o["timeout"]) if str(o.get("timeout", "")).isdigit() else settings.get("sandbox.run_timeout_s", pools.R))
@@ -669,17 +683,6 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     ran, started = False, [False]   # set once the job's command is about to run: after that no second provider runs it
     p = did = prov = None; setup0 = 0.0
     sec = _job_keys(lane, o)
-    def member_lands(res):
-        """One grouped member ended: refuse a result holding a key before anything is written or applied, else finish it at once."""
-        pb, fb = res.get("patch") or b"", res.get("files") or b""
-        said = str(((res.get("refs") or {}).get("own") or {}).get("message") or "").encode()   # becomes the host commit message
-        if any(s.encode() in x for s in sec for x in (pb, fb, said)) or _tar_has_secret(fb, sec): raise outputs.KeyInResult("key in box result")
-        specs = task.get("group") or []
-        primary = next((s for s in specs if str(s.get("id")) == task["id"]), None)
-        one = next((s for s in specs if str(s.get("id")) == str(res.get("id"))), None)
-        if primary is None or one is None or one is primary: return
-        _run.group_finish(lane, [primary, one], [res], p, did, skip=frozenset(delivered), keys=sec)
-        delivered.add(str(res.get("id")))
     def record(): _run.write_settings(lane, task, task.get("model_eff"), task.get("variant_eff", (pools.R["lanes"].get(lane) or {}).get("variant")), "agent37" if p == "ssh" else p)
     def starting(backend, did):
         def before_run():
@@ -700,7 +703,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
                     task["_group_member"] = mid
                     return orig_start(st)
                 kw["on_start"] = group_start
-            kw["on_result"] = member_lands; kw["public_only"] = group_public_only(lane)
+            kw["on_result"] = lambda res: _member_lands(lane, task, res, sec, p, did, delivered); kw["public_only"] = group_public_only(lane)
             if att_rec is not None: kw["attach"] = att_rec
             rc, text, patch, files, results = job.run_group(did, task["id"], tree[1], task["group"], run_timeout, paths, backend=backend, branches=branches,
                                                             extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
@@ -1095,7 +1098,7 @@ def _offload_commit_error(lane, task, log, t2, box_text, group_done, delivered, 
             provider = (re.match(r"sandbox (\S+)", box_text) or [None, "agent37"])[1]
             closed = _run.group_finish(lane, t2["group"], t2["group_results"], provider, t2.get("box_id", "-"), skip=frozenset(delivered), keys=_job_keys(lane, t2["opts"]))
             if closed: _run.note(lane, task["id"], "box group finished", ", ".join(closed))
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("box group finish failed: %s", type(exc).__name__)
     release_group()
     return "fail commit", msg, log.name
 
@@ -1132,7 +1135,7 @@ def offload(lane, task, tree, brief, limit, fresh=False):
         pre = task.pop("pre_group", None) or []
         if pre:
             try: _run.group_release(pre)
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("pre group release failed: %s", type(exc).__name__)
         _drop_scratch(task)
 def _offload_job(lane, task, tree, brief, limit, fresh=False):
     L = pools.R["lanes"].get(lane, {}); _run.zdr_guard(L)

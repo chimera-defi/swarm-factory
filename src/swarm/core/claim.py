@@ -1,4 +1,5 @@
 """Queue choice for the runner: normalize, park, take, and the block reasons show reports; runner hooks arrive in _run."""
+import logging
 import os, pathlib, re, subprocess, sys, threading, time
 from swarm.core import brief as _brief, config as _config, derived as _derived
 from swarm.core import history as _history
@@ -390,7 +391,7 @@ def _hold_reason(root=None):
             held = [r.status.startswith("start hold") for r in rows if r.lane == "host" and r.status.startswith(("start hold", "load ok"))]
             if held and held[-1]:
                 return f"host load {load:.0f} over resume {low:g}", f"host load under {low:g}"
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("host hold history read failed: %s", type(exc).__name__)
     return "host load hold", "host load under the resume threshold"
 
 
@@ -407,7 +408,7 @@ def _box_wait(root, tid):
     files = sorted((root / "queue").glob("*.md"), key=lambda f: f.stat().st_mtime) if (root / "queue").is_dir() else []
     try:
         files.sort(key=lambda f: (tier_of(f), -priority_of(f), f.stat().st_mtime))
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("queue sort key failed: %s", type(exc).__name__)
     names = [f.stem for f in files]
     if tid not in names: pos = ""
     else: pos = f"queue position {names.index(tid) + 1} of {len(names)}"
@@ -461,7 +462,7 @@ def queue_reasons(root, held=""):
                     a = after_block(tid, opts["after"])
                     if a == "wait": why = "after: " + opts["after"]
                     elif a: why = a
-                except Exception: pass
+                except Exception as exc: logging.getLogger(__name__).debug("after block failed: %s", type(exc).__name__)
             out[tid] = why
         except (OSError, ValueError): continue
     return out
@@ -517,6 +518,73 @@ def take(lane, sbx_only=False, box=False, floor=False):
     with claim_pass():
         return _take_scan(lane, sbx_only, box, floor)
 
+def _prepare_brief(f, lane, own, sbx_only, delivers, tiers):
+    """Read, repair and screen one queued brief before the lane may take it; None when it is parked or skipped."""
+    age = time.time() - f.stat().st_mtime
+    try: text, headers, body = _run._read_brief_entry(f)
+    except OSError as e: park(f, f"read failed: {e}"); return None
+    fixed = _run.brief_reason.repair_cwd(text, f.stem)
+    scan_cached = True
+    if fixed != text:
+        try:
+            st = f.stat(); f.write_text(fixed); os.utime(f, (st.st_atime, st.st_mtime)); _run._invalidate_brief_cache(f)
+        except OSError: scan_cached = False
+        text = fixed; headers, body = _run._parse_brief(text)
+    priv_hit = False
+    hits = _run._privacy_scan_cached(f) if scan_cached else _run.routing.privacy_scan(text)
+    unsafe = [(ln, n) for ln, n in hits if n in _run.routing.PRIVACY_UNSAFE]
+    if unsafe:
+        if own:
+            for ln, n in unsafe: print(f"privacy {f.stem}:{ln} {n} (value withheld)")
+        ln0, n0 = unsafe[0]
+        park(f, f"private literal key/token line {ln0} ({n0}): rewrite the brief without the literal; name the secret by path or env var"); return None
+    if hits and own:
+        told = (f.stat().st_mtime_ns, tuple(sorted({n for _, n in hits})))
+        if _run.privacy_told.get(f.stem) != told:
+            _run.privacy_told[f.stem] = told
+            for ln, n in dict.fromkeys(hits): print(f"privacy {f.stem}:{ln} {n} (value withheld)")
+        priv_hit = True; fixed = _run.routing.mark_private(text)
+        if fixed != text:
+            old = f.stat()
+            with pools.lock: f.write_text(fixed)
+            os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
+            text = fixed; headers, body = _run._parse_brief(text)
+    found = _brief_findings(f, text, scan_cached)
+    noncwd = [why for _ln, _line, why in found if not why.startswith(_run.brief_reason.CWD_NOT_DIR)]
+    if noncwd: park(f, noncwd[0]); return None
+    if sbx_only and not delivers and not re.search(r"(?m)^run:", text): return None
+    cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
+    opts = _brief.options(headers)
+    if priv_hit: opts["privacy"] = "private"
+    if (why := _run.brief_reason.unreadable_host_error(text)): park(f, why); return None
+    if _want(want) == "any" and want != "any":
+        at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", f"pinned to ignored lane {want}: any"); want = "any"
+    if (mp := opts.get("model")) and not _pin_family_may_take(mp, f.stem, cwd, body, opts):
+        old = f.stat()
+        fixed = re.sub(r"(?m)^model: .*$\n?", "", text, count=1)
+        if fixed != text:
+            with pools.lock: f.write_text(fixed)
+            os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
+            _run.note(want, f.stem, "relaned", f"model pin {mp} has no lane that may take this repo: any")
+            text = fixed; headers, body = _run._parse_brief(text); opts = _brief.options(headers)
+            if priv_hit: opts["privacy"] = "private"
+    if want in pools.LANES and settings.lane(pools.R["lanes"].get(want, {}), "keep_pins") != "always" and age >= 600 and not pools.R["lanes"].get(want, {}).get("pinned_only") \
+            and (not pools.cap.get(want, 0) or pools.active.get(want, 0) < pools.cap[want]) \
+            and not _delivery_ready(want, f.stem, want, cwd, body, opts, f.name.startswith("rv"), tiers[f], age):
+        at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", "pinned over 10 min with free cap: any"); want = "any"
+    if (sess := opts.get("session")) and (why := _run.brief_reason.session_reason(sess)): park(f, why); return None
+    if opts.get("where") == "host" and os.path.isdir(cwd) and not _run.host_need(f.stem, cwd, body, opts, lane):
+        del opts["where"]; _run.unpinned.add(f.stem)
+    return dict(age=age, cwd=cwd, want=want, opts=opts, body=body, found=found)
+
+def _set_refuse_why(lane, scan_why):
+    if scan_why:
+        counts = {}
+        for r in scan_why.values(): counts[r] = counts.get(r, 0) + 1
+        _run.refuse_why[lane] = max(counts, key=lambda r: (counts[r], -_run.REFUSE_ORDER.index(r) if r in _run.REFUSE_ORDER else -99))
+    else: _run.refuse_why.pop(lane, None)
+
+
 def _take_scan(lane, sbx_only=False, box=False, floor=False):
     """Oldest brief this lane may run. An OpenCode lane also takes whatever is waiting on another lane. floor: under a load hold, only a brief that no box can run."""
     drain = draining()
@@ -560,61 +628,9 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
             for f in files:
                 if not f.exists() or time.time() - f.stat().st_mtime < 5: continue
                 if awaited is not None and f.stem not in awaited and _run.base(f.stem) not in awaited: continue
-                age = time.time() - f.stat().st_mtime
-                try: text, headers, body = _run._read_brief_entry(f)
-                except OSError as e: park(f, f"read failed: {e}"); continue
-                fixed = _run.brief_reason.repair_cwd(text, f.stem)
-                scan_cached = True
-                if fixed != text:
-                    try:
-                        st = f.stat(); f.write_text(fixed); os.utime(f, (st.st_atime, st.st_mtime)); _run._invalidate_brief_cache(f)
-                    except OSError: scan_cached = False
-                    text = fixed; headers, body = _run._parse_brief(text)
-                priv_hit = False
-                hits = _run._privacy_scan_cached(f) if scan_cached else _run.routing.privacy_scan(text)
-                unsafe = [(ln, n) for ln, n in hits if n in _run.routing.PRIVACY_UNSAFE]
-                if unsafe:
-                    if own:
-                        for ln, n in unsafe: print(f"privacy {f.stem}:{ln} {n} (value withheld)")
-                    ln0, n0 = unsafe[0]
-                    park(f, f"private literal key/token line {ln0} ({n0}): rewrite the brief without the literal; name the secret by path or env var"); continue
-                if hits and own:
-                    told = (f.stat().st_mtime_ns, tuple(sorted({n for _, n in hits})))
-                    if _run.privacy_told.get(f.stem) != told:
-                        _run.privacy_told[f.stem] = told
-                        for ln, n in dict.fromkeys(hits): print(f"privacy {f.stem}:{ln} {n} (value withheld)")
-                    priv_hit = True; fixed = _run.routing.mark_private(text)
-                    if fixed != text:
-                        old = f.stat()
-                        with pools.lock: f.write_text(fixed)
-                        os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
-                        text = fixed; headers, body = _run._parse_brief(text)
-                found = _brief_findings(f, text, scan_cached)
-                noncwd = [why for _ln, _line, why in found if not why.startswith(_run.brief_reason.CWD_NOT_DIR)]
-                if noncwd: park(f, noncwd[0]); continue
-                if sbx_only and not delivers and not re.search(r"(?m)^run:", text): continue
-                cwd, want = headers.get("cwd", ""), headers.get("lane", "any")
-                opts = _brief.options(headers)
-                if priv_hit: opts["privacy"] = "private"
-                if (why := _run.brief_reason.unreadable_host_error(text)): park(f, why); continue
-                if _want(want) == "any" and want != "any":
-                    at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", f"pinned to ignored lane {want}: any"); want = "any"
-                if (mp := opts.get("model")) and not _pin_family_may_take(mp, f.stem, cwd, body, opts):
-                    old = f.stat()
-                    fixed = re.sub(r"(?m)^model: .*$\n?", "", text, count=1)
-                    if fixed != text:
-                        with pools.lock: f.write_text(fixed)
-                        os.utime(f, (old.st_atime, old.st_mtime)); _run._invalidate_brief_cache(f)
-                        _run.note(want, f.stem, "relaned", f"model pin {mp} has no lane that may take this repo: any")
-                        text = fixed; headers, body = _run._parse_brief(text); opts = _brief.options(headers)
-                        if priv_hit: opts["privacy"] = "private"
-                if want in pools.LANES and settings.lane(pools.R["lanes"].get(want, {}), "keep_pins") != "always" and age >= 600 and not pools.R["lanes"].get(want, {}).get("pinned_only") \
-                        and (not pools.cap.get(want, 0) or pools.active.get(want, 0) < pools.cap[want]) \
-                        and not _delivery_ready(want, f.stem, want, cwd, body, opts, f.name.startswith("rv"), tiers[f], age):
-                    at = f.stat().st_mtime; _run.to_any(f); os.utime(f, (at, at)); _run.note(want, f.stem, "relaned", "pinned over 10 min with free cap: any"); want = "any"
-                if (sess := opts.get("session")) and (why := _run.brief_reason.session_reason(sess)): park(f, why); continue
-                if opts.get("where") == "host" and os.path.isdir(cwd) and not _run.host_need(f.stem, cwd, body, opts, lane):
-                    del opts["where"]; _run.unpinned.add(f.stem)
+                prep = _prepare_brief(f, lane, own, sbx_only, delivers, tiers)
+                if prep is None: continue
+                age, cwd, want, opts, body, found = prep["age"], prep["cwd"], prep["want"], prep["opts"], prep["body"], prep["found"]
                 try:
                     cwd, body = rv_retarget(f.name, cwd, body, opts)
                     if found and not os.path.isdir(cwd): park(f, found[0][2]); continue
@@ -687,11 +703,7 @@ def _take_scan(lane, sbx_only=False, box=False, floor=False):
                 if rvf: _run.reviews._review_lane[f.stem] = lane
                 _run.skip_yields[lane] = False; _run.refuse_why.pop(lane, None)
                 return {"id": f.stem, "cwd": cwd, "key": key, "brief": body, "file": _run.TAKEN / f.name, "opts": opts, **({"host_floor": True} if floor or _run.host_only(f.stem, opts, cwd, body, lane) else {})}   # host_slot lets it in by the rule that claimed it
-    if scan_why:
-        counts = {}
-        for r in scan_why.values(): counts[r] = counts.get(r, 0) + 1
-        _run.refuse_why[lane] = max(counts, key=lambda r: (counts[r], -_run.REFUSE_ORDER.index(r) if r in _run.REFUSE_ORDER else -99))
-    else: _run.refuse_why.pop(lane, None)
+    _set_refuse_why(lane, scan_why)
     return None
 
 REVIEW = "\n\nYou are an independent reviewer and cannot run tests. List only real defects (wrong logic, data loss, leaks) with file and why; skip style. A missing report file is a note, not a reason to drop: the verdict is land, fix or drop on the logic the diff shows, under 20 lines, naming branch and sha. A removed or weakened test of behaviour the code still has is a defect, and so is a cut or move that drops behaviour callers use. End with exactly: VERDICT: land | fix | drop, then one reason."

@@ -27,8 +27,8 @@ def targets(tmp):
 
 
 def _git(path, *args):
-    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", path, *args], capture_output=True, text=True,
-                       env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(path, *args, config=("core.fsmonitor=false",), env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
     return r.returncode, r.stdout.strip()
 
 

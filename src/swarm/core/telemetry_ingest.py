@@ -1,4 +1,6 @@
 """Reading finished jobs into rows: STATUS events, opencode sessions and box logs, plus the token-usage study. telemetry.py's own names are read through `_T`; parsers, views and schema SQL are imported directly."""
+import logging
+import sqlite3
 import collections, contextlib, datetime as dt, fcntl, json, math, os, pathlib, re, sqlite3, subprocess, sys, tempfile, threading
 import time as _time
 
@@ -24,12 +26,14 @@ def ingest_lock(root=None):
         try: yield True
         finally: _lock_local.depth = depth
         return
-    try: lock = open(pathlib.Path(root or _T["ROOT"]) / LOCK, "a")
-    except OSError: lock = None
-    if lock is not None:
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            lock.close()
+    from swarm.core.landing import state as landing_state
+    try:
+        probe = open(pathlib.Path(root or _T["ROOT"]) / LOCK, "a"); probe.close()
+    except OSError:
+        lock = None
+    else:
+        lock = landing_state.try_lock(pathlib.Path(root or _T["ROOT"]) / LOCK, wait=False)
+        if lock is None:
             yield False
             return
     _lock_local.depth = 1
@@ -875,6 +879,95 @@ def fill_after_lands(con, root=None):
     return _after.fill_after_lands(con, root if root is not None else _T["ROOT"])
 
 
+def _ingest_recorder(con, sess, tps, lanes, root, db, since, claimed, used, near_rows, remember_near, job_cwd, cx_homes, cx_files, claude_recs, now):
+    def record(own, st, t, lane, job, e, det, dur, sn, nxt):
+        mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
+        if e in _TOKEN_ONLY_EVENTS and not mm and not any((root / "out" / f"{job}.{lane}{suf}").exists() for suf in (".log", ".box.log")): return
+        ts = _tp.iso(t)
+        L0 = lanes.get(lane)
+        near = near_rows(job, lane, t)
+        row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
+        if row:
+            used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
+            late = (now - t).total_seconds() <= LATE_INGEST_H * 3600   # retry late fills only while the job ended recently enough that the figures can still arrive
+            if any(v is None for v in row[1:-3]) and late:
+                sv, d, _, bv, srec, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+                if row[-4] is None and row[1]:   # rows already claiming their sessions still get their tool count
+                    tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
+                    if tc is not None: sv["tool_calls"] = tc
+                oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
+                if oc:
+                    bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
+                tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t,
+                                cwd=(srec or {}).get("cwd") or job_cwd.get(job),
+                                head=row[7] or (srec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
+                if vals := _merge_vals(sv, bv, rv, tv):
+                    enrich(con, row[0], vals, "late ingest")
+                    con.commit()   # the outcome re-check below reads briefs/logs outside the write lock
+            if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
+                if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
+                    con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
+            elif row[-3] == 1 and row[-2] == 0:   # an ok row that was not a success: re-check and label on the next tick
+                o = outcome(job, lane, e, det, t, st, sn)
+                con.execute("UPDATE jobs SET success=?, fail_cause=? WHERE id=?", (o["success"], o["fail_cause"], row[0]))
+            con.commit(); return
+        sid = f"{job}|{lane}|{ts}"; used.add(sid)
+        o = outcome(job, lane, e, det, t, st, sn)
+        if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
+        L = L0 or {}; model = _model_of(det, L)
+        text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
+        if cwd: job_cwd.setdefault(job, cwd)
+        cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(L) and (cr := claude_recs()) else []
+        cti, cto, cv = _tp.claude_sums(cl)
+        sq = _tp.log_totals(job, lane, L.get("tool"), root=root); usage = sq and sq[1:3]
+        bt = _tp.box_tokens(job, lane, st, t, _T["_cfg_lanes"]().get(lane) if L0 is None else L0, root=root) or usage
+        oc = _tp.oc2_log(job, lane, root=root); ov = _tp.oc2_vals(oc) if oc else {}
+        hi, ho = (sum(s[2] for s in mm), sum(s[3] for s in mm)) if mm else (cti, cto)
+        if not mm and not bt and oc: hi, ho = oc["inp"], oc["out"] + oc["reason"]
+        bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
+        ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
+        reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else (oc["cost"] or None if oc else None))
+        # read every source before the first write so the write lock is never held for I/O
+        sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
+        tv = _tool_vals(con, job, lane, L.get("tool"), L0, st, t, cwd=(rec or {}).get("cwd") or cwd,
+                        head=(rec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
+        ti, to, tv_tps, tvr = _apply_tool_vals({}, tv, ti, to, None)
+        tv_note = tvr.pop("usage_note", None)
+        if tvr.get("tokens_est") is not None and (ti is not None or to is not None):
+            tvr.pop("tokens_est")   # an estimate never shares a row with measured token totals
+            if tv_note and tv_note.startswith("estimated:"):
+                tv_tool = L.get("tool") or lane_tool(con, lane, L0)
+                tv_note = "estimated discarded: " + (f"{tv_tool}/{lane}" if lane and lane != tv_tool else tv_tool)
+        tv_cost = tvr.pop("_reported_cost", None)
+        if tv_cost is not None: reported = (reported or 0) + tv_cost
+        tvr.pop("_reported_src", None)
+        if bt and mm and reported: reported += _tp.job_cost(L0, bt[0], bt[1])[0] or 0
+        ccost = sum(r["cost_usd"] for r in cl)
+        if ccost: reported = (reported or 0) + ccost   # Claude's list cost is kept even on a plan lane (list_usd)
+        cost, csrc, lst = _tp.claude_job_cost(L, ti, to, reported, ccost, claude_only=bool(not mm and not bt and cl))
+        if tv_cost is not None: cost, csrc = round(float(tv_cost), 8), "reported"
+        if mr := _tp.media_receipt(job, root=root):
+            charge = mr.get("settled_charge_usd") if mr.get("settled_charge_usd") is not None else mr.get("booked_usd")
+            if type(charge) in (int, float) and math.isfinite(charge) and charge > 0:
+                before = cost or 0.0; cost = round(before + float(charge), 8)
+                if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
+        sq_gen = bool(sq and sq[2] and sq[3])
+        if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
+        if e in _TOKEN_ONLY_EVENTS and ti is None and to is None: return   # a held/requeued attempt without its own tokens is not a jobs row
+        sub = submitter(job, text, lambda b: _known_submitter(con, b))
+        tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None) or tv_tps
+        tvr.setdefault("usage_note", tv_note)
+        insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst, **tvr)
+        con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
+        if rec:   # the effective model/settings the runner recorded at start (jobs.model is the lane's configured one)
+            js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason", "codemode", "spotlight")
+            con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason, codemode, spotlight) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge", "codemode", "spotlight") else rec.get(c) for c in js_cols)))
+        fill(con, lanes, [sid], rec, live=True)
+        enrich(con, sid, _merge_vals(sv, bv, cv, ov)); remember_near(sid, job, lane)
+        con.commit()   # every source is read: a partial one never hides the rest
+    return record
+
 def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
     """Idempotent: finished jobs (ok, fail*, quota rows) from STATUS joined to opencode sessions by work/<job> directory and time."""
     db = _T["OCDB"] if db is None else db; root = _T["ROOT"]; began = _time.time()
@@ -913,92 +1006,7 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         def remember_near(sid, job, lane):
             r = con.execute(f"SELECT {near_cols}, job, lane, strftime('%s', ended) FROM jobs WHERE id=?", (sid,)).fetchone()
             if r: near_ix[(r[-3], r[-2])].append((r[:17], float(r[-1] or 0)))
-        def record(own, st, t, lane, job, e, det, dur, sn, nxt):
-            mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
-            if e in _TOKEN_ONLY_EVENTS and not mm and not any((root / "out" / f"{job}.{lane}{suf}").exists() for suf in (".log", ".box.log")): return
-            ts = _tp.iso(t)
-            L0 = lanes.get(lane)
-            near = near_rows(job, lane, t)
-            row = next((r for r in near if r[0] not in used), None if own or not near else near[0])   # an end with no start of its own is an echo
-            if row:
-                used.add(row[0])   # NULL-only enrich of a row still missing figures, on the matched row's own id
-                late = (now - t).total_seconds() <= LATE_INGEST_H * 3600   # retry late fills only while the job ended recently enough that the figures can still arrive
-                if any(v is None for v in row[1:-3]) and late:
-                    sv, d, _, bv, srec, rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
-                    if row[-4] is None and row[1]:   # rows already claiming their sessions still get their tool count
-                        tc = _session_tool_calls(db, [s for s in row[1].split(",") if s])
-                        if tc is not None: sv["tool_calls"] = tc
-                    oc = _tp.oc2_log(job, lane, root=root) if not mm and not d else None
-                    if oc:
-                        bv = _merge_vals(bv, _tp.oc2_vals(oc)); bv.update(tokens_in=oc["inp"] or None, tokens_out=(oc["out"] + oc["reason"]) or None)
-                    tv = _tool_vals(con, job, lane, L0.get("tool") if L0 else None, L0, st, t,
-                                    cwd=(srec or {}).get("cwd") or job_cwd.get(job),
-                                    head=row[7] or (srec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
-                    if vals := _merge_vals(sv, bv, rv, tv):
-                        enrich(con, row[0], vals, "late ingest")
-                        con.commit()   # the outcome re-check below reads briefs/logs outside the write lock
-                if e.startswith("fail") or e == "quota":   # a classifier fix re-labels old rows on the next tick
-                    if (fc := outcome(job, lane, e, det, t, st, sn)["fail_cause"]) is not None:
-                        con.execute("UPDATE jobs SET fail_cause=? WHERE id=? AND fail_cause IS NOT ?", (fc, row[0], fc))
-                elif row[-3] == 1 and row[-2] == 0:   # an ok row that was not a success: re-check and label on the next tick
-                    o = outcome(job, lane, e, det, t, st, sn)
-                    con.execute("UPDATE jobs SET success=?, fail_cause=? WHERE id=?", (o["success"], o["fail_cause"], row[0]))
-                con.commit(); return
-            sid = f"{job}|{lane}|{ts}"; used.add(sid)
-            o = outcome(job, lane, e, det, t, st, sn)
-            if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
-            L = L0 or {}; model = _model_of(det, L)
-            text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
-            if cwd: job_cwd.setdefault(job, cwd)
-            cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(L) and (cr := claude_recs()) else []
-            cti, cto, cv = _tp.claude_sums(cl)
-            sq = _tp.log_totals(job, lane, L.get("tool"), root=root); usage = sq and sq[1:3]
-            bt = _tp.box_tokens(job, lane, st, t, _T["_cfg_lanes"]().get(lane) if L0 is None else L0, root=root) or usage
-            oc = _tp.oc2_log(job, lane, root=root); ov = _tp.oc2_vals(oc) if oc else {}
-            hi, ho = (sum(s[2] for s in mm), sum(s[3] for s in mm)) if mm else (cti, cto)
-            if not mm and not bt and oc: hi, ho = oc["inp"], oc["out"] + oc["reason"]
-            bi, bo = bt or (0, 0)   # a job with no box log has no box tokens
-            ti, to = (bi or 0) + (hi or 0) or None, (bo or 0) + (ho or 0) or None
-            reported = sum(s[4] or 0 for s in mm) if mm else (sq[0] if sq else (oc["cost"] or None if oc else None))
-            # read every source before the first write so the write lock is never held for I/O
-            sv, _, btps, bv, rec, _rv = _collect_sources(job, lane, st, t, mm, db, since, claimed)
-            tv = _tool_vals(con, job, lane, L.get("tool"), L0, st, t, cwd=(rec or {}).get("cwd") or cwd,
-                            head=(rec or {}).get("base_sha"), homes=cx_homes, files=cx_files)
-            ti, to, tv_tps, tvr = _apply_tool_vals({}, tv, ti, to, None)
-            tv_note = tvr.pop("usage_note", None)
-            if tvr.get("tokens_est") is not None and (ti is not None or to is not None):
-                tvr.pop("tokens_est")   # an estimate never shares a row with measured token totals
-                if tv_note and tv_note.startswith("estimated:"):
-                    tv_tool = L.get("tool") or lane_tool(con, lane, L0)
-                    tv_note = "estimated discarded: " + (f"{tv_tool}/{lane}" if lane and lane != tv_tool else tv_tool)
-            tv_cost = tvr.pop("_reported_cost", None)
-            if tv_cost is not None: reported = (reported or 0) + tv_cost
-            tvr.pop("_reported_src", None)
-            if bt and mm and reported: reported += _tp.job_cost(L0, bt[0], bt[1])[0] or 0
-            ccost = sum(r["cost_usd"] for r in cl)
-            if ccost: reported = (reported or 0) + ccost   # Claude's list cost is kept even on a plan lane (list_usd)
-            cost, csrc, lst = _tp.claude_job_cost(L, ti, to, reported, ccost, claude_only=bool(not mm and not bt and cl))
-            if tv_cost is not None: cost, csrc = round(float(tv_cost), 8), "reported"
-            if mr := _tp.media_receipt(job, root=root):
-                charge = mr.get("settled_charge_usd") if mr.get("settled_charge_usd") is not None else mr.get("booked_usd")
-                if type(charge) in (int, float) and math.isfinite(charge) and charge > 0:
-                    before = cost or 0.0; cost = round(before + float(charge), 8)
-                    if not before or csrc in ("plan", "free", "unknown"): csrc = "reported" if mr.get("charge_source") in ("response", "cache") else "estimated"
-            sq_gen = bool(sq and sq[2] and sq[3])
-            if usage: cv = _merge_vals(cv, dict(tok_in_fresh=sq[1], tok_output=sq[2], gen_tokens=sq[2] if sq_gen else None, gen_s=sq[3] if sq_gen else None, speed_basis="log_wall" if sq_gen else None))
-            if e in _TOKEN_ONLY_EVENTS and ti is None and to is None: return   # a held/requeued attempt without its own tokens is not a jobs row
-            sub = submitter(job, text, lambda b: _known_submitter(con, b))
-            tps_v = sum(a for a, _ in tp) / sum(b for _, b in tp) if tp else btps or (sq[2] / sq[3] if sq_gen else None) or tv_tps
-            tvr.setdefault("usage_note", tv_note)
-            insert_job(con, sid, job, lane, L, model, o, st, t, dur, tokens_in=ti, tokens_out=to, tps=tps_v, cost_usd=cost, cost_source=csrc, list_usd=lst, **tvr)
-            con.execute("INSERT OR IGNORE INTO job_submitters (id, submitter, brief_id) VALUES (?,?,?)", (sid, sub, _tp._base(job)))
-            if rec:   # the effective model/settings the runner recorded at start (jobs.model is the lane's configured one)
-                js_cols = ("model_eff", "boost", "variant", "speed", "cap", "running", "price_mult", "load", "where_run", "model_pin", "frame", "surge", "host_reason", "codemode", "spotlight")
-                con.execute("INSERT OR IGNORE INTO job_settings (id, job, lane, started, model_eff, boost, variant, speed, cap, running, price_mult, load, where_run, model_pin, frame, surge, host_reason, codemode, spotlight) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (sid, job, lane, _tp.iso(st), *(int(bool(rec.get(c))) if c in ("boost", "surge", "codemode", "spotlight") else rec.get(c) for c in js_cols)))
-            fill(con, lanes, [sid], rec, live=True)
-            enrich(con, sid, _merge_vals(sv, bv, cv, ov)); remember_near(sid, job, lane)
-            con.commit()   # every source is read: a partial one never hides the rest
+        record = _ingest_recorder(con, sess, tps, lanes, root, db, since, claimed, used, near_rows, remember_near, job_cwd, cx_homes, cx_files, claude_recs, now)
         for job, lane, own, st, t, e, det, dur, sn, nxt in _terminals(ev):
             try:
                 for attempt in range(2):   # one busy-timeout expiry is retried; the row is not dropped for a passing writer
@@ -1008,14 +1016,14 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
                         break
                     except sqlite3.OperationalError as ex:
                         try: con.rollback()
-                        except Exception: pass
+                        except sqlite3.Error: pass
                         used.clear(); used.update(used_before)
                         claimed.clear(); claimed.update(claimed_before)
                         if "locked" not in str(ex).lower() or attempt: raise
                         _time.sleep(0.2)
             except Exception as ex:   # one bad job row is reported and skipped, never stops the pass
                 try: con.rollback()
-                except Exception: pass
+                except sqlite3.Error: pass
                 _tlog(dt.datetime.now(dt.timezone.utc), lane, job, f"bad row skipped: {type(ex).__name__}: {_tp.scrub(str(ex))[:200]}")
         _fill_trace(con, now)
         _finalize_jobs(con, lanes, now); con.commit()
@@ -1057,9 +1065,9 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         _T["credit_lands"](con, now=now, cwds=job_cwd)
         con.commit()   # landing rows are written: the git reads in fill_live/fill_after_lands run outside the write lock
         try: fill_live(con, _T["ROOT"])
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("fill_live failed: %s", type(exc).__name__)
         try: fill_after_lands(con, _T["ROOT"])
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("fill_after_lands failed: %s", type(exc).__name__)
         _T["lp"].copied_cache_flush()
         con.commit()   # release the write lock before the study rollup reads transcripts and rewrites swarm_day
         try:

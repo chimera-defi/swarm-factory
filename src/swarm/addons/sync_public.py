@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sync main to the public copy as one snapshot commit, after the export check, a second check of what is new, and the test suite.
 Where it goes is the export.* settings. A file named HOLD in <state>/mirror stops publishing; <state>/mirror/changes.md is what the last sync added."""
+import logging
 import datetime as dt
 import fcntl
 import hashlib
@@ -14,7 +15,7 @@ import sys
 import tempfile
 
 from swarm.addons import export_guard
-from swarm.core.config import git_process
+
 from swarm.core import notify, paths as _paths, settings
 
 HERE = _paths.CODE
@@ -30,7 +31,8 @@ class MirrorError(Exception):
 
 def git(cwd, *args, env=None):
     """Use the mirror environment and propagate launch errors."""
-    return git_process(cwd, *args, text=True, env=env)
+    from swarm.core.landing import state as landing_state
+    return landing_state.git_proc(cwd, *args, text=True, env=env)
 
 
 def _tail(text, limit=300):
@@ -84,8 +86,7 @@ def _alert(error, previous):
     try:
         key = "public-mirror-" + hashlib.sha256(error.encode()).hexdigest()[:16]
         notify.post_bus("public mirror sync failed: " + error, key, to=to, sender="swarm-mirror")
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("public mirror alert failed: %s", type(exc).__name__)
 
 
 def _clone(clone, remote):

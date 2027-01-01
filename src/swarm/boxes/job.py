@@ -1,5 +1,6 @@
 """Run a box job: snapshot/bundle a worktree, run the job, and bring branches, patch and files back."""
 from __future__ import annotations
+import logging
 
 import base64, copy, fcntl, hashlib, io, os, pathlib, re, shlex, shutil, subprocess, sys, tarfile, tempfile, time
 
@@ -218,7 +219,7 @@ def _bring_refs(b, did, w, tid, tree_path, branch, head, before, got, history, h
         try:
             raw = b.drs(did, f"cd {w} && echo '<<<'$(git log -1 --format=%B {shlex.quote(own_tip)} | base64 -w0)'>>>'", 60)[1].strip()
             if raw: got["own"]["message"] = base64.b64decode(raw).decode(errors="replace").rstrip("\n")
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("box own tip message read failed: %s", type(exc).__name__)
     if not moved and not own_tip: return at, carries
     if before.get(mine, head) != head: got["boot"] = before[mine]
     got["excl"] = sorted({head, *(s for s in before.values() if has(s))})
@@ -366,8 +367,7 @@ def _remember_gzip(tree_path, payload):
                 f.seek(-4, 2); tail = f.read(4)
         u = int.from_bytes(tail, "little")
         _snap_gzip_state(tree_path).write_text(f"{c} {max(u, 1)}\n")
-    except Exception:
-        pass
+    except (OSError, ValueError, TypeError): pass
 
 
 def prepare(tree_path, backend, paths="", extra_paths=(), branches=(), history=None, load_stop=None, other_running=None):
@@ -598,7 +598,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     step("run")
     log = base64.b64decode(more[0] if more else drs(did, f"echo '<<<'{tail}'>>>'", 60)[1]).decode(errors="replace")
     try: heads = _heads(more[1])
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("box heads parse failed: %s", type(exc).__name__)
     reset_ran = True   # exit 0 can only follow the reset; any other exit has to prove it, or the tree is still the previous job's
     if reset_base and rc != 0:
         try: reset_ran = drs(did, f"test -f {TMP}/{tid}.base && echo '<<<ok>>>' || echo '<<<no>>>'", 60)[1].strip() == "ok"
@@ -656,7 +656,7 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
         try:
             raw = _collect_transcript(b, did, tid, w)
             if raw: pathlib.Path(transcript).write_text(secrets.scrub(raw.decode(errors="replace"), values=secrets.env_secret_values(env)))
-        except Exception: pass
+        except Exception as exc: logging.getLogger(__name__).debug("box transcript collect failed: %s", type(exc).__name__)
     if cleanup and not hasattr(b, "release"): drs(did, f"rm -rf {w} {TMP}/{tid}.*; echo '<<<>>>'", 60)
     step("fetch")
     refs = _refs_copy(lane_refs)

@@ -2,6 +2,7 @@
 bring it up to date with main, test, read its review state, merge or mark it tested, tidy. run_tick is the entry point.
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
+import logging
 import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types
 
 from swarm.core import history, settings, task as task_store
@@ -942,8 +943,7 @@ class Pass:
         _save(root, st)
         try:   # also record the landing atomically in the unified task table; never blocks a merge
             task_store.land_task(_DB_PATH(root), b.job_tid, source_sha=sha, landed_sha=b.merged, branch=branch)
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("task land record failed: %s", type(exc).__name__)
         if not _append_landed(root, branch, repo, sha, main): _set(st, branch, note="merged; no-change, not landed" + b.tag)
         if b.brst.get("parent"):
             _set(st, b.brst["parent"], state="merged", note=f"resolver output {branch} landed")
@@ -951,8 +951,7 @@ class Pass:
             st["merged_today"]["branches"].append(branch)
         try:   # the moment a branch is merged: drop its (and its resolver's) clean idle worktree, branch kept
             _TIDY_REAP(repo, [branch] + ([b.candidate] if b.candidate and b.candidate != branch else []), root=root)
-        except Exception:
-            pass
+        except Exception as exc: logging.getLogger(__name__).debug("tidy reap failed: %s", type(exc).__name__)
         self.say(b.name, branch, f"merged {msha} ({b.train}){b.tag}")
 
     # ---- batch PR for pr_only repos: the train opens the batch PR itself
@@ -1122,8 +1121,7 @@ class Pass:
         if merged:   # the merge is final and on disk: archive what it proved
             try:
                 _ARCHIVE(root, {r.split(": merged ")[0].split()[-1] for r in merged})
-            except Exception:
-                pass
+            except Exception as exc: logging.getLogger(__name__).debug("archive failed: %s", type(exc).__name__)
         # merged/empty used to stay READY until a later pass actually merged something else
         closed = {b for b, v in st.get("branches", {}).items() if isinstance(v, dict) and v.get("state") in ("merged", "empty")}
         ready_now = landing_state.ready_set(root)
@@ -1131,7 +1129,7 @@ class Pass:
         gone = ready_now - fresh if fresh is not None else set()   # merged outside the train, dropped, or no longer reviewed
         if merged or closed & ready_now or gone:
             try: _rd.save_table(root, self.cfg)
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("ready table save failed: %s", type(exc).__name__)
         _sandbox_drain()
         tail = f"briefs spawned {stats['spawned']}, briefs folded {stats['folded']}, briefs cached {stats['cached']}"
         return (f"train: {len(results)} branches; " + "; ".join(results) if results else "train: nothing READY") + f" [{tail}]"

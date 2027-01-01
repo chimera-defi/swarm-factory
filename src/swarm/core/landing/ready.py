@@ -1,4 +1,5 @@
 """List swarm branches with commits ahead of the default branch and their review verdicts (repo, branch, ahead, v1, v2, READY, warning)."""
+import logging
 import bisect, concurrent.futures, contextvars, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, state_store as _store, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
@@ -290,7 +291,7 @@ def _reap(root, repo, branch):
     """Merged/dropped branch detected: remove its clean idle worktree right away (reuse ops_loop tidy helper)."""
     if _TIDY_REAP is None: return
     try: _TIDY_REAP(repo, [branch], root=root)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("reap hook failed: %s", type(exc).__name__)
 
 
 def _tidied(repos, states, cache=None):

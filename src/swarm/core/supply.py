@@ -93,8 +93,7 @@ def marked_many(repo, base, paths):
     finally:
         try:
             proc.stdin.close(); proc.terminate(); proc.wait(timeout=5)
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError): pass
 
 
 def _landed_passes(b, landed):

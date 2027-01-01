@@ -64,6 +64,15 @@ def try_lock(path, wait=False):
     return f
 
 
+def hold_lock(path, wait=True):
+    """One shared exclusive lock handle: blocking when wait, else None when another process holds it (launch errors propagate)."""
+    f = open(path, "a+")
+    try: fcntl.flock(f, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close(); raise
+    return f
+
+
 def _changed_files(repo, branch, main):
     """Paths in the three-dot diff, or None when git cannot answer."""
     rc, out = git_output(repo, "diff", "--no-renames", "--name-only", f"{main}...{branch}")
@@ -170,6 +179,24 @@ def run_git(repo_dir, *args, input=None, env=None, timeout=None, text=True, erro
     except (OSError, ValueError, subprocess.TimeoutExpired): return None
 
 
+_RAISE = ("git_proc: raise",)   # git_proc's default: let a launch error propagate
+
+
+def git_proc(repo_dir, *args, timeout=None, env=None, input=None, stdin=None, text=True, errors=None, config=(), check=False, unavailable=_RAISE):
+    """One shared git runner: the CompletedProcess git_process ran (check raises on failure); when git cannot run, `unavailable`
+    (a CompletedProcess to hand back, or _RAISE to let the launch error propagate)."""
+    kw = {"text": text, "check": check}
+    if errors is not None: kw["errors"] = errors
+    if timeout is not None: kw["timeout"] = timeout
+    if env is not None: kw["env"] = env
+    if input is not None: kw["input"] = input
+    elif stdin is not None: kw["stdin"] = stdin
+    try: return git_process(repo_dir, *args, config=config, **kw)
+    except (OSError, subprocess.TimeoutExpired):
+        if unavailable is _RAISE: raise
+        return unavailable if unavailable is not None else subprocess.CompletedProcess(args, 124, "", "git unavailable")
+
+
 def git_output(repo_dir, *args, timeout=None, errors=None, config=(), strip=True, stdin=subprocess.DEVNULL, text=True):
     """(returncode, stdout) of one git command; (124, '') when it cannot run. text=False keeps a carriage return as it is instead of a line end."""
     done = run_git(repo_dir, *args, timeout=timeout, errors=errors, config=config, stdin=stdin, text=text)
@@ -213,10 +240,9 @@ def json_read(path, default=None):
 
 def json_write(path, data):
     """Write data as indented sorted JSON atomically."""
+    from swarm.core.config import write_atomic
     p = pathlib.Path(path)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}-{threading.get_ident()}.tmp")   # two writers never share one
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
-    os.replace(tmp, p)
+    write_atomic(p, json.dumps(data, indent=1, sort_keys=True), prefix=f"{p.name}.{os.getpid()}-{threading.get_ident()}.")
 
 
 @contextlib.contextmanager

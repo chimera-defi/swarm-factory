@@ -1,5 +1,6 @@
 """Joins the parts of the swarm: the hooks that core, adapters and landing code call but may not import are set here, on import.
 Entry points (cli, ops_loop, fill) import this module first; runner() adds what only the queue runner needs."""
+import logging
 import functools, importlib, pathlib, subprocess, types
 
 from swarm.adapters import probe
@@ -92,7 +93,7 @@ wire()
 
 def ops_todo(key, text=None):
     try: late(OPS, "todo")(key, text)
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("ops todo failed: %s", type(exc).__name__)
 
 
 @functools.cache

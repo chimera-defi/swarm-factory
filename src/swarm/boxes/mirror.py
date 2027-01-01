@@ -1,7 +1,7 @@
 """The box's same-path mirror (box/mirror_sync.py writes it, box/samepaths.sh links it into each job's private home):
 whether one host path reads the same on the box. Nothing is assumed: no manifest read from the box means nothing is mirrored."""
 import contextlib, fcntl, hashlib, json, os, pathlib, re, shlex, subprocess, sys, time
-from swarm.core.config import git_process
+
 from swarm.core import pools, settings
 
 HOOK, CONF = "/etc/security/namespace.d/samepaths.sh", "/etc/security/namespace.conf"
@@ -58,8 +58,8 @@ def _read_manifest(ssh):
 
 def _git(repo, *a, data=None):
     """Return a failed process on timeout so callers can inspect its status."""
-    try: return git_process(repo, *a, input=data, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired): return subprocess.CompletedProcess(a, 1, "", "")
+    from swarm.core.landing import state as landing_state
+    return landing_state.git_proc(repo, *a, input=data, text=True, timeout=60, unavailable=subprocess.CompletedProcess(a, 1, "", ""))
 
 
 def unchanged(repo, commit, sub):
@@ -186,16 +186,16 @@ def sync_lock(root):
     """Non-blocking exclusive lock so two syncs never overlap; yields whether this caller got it."""
     p = pathlib.Path(root) / "mirror_sync.lock"
     p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a+") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    from swarm.core.landing import state as landing_state
+    try:
+        fh = landing_state.hold_lock(p, wait=False)
+    except BlockingIOError:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN); fh.close()
 
 
 SYNC_TIMEOUT_S = 1200

@@ -139,14 +139,8 @@ def write_meter_line(root, lane, vals=None, resets=None, now=None, extra=None, h
             parts += [f"{k}={v}" for k, v in (extra or {}).items() if v is not None]
             line = f"{lane} " + " ".join(parts) + f" at={time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(at))}" + (" (held)" if held else "") + note
             keep.append(line)
-            fd, tmp_name = tempfile.mkstemp(dir=str(root), prefix=".METERS.md.", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w") as fh: fh.write("\n".join(keep) + "\n")
-                os.replace(tmp_name, p)
-            except BaseException:
-                try: os.unlink(tmp_name)
-                except OSError: pass
-                raise
+            from swarm.core.config import write_atomic
+            write_atomic(p, "\n".join(keep) + "\n")
             return line
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)

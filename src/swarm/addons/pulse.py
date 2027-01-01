@@ -1,5 +1,6 @@
 """swarm pulse: collect and render the one-screen swarm picture."""
 from __future__ import annotations
+import logging
 
 import argparse
 import bisect
@@ -17,7 +18,7 @@ import time
 from swarm.boxes import providers
 from swarm.core import history as sr
 from swarm.core import release, settings, tools as _tools, telemetry_views as _tv
-from swarm.core.config import git_process
+
 from swarm.core.landing.restack import _active_holds, _branch_aliases
 from swarm.core.landing.state import read_cache as _read_cache
 
@@ -34,8 +35,8 @@ def _default_branch(root):
 
 
 def _git_text(root, *args):
-    try: r = git_process(root, *args, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired): return None
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(root, *args, text=True, timeout=60, unavailable=subprocess.CompletedProcess(args, 124, "", "git unavailable"))
     return r.stdout.rstrip("\n") if r.returncode == 0 else None
 
 
@@ -123,8 +124,8 @@ def good_lines(root, now, days=8):
 def _lines_of(root, specs):
     """{"commit:path": set of its lines} through two cat-file batches, each distinct blob read once; None when git fails."""
     def batch(flag, names):
-        try: r = git_process(root, "cat-file", flag, input="".join(n + "\n" for n in names).encode(), timeout=120)
-        except (OSError, subprocess.TimeoutExpired): return None
+        from swarm.core.landing import state as landing_state
+        r = landing_state.git_proc(root, "cat-file", flag, input="".join(n + "\n" for n in names).encode(), text=False, timeout=120, unavailable=subprocess.CompletedProcess(("cat-file", flag), 124, "", "git unavailable"))
         return r.stdout if r.returncode == 0 else None
     if not specs: return {}
     checked = batch("--batch-check", specs)
@@ -235,8 +236,9 @@ def _land_ts(t):
 
 
 def _git(repo, *a):
-    try: return subprocess.run(["git", "-C", repo, *a], capture_output=True, text=True, timeout=20).stdout.split()
-    except (OSError, subprocess.TimeoutExpired): return []
+    from swarm.core.landing import state as landing_state
+    r = landing_state.git_proc(repo, *a, text=True, timeout=20, unavailable=subprocess.CompletedProcess(a, 124, "", "git unavailable"))
+    return r.stdout.split()
 
 
 def _resolve(repo, sha):
@@ -355,7 +357,7 @@ def parse_tunes(root, con):
     try:
         for ts, lane, old, new, reason in con.execute("SELECT ts, lane, old, new, reason FROM tune ORDER BY ts"):
             if (ts, lane) not in seen: rows.append(dict(ts=ts, lane=lane, old=int(old), new=int(new), reason=reason))
-    except Exception: pass
+    except sqlite3.Error: pass
     return sorted(rows, key=lambda r: r["ts"])
 def agg(rs):
     real = [r for r in rs if r[1] != "restart"]; succ = [r for r in real if r[0]]
@@ -504,7 +506,7 @@ def box_table(con, cfg, now, hours=24):
     try:
         for lane, tool in con.execute("SELECT lane, tool FROM lane_hist WHERE tool IS NOT NULL ORDER BY ts"):
             lane_tools[lane] = tool
-    except Exception: pass
+    except sqlite3.Error: pass
     try:
         calls = "tool_calls" if "tool_calls" in columns(con, "jobs") else "NULL"
         note = "usage_note" if "usage_note" in columns(con, "jobs") else "NULL"
@@ -514,7 +516,7 @@ def box_table(con, cfg, now, hours=24):
     try:
         for job, lane in con.execute("SELECT job, lane FROM failures WHERE ts>=? AND (cause='sandbox_error' OR lower(coalesce(detail,'')) LIKE '%setup failed%' OR lower(coalesce(detail,'')) LIKE '%snapshot setup%' OR lower(coalesce(detail,'')) LIKE '%box setup%')", (since,)):
             setup.add((job, lane))
-    except Exception: pass
+    except sqlite3.Error: pass
     loaded, _ = providers.load(settings.path("sandbox.provider_dir", cfg))
     names = sorted(set(loaded).union(settings.get("sandbox.provider", cfg)))
     for tool in sorted({t for t in lane_tools.values() if t}):
@@ -836,7 +838,7 @@ def snapshot_lines(root=None, cfg=None, now=None):
     try:
         rep = quota_report_rows(root, now)[0]
         if rep: inputs.append(("quota report " + rep.name, rep))
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("quota report rows failed: %s", type(exc).__name__)
     ages = ", ".join(f"{l} {a:.0f}m" for l, p in inputs if p and (a := _age_min(p, now)) is not None)
     o("input ages (min): " + (ages or "none readable"))
     o(f"snapshot {now.strftime('%Y-%m-%dT%H:%MZ')}")

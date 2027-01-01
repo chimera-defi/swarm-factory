@@ -44,10 +44,27 @@ def test_tick_budget_defers_the_rest_and_resumes_next_tick(monkeypatch):
     monkeypatch.setattr(ops_loop, "put", lambda *a: None)
     st = {}
     ops_loop.run_duties(st, ds=ds, budget=0.055)
-    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "groom_unreviewed", "landing"]
-    assert st["_tick_next"] == 2
-    assert any(d == "tick" and "next tidy" in t for d, t in lines)
+    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "groom_unreviewed"]
+    assert st["_tick_next"] == 1
+    assert any(d == "tick" and "next landing" in t for d, t in lines)
     calls.clear(); lines.clear()
     ops_loop.run_duties(st, ds=ds, budget=0)
-    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "groom_unreviewed", "landing"]
+    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "landing", "groom_unreviewed"]
     assert "_tick_next" not in st
+
+
+def test_tidy_runs_when_earlier_duties_exhaust_the_budget(monkeypatch):
+    calls, clock = [], [0.0]
+    ds = [_duty(n, calls) for n in ("telemetry_tick", "pulse_snapshot", "status_snap", "digest", "groom_unreviewed", "tidy", "landing")]
+    monkeypatch.setattr(ops_loop, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "strftime": staticmethod(__import__("time").strftime), "gmtime": staticmethod(__import__("time").gmtime)}))
+    def guard(st, duty, day=None):
+        clock[0] += 10.0   # one earlier duty alone passes the budget before tidy's turn
+        return duty(st, day)
+    monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)
+    monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: None)
+    monkeypatch.setattr(ops_loop, "put", lambda *a: None)
+    st = {}
+    ops_loop.run_duties(st, ds=ds, budget=5.0)
+    assert "tidy" in calls, calls   # the always pass runs tidy even though earlier duties exhausted the budget
+    assert "groom_unreviewed" in calls   # the starvation bypass still lets the first rest duty through
+    assert "landing" not in calls   # and the rest after it stays deferred to the next tick

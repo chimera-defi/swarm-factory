@@ -2,6 +2,7 @@
 quota, pool siblings, holds, boosts and money state. Owns the runner's shared state (R, LANES, cap,
 active, paused, starts, METER*, lock, ...); the runner reads and writes it only as pools.NAME. The runner
 module itself (routing, feed, its callbacks and paths) arrives through configure(), never imported."""
+import logging
 import base64, hashlib, json, math, os, pathlib, re, threading, time, urllib.request
 
 from swarm.core import config as _config, quota as _quota, secrets as _secrets, settings, tools
@@ -97,11 +98,11 @@ def offload_key(lane):
 def key_forms(lanes=None):
     keys = []
     try: keys.append(api_key())
-    except Exception: pass
+    except Exception as exc: logging.getLogger(__name__).debug("api key read failed: %s", type(exc).__name__)
     for n in R["lanes"] if lanes is None else lanes:
         if "key" in (L := R["lanes"].get(n, {})):
             try: keys.append(pool_key(L))
-            except Exception: pass
+            except Exception as exc: logging.getLogger(__name__).debug("pool key read failed: %s", type(exc).__name__)
     keys += _secrets.dir_values()   # every key file in the secrets dir, not only the ones a lane names
     keys = [k for k in dict.fromkeys(keys) if k and len(k) > 11]   # a placeholder key ("local") is a plain word, not a secret
     return keys + [base64.b64encode(k.encode()).decode().rstrip("=") for k in keys]
@@ -109,7 +110,8 @@ def key_forms(lanes=None):
 def scrub(text):
     for k in key_forms():
         if k in text: text = text.replace(k, "***")
-    text = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", "***", text, flags=re.S)
+    from swarm.core.privacy import PEM_BLOCK
+    text = PEM_BLOCK.sub("***", text)
     for name, rx in _run.routing.PRIVACY_MARKERS:   # any other key a job printed; key-assign is left out, it matches ordinary code
         if name in ("key-token", "jwt"): text = rx.sub("***", text)
     return text
@@ -582,7 +584,7 @@ def plan_used(lane, now=None):
     try:
         q = _quota_row(lane, now)
         if q: seen.append(q["meter_used"])
-    except Exception: pass   # a malformed reading never raises into the pick path
+    except Exception as exc: logging.getLogger(__name__).debug("quota row read failed: %s", type(exc).__name__)
     return max((float(x) for x in seen if x is not None), default=None)
 
 def quota_ratio(lane, now=None):

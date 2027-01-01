@@ -1,4 +1,5 @@
 """Queue standing repo work (bug hunt, test gaps, docs drift). Skips ids already queued, taken or done."""
+import logging
 import os, pathlib, re, subprocess, sys, tempfile, time, types
 if __name__ == "__main__" and (src := str(pathlib.Path(__file__).resolve().parents[1])) not in sys.path:
     sys.path.insert(0, src)
@@ -122,7 +123,7 @@ def owned():
     out = set()
     for f in (f for d in ("queue", "taken") for f in (ROOT / d).glob("*.md") if not GEN.match(f.stem)):
         try: out.add(f.read_text().split("\n", 1)[0].split(":", 1)[1].strip())
-        except Exception: pass
+        except (OSError, IndexError, UnicodeDecodeError): pass
     return out
 OWNED = None   # snapshot taken in main() (or by a caller) so queued sweeps do not block later kinds
 def _norm_paths(paths):
@@ -246,8 +247,7 @@ def _lane_takes(kind, cwd, lane):
     try:
         from swarm.core import tools
         if not tools.of(L).builds: return False
-    except Exception:
-        pass
+    except Exception as exc: logging.getLogger(__name__).debug("tool check failed: %s", type(exc).__name__)
     return True
 
 
@@ -363,8 +363,7 @@ def main(round=None, kinds=None):
             try:
                 from swarm.core import tools
                 if not tools.of(L).any_model: model = L.get("model") or ""
-            except Exception:
-                pass
+            except Exception as exc: logging.getLogger(__name__).debug("tool check failed: %s", type(exc).__name__)
         n += add(f"{k}-{r}", cwd, lane, KIND[k], model)
     if n:
         print("queued", n)

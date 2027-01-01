@@ -1,6 +1,7 @@
 """The swarm command registry: names, aliases, help, argument specs and the provider-command gates.
 Command bodies stay in swarm.cli, which binds them into these rows by name (no module here imports cli)."""
 import argparse
+import types
 
 from swarm.commands.options import FLAG, INT, TEMPLATE
 from swarm.core import config as _config
@@ -13,6 +14,19 @@ READS_TELEMETRY = {"ab", "bench", "digest", "fails", "now", "pulse", "regress", 
 
 # Commands that work one provider's account: not listed, and one line instead of a run, until that provider is configured.
 NEEDS = {"hamster-feed": ("tool", "hamster"), "fw-meter": ("gateway", "fireworks"), "flyrouter-guard": ("gateway", "flyrouter"), "a37-watch": ("sandbox", "agent37")}
+
+def adopt(namespace, *modules):
+    """Bind each module's top-level functions to namespace (the cli module's globals), so every cli instance and its test patches see its own state."""
+    for mod in modules:
+        for name, value in list(vars(mod).items()):
+            if name.startswith("__") or isinstance(value, types.ModuleType): continue
+            if isinstance(value, types.FunctionType) and value.__module__ == mod.__name__:
+                fn = types.FunctionType(value.__code__, namespace, name, value.__defaults__, value.__closure__)
+                fn.__kwdefaults__, fn.__annotations__, fn.__doc__, fn.__qualname__ = value.__kwdefaults__, value.__annotations__, value.__doc__, value.__qualname__
+                namespace[name] = fn
+            elif name not in namespace:
+                namespace[name] = value
+
 
 def bind(namespace):
     """Rows of the registry with the handler functions from namespace (a cli module's globals), one list per module instance."""

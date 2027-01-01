@@ -546,6 +546,30 @@ def _unlink(p):
     except OSError: pass
 
 
+def write_atomic(target, data, mode=None, fsync_dir=False, prefix=None):
+    """One shared atomic write: temp file beside the target, fsync, replace (dir fsync and mode on request)."""
+    p = pathlib.Path(target)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=prefix if prefix is not None else f".{p.name}.", suffix=".tmp")
+    tmp = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data.encode() if isinstance(data, str) else data)
+            fh.flush(); os.fsync(fh.fileno())
+        if mode is not None: os.chmod(tmp, mode)
+        os.replace(tmp, p)
+        if fsync_dir:
+            try:
+                dfd = os.open(str(p.parent), os.O_RDONLY)
+                try: os.fsync(dfd)
+                finally: os.close(dfd)
+            except OSError: pass
+    finally:
+        try: tmp.unlink()
+        except OSError: pass
+    return p
+
+
 def _tmp_write(target, text):
     target = pathlib.Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
