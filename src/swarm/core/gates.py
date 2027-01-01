@@ -139,18 +139,22 @@ _HOST_PATH = re.compile(r"(?<![\w.~/])((?:~/|/)[^\s'\"`)\]|,;:]{1,160}[\w./+-])"
 _SKIP_HOST_ROOTS = ("/tmp", "/dev", "/proc", "/sys", "/run", "/var/tmp")
 
 
+_HOST_MISSING_PROX = 20
+
+
 def _host_data_missing(lines, tree):
-    """A box run that says host data is missing, without the BLOCKED word: the path it could not read exists on this host outside the job's worktree."""
+    """A box run that says host data is missing, without the BLOCKED word: the path it could not read exists on this host outside the job's worktree. The missing word must be close to the path, not elsewhere in report prose."""
     top = tree[1] if tree else None
     for line in lines:
-        for m in _HOST_MISSING_WORD.finditer(line):
-            window = line[max(0, m.start() - 80):m.end() + 100]
-            for pm in _HOST_PATH.finditer(window):
-                try: p = pathlib.Path(os.path.expanduser(pm.group(1))).resolve()
-                except OSError: continue
-                if not p.exists() or any(p.is_relative_to(pathlib.Path(r)) for r in _SKIP_HOST_ROOTS): continue
-                if top and p.is_relative_to(pathlib.Path(top)): continue
-                return " ".join(line.split())[:200]
+        words = list(_HOST_MISSING_WORD.finditer(line))
+        if not words: continue
+        for pm in _HOST_PATH.finditer(line):
+            if not any((m.start() - pm.end() if m.start() >= pm.end() else pm.start() - m.end()) <= _HOST_MISSING_PROX for m in words): continue
+            try: p = pathlib.Path(os.path.expanduser(pm.group(1))).resolve()
+            except OSError: continue
+            if not p.exists() or any(p.is_relative_to(pathlib.Path(r)) for r in _SKIP_HOST_ROOTS): continue
+            if top and p.is_relative_to(pathlib.Path(top)): continue
+            return " ".join(line.split())[:200]
     return ""
 
 

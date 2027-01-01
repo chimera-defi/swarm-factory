@@ -1077,8 +1077,9 @@ class Pass:
             if wt.exists(): _g(repo, "worktree", "remove", "--force", str(wt))
             return None
         title = f"swarm land {len(branches)} tested branch(es): {', '.join(b[:60] for b in branches[:5])}"
+        body = "Batch of tested READY branches landed by the merge train.\nBranches:\n" + "\n".join(f"- {b}" for b in branches)
         rc, out = self._gh(repo, "pr", "create", "--head", head, "--base", dflt, "--title", title[:200],
-                          "--body", "Batch of tested READY branches landed by the merge train.")
+                          "--body", body)
         m = re.search(r"pull/(\d+)", out or "")
         number = m.group(1) if m else ""
         if rc:
@@ -1180,7 +1181,7 @@ class Pass:
                 return
             b["step"] = "merge"
         rc, out = self._gh(repo, "pr", "merge", sel, "--merge", "--match-head-commit", b["sha"],
-                          "--body", "Tested: train pass")
+                          "--subject", "Merge " + ", ".join(b["branches"]), "--body", "Tested: train pass")
         if rc != 0:
             view = self._pr_view(repo, sel)
             state = (view.get("state") or "").upper()

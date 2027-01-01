@@ -139,6 +139,7 @@ def test_land_brief_hands_open_pr_to_next_pass_without_waiting(tmp_path, monkeyp
     assert "gh pr merge" not in opening and "git worktree remove" not in opening
     assert "check once" in later and "every check passes" in later
     assert "gh pr merge" in later and "--match-head-commit" in later
+    assert '--subject \"Merge <branch>\"' in later and "name every lane branch in that merge subject" in later
     assert "After a verified merge" in later and "git worktree remove" in later
     assert "review by a model other than" in text and "git merge --no-ff" in text
 

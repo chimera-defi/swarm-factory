@@ -141,6 +141,50 @@ def test_batch_review_brief_runs_in_the_batch_worktree(tmp_path, monkeypatch):
     assert f"repo: {repo}\n" in text and f"commit: {headsha}\n" in text
 
 
+def test_batch_pr_merge_names_landed_branches_in_the_merge_subject(tmp_path):
+    b = _batch(step="checks")
+    b["branches"] = ["lane/aa-swarm", "lane/bb-swarm"]
+    calls = []
+    def gh(repo, *args):
+        calls.append(args)
+        if args[:2] == ("pr", "checks"): return 1, "no checks reported on the 'trainpr-repo-1' branch"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"MERGEABLE"}'
+        if args[:2] == ("pr", "merge"): return 0, "merged"
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    merge = [a for a in calls if a[:2] == ("pr", "merge")][0]
+    subject = merge[merge.index("--subject") + 1]
+    assert "lane/aa-swarm" in subject and "lane/bb-swarm" in subject
+
+
+def test_batch_pr_body_lists_every_landed_branch(tmp_path, monkeypatch):
+    root, repo, wt = tmp_path, tmp_path / "repo", tmp_path / "work" / "trainpr-repo-1"
+    headsha, mb = "b" * 40, "c" * 40
+    calls = []
+    monkeypatch.setattr(M, "_worktree", lambda r, w, u: "")
+    monkeypatch.setattr(M, "_g", lambda *a, **k: (1, "") if "diff" in a and "--quiet" in a else (0, ""))
+    monkeypatch.setattr(M, "_enqueue", lambda r, rid, text: True)
+    monkeypatch.setattr(M, "_base_tid", lambda tid, r: tid.split("-")[0])
+    def fake_git(r, *a, **k):
+        if "rev-parse" in a and "HEAD" in a: return headsha
+        if "merge-base" in a: return mb
+        if "diff" in a: return "1"
+        return ""
+    monkeypatch.setattr(M, "git", fake_git)
+    p = object.__new__(M.Pass)
+    p.root, p.st, p.results = root, {"branches": {}, "pr_batches": {}}, []
+    def gh(r, *a, **k):
+        calls.append(a)
+        return 0, "https://github.com/x/y/pull/12"
+    p._gh = gh
+    elig = [("lane/aa-swarm", "aa", "repo", True), ("lane/bb-swarm", "bb", "repo", True)]
+    assert p._pr_open(repo, "repo", "main", "origin/main", elig, p.st["pr_batches"]) is not None
+    create = [a for a in calls if a[:2] == ("pr", "create")][0]
+    body = create[create.index("--body") + 1]
+    assert "lane/aa-swarm" in body and "lane/bb-swarm" in body
+
+
 def test_merged_pr_at_review_step_is_recorded(tmp_path):
     b = _batch(step="review")
     def gh(repo, *args):

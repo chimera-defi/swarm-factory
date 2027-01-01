@@ -1,5 +1,5 @@
 """blocked_report: a box run blocked on host data never half-passes when the data is absent."""
-import pathlib, sys, time, types
+import os, pathlib, sys, time, types
 
 import pytest
 
@@ -211,3 +211,17 @@ def test_host_run_missing_host_path_stays_unchecked(tmp_path):
     tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
     line = "the job needs /etc/hostname data: missing on this box"
     assert gates.blocked_report(line + "\n", tree, "HEAD") == ("", "")
+
+
+def test_missing_word_far_from_a_host_path_is_not_a_host_data_block(tmp_path, monkeypatch):
+    import swarm.core.gates as gates
+    key = pathlib.Path("/tmp") / f"sw916_hostkey_{os.getpid()}"; key.write_text("x")
+    try:
+        monkeypatch.setattr(gates, "_SKIP_HOST_ROOTS", ())
+        gates = _wired("feature.py\n")
+        line = f"Found key at `{key}` is present while it is missing."
+        assert gates.blocked_report(line + "\n", (None, tmp_path / "repo"), "HEAD", box=True) == ("", "")
+        near = f"missing {key} not mounted"
+        assert gates.blocked_report(near + "\n", (None, tmp_path / "repo"), "HEAD", box=True)[0] == "part"
+    finally:
+        key.unlink()
