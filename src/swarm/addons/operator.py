@@ -241,6 +241,76 @@ def _self_improve(st, *, env):
     return out
 
 
+# ---- ASKS 1252 speed trials (the 100x method on one owned project at a time)
+def speed_trial(st, *, env):
+    """Queue the recurring 100x speed trial on the converging model loop; it starts daily and resets to daily on a landed find."""
+    try: start = list(env.LOOP_STEPS_H).index(24)
+    except (AttributeError, ValueError): start = 0
+    return env.model_loop(st, "speed_trial", lambda: env._speed_trial(st), start_step=start, outcome_fn=env._speed_outcome) or ""
+
+
+def _speed_repos(*, env):
+    """Existing checkouts of the repos site.owners owns, workspace-relative unless the entry is absolute; never repos.unowned."""
+    conf = _conf(env)
+    owners = (conf.get("site") or {}).get("owners") or {}
+    names = sorted({str(x).strip() for xs in owners.values()
+                    for x in ([xs] if isinstance(xs, (str, os.PathLike)) else (xs or [])) if str(x).strip()})
+    base = pathlib.Path(os.path.expanduser(str((conf.get("repos") or {}).get("workspace") or getattr(env, "WS", ""))))
+    skip = config.unowned(conf)
+    skip_real = {os.path.realpath(os.path.expanduser(str(s))) for s in skip if os.path.isabs(os.path.expanduser(str(s)))}
+    out, seen = [], set()
+    for name in names:
+        raw = os.path.expanduser(name)
+        p = pathlib.Path(raw) if os.path.isabs(raw) else base / name
+        key = os.path.realpath(p)
+        if p.is_dir() and key not in seen and name not in skip and p.name not in skip and key not in skip_real:
+            seen.add(key); out.append(p)
+    return out
+
+
+SPEED_RESULT = re.compile(r"SPEED_TRIAL:\s*(?:find|empty)\s+pct=?\s*(\d+(?:\.\d+)?)\s*%?", re.I)
+
+
+def _speed_pct(root, ids):
+    """Best measured gain a finished speed brief wrote into its patch's report, else None."""
+    best = None
+    for bid in ids or []:
+        try:
+            with open(pathlib.Path(root) / "out" / f"{bid}.patch", errors="replace") as f:
+                for line in f:
+                    for m in SPEED_RESULT.finditer(line):
+                        best = max(float(m[1]), best or 0.0)
+        except OSError: continue
+    return best
+
+
+def _speed_outcome(st, ids, now=None, *, env):
+    """The generic loop outcome, except a measured gain under 5% is empty even when its report-only branch is still pending or landed."""
+    outcome, detail = env.loop_outcome(st, ids, now)
+    pct = _speed_pct(env.ROOT, ids)
+    if pct is not None and pct < 5 and outcome != "error": return "empty", detail
+    return outcome, detail
+
+
+def _speed_trial(st, *, env):
+    if any(any((env.ROOT / d).glob("speed-*.md")) for d in ("queue", "taken")): return "speed trial already queued"
+    repos = _speed_repos(env=env)
+    if not repos: return "no owned project checkouts"
+    rec = st.setdefault("model_loops", {}).setdefault("speed_trial", {})
+    i = int(rec.get("next_repo", 0) or 0) % len(repos)
+    repo = repos[i]
+    slug = re.sub(r"[^a-z0-9]+", "-", repo.name.lower()).strip("-") or "project"
+    bid = f"speed-{slug}-{time.strftime('%m%d%H%M', time.gmtime())}"
+    text = (f"cwd: {repo}\nlane: any\nby: ops-speed-trial\ncampaign: ASKS 1252\n\n"
+            "Trial this method on this repo, as the operator asked (X, 12-13): \"Massively improve this project. Target a 100x speedup and 99.9% reductions in CPU, RAM, storage, and bandwidth usage. Study real workloads. Implement improvements I'd never think to ask for. Benchmark before and after, prevent regressions, and iterate until gains are marginal.\"\n\n"
+            "Work on your branch. Find the code that runs most often in real use, measure it, improve it, keep behaviour and tests. A real find is an honest before/after gain of at least 5% in wall time, CPU, RAM, storage, bandwidth or tokens. Commit each real find with its before/after numbers. If the best measured gain is under 5%, commit nothing and end the report with `SPEED_TRIAL: empty pct=<best>`; otherwise end with `SPEED_TRIAL: find pct=<measured>` (pct is the positive percent improvement: 8.8 for an 8.8% cut).\n"
+            f"Report at most 20 lines in REPORT-{bid}.md: each change with measured before/after (command, n), tests run, and the SPEED_TRIAL line.\n" + getattr(env, "QUALITY", ""))
+    if env.add_brief(bid, text):
+        rec["next_repo"] = (i + 1) % len(repos)
+        return f"queued {bid} on {repo.name}"
+    return "speed trial brief refused"
+
+
 # ---- 7 remember to do
 def todo(key, text=None, *, env):
     """Add one unchecked line naming key to site.todo_file, under its heading, or (text None) remove it because its check passes again."""

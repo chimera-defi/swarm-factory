@@ -144,10 +144,10 @@ def boxload_line(st, now=None):
     return f"job server: disk {100 - s['disk_used']:.0f}% free, load15 {s['load15']:.2f} on {s['cores']} cores, mem {s['mem']} MB free; reading {age} min old"
 
 def boxload_alarm(st, *, env, runner=None):
-    """Hourly health of the job server (site.box_host): one alarm per condition inside the notify gap, twice-running unreachable counts."""
+    """Health of the job server (site.box_host) on each 30-min ops tick: one alarm per condition inside the notify gap, twice-running unreachable counts."""
     if env.DRY or not (runner or _config.site("box_host")): return   # no box configured: nothing to watch
     now = time.time()
-    if now - st.get("boxload_at", 0) < 3300: return
+    if now - st.get("boxload_at", 0) < 1500: return
     got = boxload_read(runner)
     if got is None:
         n = st["boxload_unreach"] = st.get("boxload_unreach", 0) + 1

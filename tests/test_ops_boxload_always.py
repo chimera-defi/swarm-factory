@@ -28,3 +28,9 @@ def test_a_budget_starved_tick_still_runs_quota_probe_tick(monkeypatch):
     monkeypatch.setattr(ops_loop, "put", lambda *a: None)
     ops_loop.run_duties({}, ds=ds, budget=5.0)
     assert calls == ["pulse_snapshot", "quota_probe_tick"], calls
+
+def test_the_job_server_reading_does_not_wait_for_the_slow_pulse_refresh(configure):
+    configure({"ops.addons": ["operator", "feedback"]})
+    names = [d.__name__ for d in ops_loop.duties()]
+    assert names.index("quota_probe_tick") < names.index("pulse_snapshot"), names
+    assert names.index("quota_probe_tick") < names.index("telemetry_tick"), names

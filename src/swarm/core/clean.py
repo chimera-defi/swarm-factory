@@ -1344,9 +1344,10 @@ def tidy(st, dry=None, conf=None, now=None, env=None):
     lock_f = None
     if not dry:
         with _step_log(env, "gate"):
+            swept = st.get("swept")
+            if swept is not None and now - float(swept) < TIDY_PRESSURE_MIN: return "not due"
             pr = _tidy_pressure(conf, env)   # one disk read for the gate checks below, not one per check
-            if st.get("swept") is not None and now - float(st["swept"]) < SWEEP_EVERY:
-                if now - float(st["swept"]) < TIDY_PRESSURE_MIN or not pr[2]: return "not due"
+            if swept is not None and now - float(swept) < SWEEP_EVERY and not pr[2]: return "not due"
             try: load5 = float(os.getloadavg()[1])
             except (OSError, AttributeError): load5 = 0.0
             load_max = float(conf.get("load_max") or 0.7 * (os.cpu_count() or 1))

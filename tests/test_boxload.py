@@ -94,6 +94,13 @@ def test_boxload_failed_read_does_not_freeze_the_seen_reading():
     assert "load15" in st["boxload_seen"], st   # a successful read right after a failure refreshes the reading
 
 
+def test_the_reading_is_retaken_on_every_half_hour_tick():
+    # swarm-tick runs the ops loop every 30 min: a reading 31 min old must be refreshed, not left to go 60 min stale
+    st = {"boxload_at": time.time() - 1860, "boxload_seen": {"at": time.time() - 1860, "load15": 0.3, "cores": 2, "disk_used": 50.0, "mem": 1024}}
+    env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=lambda s, c, t: True)
+    core_state.boxload_alarm(st, env=env, runner=lambda a: fake())
+    assert "reading 0 min old" in core_state.boxload_line(st), core_state.boxload_line(st)
+
 def test_boxload_alarm_also_messages_the_coordinator_session(monkeypatch):
     calls, sent = [], []
     env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=lambda s, c, t: sent.append(t) or True,

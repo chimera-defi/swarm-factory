@@ -239,7 +239,7 @@ def runway_flags(st, text):
         flag(st, "runway " + w)
 
 _flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, ctx=_ENV)
-for _name in ("paid_guard", "review_fixes", "credit_todo_clear", "deps_merge", "upgrades", "self_improve", "due", "drops_duty", "drops_neverland", "pulse_snapshot", "lane_bench", "digest"):
+for _name in ("paid_guard", "review_fixes", "credit_todo_clear", "deps_merge", "upgrades", "self_improve", "speed_trial", "due", "drops_duty", "drops_neverland", "pulse_snapshot", "lane_bench", "digest"):
     globals()[_name] = _addon_duty("swarm.addons.operator", _name)
 for _name in ("feedback", "failures_digest", "lane_silent"):
     globals()[_name] = _addon_duty("swarm.addons.feedback", _name)
@@ -314,7 +314,7 @@ def jsave(p, data):
     json_save(p, data)
 
 ADDON_DUTIES = {   # these run only when ops.addons names their group
-    "operator": ("credit_todo_clear", "deps_merge", "upgrades", "self_improve", "due", "drops_duty", "pulse_snapshot", "status_snap", "lane_bench", "digest"),
+    "operator": ("credit_todo_clear", "deps_merge", "upgrades", "self_improve", "speed_trial", "due", "drops_duty", "pulse_snapshot", "status_snap", "lane_bench", "digest"),
     "feedback": ("feedback", "failures_digest", "lane_silent")}
 
 def duties():
@@ -323,11 +323,11 @@ def duties():
     The PULSE refreshes (status_snap, pulse_snapshot) run first, before even the possibly long
     telemetry_tick, and telemetry_tick and digest run before the slow grooming/landing/tidy/drops
     steps, so a long step cannot leave telemetry or PULSE.md stale.
-    quota_probe_tick (the hourly job-server reading and quota probe) is also always, so a budget-starved tick
-    still takes the reading instead of deferring it to a later tick."""
+    quota_probe_tick (the job-server reading, taken each tick, and the hourly quota probe) is also always and runs before the
+    possibly slow pulse/telemetry passes, so a budget-starved or long tick still takes the reading."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
-    return [d for d in (paid_guard, credit_todo_clear, config_check, health, status_snap, pulse_snapshot, telemetry_tick, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
+    return [d for d in (paid_guard, credit_todo_clear, config_check, health, quota_probe_tick, status_snap, pulse_snapshot, telemetry_tick, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, speed_trial, feedback, due, tidy, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)
             if d.__name__ not in off]
 
 def config_check(st):

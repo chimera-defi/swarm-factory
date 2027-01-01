@@ -124,6 +124,22 @@ def lands_backfill_ts(con, root=None):
     return filled
 
 
+_REPO_LANDING = {}   # repo key -> (default branch, lane heads merged into it, lane tips): read once per process, dropped on a git write
+
+def _repo_landing(cwd):
+    key = lp.repo_key(cwd) if pathlib.Path(cwd).is_dir() else ""
+    if not key: return None, frozenset(), {}
+    got = _REPO_LANDING.get(key)
+    if got is None:
+        try:
+            main = rebase.default_branch(cwd)
+            got = (main, frozenset((rebase.git(cwd, "for-each-ref", f"--merged={main}", "--format=%(refname:short)", "refs/heads/lane/") or "").split()), lp.lane_tips(cwd))
+        except Exception: got = (None, frozenset(), {})
+        _REPO_LANDING[key] = got
+    return got
+
+routing.FORGET_REPO.append(lambda repo: _REPO_LANDING.clear())
+
 def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     """One lands row per brief lineage on positive landed_proof for a lane/<job>-swarm branch; without briefs, recent unlanded lineages."""
     with lp.ref_pass():   # refs read once per repo for the pass: the per-lineage git proofs repeat the same lookups
@@ -135,16 +151,10 @@ def _credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     q = "SELECT DISTINCT brief_id FROM jobs WHERE brief_id IS NOT NULL AND brief_id NOT IN (SELECT brief_id FROM lands)"
     todo = [r[0] for r in con.execute(q + ("" if briefs is not None else " AND ended>=?"), () if briefs is not None else (iso(now - dt.timedelta(days=7)),))]
     if briefs is not None: todo = [b for b in todo if b in set(briefs)]
-    new, seen, repos, dirs, srcs, claimed = [], {}, {}, {}, {}, set()
+    new, seen, srcs, claimed = [], {}, {}, set()
     def repo_of(cwd):
         """(default branch, lane branches inside it, every lane's tip), read once per repo however many worktrees name it."""
-        if cwd not in dirs: dirs[cwd] = lp.repo_key(cwd) if pathlib.Path(cwd).is_dir() else ""
-        if (key := dirs[cwd]) and key not in repos:
-            try:
-                main = rebase.default_branch(cwd)
-                repos[key] = (main, set((rebase.git(cwd, "for-each-ref", f"--merged={main}", "--format=%(refname:short)", "refs/heads/lane/") or "").split()), lp.lane_tips(cwd))
-            except Exception: repos[key] = (None, set(), {})
-        return repos.get(key, (None, set(), {}))
+        return _repo_landing(cwd)
     for brief in todo:
         rows = con.execute(f"SELECT id, job, {success_sql()}, head_sha, base_sha FROM jobs WHERE brief_id=? ORDER BY ended DESC, rowid DESC", (brief,)).fetchall()
         proven = []

@@ -192,15 +192,17 @@ def loop_key(*parts):
     return ":".join(str(p) for p in parts)
 
 
-def loop_due(st, key, outcome=None, now=None, detail=None):
-    """Next due time for one loop (epoch): find -> 3 h, empty -> one step out, pending/error keep the step; the step, outcome and find live in ops_state.json['loops'][key], pending never due again."""
+def loop_due(st, key, outcome=None, now=None, detail=None, start_step=LOOP_START):
+    """Next due time for one loop (epoch): find -> its first step, empty -> one step out, pending/error keep the step; the step, outcome and find live in ops_state.json['loops'][key], pending never due again. start_step raises the loop's floor (3 h unless named)."""
     now = time.time() if now is None else now
-    rec = st.setdefault("loops", {}).setdefault(key, {"step": LOOP_START, "last": 0, "outcome": ""})
-    rec.setdefault("step", LOOP_START); rec.setdefault("last", 0)
-    step = max(0, min(int(rec["step"]), len(LOOP_STEPS_H) - 1))
+    start = max(0, min(int(start_step), len(LOOP_STEPS_H) - 1))
+    rec = st.setdefault("loops", {}).setdefault(key, {"step": start, "last": 0, "outcome": ""})
+    rec.setdefault("step", start); rec.setdefault("last", 0)
+    step = max(start, min(int(rec["step"]), len(LOOP_STEPS_H) - 1))
+    rec["step"] = step
     if outcome is not None:
         if outcome == "find":
-            step = rec["step"] = 0
+            step = rec["step"] = start
             rec["reset_by"] = detail or rec.get("reset_by") or ""
         elif outcome == "empty":
             step = rec["step"] = min(len(LOOP_STEPS_H) - 1, step + 1)
@@ -208,7 +210,7 @@ def loop_due(st, key, outcome=None, now=None, detail=None):
         rec["interval_h"] = LOOP_STEPS_H[step]
         if outcome != "pending": rec["last"] = now
     else:
-        rec.setdefault("interval_h", LOOP_STEPS_H[step])
+        rec["interval_h"] = LOOP_STEPS_H[step]
     return float("inf") if rec.get("outcome") == "pending" else rec["last"] + LOOP_STEPS_H[step] * 3600
 
 
@@ -336,15 +338,19 @@ def add_brief(bid, text, *, env):
         return ok
 
 
-def model_loop(st, name, body, now=None, *, env):
-    """Run a model-calling duty on the converging loop schedule (3 h to 30 d); no new run while its last run is undecided."""
+def model_loop(st, name, body, now=None, *, env, start_step=LOOP_START, outcome_fn=None):
+    """Run a model-calling duty on the converging loop schedule (3 h to 30 d unless start_step names a later first step); no new run while its last run is undecided. outcome_fn may read the run's own evidence before the generic landed/pending/empty answer."""
     now = time.time() if now is None else now
     key = env.loop_key("model", name)
     rec = st.setdefault("model_loops", {}).setdefault(name, {})
     pending = rec.get("pending") or []
     if pending and isinstance(pending[0], list): pending = [i for ids in pending for i in ids]
-    outcome, detail = env.loop_outcome(st, pending, now)
-    due = env.loop_due(st, key, outcome, now, detail)
+    outcome, detail = (outcome_fn or env.loop_outcome)(st, pending, now)
+    def due_call(outcome, detail=None):
+        if start_step:
+            return env.loop_due(st, key, outcome, now, detail, start_step=start_step)
+        return env.loop_due(st, key, outcome, now, detail)
+    due = due_call(outcome, detail)
     if outcome is not None and outcome != "pending": rec["pending"] = []
     urgent = name == "draft" and (env.queued_count(supply=False) < 10 or _floor(env) > 0)   # supply passes, queued first, must not hide a starved ask queue
     if due > now and not urgent:
@@ -359,7 +365,7 @@ def model_loop(st, name, body, now=None, *, env):
     rec["pending"] = list(dict.fromkeys([*pending, *ids])) if urgent and outcome == "pending" else ids
     rec["result"] = (result or "no model work").replace("\n", " ")[:300]
     # nothing queued (queue full, quota used) spent no tokens: "idle", the clock is left alone so the next tick tries again
-    if rec["pending"]: env.loop_due(st, key, "pending", now)
+    if rec["pending"]: due_call("pending")
     else: st["loops"][key]["outcome"] = "idle"
     lrec = st["loops"][key]
     env.log_line("model_loops", f"{name}: run queued {len(ids)} (step {LOOP_STEPS_H[lrec['step']]:g}h, {lrec.get('outcome')}); {rec['result']}")
