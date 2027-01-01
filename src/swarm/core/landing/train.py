@@ -3,7 +3,7 @@ bring it up to date with main, test, read its review state, merge or mark it tes
 
 Approved branches go first: already tested green on the current main, then the other approved ones, then the untested ones."""
 import logging
-import concurrent.futures, contextlib, fcntl, os, pathlib, re, subprocess, threading, time, types
+import concurrent.futures, contextlib, fcntl, json, os, pathlib, re, subprocess, threading, time, types
 
 from swarm.core import history, settings, task as task_store
 from swarm.core.landing import leaks, proof, ready as _rd, restack, reject as _rej
@@ -1048,43 +1048,30 @@ class Pass:
         batches[os.path.realpath(repo)] = b
         mb = git(repo, "merge-base", upstream, headsha)
         rid = fit_id("rv-", b["fam"])
-        text = (f"cwd: {repo}\nlane: any\npri: 6\nrepo: {repo}\ncommit: {headsha}\n"
+        text = (f"cwd: {wt}\nlane: any\npri: 6\nrepo: {repo}\ncommit: {headsha}\n"
                 f"Independent review of commits {mb[:10] if mb else 'HEAD'}..HEAD in this repo: the batch PR {head} of tested READY branches "
                 f"{', '.join(branches)}, each reviewed and tested on its own, not as this merged batch (the merged tree itself has not been tested as a whole). Review only: do not merge or push.\n" + history.RV_ASK)
         _enqueue(root, rid, text)
         self.results.append(f"{name} trainpr {head}: PR {b['pr']} open (branches {', '.join(branches)})")
         return b
 
-    def _pr_step(self, repo, name, dflt, upstream, b):
-        root, st = self.root, self.st
-        head, sel = b["head"], b["pr"]
-        step = b.get("step", "review")
-        if step == "review":
-            verdict = _rd.verdict("rv", b["fam"], root)
-            if verdict in ("", "none"):
-                self.results.append(f"{name} trainpr {head}: awaiting its review")
-                return
-            if verdict != "land":
-                self.results.append(f"{name} trainpr {head}: review {verdict}, batch dropped")
-                st.setdefault("pr_batches", {}).pop(os.path.realpath(repo), None)
-                wt = pathlib.Path(b.get("wt") or "")
-                if wt.exists(): _g(repo, "worktree", "remove", "--force", str(wt))
-                for branch in b["branches"]:
-                    _set(st, branch, state="parked", note=f"batch PR review {verdict}")
-                    self.say(name, branch, f"parked (batch PR review {verdict})")
-                return
-            b["step"] = "checks"
-        if b.get("step") == "checks":
-            rc, out = self._gh(repo, "pr", "checks", sel)
-            if rc != 0:
-                self.results.append(f"{name} trainpr {head}: checks not green yet")
-                return
-            b["step"] = "merge"
-        rc, out = self._gh(repo, "pr", "merge", sel, "--merge", "--match-head-commit", b["sha"],
-                          "--body", "Tested: train pass")
-        if rc != 0:
-            self.results.append(f"{name} trainpr {head}: merge failed {out[-80:]}")
-            return
+    def _pr_view(self, repo, sel):
+        """The GitHub PR's state and mergeability, {} when gh cannot answer."""
+        rc, out = self._gh(repo, "pr", "view", sel, "--json", "state,mergeable")
+        if rc: return {}
+        try: got = json.loads(out)
+        except ValueError: return {}
+        return got if isinstance(got, dict) else {}
+
+    def _pr_clear(self, repo, b):
+        """Forget a batch PR that cannot land, removing its worktree so the next pass retests and opens a fresh batch."""
+        self.st.setdefault("pr_batches", {}).pop(os.path.realpath(repo), None)
+        wt = pathlib.Path(b.get("wt") or "")
+        if wt.exists(): _g(repo, "worktree", "remove", "--force", str(wt))
+
+    def _pr_merged(self, repo, name, dflt, upstream, b, sel):
+        """Record a batch PR merged on GitHub: mark its branches merged, fast-forward the local checkout and clear the batch."""
+        root, st, head = self.root, self.st, b["head"]
         _g(repo, "fetch", "-q", "origin", dflt)
         rc2, o2 = _g(repo, "merge", "--ff-only", "-q", f"origin/{dflt}")
         merged_sha = git(repo, "rev-parse", upstream)
@@ -1096,9 +1083,63 @@ class Pass:
             self.results.append(f"{name} trainpr {head}: merged on origin, local checkout update failed {o2[-80:]}")
         else:
             self.results.append(f"{name} trainpr {head}: merged, local checkout at {merged_sha[:12]}")
-        st.setdefault("pr_batches", {}).pop(os.path.realpath(repo), None)
-        wt = pathlib.Path(b.get("wt") or "")
-        if wt.exists(): _g(repo, "worktree", "remove", "--force", str(wt))
+        self._pr_clear(repo, b)
+
+    def _pr_step(self, repo, name, dflt, upstream, b):
+        root, st = self.root, self.st
+        head, sel = b["head"], b["pr"]
+        step = b.get("step", "review")
+        if step == "review":
+            verdict = _rd.verdict("rv", b["fam"], root)
+            if verdict in ("", "none"):
+                if _brief_done(root, "rv-" + b["fam"]):
+                    self.results.append(f"{name} trainpr {head}: review ended without a verdict, batch cleared")
+                    self._pr_clear(repo, b)
+                    return
+                self.results.append(f"{name} trainpr {head}: awaiting its review")
+                return
+            if verdict != "land":
+                self.results.append(f"{name} trainpr {head}: review {verdict}, batch dropped")
+                self._pr_clear(repo, b)
+                for branch in b["branches"]:
+                    _set(st, branch, state="parked", note=f"batch PR review {verdict}")
+                    self.say(name, branch, f"parked (batch PR review {verdict})")
+                return
+            b["step"] = "checks"
+        if b.get("step") == "checks":
+            rc, out = self._gh(repo, "pr", "checks", sel)
+            view = self._pr_view(repo, sel)
+            state = (view.get("state") or "").upper()
+            if state == "MERGED":
+                self._pr_merged(repo, name, dflt, upstream, b, sel)
+                return
+            if state == "CLOSED":
+                self.results.append(f"{name} trainpr {head}: PR {sel} closed unmerged, batch cleared")
+                self._pr_clear(repo, b)
+                return
+            if rc != 0 and "no checks reported" not in (out or "").lower():
+                self.results.append(f"{name} trainpr {head}: checks not green yet")
+                return
+            if (view.get("mergeable") or "").upper() == "CONFLICTING":
+                self.results.append(f"{name} trainpr {head}: PR {sel} conflicts, batch cleared")
+                self._pr_clear(repo, b)
+                return
+            b["step"] = "merge"
+        rc, out = self._gh(repo, "pr", "merge", sel, "--merge", "--match-head-commit", b["sha"],
+                          "--body", "Tested: train pass")
+        if rc != 0:
+            view = self._pr_view(repo, sel)
+            state = (view.get("state") or "").upper()
+            if state == "MERGED":
+                self._pr_merged(repo, name, dflt, upstream, b, sel)
+                return
+            if state == "CLOSED" or (view.get("mergeable") or "").upper() == "CONFLICTING":
+                self.results.append(f"{name} trainpr {head}: merge failed ({state or 'conflict'}), batch cleared")
+                self._pr_clear(repo, b)
+                return
+            self.results.append(f"{name} trainpr {head}: merge failed {out[-80:]}")
+            return
+        self._pr_merged(repo, name, dflt, upstream, b, sel)
 
     def pr_flow(self):
         holds = _active_holds(self.cfg.get("hold", []), self.now)

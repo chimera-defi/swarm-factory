@@ -1,0 +1,141 @@
+"""A batch PR that already merged, closed or cannot merge is cleared instead of blocking its repo's READY rows forever."""
+import pathlib, types
+
+import pytest
+
+from swarm.core.landing import train as M
+
+
+def _pass(tmp_path, gh, b):
+    p = object.__new__(M.Pass)
+    p.root = tmp_path
+    p.st = {"branches": {br: {"state": "tested"} for br in b["branches"]}, "pr_batches": {str(tmp_path / "repo"): b}}
+    p.results = []
+    p._gh = gh
+    p.cleared = []
+    p.merged = []
+    p._pr_clear = lambda repo, batch: (p.cleared.append(batch), p.st["pr_batches"].pop(str(repo), None))
+    p._pr_merged = lambda repo, name, dflt, upstream, batch, sel: p.merged.append(batch)
+    return p
+
+
+def _batch(step="checks"):
+    return {"head": "trainpr-repo-1", "pr": "12", "sha": "a" * 40, "step": step, "fam": "trainpr-repo-abc",
+            "branches": ["lane/aa-swarm"], "wt": "/nonexistent/work/trainpr-repo-1"}
+
+
+def test_merged_batch_pr_marks_branches_merged_and_clears_batch(tmp_path):
+    b = _batch()
+    calls = []
+    def gh(repo, *args):
+        calls.append(args)
+        if args[:2] == ("pr", "checks"): return 1, "no checks reported on the 'trainpr-repo-1' branch"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"MERGED","mergeable":"UNKNOWN"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.merged == [b] and not p.cleared
+
+
+def test_closed_batch_pr_is_cleared_not_awaited(tmp_path):
+    b = _batch()
+    def gh(repo, *args):
+        if args[:2] == ("pr", "checks"): return 1, "no checks reported on the 'trainpr-repo-1' branch"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"CLOSED","mergeable":"UNKNOWN"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged and not p.st["pr_batches"]
+    assert any("closed unmerged" in r for r in p.results)
+
+
+def test_no_checks_reported_on_open_pr_proceeds_to_merge(tmp_path):
+    b = _batch()
+    def gh(repo, *args):
+        if args[:2] == ("pr", "checks"): return 1, "no checks reported on the 'trainpr-repo-1' branch"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"MERGEABLE"}'
+        if args[:2] == ("pr", "merge"): return 0, "merged"
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.merged == [b] and not p.cleared
+
+
+def test_conflicting_batch_pr_is_cleared_for_a_fresh_batch(tmp_path):
+    b = _batch()
+    def gh(repo, *args):
+        if args[:2] == ("pr", "checks"): return 0, "test\tpass"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"CONFLICTING"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+
+
+def test_merge_failure_on_conflicting_pr_clears_batch(tmp_path):
+    b = _batch(step="merge")
+    def gh(repo, *args):
+        if args[:2] == ("pr", "merge"): return 1, "GraphQL: Pull Request has merge conflicts"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"CONFLICTING"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+
+
+def test_pending_checks_still_wait(tmp_path):
+    b = _batch()
+    def gh(repo, *args):
+        if args[:2] == ("pr", "checks"): return 1, "test\tpending"
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"MERGEABLE"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert not p.cleared and not p.merged and b["step"] == "checks"
+    assert any("checks not green yet" in r for r in p.results)
+
+
+def test_review_that_ended_without_a_verdict_clears_batch(tmp_path, monkeypatch):
+    b = _batch(step="review")
+    (tmp_path / "done").mkdir()
+    (tmp_path / "done" / "rv-trainpr-repo-abc.md").write_text("note only, no checkout\n")
+    monkeypatch.setattr(M._rd, "verdict", lambda *a, **k: "none")
+    p = _pass(tmp_path, lambda *a: (1, ""), b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+    assert any("review ended without a verdict" in r for r in p.results)
+
+
+def test_review_still_running_is_awaited(tmp_path, monkeypatch):
+    b = _batch(step="review")
+    (tmp_path / "taken").mkdir()
+    (tmp_path / "taken" / "rv-trainpr-repo-abc.md").write_text("review\n")
+    monkeypatch.setattr(M._rd, "verdict", lambda *a, **k: "none")
+    p = _pass(tmp_path, lambda *a: (1, ""), b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert not p.cleared and any("awaiting its review" in r for r in p.results)
+
+
+def test_batch_review_brief_runs_in_the_batch_worktree(tmp_path, monkeypatch):
+    root, repo, wt = tmp_path, tmp_path / "repo", tmp_path / "work" / "trainpr-repo-1"
+    headsha, mb = "b" * 40, "c" * 40
+    enqueued = []
+    monkeypatch.setattr(M, "_worktree", lambda r, w, u: "")
+    monkeypatch.setattr(M, "_g", lambda *a, **k: (1, "") if "diff" in a and "--quiet" in a else (0, ""))
+    monkeypatch.setattr(M, "_enqueue", lambda r, rid, text: enqueued.append((rid, text)) or True)
+    monkeypatch.setattr(M, "_base_tid", lambda tid, r: tid)
+    def fake_git(r, *a, **k):
+        if "rev-parse" in a and "HEAD" in a: return headsha
+        if "merge-base" in a: return mb
+        if "diff" in a: return "1"
+        return ""
+    monkeypatch.setattr(M, "git", fake_git)
+    p = object.__new__(M.Pass)
+    p.root, p.st, p.results = root, {"branches": {}, "pr_batches": {}}, []
+    p._gh = lambda *a, **k: (0, "https://github.com/x/y/pull/12")
+    b = p._pr_open(repo, "repo", "main", "origin/main", [("lane/aa-swarm", "aa", "repo", True)], p.st["pr_batches"])
+    assert b is not None
+    rid, text = enqueued[0]
+    assert rid.startswith("rv-")
+    assert text.startswith(f"cwd: {wt}\n"), text.splitlines()[0]
+    assert f"repo: {repo}\n" in text and f"commit: {headsha}\n" in text
