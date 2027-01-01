@@ -32,7 +32,7 @@ def kind_prefix(tid, kind):
 def _secret_path():
     names = {"priv_reports", pathlib.Path(str(settings.get("site.priv_reports") or "")).name} - {"", ".", ".."}
     priv = "|".join(re.escape(n) for n in sorted(names))
-    return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
+    return re.compile(r"(?i)(^|/)([^/]*secret[^/]*|private|" + priv + r"|auth\.json|(?!\.sessions/|\.claude/(?:worktrees|skills)/|\.local/state/)\.[^/]+|[^/]*(credential|cookie|wallet|token)[^/]*|[^/]*\.(pem|key|env)|[^/]*\.env\.[^/]*)(/|$)")
 SECRET_TEXT = re.compile(r"(?i)\b(glpat-|npm_[a-z0-9]{20}|_authToken|machine\s+\S+\s+login|bearer\s+[\w.-]{12})|\bpassword\s+\S|(passw(or)?d|passphrase|pwd|_pass|secret|api[_-]?key|access[_-]?key|private[_-]?key|token(?!s))\w{0,40}[\x22'`]?(\s{0,9}:\s{0,9}\w{1,20})?\s{0,9}[:=]\s{0,9}[\x22']?[^\s\x22',]{6}")
 SHIP_MAX = 500_000; SHIP_JOB_MAX = 500_000; _shippable, _HB, _gstate, _needs, _ls = {}, {}, {}, {}, {}
 _HB_ANY = {}   # _HB without the lane: the walk itself does not depend on it
@@ -190,8 +190,8 @@ def _write_noun_or_command(line, m, raw=""):
     return False
 def _write_reaches(line, m, raw):
     """The write word's object is this file: the file after it in the same clause, or an earlier file named by 'it'/'in place'."""
-    spans = list(re.finditer(re.escape(raw), line))
-    if not spans: return True
+    spans = list(re.finditer(rf"(?<![\w.-]){re.escape(raw)}(?![\w-])(?!\.[\w-])", line))
+    if not spans: return raw not in line
     _left, right = _clause(line, m.start())
     for s in spans:
         if m.end() <= s.start() < right and s.start() - m.end() <= 120: return True

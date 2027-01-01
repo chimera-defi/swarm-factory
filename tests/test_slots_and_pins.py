@@ -2205,6 +2205,22 @@ def test_a_cwd_outside_home_may_send_its_own_files_but_no_secret_or_symlink_out(
         assert run.host_file_brief({"id": "rfd-x", "cwd": str(far), "brief": body}) is not ships, name
 
 
+def test_a_no_git_scan_under_local_state_ships_its_text_file_to_a_box(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / ".local" / "state" / "self-improve" / "scan" / "x.txt.d"; work.mkdir(parents=True)
+    (work / "x.txt").write_text("plain text\n")
+    body = "Read x.txt in this folder; write findings to x.txt.notes.md.\n"
+    assert run.host_only_reason("scan-x", {}, str(work), body) is None, "the local state folder is not a secret"
+    files = run.done_reports_named(body, cwd=str(work))
+    assert [pathlib.Path(f).name for f in files] == ["x.txt"]
+    separate = "Read x.txt in this folder.\nWrite findings to x.txt.notes.md.\n"
+    assert run.host_only_reason("scan-x2", {}, str(work), separate) is None, "a longer filename on its own line is not this file"
+    assert [pathlib.Path(f).name for f in run.done_reports_named(separate, cwd=str(work))] == ["x.txt"]
+    cfg = home / ".config" / "scan"; cfg.mkdir(parents=True); (cfg / "a.txt").write_text("plain\n")
+    assert run.host_only_reason("scan-cfg", {}, str(cfg), "Read a.txt and report.\n")["kind"] == "brief names a live file"
+
+
 def test_a_denied_folder_and_a_parent_relative_file_keep_a_no_git_scan_here(repo, monkeypatch):
     repo_dir, run = repo
     home = repo_dir.parent

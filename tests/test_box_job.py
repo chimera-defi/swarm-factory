@@ -520,7 +520,7 @@ def test_an_ssh_only_brief_starts_on_the_ssh_box_while_a_restart_waits(swarm_sta
     assert state == "ok" and ran == [run.sandbox_ssh], (state, ran)
 
 
-def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
+def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd, jid="fx-job", with_task=False):
     from conftest import lane
     st = swarm_stack({"plain": lane()}, agent37={"pool_max": 1}, sandbox={"provider": ["agent37"], "run_timeout_s": 60})
     r = st.load("run")
@@ -557,9 +557,10 @@ def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
     monkeypatch.setattr(r, "host_file_brief", lambda *a, **k: False)
     r.BOX_FAILS.clear()
     base = _git(wt, "rev-parse", "HEAD")
-    task = {"id": "fx-job", "cwd": str(wt), "brief": "Fix a.txt and commit.\n", "opts": {"run": cmd}, "start": base}
+    task = {"id": jid, "cwd": str(wt), "brief": "Fix a.txt and commit.\n", "opts": {"run": cmd}, "start": base}
     out = r.offload("plain", task, (str(repo), str(wt), "lane/job-swarm", base), task["brief"], 60)
-    return out, wt, (pathlib.Path(r.OUT) / "fx-job.plain.log").read_text(), pathlib.Path(r.OUT)
+    result = (out, wt, (pathlib.Path(r.OUT) / f"{jid}.plain.log").read_text(), pathlib.Path(r.OUT))
+    return (*result, task) if with_task else result
 
 
 def test_offload_keeps_a_commit_made_on_the_jobs_own_branch(swarm_stack, tmp_path, monkeypatch):
@@ -569,6 +570,20 @@ def test_offload_keeps_a_commit_made_on_the_jobs_own_branch(swarm_stack, tmp_pat
     assert (wt / "a.txt").read_text() == "base\ntwo\n" and _git(wt, "rev-parse", "HEAD") == sha
     rec = json.loads((outdir / "fx-job.plain.json").read_text())
     assert rec["group_id"] == "" and rec["setup_s"] >= 0, rec
+
+
+def test_rv_offload_keeps_a_commit_made_on_the_jobs_own_branch(swarm_stack, tmp_path, monkeypatch):
+    out, wt, log, _outdir = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -qb own-work && echo two >> a.txt && git add a.txt && git commit -qm own-work && git rev-parse HEAD", jid="rv-job")
+    sha = next(l.strip() for l in log.splitlines() if len(l.strip()) == 40 and all(c in "0123456789abcdef" for c in l.strip()))
+    assert out[0] == "ok" and "commits=1" in out[1], out
+    assert (wt / "a.txt").read_text() == "base\ntwo\n" and _git(wt, "rev-parse", "HEAD") == sha
+
+
+def test_rv_offload_parks_but_never_moves_host_lane_branches(swarm_stack, tmp_path, monkeypatch):
+    out, wt, log, _outdir, task = _own_commit_box(swarm_stack, tmp_path, monkeypatch, "git checkout -qb lane/other-swarm && echo x >> a.txt && git add a.txt && git commit -qm other && git checkout -q - && git checkout -qb own-work && echo two >> a.txt && git add a.txt && git commit -qm own-work && git rev-parse HEAD", jid="rv-job", with_task=True)
+    assert out[0] == "ok", out
+    assert "lane/other-swarm@" in log
+    assert task.get("box_refs") and not task.get("box_moves"), task
 
 
 def test_offload_keeps_a_detached_commit(swarm_stack, tmp_path, monkeypatch):

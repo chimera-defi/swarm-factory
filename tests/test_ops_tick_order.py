@@ -43,14 +43,30 @@ def test_tick_budget_defers_the_rest_and_resumes_next_tick(monkeypatch):
     monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: lines.append((duty, text)))
     monkeypatch.setattr(ops_loop, "put", lambda *a: None)
     st = {}
-    ops_loop.run_duties(st, ds=ds, budget=0.055)
+    ops_loop.run_duties(st, ds=ds, budget=0.005)
     assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "groom_unreviewed"]
     assert st["_tick_next"] == 1
     assert any(d == "tick" and "next landing" in t for d, t in lines)
     calls.clear(); lines.clear()
-    ops_loop.run_duties(st, ds=ds, budget=0)
-    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "landing", "groom_unreviewed"]
-    assert "_tick_next" not in st
+    ops_loop.run_duties(st, ds=ds, budget=0.005)
+    assert calls == ["telemetry_tick", "pulse_snapshot", "status_snap", "digest", "tidy", "landing"]
+    assert st["_tick_next"] == 0
+
+
+def test_rest_duties_still_run_when_always_duties_pass_the_whole_budget(monkeypatch):
+    # row 65: telemetry + pulse + tidy alone can exceed the tick budget; the rest (groom_unreviewed) must not wait one per tick
+    calls, clock = [], [0.0]
+    ds = [_duty(n, calls) for n in ("telemetry_tick", "pulse_snapshot", "tidy", "groom_unreviewed", "landing")]
+    monkeypatch.setattr(ops_loop, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "strftime": staticmethod(__import__("time").strftime), "gmtime": staticmethod(__import__("time").gmtime)}))
+    def guard(st, duty, day=None):
+        clock[0] += 10.0 if duty.__name__ in ("telemetry_tick", "pulse_snapshot", "tidy") else 1.0
+        return duty(st, day)
+    monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)
+    monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: None)
+    monkeypatch.setattr(ops_loop, "put", lambda *a: None)
+    st = {}
+    ops_loop.run_duties(st, ds=ds, budget=5.0)
+    assert calls == ["telemetry_tick", "pulse_snapshot", "tidy", "groom_unreviewed", "landing"], calls
 
 
 def test_tidy_runs_when_earlier_duties_exhaust_the_budget(monkeypatch):

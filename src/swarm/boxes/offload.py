@@ -617,6 +617,7 @@ def _sandbox_collect(lane, task, tree, log, o, writes, got, p, did, rc, text, pa
     blobs = [(pb, files or b""), *[((r.get("patch") or b""), (r.get("files") or b"")) for r in task.get("group_results", ())]]
     if any(s.encode() in a or s.encode() in b for a, b in blobs for s in secrets) or _tar_has_secret(files, secrets) or any(_tar_has_secret(r.get("files") or b"", secrets) for r in task.get("group_results", ())): raise outputs.KeyInResult("key in box result")
     kept, lost, moves = job.park_refs(tree[1], task["id"], got or {}, secrets)
+    if _run.base(task["id"]).startswith("rv"): moves = {}
     adopted = bool(got and (rc != 0 or got.get("own")) and job.adopt_own(tree[1], task["id"], got))
     if got: job.drop_own(tree[1], task["id"])
     if got and got.get("warn"): _run.note(lane, task["id"], got["warn"])
@@ -681,7 +682,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     box = BoxRun(lane, task, tree, fresh, login, att)
     order = _sandbox_order(found, lane, task, tree, box, att, ssh_only, only, restart, o)
     task.pop("box_refs", None); task.pop("box_moves", None); routing_cfg = box_routing(lane)
-    got = None if _run.base(task["id"]).startswith("rv") else {}; prepared = None
+    got = {}; prepared = None
     ran, started = False, [False]   # set once the job's command is about to run: after that no second provider runs it
     p = did = prov = None; setup0 = 0.0
     sec = _job_keys(lane, o)

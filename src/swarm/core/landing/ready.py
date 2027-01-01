@@ -202,9 +202,10 @@ def _reviews_for(d, stamp, tid):
         out.update(by_rest.get((prefix, tid), ()))
         base = tid.strip("-") or "x"
         cores = {tid, _fit_core(base, MAX_ID - len(prefix))}
-        for L in _RETRY_TAIL_LENS:
-            budget = MAX_ID - len(prefix) - L
-            if budget >= 1: cores.add(_fit_core(base, budget))
+        if len(tid) + len(prefix) > MAX_ID or "--" in tid:
+            for L in _RETRY_TAIL_LENS:
+                budget = MAX_ID - len(prefix) - L
+                if budget >= 1: cores.add(_fit_core(base, budget))
         for core in cores:
             out.update(by_core.get((prefix, core), ()))
     return sorted(s for s in out if any(review_stem_matches(s, tid, p) for p in ("rv-", "rv2-")))

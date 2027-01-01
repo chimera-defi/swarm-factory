@@ -436,8 +436,10 @@ def regress(st):
 def run_duties(st, ds=None, budget=None, day=None):
     """Run one tick's duties: refresh and core duties always run first, then the rest up to the soft wall budget.
     tidy is always too, so its hourly sweep keeps its schedule even when earlier duties exhaust the budget.
-    A tick that runs out of budget logs which duty comes next and resumes there on the next tick, so one long pass
-    cannot starve the duties behind it and telemetry/PULSE stay fresh."""
+    The budget covers the rest duties' own time: when the always duties alone take longer than the budget (a slow
+    telemetry or pulse pass), the rest still get their full share each tick instead of only the first one, so no
+    duty waits many ticks behind the always pass. A tick that runs out of budget logs which duty comes next and
+    resumes there on the next tick."""
     ds = list(duties() if ds is None else ds)
     budget = TICK_BUDGET_S if budget is None else budget
     day = day or time.strftime("%F", time.gmtime())
@@ -445,12 +447,14 @@ def run_duties(st, ds=None, budget=None, day=None):
     rest = [d for d in ds if d.__name__ not in TICK_ALWAYS]
     idx = (int(st.pop("_tick_next", 0) or 0) % len(rest)) if rest else 0
     ordered = always + rest[idx:] + rest[:idx]
-    started, rest_done = time.monotonic(), 0
+    rest_started, rest_done = None, 0
     for i, duty in enumerate(ordered):
-        if budget and i >= len(always) and rest_done and time.monotonic() - started > budget:
-            st["_tick_next"] = (idx + rest_done) % len(rest)
-            log_line("tick", f"budget {budget:g}s reached; {len(ordered) - i} duties deferred, next {duty.__name__}")
-            return
+        if i >= len(always):
+            if rest_started is None: rest_started = time.monotonic()
+            if budget and rest_done and time.monotonic() - rest_started > budget:
+                st["_tick_next"] = (idx + rest_done) % len(rest)
+                log_line("tick", f"budget {budget:g}s reached; {len(ordered) - i} duties deferred, next {duty.__name__}")
+                return
         line = guard_duty(st, duty, day)
         if i >= len(always): rest_done += 1
         already_logged = st.pop("_tidy_logged", False) if duty is tidy else False
