@@ -159,3 +159,26 @@ def test_a_second_review_with_an_unrecorded_old_verdict_is_due_after_the_branch_
     body = f"cwd: {r}\nlane: any\ncommit: {head}\nSecond review.\n"
     assert head != old
     assert run.skip_reason("rv2-x", str(r), body) is None, "an old verdict with no recorded sha does not cover the new head"
+
+
+def test_a_review_naming_a_new_head_is_due_when_the_branch_ref_is_gone(runner, monkeypatch):
+    run, root, r = runner
+    _rule(monkeypatch)
+    old = git(r, "rev-parse", "HEAD").strip()
+    (r / "p.py").write_text("p = 2\n")
+    git(r, "add", "p.py")
+    git(r, "commit", "-qm", "second")
+    new = git(r, "rev-parse", "HEAD").strip()
+    git(r, "checkout", "-q", "--detach", "HEAD")
+    git(r, "branch", "-D", "lane/x-swarm")
+    (root / "done").mkdir(exist_ok=True)
+    (root / "done" / "rv-x.md").write_text(f"cwd: {r}\nlane: any\ncommit: {old}\nReview.\n")
+    (root / "out").mkdir(exist_ok=True)
+    (root / "out" / "rv-x.a.log").write_text("VERDICT: fix\n")
+    with open(root / "STATUS.tsv", "a") as fh:
+        fh.write("12:05Z\ta\trv-x\treviewed\tfix\t9s\trv-x.a.log\n")
+    body = f"Re-review at head {new}.\n"
+    assert run.skip_reason("rv2-x", str(r), body) is None, "rv2 naming the new head is due even without the branch ref"
+    assert run.skip_reason("rv3-x", str(r), body) is None, "rv3 naming the new head is due even without the branch ref"
+    same = f"Re-review at head {old}.\n"
+    assert run.skip_reason("rv2-x", str(r), same) == "review verdict already exists", "the same head stays skipped"
