@@ -895,10 +895,24 @@ def _cp_quiet_for(ctx, listed):
     return bool(listed) and all(_cp_member_quiet(ctx, m) for m in listed) and not ctx.waits
 
 
+def _cp_refill_next(tid):
+    """The report output path key and the report's NEXT: line for a refill job, or (None, None) when either is missing."""
+    try: text = brief_text_of(tid) or brief_text_of(_base(tid))
+    except OSError: text = ""
+    m = re.search(r"(?m)^output: *(\S+)", text or "")
+    if not m: return None, None
+    try: body = pathlib.Path(m[1]).read_text(errors="replace")
+    except OSError: return None, None
+    nx = next((re.sub(r"^NEXT:\s*", "", l).strip() for l in body.splitlines() if l.startswith("NEXT:")), None)
+    if nx is None: return None, None
+    return "campaign:refill-next:" + m[1], nx
+
+
 def _cp_campaign(st, tid, cells, base, cid, ep, info):
     rows, seen_all, now, posted = st.rows, st.seen_all, st.now, st.posted
     campaign = st.campaign
     nk = re.sub(r'(?i)^asks?[-_ #]*', '', (cid or '').strip()).lower() or cid
+    refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
     ck = f"campaign:{nk}"
     if nk in st.campaign_posted:
         if nk in posted: seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); st.chain_skipped = True
@@ -934,6 +948,20 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
         seen_all.setdefault(tid, {"at": now, "verdict": "campaign-done"}); st.chain_skipped = True; return
     quiet = [m for m in new if _drop_quiet(rows.get(runs[m]),
                 asker_of(m, m, failed=bool((infos.get(m) or {}).get("verdict") not in GOOD), automated=is_automated(m) or _member_fail_quiet(m, infos.get(m), now)))]
+    same_next = {}
+    if refill_camp and new and not unsent_prev:
+        for m in new:
+            mi = infos.get(m)
+            key, nx = _cp_refill_next(runs.get(m, m)) if mi and mi["verdict"] == "ok" else (None, None)
+            if not key or (seen_all.get(key) or {}).get("next") != nx: break
+            same_next[m] = (key, nx)
+    if new and len(same_next) == len(new) and not unsent_prev:
+        for m, (key, nx) in same_next.items():
+            seen_all[key] = {"at": now, "verdict": "refill-next-same", "next": nx}
+            seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
+        seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
+                        "finals": sorted(m for m in mem if infos.get(m))}
+        st.chain_skipped = True; return
     if new and len(quiet) == len(new) and not unsent_prev:
         for m in quiet: seen_all.setdefault(runs[m], {"at": now, "verdict": "campaign-done"})
         seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
@@ -970,7 +998,6 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
     ctx = _CampaignCtx()
     ctx.rows, ctx.cid, ctx.mem, ctx.runs, ctx.infos = rows, cid, mem, runs, infos
     ctx.prev_to, ctx.since, ctx.new, ctx.retry_mem, ctx.member_line = prev_to, since, new, retry_mem, member_line
-    refill_camp = (cid or "").lower().startswith("refill-") or nk.startswith("refill-")
     waits = waits_on(ROOT, tid, base) or any(waits_on(ROOT, t, _base(t)) for t in runs.values() if t in rows)
     ctx.refill_camp, ctx.waits = refill_camp, waits
     if not targets and bad and mailboxes() is not None and is_mailbox(INTAKE_FALLBACK):
@@ -1002,6 +1029,11 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
             seen_all[ck] = {"at": now, "verdict": "campaign-part", "branch": "", "sha": "", "commits": "", "jobs": jobs, "to": record_done,
                             "members": mem, "finals": sorted(m for m in mem if infos.get(m))}; _cp_save_seen(st)
         st.campaign_posted.add(nk); st.failed.append(tid); return
+    if refill_camp:
+        for m in new:
+            mi = infos.get(m)
+            key, nx = _cp_refill_next(runs.get(m, m)) if mi and mi["verdict"] == "ok" else (None, None)
+            if key: seen_all[key] = {"at": now, "verdict": "refill-next", "next": nx}
     seen_all[ck] = {"at": now, "verdict": "campaign-done", "branch": "", "sha": "", "commits": "", "to": record_done,
                     "members": mem, "finals": sorted(m for m in mem if infos.get(m))}
     for t in (tid, *(x for m, r in runs.items() if infos.get(m) for x in (m, r))): seen_all[t] = {"at": now, "verdict": "campaign-done"}   # one with no end row yet stays unmarked

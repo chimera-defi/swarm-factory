@@ -81,12 +81,50 @@ def test_good_file_filter():
     assert not pulse._good_file("package-lock.json")
     assert not pulse._good_file("uv.lock")
     assert pulse._good_file("tests/test_x.py")
+    assert not pulse._good_file("src/readme.md")
+    assert not pulse._good_file("src/config.json")
+    assert not pulse._good_file("src/settings.yaml")
+    assert not pulse._good_file("src/Makefile")
 
 
 def _git(root, *a, env=None):
     e = dict(os.environ); e.update(env or {})
     r = subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True, env=e)
     return r
+
+
+def test_good_lines_source_pathspec_is_case_insensitive(tmp_path):
+    """The git pathspec prefilter does not drop an uppercase source extension."""
+    repo = tmp_path / "repo"; repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@t"); _git(repo, "config", "user.name", "t")
+    old = "2026-12-20T00:00:00+00:00"
+    env = {"GIT_AUTHOR_DATE": old, "GIT_COMMITTER_DATE": old}
+    (repo / "src").mkdir(); (repo / "src" / "UPPER.PY").write_text("kept\n")
+    (repo / "notes.md").write_text("not source\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "source", env=env)
+    per, partial = pulse.good_lines(repo, dt.datetime(2026, 12, 25, tzinfo=UTC), 8)
+    assert per.get("2026-12-20") == 1, per
+
+
+def test_good_lines_pathspec_keeps_full_merged_history(tmp_path):
+    """A side-branch source commit still counts when the merge tree matches main for that path; pathspec filtering must use full history."""
+    repo = tmp_path / "repo"; repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@t"); _git(repo, "config", "user.name", "t")
+    t0 = dt.datetime(2026, 12, 20, tzinfo=UTC)
+    def env(hours): return {"GIT_AUTHOR_DATE": (t0 + dt.timedelta(hours=hours)).isoformat(), "GIT_COMMITTER_DATE": (t0 + dt.timedelta(hours=hours)).isoformat()}
+    (repo / "src").mkdir(); (repo / "src" / "a.py").write_text("base\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "base", env=env(-1))
+    _git(repo, "checkout", "-q", "-b", "side")
+    (repo / "src" / "a.py").write_text("base\none\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "side-one", env=env(1))
+    _git(repo, "checkout", "-q", "main")
+    (repo / "src" / "a.py").write_text("base\none\n")
+    _git(repo, "add", "."); _git(repo, "commit", "-m", "main-one", env=env(2))
+    _git(repo, "merge", "--no-ff", "-q", "-m", "merge side", "side", env=env(3))
+    per, partial = pulse.good_lines(repo, t0 + dt.timedelta(days=5), 8)
+    assert per.get("2026-12-20") == 2, per
 
 
 def test_good_lines_filter_and_survival(tmp_path):
@@ -131,11 +169,11 @@ def test_good_lines_ties_and_diff_like_content(tmp_path):
     _git(repo, "add", "."); _git(repo, "commit", "-m", "add", env=e1)
     for i in range(10):
         _git(repo, "checkout", "-B", "side", "HEAD~", env=et)
-        (repo / "side.txt").write_text(f"side{i}\n")
+        (repo / "side.py").write_text(f"side{i}\n")
         _git(repo, "add", "."); _git(repo, "commit", "-m", f"side{i}", env=et)
         side = _git(repo, "rev-parse", "HEAD").stdout.strip()
         _git(repo, "checkout", "main", env=et)
-        (repo / "main.txt").write_text("main\n")
+        (repo / "main.py").write_text("main\n")
         _git(repo, "add", "."); _git(repo, "commit", "-m", f"main{i}", env=et)
         pre = _git(repo, "rev-parse", "HEAD").stdout.strip()
         _git(repo, "merge", "--no-ff", "-m", f"merge{i}", side, env=et)

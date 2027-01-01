@@ -20,20 +20,18 @@ from swarm.core import history as sr
 from swarm.core import release, settings, tools as _tools, telemetry_views as _tv
 
 from swarm.core.landing.restack import _active_holds, _branch_aliases
-from swarm.core.landing.state import read_cache as _read_cache
+from swarm.core.landing.state import json_read as _json_read, json_write as _json_write, read_cache as _read_cache
 
 from .reports import PLAN_PERIOD_DAYS, PULSE, UTC, columns, flat_lane, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, plan_renewal, quota_report_rows, quota_row, row, rows, scalar, study_lines
 from .unlanded import done_unlanded, done_unlanded_line
 from .weekly import weekly_lines, weekly_trend
-from .daily import _merged_lines
+from .daily import _default_branch, _merged_lines
 
 # ---- ASKS 1220 ratios: tokens (cache reads included) per landed job, per commit, per good source line
 GOOD_SKIP_DIR = re.compile(r"(^|/)(vendor|node_modules|third_party|dist|build|generated|data)/", re.I)
 GOOD_SKIP_FILE = re.compile(r"(\.(lock|csv|tsv|jsonl|db|sqlite|parquet)$|(package|npm|yarn|pnpm|poetry|Cargo|uv|composer|Gem|Pipfile)[-.]lock)", re.I)
-def _default_branch(root):
-    return (_git_text(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or "main"
-
-
+GOOD_SOURCE_EXT = {"py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "go", "rs", "sh", "sol", "c", "cc", "cpp", "h", "hpp", "css", "html", "sql", "swift", "kt", "java", "rb", "cs", "gd", "lua", "astro", "svelte", "vue"}
+GOOD_PATHSPEC = [f":(icase)*.{ext}" for ext in sorted(GOOD_SOURCE_EXT)]
 def _git_text(root, *args):
     from swarm.core.landing import state as landing_state
     r = landing_state.git_proc(root, *args, text=True, timeout=60, unavailable=subprocess.CompletedProcess(args, 124, "", "git unavailable"))
@@ -41,32 +39,32 @@ def _git_text(root, *args):
 
 
 def _good_file(path):
-    """True when an added line of this path counts as a good source line: not generated, vendored, data or lock."""
+    """True when an added line of this path counts as a good source line: a source-code extension, not generated, vendored, data or lock."""
     if GOOD_SKIP_DIR.search("/" + str(path).replace("\\", "/")): return False
     if GOOD_SKIP_FILE.search(str(path)): return False
-    return True
+    return str(path).rsplit(".", 1)[-1].lower() in GOOD_SOURCE_EXT if "." in str(path) else False
 
 
 _LOG_HEAD = re.compile(r"(?m)^(?=\x01[0-9a-f]{40,64} \d+$)")
 _HEAD_LINE = re.compile(r"\x01([0-9a-f]{40,64}) (\d+)$")
 
 
-def good_lines(root, now, days=8):
-    """{UTC day: good source lines} added on the default branch's no-merge commits in the window and still present 24 h later;
-    a day younger than 24 h cannot be checked yet and is left out. A fixed number of git calls, however long the history."""
-    branch = _default_branch(root)
+def _good_lines_detail(root, now, days=8, branch=None):
+    """(good lines by UTC day, days with lines too young to check, {day: next timestamp at which a young line matures})."""
+    branch = branch or _default_branch(root)
     since = f"--since={(now - dt.timedelta(days=days)).strftime('%Y-%m-%dT00:00Z')}"
     every = _git_text(root, "log", "--format=%ct %H", since, branch, "--")
-    if every is None: return None, set()
+    if every is None: return None, set(), None
     entries = [(int(ct), sha) for ct, sha in (ln.split() for ln in every.splitlines() if ln)]
     tips = sorted(reversed(entries), key=lambda x: x[0])
     times = [ct for ct, _ in tips]
     per, partial, added = {}, set(), []   # added: (day, "tip:path", line)
-    proc = subprocess.Popen(["git", "-C", str(root), "log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=\x01%H %ct", since, branch, "--"], stdout=subprocess.PIPE)
+    next_check = {}
+    proc = subprocess.Popen(["git", "-C", str(root), "log", "--full-history", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=\x01%H %ct", since, branch, "--", *GOOD_PATHSPEC], stdout=subprocess.PIPE)
     try:
         block, head, started = [], None, False
         def flush():
-            nonlocal block, head
+            nonlocal block, head, next_check
             if not started or head is None: block, head = [], None; return
             lines = block
             h = head.split()
@@ -76,6 +74,7 @@ def good_lines(root, now, days=8):
             per.setdefault(day, 0)
             if ct + 86400 > now.timestamp():
                 partial.add(day)
+                next_check[day] = min(next_check.get(day, ct + 86400), ct + 86400)
             else:
                 tip = tips[bisect.bisect_right(times, ct + 86400) - 1][1]
                 path, hunk, renamed = None, False, False
@@ -110,16 +109,22 @@ def good_lines(root, now, days=8):
         flush()
         rc = proc.wait(timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        proc.kill(); proc.wait(); return None, set()
+        proc.kill(); proc.wait(); return None, set(), None
     finally:
         if proc.poll() is None: proc.kill()
-    if rc != 0: return None, set()
+    if rc != 0: return None, set(), None
     present = _lines_of(root, sorted({spec for _, spec, _ in added}))
-    if present is None: return None, set()
+    if present is None: return None, set(), None
     for day, spec, content in added:
         if content in present.get(spec, ()): per[day] += 1
-    return per, partial
+    return per, partial, next_check
 
+
+def good_lines(root, now, days=8):
+    """{UTC day: good source lines} added on the default branch's no-merge commits in the window and still present 24 h later;
+    a day younger than 24 h cannot be checked yet and is left out. A fixed number of git calls, however long the history."""
+    per, partial, _ = _good_lines_detail(root, now, days)
+    return per, partial
 
 def _lines_of(root, specs):
     """{"commit:path": set of its lines} through two cat-file batches, each distinct blob read once; None when git fails."""
@@ -752,7 +757,7 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         except Exception: cl = []
         try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        try: ratios = ratio_day_rows(con, root, now)
+        try: ratios = ratio_day_rows(con, root, now, cfg)
         except Exception: ratios = None
         return dict(weekly=weekly, ratios=ratios, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores, costs=costs), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
@@ -856,16 +861,191 @@ def status_snap(st, *, env):
         return f"status snapshot failed: {e!r}"
     return ""
 
-def ratio_day_rows(con, root, now):
+
+RATIO_CACHE_FILE = "PULSE_RATIO_GIT.json"
+
+
+def _norm_path(path):
+    return os.path.normpath(os.path.abspath(os.path.expanduser(str(path))))
+
+
+def _under_path(path, base):
+    try: return os.path.commonpath((path, base)) == base
+    except (OSError, ValueError): return False
+
+
+def _same_or_under(path, base):
+    if not base: return False
+    paths = {_norm_path(path), os.path.realpath(str(path))}
+    bases = {_norm_path(base), os.path.realpath(str(base))}
+    return any(_under_path(p, b) for p in paths for b in bases)
+
+
+def _github_origin(url):
+    u = (url or "").strip()
+    return bool(re.match(r"(?i)^(?:https?|ssh|git)://(?:[^@/\s]+@)?github\.com(?::\d+)?/", u) or re.match(r"(?i)^[^@/\s]+@github\.com:", u))
+
+
+def _ratio_url_key(url):
+    """Remote URL repo identity without a userinfo/password copy: the cache must not duplicate credentials from .git/config."""
+    u = (url or "").strip().lower().removesuffix(".git").rstrip("/")
+    u = re.sub(r"^([a-z][a-z0-9+.-]*://)[^/@\s]+@", r"\1", u)
+    return re.sub(r"^[^/@\s]+@", "", u)
+
+
+def _swarm_project_dir(root):
+    common = (_git_text(root, "rev-parse", "--path-format=absolute", "--git-common-dir") or "").strip()
+    if common:
+        c = pathlib.Path(common)
+        return _norm_path(c.parent if c.name == ".git" else c)
+    return _norm_path(root)
+
+
+def _ratio_config(cfg):
+    repos = (cfg or {}).get("repos") or {}
+    ws = str(repos.get("workspace") or "").strip()
+    workspace = _norm_path(ws) if ws else ""
+    local = set()
+    def add(value):
+        s = os.path.expanduser(str(value).strip()).rstrip("/")
+        if not s: return
+        if not os.path.isabs(s) and workspace: s = os.path.join(workspace, s)
+        if os.path.isabs(s): local.add(os.path.realpath(s))
+    for value in repos.get("extra_private") or []: add(value)
+    for value in repos.get("private") or []: add(value)
+    return workspace, local
+
+
+def _ratio_keep(repo, swarmdir, cfg, origin):
+    """True when one landed repo is a project repo for the ratio counts: the swarm itself, GitHub, or configured local workspace/extra repos."""
+    posix = str(repo).replace(os.sep, "/")
+    if "/mirror/" in posix or pathlib.Path(posix).name == "swarm-factory": return False
+    norm = _norm_path(repo)
+    if norm == swarmdir or os.path.realpath(norm) == os.path.realpath(swarmdir): return True
+    if _github_origin(origin): return True
+    workspace, local = _ratio_config(cfg)
+    if workspace and _same_or_under(norm, workspace) and "/shared/" not in posix and "rivet-gg" not in posix: return True
+    return any(_same_or_under(norm, base) for base in local)
+
+
+def _ratio_repos(con, root, since, cfg):
+    """[(repo checkout, cache/identity key)] for distinct landed .git dirs since the window start, deduped by remote URL and root commit."""
+    try: rows = con.execute("SELECT repo, count(*) n FROM lands WHERE outcome IS NULL AND ts>=? AND repo LIKE '%.git' GROUP BY repo ORDER BY n DESC, repo", (since,)).fetchall()
+    except sqlite3.Error: return []
+    swarmdir = _swarm_project_dir(root)
+    seen, out = set(), []
+    for value, _n in rows:
+        rp = pathlib.Path(str(value)).parent
+        roots_text = _git_text(rp, "rev-list", "--max-parents=0", "HEAD")
+        roots = roots_text.split() if roots_text else []
+        if not roots or seen & set(roots): continue
+        url = (_git_text(rp, "remote", "get-url", "origin") or "").strip()
+        if not _ratio_keep(rp, swarmdir, cfg, url): continue
+        key = _ratio_url_key(url) or str(rp)
+        if key in seen: continue
+        seen |= set(roots); seen.add(key)
+        out.append((rp, key))
+    return out
+
+
+def _day_end_ts(day):
+    return (dt.datetime.fromisoformat(day + "T00:00").replace(tzinfo=UTC) + dt.timedelta(days=1)).timestamp()
+
+
+def _ratio_scan_days(now, needed):
+    """Lookback passed to the git readers so their midnight-rounded --since covers the oldest needed day, no earlier."""
+    dates = [dt.date.fromisoformat(d) for d in needed]
+    return max(0, max((now.date() - d).days for d in dates))
+
+
+def _newly_reachable_days(repo, old_head, head):
+    """UTC committer days of commits (merges included: their trees can change line survival) that entered the default branch in old_head..head; None when git cannot say."""
+    if not old_head or old_head == head: return set()
+    text = _git_text(repo, "log", "--format=%ct", f"{old_head}..{head}")
+    if text is None: return None
+    out = set()
+    for line in text.splitlines():
+        try: out.add(dt.datetime.fromtimestamp(int(line), UTC).strftime("%Y-%m-%d"))
+        except ValueError: return None
+    return out
+
+
+def _merged_entry_valid(ent, day, head, nowts, chain):
+    if not isinstance(ent, dict): return False
+    if ent.get("head") == head: return True
+    return bool(chain and float(ent.get("at", 0) or 0) >= _day_end_ts(day))
+
+
+def _good_entry_valid(ent, day, head, nowts, chain):
+    if not isinstance(ent, dict): return False
+    if chain and float(ent.get("at", 0) or 0) >= _day_end_ts(day) and not ent.get("partial"): return True
+    if ent.get("head") != head: return False
+    nxt = float(ent.get("next", 0) or 0)
+    return not nxt or nowts < nxt
+
+
+def _ratio_git_counts(root, repos, now, days7):
+    """Aggregate _merged_lines/good_lines over repos, keeping immutable per-repo/day results in one small state file."""
+    path = pathlib.Path(root) / RATIO_CACHE_FILE
+    saved = _json_read(path, {})
+    saved_repos = saved.get("repos") if isinstance(saved, dict) and isinstance(saved.get("repos"), dict) else {}
+    nowts = now.timestamp()
+    merged_all, good_all, partial_all = collections.Counter(), collections.Counter(), set()
+    cache_repos = dict(saved_repos)
+    for rp, key in repos:
+        branch = _default_branch(rp)
+        head = (_git_text(rp, "rev-parse", "--verify", branch) or "").splitlines()
+        head = head[0].strip() if head else ""
+        if not head: continue
+        old = saved_repos.get(key) if isinstance(saved_repos.get(key), dict) else {}
+        old_head = old.get("head") or ""
+        chain = old.get("branch") == branch and old_head and (old_head == head or _git_text(rp, "merge-base", "--is-ancestor", old_head, head) is not None)
+        merged = dict(old.get("merged") or {}) if chain else {}
+        good = dict(old.get("good") or {}) if chain else {}
+        if chain and old_head != head:
+            new_days = _newly_reachable_days(rp, old_head, head)
+            if new_days is None: merged, good = {}, {}
+            else:
+                for d in new_days:
+                    merged.pop(d, None); good.pop(d, None)
+                    good.pop((dt.date.fromisoformat(d) - dt.timedelta(days=1)).strftime("%Y-%m-%d"), None)
+        need_m = [d for d in days7 if not _merged_entry_valid(merged.get(d), d, head, nowts, chain)]
+        if need_m:
+            scan_days = _ratio_scan_days(now, need_m)
+            per = _merged_lines(rp, now, scan_days, branch, True)
+            if per is not None:
+                since_day = (now - dt.timedelta(days=scan_days)).strftime("%Y-%m-%d")
+                for d in days7:
+                    if d >= since_day:
+                        merged[d] = {"n": (per.get(d) or [0])[0], "at": nowts, "head": head}
+        need_g = [d for d in days7 if not _good_entry_valid(good.get(d), d, head, nowts, chain)]
+        if need_g:
+            scan_days = _ratio_scan_days(now, need_g)
+            per, part, next_by_day = _good_lines_detail(rp, now, scan_days, branch)
+            if per is not None:
+                since_day = (now - dt.timedelta(days=scan_days)).strftime("%Y-%m-%d")
+                for d in days7:
+                    if d >= since_day:
+                        good[d] = {"n": per.get(d) or 0, "at": nowts, "head": head, "partial": d in part, "next": (next_by_day or {}).get(d, 0)}
+        for d in days7:
+            merged_all[d] += int((merged.get(d) or {}).get("n") or 0)
+            g = good.get(d) or {}
+            good_all[d] += int(g.get("n") or 0)
+            if g.get("partial"): partial_all.add(d)
+        cache_repos[key] = {"branch": branch, "head": head, "merged": merged, "good": good}
+    if saved_repos != cache_repos:
+        try: _json_write(path, {"version": 1, "repos": cache_repos})
+        except OSError: pass
+    return {d: merged_all[d] for d in days7}, {d: good_all[d] for d in days7}, partial_all
+
+def ratio_day_rows(con, root, now, cfg=None):
     """ASKS 1220: per UTC day and trailing 7 days, tokens (cache reads included) per landed job, per commit and per good source
     line, for Claude (claude_usage, rebuilt) and for the swarm broken down by model (jobs ended that day). Commit and line counts
-    cover the swarm repo's default branch; landed jobs cover every repo in lands."""
+    cover the deduped project repos named by lands in the window; landed jobs cover every repo in lands."""
     days7 = [(now - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
-    cutoff = (now - dt.timedelta(days=7)).strftime("%Y-%m-%dT00:00Z")
-    merged = _merged_lines(root, now, 8) or {}
-    _g = good_lines(root, now, 8) or ({}, set())
-    good, partial = _g[0] or {}, _g[1]
-    commits = {d: (merged.get(d) or [0, 0, 0])[0] for d in days7}
+    cutoff = days7[0] + "T00:00Z"
+    repos = _ratio_repos(con, root, cutoff, cfg or {})
+    commits, good, partial = _ratio_git_counts(root, repos, now, days7)
     goodd = {d: good.get(d) for d in days7}
     young_days = {d for d in days7 if (now - dt.datetime.fromisoformat(d + "T00:00").replace(tzinfo=UTC)).total_seconds() < 86400}
     for d in young_days:
@@ -916,7 +1096,7 @@ def ratio_day_rows(con, root, now):
         l7 = sum(landed[d].get(m, 0) for d in days7)
         if not t7 and not l7: continue
         out7.append(f"  swarm:{m:26} landed {l7 or '-'} tok/landed {cell(t7 / l7) if l7 else '-'} tok/commit {cell(t7 / cm7) if cm7 else '-'} tok/goodline {cell(t7 / g7) if g7 else '-'}{' excl-young' if young7 else ''}")
-    head = "-- tokens per landed job | commit | good line (cache reads included; Claude = rebuilt claude_usage, swarm by model; commits/lines: swarm repo default branch, landed jobs: all repos in lands) --"
+    head = "-- tokens per landed job | commit | good line (cache reads included; Claude = rebuilt claude_usage, swarm by model; commits/good source lines: deduped default branches of project repos in the lands window (swarm, GitHub origins, configured workspace/local repos), landed jobs: all repos in lands) --"
     return [head] + rows + out7
 
 

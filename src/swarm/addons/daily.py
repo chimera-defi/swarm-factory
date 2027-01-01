@@ -18,11 +18,36 @@ def _git(root, *args):
     return r.stdout if r.returncode == 0 else None
 
 
-def _merged_lines(root, now, days):
-    """{UTC day: [commits, net non-test lines, net test lines]} for commits on the default branch of the swarm's own repo; None when git cannot read it."""
+def _default_branch(root):
+    """The repo's default-branch tip with the landing system's local/remote resolution, batched into few git reads."""
+    text = _git(root, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref:short)",
+                "refs/heads", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
+    refs = {}
+    for ln in (text or "").splitlines():
+        p = ln.split("\0")
+        if len(p) == 3: refs[p[0]] = (p[1], p[2])
+    origin_head = refs.get("refs/remotes/origin/HEAD", ("", ""))
+    ref = origin_head[1]
+    if not ref:
+        for b in ("main", "master"):
+            if "refs/remotes/origin/" + b in refs: ref = "origin/" + b; break
+    name = ref.removeprefix("origin/") if ref else ""
+    local = next((b for b in (name, "main", "master") if b and "refs/heads/" + b in refs), "")
+    if ref and local:
+        remote = refs.get("refs/remotes/" + ref, (origin_head[0], ""))[0]
+        if refs["refs/heads/" + local][0] != remote and _git(root, "merge-base", "--is-ancestor", local, ref) is not None:
+            return ref
+    if local or ref: return local or ref
+    head = (_git(root, "symbolic-ref", "--short", "-q", "HEAD") or "").strip()
+    return head or "HEAD"
+
+
+def _merged_lines(root, now, days, branch=None, count_only=False):
+    """{UTC day: [commits, net non-test lines, net test lines]} for commits on the default branch of the swarm's own repo; None when git cannot read it. count_only leaves both line counts 0 and skips the numstat diff."""
     since = (now - dt.timedelta(days=days)).strftime("%Y-%m-%dT00:00Z")
-    branch = (_git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or "main"
-    out = _git(root, "log", "--no-merges", "--numstat", "--format=\x01%ct", f"--since={since}", branch, "--")
+    branch = branch or _default_branch(root)
+    stat = [] if count_only else ["--numstat"]
+    out = _git(root, "log", "--no-merges", *stat, "--format=\x01%ct", f"--since={since}", branch, "--")
     if out is None: return None
     per = {}
     for block in out.split("\x01")[1:]:

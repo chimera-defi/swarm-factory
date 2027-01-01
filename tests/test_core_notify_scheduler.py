@@ -489,6 +489,46 @@ def test_a_finished_refill_check_names_its_report(monkeypatch):
     assert "report=" not in notify._line("refill-7-1228", {"verdict": "fail"}) and "report=" not in notify._line("bf-7", {"verdict": "ok"})
 
 
+def test_a_refill_completion_wakes_only_when_the_reports_next_line_changes(tmp_path, monkeypatch):
+    import json, time, types
+    from swarm.core import history
+    (tmp_path / "owners.json").write_text(json.dumps({"mailboxes": [{"mailbox": "alice"}]}))
+    for k, v in (("REGISTRY", tmp_path / "owners.json"), ("_cache", (None, None)), ("_live_cache", (0.0, None, None)), ("ROOT", tmp_path)): monkeypatch.setattr(notify, k, v)
+    for d in ("queue", "taken", "done"): (tmp_path / d).mkdir()
+    report = tmp_path / "ledger" / "refill" / "1269.md"; report.parent.mkdir(parents=True)
+    msgs, wakes, posts, clock, cids = [], [], [], [time.time() - 3600], {}
+    monkeypatch.setattr(notify, "crss_live", lambda *a, **k: {"alice"})
+    monkeypatch.setattr(notify, "live_sessions", lambda ttl=30: frozenset({"alice"}))
+    monkeypatch.setattr(notify, "send_crss", lambda session, msg, **kw: wakes.append(session) or True)
+    monkeypatch.setattr(notify, "POST", lambda summary, key, **kw: posts.append(kw["to"]) or msgs.append(summary) or True)
+    monkeypatch.setattr(notify, "HOOKS", {
+        "history": history,
+        "campaign": types.SimpleNamespace(brief_campaign=lambda tid, root=None: cids.get(notify._base(tid)), scan=lambda root: ({}, {}), pending=lambda *a: [], members=lambda cid, *a: [k for k, v in cids.items() if v == cid]),
+        "land_ready": types.SimpleNamespace(verdict=lambda *a, **k: ""),
+        "nudge": types.SimpleNamespace(_LIVE=[None], CRSS="", wake_failures=lambda *a, **k: ""),
+        "landed_info": lambda tid, cells: {"verdict": cells[3], "lane": cells[1], "branch": "", "detail": cells[4]},
+        "note": lambda *a: None, "db_path": lambda root: tmp_path / "none.db"})
+
+    def finish(tid, stamp, next_line):
+        cid = f"refill-{stamp}-alice"; cids[tid] = cid
+        report.write_text(f"CLOSE: bus:1\nNEXT: {next_line}\n")
+        clock[0] += 300
+        ts = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(clock[0]))
+        with open(tmp_path / "STATUS.tsv", "a") as f: f.write(f"{ts}\tfree\t{tid}\tok\tcommits=0\t2s\t{tid}.free.log\n")
+        (tmp_path / "done" / f"{tid}.md").write_text(f"cwd: /tmp\nlane: any\nby: alice\ncampaign: {cid}\noutput: {report}\nCheck row 1269.\n")
+        for _ in range(3):
+            monkeypatch.setattr(notify.time, "time", lambda: clock[0] + 60)
+            notify.completion_push(now=clock[0] + 60)
+
+    finish("refill-1269-01011200", "01011200", "wait for owner: land lane/x")
+    assert posts == ["alice"] and len(msgs) == 1 and wakes == [], (posts, msgs, wakes)
+    finish("refill-1269-01011213", "01011213", "wait for owner: land lane/x")
+    assert posts == ["alice"] and len(msgs) == 1 and wakes == [], "the same NEXT wakes nobody again"
+    assert report.exists() and "CLOSE: bus:1" in report.read_text(), "the report receipt stays on disk"
+    finish("refill-1269-01011226", "01011226", "operator: close ASKS 1269")
+    assert posts == ["alice", "alice"] and len(msgs) == 2 and "campaign refill-01011226-alice done" in msgs[-1], (posts, msgs)
+
+
 def test_a_campaign_notice_is_not_repeated_for_a_seen_member_and_a_failed_retry_is(tmp_path, monkeypatch):
     finish, msgs = _camp_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
     finish("a1", push=False); finish("a2", "skipped", "target already landed")
