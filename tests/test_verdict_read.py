@@ -2,7 +2,6 @@
 """ASKS 916: the verdict-read-before-merge landing count and rate (24 h and prior 24 h) on fixtures."""
 import datetime as dt
 import os
-import pathlib
 import sqlite3
 import subprocess
 

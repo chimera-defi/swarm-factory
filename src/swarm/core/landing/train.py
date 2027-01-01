@@ -1051,7 +1051,7 @@ class Pass:
         rid = fit_id("rv-", b["fam"])
         text = (f"cwd: {repo}\nlane: any\npri: 6\nrepo: {repo}\ncommit: {headsha}\n"
                 f"Independent review of commits {mb[:10] if mb else 'HEAD'}..HEAD in this repo: the batch PR {head} of tested READY branches "
-                f"{', '.join(branches)}, each reviewed and tested on its own. Review only: do not merge or push.\n" + history.RV_ASK)
+                f"{', '.join(branches)}, each reviewed and tested on its own, not as this merged batch (the merged tree itself has not been tested as a whole). Review only: do not merge or push.\n" + history.RV_ASK)
         _enqueue(root, rid, text)
         self.results.append(f"{name} trainpr {head}: PR {b['pr']} open (branches {', '.join(branches)})")
         return b

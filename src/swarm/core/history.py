@@ -26,7 +26,7 @@ from .landing.state import (
 )
 from .state_store import append_dropped, append_status
 from .status_line import (
-    OLD_TS, ISO_TS, PREFIX_TS, EPOCH_TS, Row, _is_clock, _is_stamp, epoch, parse_line, status_file,
+    OLD_TS, PREFIX_TS, Row, _is_clock, _is_stamp, epoch, parse_line, status_file,
 )
 
 

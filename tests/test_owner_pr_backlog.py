@@ -1,6 +1,6 @@
 # merged from test_owner_pr_backlog_1231.py
 """Owner-PR backlog audit 12-31: path-mapped owners are told and nudge classifies tested branches by the landing rules."""
-import json, time
+import json
 
 from conftest import commit, git, mkrepo
 from swarm.core import notify
