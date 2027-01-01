@@ -414,15 +414,19 @@ def _repo_common(repo):
 
 
 def _copy_source(name, repo, known, norm=None):
-    """The source branch a -train/-rs/rb-/res- copy was made from, else ''. known: every branch name ever seen here."""
+    """The source branch a -train/-rs/rv/rb-/res- copy was made from, else ''. known: every branch name ever seen here."""
     stem = name.removeprefix("lane/")
     stem = stem[:-len("-swarm")] if stem.endswith("-swarm") else stem
     base = next((stem[:-len(s)] for s in ("-train", "-rs") if stem.endswith(s)), "")
-    cands = [base] if base else []
+    if not base and (m := re.match(r"^(.+)-train(?:-[0-9a-f]{6,40})?$", stem)): base = m.group(1)
+    extra = []
+    if m := re.match(r"^(?:rv\d*|rvb|hamster-rv|ulrv)-(.+)$", stem):
+        extra = [m.group(1)]
+    cands = [*([base] if base else []), *extra]
     names = {os.path.basename(os.path.realpath(str(repo).rstrip("/")))}
     common = _repo_common(repo)
     if common: names.add(common)
-    for x0 in ([base] if base else []) + [stem]:
+    for x0 in list(cands) + [stem]:
         m = re.match(r"^(?:(?:rbb|rb|resb|res))-(.+)$", x0)
         if not m: continue
         rest = re.sub(r"-r\d+$", "", m[1])
@@ -454,6 +458,9 @@ def _source_state(root, repo, main, src, dropped, last, key):
     name = src.removeprefix("lane/")
     for r in lp.ledger(root):
         if r[1] == key and r[2] == name and r[6] and lp._on(repo, r[6], main): return "landed", r[5] or "ledger"
+    if src in lp.archived(repo) and not lp._rev(repo, "refs/heads/" + src):
+        reason = next((r[5] for r in reversed(lp.ledger(root)) if r[1] == key and r[2] == src and str(r[5] or "").strip()), "")
+        return "archived", reason
     return "", ""
 
 
@@ -465,7 +472,8 @@ def plan(root, repo, trains=True, keep=(), only=None, lists=None):
 def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
     """(items, skip counts). Reads only. only: look at these branch names and no others. An item: repo, name, sha, how, landing ('' = finished, nothing landed), job.
     Also retires, with reason and no landing claimed, a finished dropped branch, a finished review/report-only branch with no code once its verdict is saved,
-    and a -train/-rs/rb-/res- copy whose source landed or dropped. Finished review branches carrying code go to lists['review_code'] instead."""
+    and a -train/-rs/rv/rb-/res- copy whose source landed, dropped or archived. Reviewer code in an rv copy that is not on main goes to
+    lists['review_code'] as branch<TAB>sha; an already archived source's copy is then archived once its verdict is saved, otherwise kept."""
     root, items, skips = pathlib.Path(root), [], collections.Counter()
     main = rebase.default_branch(repo)
     all_heads = dict(l.split(" ") for l in (_git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/") or "").splitlines())
@@ -494,6 +502,11 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
                 src = _copy_source(name, repo, known, copy_norm)
                 state, evidence = _source_state(root, repo, main, src, dropped, last, key) if src else ("", "")
                 if state:
+                    src_archived = src in lp.archived(repo) and not lp._rev(repo, "refs/heads/" + src)
+                    if job and _REVIEW_JOB.match(job) and lp.unlanded_review_fix(repo, name, main):
+                        if lists is not None: lists.setdefault("review_code", []).append(f"{name}\t{sha}")
+                        if not src_archived or not _verdict_saved(root, job):
+                            skips["review-code"] += 1; continue
                     how_item, copy_item = f"copy of {state} source {src}" + (f" ({evidence})" if evidence else ""), True
                 elif finished:
                     diff_out = _git(repo, "diff", "--no-renames", "--name-only", f"{main}...{sha}")
@@ -503,7 +516,7 @@ def _plan(root, repo, trains=True, keep=(), only=None, lists=None):
                     if not files: how_item = "empty, no code"
                     elif job and _REVIEW_JOB.match(job):
                         if any(not _non_code(f) for f in files):
-                            if lists is not None: lists.setdefault("review_code", []).append(name)
+                            if lists is not None: lists.setdefault("review_code", []).append(f"{name}\t{sha}")
                             skips["review-code"] += 1; continue
                         if _verdict_saved(root, job): how_item = "review, no code (verdict saved)"
                     elif _report_only(root, job, files): how_item = "report-only, no code"
@@ -704,6 +717,14 @@ def _review_of_job(name, job):
     return m.group(1) == job
 
 
+def _review_report(root, name, sha):
+    """Record a reviewer branch whose own code is not on main: branch and sha in ARCHIVE.log."""
+    try:
+        with open(pathlib.Path(root) / "ARCHIVE.log", "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())} review-code\t{name}\t{sha}\n")
+    except OSError: pass
+
+
 def mark_siblings(root, item):
     """The rest of a landed or dropped job's family is recorded superseded and archived in the same step: build, rv/rvb, rb/res,
     -cont/-again and -train copies. Each one is proved (its landing, a recorded train state, or the supersede written here),
@@ -752,6 +773,8 @@ def _mark_siblings(root, item):
         if sha != src and k not in ("review", "resolver") and not name.endswith("-train") and any(_git(repo, "merge-base", "--is-ancestor", x, sha) is not None for x in (src, closed)): continue   # follow-up work on top of it
         if lp.landed_proof(repo, name, main, status_file=history.status_file(root))[0]: continue   # its own landing records it
         if not history.validate_why(f"superseded-by:{job}", repo)[0]: continue
+        if k == "review" and lp.unlanded_review_fix(repo, name, main):
+            _review_report(root, name, sha)
         history.append_dropped(root, [name], f"superseded-by:{job}", successor=job)
         dropped.add(name)
         _move(root, repo, {"repo": repo, "name": name, "sha": sha, "how": f"superseded-by:{job}", "landing": "", "job": other, "trained": False, "keep": keep})
@@ -980,11 +1003,12 @@ def _sweep(root=ROOT, dry=False, trains=True, R=None, only=None):
                     ttl_cv.reset(tok)
                     GIT_CACHE.clear()   # the moves above rewrote refs this cache still answers for
                 res["moved"] += moved; res["skips"] += skips; stayed += skips
-        if not dry and (res["moved"] or res["deferred"] or stayed):
+        if not dry and (res["moved"] or res["deferred"] or stayed or res["review_code"]):
             with open(root / "ARCHIVE.log", "a") as f:
                 f.write(f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())} {line(res)}"
                         + (f"; stayed: {', '.join(f'{k} {v}' for k, v in stayed.items())}" if stayed else "")
-                        + (f"; deferred: {' '.join(res['deferred'])}" if res["deferred"] else "") + "\n")
+                        + (f"; deferred: {' '.join(res['deferred'])}" if res["deferred"] else "")
+                        + (f"; review-code: {', '.join(res['review_code'])}" if res["review_code"] else "") + "\n")
     finally:
         if lock: lock.close()
     return res
@@ -1337,8 +1361,8 @@ def main(argv=None):
     res = sweep(a.root, dry=True)
     for i in res["items"]:
         print(i["name"], i["sha"], i["how"], sep="\t")
-    for name in res["review_code"]:
-        print(f"review-code\t{name}")
+    for entry in res["review_code"]:
+        print(f"review-code\t{entry}")
     print(f"would archive {len(res['items'])} (cap {conf(a.root)[1]} per sweep); skipped {sum(res['skips'].values())}")
     for why, n in res["skips"].most_common():
         print(f"skip\t{why}\t{n}")

@@ -558,3 +558,86 @@ def test_a_worktree_added_while_archiving_puts_the_head_back(swarm_stack, monkey
     res = A.sweep(root, R={})
     assert not res["moved"] and res["skips"]["checked-out"] == 1, res
     assert _ref(root, "lane/wt-swarm") and not _archived(root, "lane/wt-swarm")
+
+
+def _archive_source(root, repo, tid, landed=True, reason="merge-parent"):
+    sha = git(repo, "rev-parse", f"lane/{tid}-swarm").strip()
+    main = git(repo, "rev-parse", "main").strip()
+    row = ("2026-01-01T00:00Z", proof.repo_key(repo), f"lane/{tid}-swarm", sha,
+           f"refs/archive/lane/{tid}-swarm", reason, main if landed else "", tid)
+    with open(root / proof.LEDGER, "a") as f:
+        f.write("\t".join(row) + "\n")
+    git(repo, "update-ref", "-m", "archive: test", f"refs/archive/lane/{tid}-swarm", sha)
+    git(repo, "update-ref", "-d", f"refs/heads/lane/{tid}-swarm")
+    return sha
+
+
+def test_a_train_copy_with_a_sha_suffix_of_an_archived_source_is_archived(swarm_stack):
+    root = _swarm(swarm_stack)
+    sha = _job(root, "src")
+    _archive_source(root, root, "src")
+    name = f"lane/src-train-{sha[:12]}"
+    _branch(root, name, sha, "copy")
+
+    items, skips = A.plan(root, str(root))
+    assert [i["name"] for i in items] == [name], (items, dict(skips))
+    assert items[0]["how"].startswith("copy of landed source lane/src-swarm")
+    A.sweep(root, R={})
+    assert _archived(root, name) and not _ref(root, name)
+
+
+def test_a_train_copy_of_an_archived_non_landed_source_is_archived(swarm_stack):
+    root = _swarm(swarm_stack)
+    _branch(root, "lane/done-swarm", "main", "done")
+    _status(root, "done")
+    sha = _archive_source(root, root, "done", landed=False, reason="report-only, no code")
+    _branch(root, "lane/done-train", sha, "copy")
+
+    items, skips = A.plan(root, str(root))
+    assert [i["name"] for i in items] == ["lane/done-train"], (items, dict(skips))
+    assert items[0]["how"] == "copy of archived source lane/done-swarm (report-only, no code)"
+    A.sweep(root, R={})
+    assert _archived(root, "lane/done-train")
+
+
+def test_an_rv_copy_of_an_archived_source_with_its_code_on_main_is_archived(swarm_stack):
+    root = _swarm(swarm_stack)
+    _job(root, "src")
+    git(root, "checkout", "-q", "-b", "lane/rv-src-swarm", "lane/src-swarm")
+    (root / "rvfix.py").write_text("fixed\n")
+    git(root, "add", "rvfix.py")
+    git(root, "commit", "-qm", "reviewer fix")
+    rvsha = git(root, "rev-parse", "lane/rv-src-swarm").strip()
+    git(root, "checkout", "-q", "main")
+    git(root, "cherry-pick", rvsha)
+    _status(root, "rv-src")
+    (root / "reports").mkdir(exist_ok=True)
+    (root / "reports" / "rv-src.md").write_text("verdict\n")
+    _archive_source(root, root, "src")
+
+    items, skips = A.plan(root, str(root))
+    assert [i["name"] for i in items] == ["lane/rv-src-swarm"], (items, dict(skips))
+    assert skips["review-code"] == 0
+    A.sweep(root, R={})
+    assert _archived(root, "lane/rv-src-swarm") == rvsha
+
+
+def test_an_rv_copy_of_an_archived_source_reports_and_archives_unlanded_code(swarm_stack):
+    root = _swarm(swarm_stack)
+    _job(root, "src")
+    git(root, "checkout", "-q", "-b", "lane/rv-src-swarm", "lane/src-swarm")
+    (root / "rvfix.py").write_text("not landed\n")
+    git(root, "add", "rvfix.py")
+    git(root, "commit", "-qm", "reviewer fix")
+    rvsha = git(root, "rev-parse", "lane/rv-src-swarm").strip()
+    git(root, "checkout", "-q", "main")
+    _status(root, "rv-src")
+    (root / "reports").mkdir(exist_ok=True)
+    (root / "reports" / "rv-src.md").write_text("verdict\n")
+    _archive_source(root, root, "src")
+
+    res = A.sweep(root, R={})
+    assert f"lane/rv-src-swarm\t{rvsha}" in res["review_code"], res
+    assert _archived(root, "lane/rv-src-swarm") == rvsha
+    log = (root / "ARCHIVE.log").read_text()
+    assert "review-code" in log and "lane/rv-src-swarm" in log and rvsha in log

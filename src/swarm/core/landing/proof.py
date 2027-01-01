@@ -322,7 +322,7 @@ def unlanded_review_fix(repo, branch, main):
     """Check the reviewer's net changes, excluding the build, reports and ports already on main."""
     ref = lane_ref(repo, branch)
     if not ref or not main: return False
-    target = re.sub(r"^lane/rv2?-", "", branch).removesuffix("-swarm").removesuffix("-nodiff")
+    target = re.sub(r"^lane/(?:rv\d*|rvb|hamster-rv|ulrv)-", "", branch).removesuffix("-swarm").removesuffix("-nodiff")
     stem = re.sub(r"(-(?:cont|retry\d*|r\d+|rq))+$", "", target)
     parent = lane_ref(repo, f"lane/{target}-swarm") or (stem != target and lane_ref(repo, f"lane/{stem}-swarm"))
     tip, base = _rev(repo, ref), _rev(repo, main)
