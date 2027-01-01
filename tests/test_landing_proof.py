@@ -431,3 +431,240 @@ def test_holds_reuses_immutable_pair_facts_and_a_new_tip_reproves(tmp_path, monk
     moved = git(repo, "rev-parse", "HEAD")
     assert P.holds(str(repo), moved, old, "main") is True
     assert calls == [("merge-base", "--is-ancestor", old, moved)], "a moved branch head is a new cache key"
+
+# merged from test_915_handland.py
+"""A proof landing (hand merge or owner PR merge) records source branch, source commit and
+landed commit in the same step: one credit_lands call lands the task with all three."""
+import datetime as dt
+import pathlib as _915handland_pathlib
+import sqlite3
+
+from conftest import git as _915handland_git, mkrepo as _915handland_mkrepo
+
+
+def _credit(repo, brief="foo", job="foo", head=True):
+    import tempfile
+    from swarm.core import telemetry, task as core
+    tmp = _915handland_pathlib.Path(tempfile.mkdtemp())
+    root = tmp / "root"; (root / "done").mkdir(parents=True)
+    (root / "done" / f"{job}.md").write_text(f"cwd: {repo}\nlane: any\nfix\n")
+    db = root / "telemetry.db"; con = telemetry.connect(path=db)
+    tip = _915handland_git(repo, "rev-parse", f"lane/{job}-swarm").strip()
+    con.execute("INSERT INTO jobs (id, job, brief_id, success, head_sha, base_sha, ended) VALUES ('j1',?,?,1,?,?,'2026-12-25T10:00Z')",
+                (job, brief, tip if head else "", tip)); con.commit()
+    core.open_task(db, brief, project="p", branch=f"lane/{job}-swarm"); core.set_step(db, brief, "built")
+    now = dt.datetime(2099, 12, 26, 2, 0, tzinfo=dt.timezone.utc)
+    added = telemetry.credit_lands(con, root=root, now=now, briefs=[brief], cwds={job: str(repo)})
+    con.commit()
+    lands = con.execute("SELECT branch, merge_sha FROM lands WHERE brief_id=?", (brief,)).fetchall()
+    row = core.get_task(db, brief)
+    con.close()
+    return added, lands, row
+
+
+def test_a_hand_squash_merge_records_all_three_in_the_same_step(tmp_path):
+    repo = _915handland_mkrepo(tmp_path / "repo")
+    _915handland_git(repo, "checkout", "-q", "-b", "lane/foo-swarm", "main")
+    (repo / "f.txt").write_text("x\n"); _915handland_git(repo, "add", "f.txt"); _915handland_git(repo, "commit", "-qm", "work")
+    tip = _915handland_git(repo, "rev-parse", "lane/foo-swarm").strip()
+    _915handland_git(repo, "checkout", "-q", "main")
+    _915handland_git(repo, "merge", "-q", "--squash", "lane/foo-swarm"); _915handland_git(repo, "commit", "-qm", "hand squash merge")
+    squash = _915handland_git(repo, "rev-parse", "main").strip()
+
+    added, lands, row = _credit(repo)
+    assert added == 1, lands
+    assert lands == [("lane/foo-swarm", squash)], lands
+    assert (row["state"], row["step"]) == ("landed", "merged"), row
+    assert row["branch"] == "lane/foo-swarm", row
+    assert row["source_sha"] == tip, row
+    assert row["landed_sha"] == squash, row
+
+
+def test_a_train_row_merge_beats_the_tip_fallback_in_the_same_step(tmp_path):
+    repo = _915handland_mkrepo(tmp_path / "repo")
+    _915handland_git(repo, "checkout", "-q", "-b", "lane/foo-swarm", "main")
+    (repo / "f.txt").write_text("x\n"); _915handland_git(repo, "add", "f.txt"); _915handland_git(repo, "commit", "-qm", "work")
+    tip = _915handland_git(repo, "rev-parse", "lane/foo-swarm").strip()
+    _915handland_git(repo, "checkout", "-q", "main")
+    _915handland_git(repo, "merge", "-q", "--ff-only", "lane/foo-swarm")
+    (repo / "m.txt").write_text("m\n"); _915handland_git(repo, "add", "m.txt"); _915handland_git(repo, "commit", "-qm", "train merge")
+    merged = _915handland_git(repo, "rev-parse", "main").strip()
+
+    import json as _json
+    import tempfile
+    from swarm.core import telemetry, task as core
+    tmp = _915handland_pathlib.Path(tempfile.mkdtemp())
+    root = tmp / "root"; (root / "done").mkdir(parents=True)
+    (root / "done" / "foo.md").write_text(f"cwd: {repo}\nlane: any\nfix\n")
+    gd = _915handland_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    _json.dump({"branches": {"lane/foo-swarm": {"state": "merged", "note": "resolver output lane/res landed ok", "src": tip},
+                             "lane/res": {"note": "merged by train", "sha": merged, "repo": gd}}}, open(root / "train.json", "w"))
+    db = root / "telemetry.db"; con = telemetry.connect(path=db)
+    con.execute("INSERT INTO jobs (id, job, brief_id, success, head_sha, base_sha, ended) VALUES ('j1','foo','foo',1,?,?,'2026-12-25T10:00Z')", (tip, "")); con.commit()
+    core.open_task(db, "foo", project="p", branch="lane/foo-swarm"); core.set_step(db, "foo", "built")
+    now = dt.datetime(2099, 12, 26, 2, 0, tzinfo=dt.timezone.utc)
+    added = telemetry.credit_lands(con, root=root, now=now, briefs=["foo"], cwds={"foo": str(repo)})
+    con.commit()
+    lands = con.execute("SELECT merge_sha FROM lands WHERE brief_id='foo'").fetchall()
+    row = core.get_task(db, "foo")
+    con.close()
+    assert added == 1, lands
+    assert lands == [(merged,)], lands
+    assert row["landed_sha"] == merged, row   # the train row's merge, not the lane tip fallback
+    assert row["source_sha"] == tip, row
+
+
+def test_an_owner_pr_merge_commit_records_all_three_in_the_same_step(tmp_path):
+    repo = _915handland_mkrepo(tmp_path / "repo")
+    _915handland_git(repo, "checkout", "-q", "-b", "lane/foo-swarm", "main")
+    (repo / "f.txt").write_text("x\n"); _915handland_git(repo, "add", "f.txt"); _915handland_git(repo, "commit", "-qm", "work")
+    tip = _915handland_git(repo, "rev-parse", "lane/foo-swarm").strip()
+    _915handland_git(repo, "checkout", "-q", "main")
+    _915handland_git(repo, "merge", "-q", "--no-ff", "-m", "Merge PR lane/foo-swarm", "lane/foo-swarm")
+    mergec = _915handland_git(repo, "rev-list", "-1", "--merges", "main").strip()
+
+    added, lands, row = _credit(repo)
+    assert added == 1, lands
+    assert lands == [("lane/foo-swarm", mergec)], lands
+    assert (row["state"], row["step"]) == ("landed", "merged"), row
+    assert row["branch"] == "lane/foo-swarm", row
+    assert row["source_sha"] == tip, row
+    assert row["landed_sha"] == mergec, row
+
+# merged from test_landed_outcome_998.py
+"""a proof landing whose job changed nothing, or whose commit already landed under another brief, is recorded
+as 'no change' or 'duplicate' (lands.outcome) and no longer counts as landed (jobs.landed)."""
+import datetime as _landedoutcome998_dt
+import pathlib as _landedoutcome998_pathlib
+import tempfile
+
+from conftest import git as _landedoutcome998_git, mkrepo as _landedoutcome998_mkrepo
+
+NOW = _landedoutcome998_dt.datetime(2099, 12, 27, 2, 0, tzinfo=_landedoutcome998_dt.timezone.utc)
+
+
+def _root(repo):
+    root = _landedoutcome998_pathlib.Path(tempfile.mkdtemp()) / "root"; (root / "done").mkdir(parents=True)
+    return root
+
+
+def _job(con, job, brief, head, base, ended="2099-12-26T01:00Z"):
+    con.execute("INSERT INTO jobs (id, job, brief_id, success, head_sha, base_sha, ended) VALUES (?,?,?,1,?,?,?)", (job, job, brief, head, base, ended))
+
+
+def test_a_job_that_changed_nothing_is_no_change_not_landed(tmp_path):
+    from swarm.core import telemetry
+    repo = _landedoutcome998_mkrepo(tmp_path / "repo")
+    _landedoutcome998_git(repo, "checkout", "-q", "-b", "lane/foo-swarm", "main")
+    base = _landedoutcome998_git(repo, "rev-parse", "main").strip()
+    _landedoutcome998_git(repo, "checkout", "-q", "main")
+    (repo / "m.txt").write_text("m\n"); _landedoutcome998_git(repo, "add", "m.txt"); _landedoutcome998_git(repo, "commit", "-qm", "main moves on")
+    _landedoutcome998_git(repo, "checkout", "-q", "lane/foo-swarm"); _landedoutcome998_git(repo, "merge", "-q", "--ff-only", "main")   # the branch picks up the moved main and no commit of its own
+    _landedoutcome998_git(repo, "checkout", "-q", "main")
+    db = tmp_path / "telemetry.db"; con = telemetry.connect(path=db)
+    _job(con, "foo", "foo", base, base); con.commit()
+    assert telemetry.credit_lands(con, root=_root(repo), now=NOW, briefs=["foo"], cwds={"foo": str(repo)}) == 1
+    con.commit()
+    assert con.execute("SELECT landed FROM jobs WHERE id='foo'").fetchone() == (0,)
+    assert con.execute("SELECT outcome FROM lands WHERE brief_id='foo'").fetchone() == ("no change",)
+    con.close()
+
+
+def test_a_commit_that_already_landed_under_another_brief_is_a_duplicate(tmp_path):
+    from swarm.core import telemetry
+    con = telemetry.connect(path=tmp_path / "telemetry.db")
+    _job(con, "foo", "foo", "abc", "base0"); _job(con, "bar", "bar", "abc", "base0", "2099-12-26T02:00Z")
+    con.execute("INSERT INTO lands (brief_id, repo, branch, merge_sha, job_row_id, basis, ts, proof_ts) VALUES ('foo','/r','lane/foo-swarm','abc','foo','proof','2099-12-26T01:00Z','2099-12-26T01:00Z')")
+    con.commit()
+    assert telemetry._outcome(con, "bar", ("bar", "bar", 1, "abc", "base0"), set()) == "duplicate"
+    assert telemetry._outcome(con, "baz", ("baz", "baz", 1, "def", "base0"), set()) is None
+    assert telemetry._outcome(con, "qux", ("qux", "qux", 1, "base0", "base0"), set()) == "no change"
+    con.close()
+
+# merged from test_repaired_brief_1109.py
+"""lands.repaired_brief counts a real repair of that landing, not normal follow-up work.
+
+Within 7 days of a landing, a later landed row is a repair only when it is a fix of the same brief
+(its id or -cont/-retry/-rq/-again/-r chain), names the earlier merge sha in its brief id, branch or
+job names, or the earlier landing was reverted and the later row is on the same ask or names the
+earlier brief. A same-ask follow-up with none of those stays repaired=NULL (asked_again_ts still fills).
+On the old code the same-ask follow-ups (bf-502-*, bf-507-*) were filled as repaired.
+"""
+import sqlite3 as _repairedbrief1109_sqlite3
+import subprocess as _repairedbrief1109_subprocess
+
+from swarm.core import telemetry_ingest as ingest
+
+
+def _git(cwd, *args):
+    return _repairedbrief1109_subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _repairedbrief1109_job(con, rid, brief, ask, started, ended):
+    con.execute("INSERT INTO jobs (id, job, brief_id, ask_id, started, queued, ended) VALUES (?,?,?,?,?,?,?)",
+                (rid, brief, brief, str(ask), started, started, ended))
+
+
+def test_repaired_brief_counts_real_repairs_not_same_ask_followups(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@localhost")
+    _git(repo, "config", "user.name", "t")
+    (repo / "f.txt").write_text("base\n")
+    _git(repo, "add", "f.txt")
+    _git(repo, "commit", "-m", "base")
+    _git(repo, "checkout", "-b", "lane/bf-501-base-swarm")
+    (repo / "a.txt").write_text("a\n")
+    _git(repo, "add", "a.txt")
+    _git(repo, "commit", "-m", "a")
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "lane/bf-501-base-swarm", "-m", "merge a")
+    merge_a = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "revert", "-m", "1", "--no-edit", "HEAD")
+    revert_a = _git(repo, "rev-parse", "HEAD")
+    gdir = str(repo / ".git")
+
+    sha_b, sha_c, sha_d, sha_e, sha_one, sha_seven, sha_f = ("b" * 40, "c" * 40, "d" * 40, "e" * 40,
+                                                              "1" * 40, "7" * 40, "f" * 40)
+    sha_repair = "bf-505-repair-" + sha_e
+    # (brief, ask, merge_sha, land ts, job started, job ended)
+    rows = [
+        ("bf-501-base", 501, merge_a, "2026-12-20T10:30Z", "2026-12-20T10:00Z", "2026-12-20T10:30Z"),
+        ("bf-501-nextstep", 501, sha_f, "2026-12-20T11:30Z", "2026-12-20T11:00Z", "2026-12-20T11:30Z"),
+        ("bf-502-follow", 502, sha_b, "2026-12-20T12:00Z", "2026-12-20T11:30Z", "2026-12-20T12:00Z"),
+        ("bf-502-part2", 502, sha_c, "2026-12-20T14:00Z", "2026-12-20T13:30Z", "2026-12-20T14:00Z"),
+        ("bf-503-target", 503, sha_d, "2026-12-20T15:00Z", "2026-12-20T14:30Z", "2026-12-20T15:00Z"),
+        ("bf-503-target-fix", 503, sha_f, "2026-12-20T16:00Z", "2026-12-20T15:30Z", "2026-12-20T16:00Z"),
+        ("bf-504-sha", 504, sha_e, "2026-12-20T17:00Z", "2026-12-20T16:30Z", "2026-12-20T17:00Z"),
+        (sha_repair, 505, sha_f, "2026-12-20T18:00Z", "2026-12-20T17:30Z", "2026-12-20T18:00Z"),
+        ("bf-506-chain", 506, sha_one, "2026-12-20T19:00Z", "2026-12-20T18:30Z", "2026-12-20T19:00Z"),
+        ("bf-506-chain-again", 506, sha_f, "2026-12-21T19:00Z", "2026-12-21T18:30Z", "2026-12-21T19:00Z"),
+        ("bf-507-alpha", 507, sha_seven, "2026-12-22T10:00Z", "2026-12-22T09:30Z", "2026-12-22T10:00Z"),
+        ("bf-507-beta", 507, sha_f, "2026-12-22T12:00Z", "2026-12-22T11:30Z", "2026-12-22T12:00Z"),
+    ]
+    con = _repairedbrief1109_sqlite3.connect(tmp_path / "t.db")
+    try:
+        con.execute("CREATE TABLE lands (brief_id TEXT PRIMARY KEY, repo TEXT, branch TEXT, merge_sha TEXT, job_row_id TEXT, ts TEXT, outcome TEXT, reverted_sha TEXT, repaired_brief TEXT, repaired_ts TEXT, asked_again_ts TEXT)")
+        con.execute("CREATE TABLE jobs (id TEXT, job TEXT, brief_id TEXT, ask_id TEXT, started TEXT, queued TEXT, ended TEXT)")
+        for n, (brief, ask, sha, ts, started, ended) in enumerate(rows):
+            rid = f"r{n}"
+            _repairedbrief1109_job(con, rid, brief, ask, started, ended)
+            con.execute("INSERT INTO lands VALUES (?,?,?,?,?, ?,NULL,NULL,NULL,NULL,NULL)",
+                        (brief, gdir, f"lane/{brief}-swarm", sha, rid, ts))
+        con.commit()
+        ingest.fill_after_lands(con, root=tmp_path)
+        got = {r[0]: r[1:] for r in con.execute(
+            "SELECT brief_id, reverted_sha, repaired_brief, repaired_ts, asked_again_ts FROM lands").fetchall()}
+    finally:
+        con.close()
+    # reverted + same-ask later landing repairs bf-501; -fix and -again chain repair bf-503/bf-506;
+    # the sha-named bf-505 row repairs bf-504. Same-ask follow-ups bf-502/bf-507 are not repairs.
+    assert got["bf-501-base"] == (revert_a, "bf-501-nextstep", "2026-12-20T11:30Z", "2026-12-20T11:00Z")
+    assert got["bf-502-follow"] == (None, None, None, "2026-12-20T13:30Z")
+    assert got["bf-503-target"] == (None, "bf-503-target-fix", "2026-12-20T16:00Z", "2026-12-20T15:30Z")
+    assert got["bf-504-sha"] == (None, sha_repair, "2026-12-20T18:00Z", None)
+    assert got["bf-506-chain"] == (None, "bf-506-chain-again", "2026-12-21T19:00Z", "2026-12-21T18:30Z")
+    assert got["bf-507-alpha"] == (None, None, None, "2026-12-22T11:30Z")
+    for brief in ("bf-501-nextstep", "bf-502-part2", "bf-503-target-fix", sha_repair, "bf-506-chain-again", "bf-507-beta"):
+        assert got[brief] == (None, None, None, None), brief

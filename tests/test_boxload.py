@@ -79,6 +79,21 @@ def test_boxload_asks_the_configured_box_and_is_off_without_one(monkeypatch):
     core_state.boxload_alarm({}, env=env)
     assert "ops@192.0.2.7" in seen[0] and "/k" in seen[0]
 
+def test_boxload_failed_read_does_not_freeze_the_seen_reading():
+    st, sent = {}, []
+    def notify(s, cause, text):
+        n = s.setdefault("notified", {})
+        now = time.time()
+        if now - n.get(cause, 0) < 43200: return False
+        n[cause] = now; sent.append(text); return True
+    env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=notify, run=lambda *a, **k: (0, ""))
+    # a failed read must not refresh boxload_at: the next tick retries instead of leaving boxload_seen stale
+    core_state.boxload_alarm(st, env=env, runner=lambda a: fake(rc=255, out=""))
+    assert st.get("boxload_seen") is None and "boxload_at" not in st
+    core_state.boxload_alarm(st, env=env, runner=lambda a: fake())
+    assert "load15" in st["boxload_seen"], st   # a successful read right after a failure refreshes the reading
+
+
 def test_boxload_alarm_also_messages_the_coordinator_session(monkeypatch):
     calls, sent = [], []
     env = types.SimpleNamespace(DRY=False, NOTIFY_GAP_S=43200, notify_once=lambda s, c, t: sent.append(t) or True,

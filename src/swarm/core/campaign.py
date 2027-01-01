@@ -4,7 +4,7 @@ import json, os, pathlib, re, shutil, subprocess, tempfile
 
 from swarm.core.config import git_process
 from swarm.core.paths import ROOT, fit_id  # noqa: F401 (swarm.cli and the tests set it here)
-from swarm.core.queue import CHAIN, _asks_cells, base  # noqa: F401 (CHAIN is read by its callers)
+from swarm.core.queue import CHAIN, _asks_cells, asks_table_file, base  # noqa: F401 (CHAIN is read by its callers)
 
 _CAMPAIGN_HOOKS = {}   # {lp, routing, sr, brief, history, land_ready, merge_train}: set by swarm.cli
 
@@ -160,7 +160,7 @@ def pending(cid, root=None, bs=None, settings=None):
 
 
 def asks_rows(asks=None):
-    p = pathlib.Path(asks or (_Hooks.ROOT.parent / "ASKS.md"))
+    p = pathlib.Path(asks or asks_table_file(_Hooks.ROOT))
     return {c[0]: {"id": c[0], "cells": c, "state": c[5] if len(c) > 5 else "", "text": c[2] if len(c) > 2 else ""}
             for c in _asks_cells(read(p)) if c and re.fullmatch(r"\d+[a-z]?", c[0])}
 

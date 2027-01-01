@@ -205,7 +205,7 @@ def test_compact_and_final_message_output_contracts_are_not_lane_noops(swarm_sta
 
 
 def test_landpass3_final_message_landing_report_is_not_a_lane_noop(swarm_stack):
-    """landpass3-chimericlabs-llc-1231-retry-cont: its brief says 'run the tests and commit' and also 'report in your final
+    """landpass3-example-org-1231-retry-cont: its brief says 'run the tests and commit' and also 'report in your final
     message, not in a file or commit'. The final-message report is the answer, so the no-commit landing pass is not a noop."""
     stack = swarm_stack({"fireworks": lane(cap=3)})
     root = stack.root
@@ -213,16 +213,16 @@ def test_landpass3_final_message_landing_report_is_not_a_lane_noop(swarm_stack):
     from swarm.core import telemetry as T
     point_root(root, run); point_root(root, T)
 
-    brief = ("Continue landpass3-chimericlabs-llc-1231-retry: finish the brief, run the tests and commit.\n"
+    brief = ("Continue landpass3-example-org-1231-retry: finish the brief, run the tests and commit.\n"
              "Original brief:\nYou own landing for this repo now; follow its AGENTS.md / CLAUDE.md. 15 finished branches wait.\n"
              "Report in your final message, not in a file or commit: opened PR and head SHA, merged branch and sha per line, "
              "dropped with reason, left with what it waits for.\n")
-    log = ("No code changes were needed this pass; branch `lane/landpass3-chimericlabs-llc-1231-retry-cont-swarm` stays at `e6395ea7`.\n\n"
+    log = ("No code changes were needed this pass; branch `lane/landpass3-example-org-1231-retry-cont-swarm` stays at `e6395ea7`.\n\n"
            "**Already landed on main (verified, dropped via `swarm drop`):**\n"
-           "- `supply-chimericlabs-llc-scripts-build-agent-spee-c2caf8-20261231` -> landed `82150cc3`\n\n"
-           "**Left:**\n- `lane/hunt-chimericlabs-llc-t123113-retry-swarm` (head `7798182a`) waits for the train.\n\n"
+           "- `supply-example-org-scripts-build-agent-spee-c2caf8-20261231` -> landed `82150cc3`\n\n"
+           "**Left:**\n- `lane/hunt-example-org-t123113-retry-swarm` (head `7798182a`) waits for the train.\n\n"
            "**Opened PR:** none. **Merged this pass:** none.\n\n**Tests:** none run this pass.\n")
-    jid = "landpass3-chimericlabs-llc-1231-retry-cont"
+    jid = "landpass3-example-org-1231-retry-cont"
     (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: fireworks\n{brief}")
     (root / "out" / f"{jid}.fireworks.log").write_text(log)
     task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}

@@ -54,7 +54,9 @@ positional arguments:
     reap                drop a queued brief NAME-first, same as drop: reap
                         NAME --why TEXT [--json]
     land                refresh the land-ready list; `swarm land ID --dry`
-                        shows the diff stat that would merge
+                        shows the branch's own diff stat, without --dry it
+                        lands the reviewed branch through the merge train or
+                        says in one line why not
     nudge               tell owners about stale READY branches
                         (site.session_cli); `swarm nudge ID TEXT` follows up a
                         job with its submitter
@@ -87,7 +89,7 @@ positional arguments:
     sql                 read-only SELECT on the telemetry DB: swarm sql
                         'SELECT * FROM lane_day'
     telemetry           swarm telemetry backfill [--dry-run] | export --hours
-                        48 [--out FILE]
+                        48 [--out FILE] | rebuild-claude [--since DATE]
     ab                  on vs off for one lane lever, last 24 h: swarm ab LANE
                         boost
     stats               settings and their results as JSON (read-only): swarm

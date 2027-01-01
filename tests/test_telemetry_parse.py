@@ -96,7 +96,7 @@ def test_a_cancel_is_not_a_restart():
 
 
 def test_a_service_stop_receipt_is_a_by_design_restart_not_a_failure():
-    """ASKS 916: the graceful restart/deploy drain receipts (WIP saved, requeue or -cont) are by design, not failures."""
+    """the graceful restart/deploy drain receipts (WIP saved, requeue or -cont) are by design, not failures."""
     assert P.classify("stopped", "requeued saved: none age=1001s", "", "j") == ("restart_stopped", "restart")
     assert P.classify("stopped", "cont queued saved: commits=2", "", "j") == ("restart_stopped", "restart")
     assert P.classify("stopped", "parked cont cap saved: none", "", "j") == ("restart_stopped", "restart")
@@ -276,3 +276,186 @@ def test_concurrent_limit_own_takes_only_this_jobs_provider_line():
     assert P.concurrent_limit_own(log, "/m") is None and P.concurrent_limit_own(log, "p/") is None
     two = log + 'timestamp=w level=ERROR message="stream error" providerID=p modelID=m Too many concurrent requests for this model (limit: 6)\n'
     assert P.concurrent_limit_own(two, "p/m") == 6, "the newest own line wins"
+
+# merged from test_927_codex_toolcalls.py
+"""tool_calls from the codex rollout that already matches the job (fake homes only, no network)."""
+import datetime as _927codextoolcalls_dt, json, pathlib as _927codextoolcalls_pathlib, sys as _927codextoolcalls_sys
+
+ROOT = _927codextoolcalls_pathlib.Path(__file__).resolve().parent.parent
+_927codextoolcalls_sys.path.insert(0, str(ROOT / "src"))
+
+from swarm.core import telemetry_parse as TP
+
+NOW = _927codextoolcalls_dt.datetime(2026, 12, 27, 10, 0, tzinfo=_927codextoolcalls_dt.timezone.utc)
+
+
+def _rollout(home, day, name, meta, lines):
+    d = home / ".codex" / "sessions" / day
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / name
+    p.write_text("\n".join(json.dumps(x) for x in [meta] + lines) + "\n")
+    return p
+
+
+def _meta(cwd, sha=None, ts="2026-12-27T10:00:00Z"):
+    git = {"commit_hash": sha} if sha else {}
+    return {"timestamp": ts, "type": "session_meta",
+            "payload": {"id": "abc", "timestamp": ts, "cwd": cwd, "source": "exec", "git": git}}
+
+
+def _item(typ):
+    return {"timestamp": "2026-12-27T10:01:00Z", "type": "response_item", "payload": {"type": typ, "id": "x"}}
+
+
+def test_codex_rollout_tool_calls_fill(tmp_path, monkeypatch):
+    monkeypatch.setattr(TP, "HOME", tmp_path)
+    st, en = NOW - _927codextoolcalls_dt.timedelta(minutes=5), NOW + _927codextoolcalls_dt.timedelta(minutes=10)
+    _rollout(tmp_path, "2026/12/27", "rollout-2026-12-27T10-00-00-abc.jsonl", _meta("/w", "deadbeef"),
+             [_item("custom_tool_call"), _item("custom_tool_call_output"), _item("message"), _item("function_call")])
+    vals = TP.codex_job_vals("j1", "codex", st, en, cwd="/w")
+    assert vals["tool_calls"] == 2, vals
+    # an empty rollout carries no response item: no count, never a zero
+    _rollout(tmp_path, "2026/12/27", "rollout-2026-12-27T11-00-00-abc.jsonl", _meta("/w2", ts="2026-12-27T11:00:00Z"), [])
+    st2, en2 = NOW + _927codextoolcalls_dt.timedelta(hours=1) - _927codextoolcalls_dt.timedelta(minutes=5), NOW + _927codextoolcalls_dt.timedelta(hours=1, minutes=10)
+    nodata = TP.codex_job_vals("j2", "codex", st2, en2, cwd="/w2")
+    assert nodata == {"usage_note": "no-data: codex rollout exposes no token usage"}, nodata
+    # a rollout that matched nothing stays a note only
+    assert TP.codex_job_vals("j3", "codex", st, en, cwd="/other").get("tool_calls") is None
+
+
+def test_non_dict_response_item_payload_is_not_counted_or_raised(tmp_path):
+    import pytest
+    p = tmp_path / "rollout-2026-12-27T12-00-00-abc.jsonl"
+    p.write_text("\n".join(json.dumps(x) for x in [
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "id": "x"}},
+        {"type": "response_item", "payload": "not-a-dict"},
+        {"type": "response_item", "payload": ["also", "not", "a", "dict"]},
+    ]) + "\n")
+    assert TP.codex_rollout_calls(p) == 1
+
+# merged from test_codex_tokens_1227.py
+"""fx-codex-tokens: codex job tokens from its rollout files (fake homes only, no network)."""
+import datetime as _codextokens1227_dt, json as _codextokens1227_json, pathlib as _codextokens1227_pathlib, sys as _codextokens1227_sys
+
+_codextokens1227_ROOT = _codextokens1227_pathlib.Path(__file__).resolve().parent.parent
+_codextokens1227_sys.path.insert(0, str(_codextokens1227_ROOT / "src"))
+
+from swarm.core import telemetry_parse as _codextokens1227_TP
+from swarm.core.telemetry_schema import NO_USAGE_TOOLS
+
+_codextokens1227_NOW = _codextokens1227_dt.datetime(2026, 12, 27, 10, 0, tzinfo=_codextokens1227_dt.timezone.utc)
+
+
+def _codextokens1227_rollout(home, day, name, meta, lines):
+    d = home / ".codex" / "sessions" / day
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / name
+    p.write_text("\n".join(_codextokens1227_json.dumps(x) for x in [meta] + lines) + "\n")
+    return p
+
+
+def _codextokens1227_meta(cwd, sha=None, ts="2026-12-27T10:00:00Z"):
+    git = {"commit_hash": sha} if sha else {}
+    return {"timestamp": ts, "type": "session_meta",
+            "payload": {"id": "abc", "timestamp": ts, "cwd": cwd, "source": "exec", "git": git}}
+
+
+def _token_count(inp, cached, cw, out, reason):
+    u = {"input_tokens": inp, "cached_input_tokens": cached, "cache_write_input_tokens": cw,
+         "output_tokens": out, "reasoning_output_tokens": reason, "total_tokens": inp + out + reason}
+    return {"timestamp": "2026-12-27T10:05:00Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": u}}}
+
+
+def test_codex_rollout_tokens_ingest_and_matching(tmp_path, monkeypatch):
+    monkeypatch.setattr(_codextokens1227_TP, "HOME", tmp_path)
+    home = tmp_path
+    st, en = _codextokens1227_NOW - _codextokens1227_dt.timedelta(minutes=5), _codextokens1227_NOW + _codextokens1227_dt.timedelta(minutes=10)
+    _codextokens1227_rollout(home, "2026/12/27", "rollout-2026-12-27T10-00-00-abc.jsonl",
+             _codextokens1227_meta("/w", "deadbeef"), [_token_count(1000, 300, 50, 400, 60)])
+    vals = _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, cwd="/w")
+    assert vals["tok_in_fresh"] == 650 and vals["tokens_in"] == 1000
+    assert vals["tok_cache_read"] == 300 and vals["tok_cache_write"] == 50
+    assert vals["tok_output"] == 400 and vals["tok_reasoning"] == 60 and vals["tokens_out"] == 400
+    assert "usage_note" not in vals
+    # a different cwd never matches, even inside the window
+    assert _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, cwd="/other")["usage_note"].startswith("no rollout")
+    # the head sha alone matches when the cwd is unknown
+    same = _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, head="deadbeef")
+    assert same["tok_in_fresh"] == 650
+    # a rollout outside the window never matches
+    far = _codextokens1227_rollout(home, "2026/12/26", "rollout-2026-12-26T10-00-00-abc.jsonl",
+                   _codextokens1227_meta("/w", "ffff", ts="2026-12-26T10:00:00Z"), [_token_count(5, 0, 0, 1, 0)])
+    assert _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, cwd="/w")["tok_in_fresh"] == 650
+    far.unlink()
+    # two rollouts in the window for the same cwd are not a certain match
+    _codextokens1227_rollout(home, "2026/12/27", "rollout-2026-12-27T10-00-01-abc.jsonl",
+             _codextokens1227_meta("/w", "deadbeef", ts="2026-12-27T10:00:30Z"), [_token_count(9, 0, 0, 1, 0)])
+    amb = _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, cwd="/w")
+    assert amb["usage_note"].startswith("several rollouts"), amb
+    # a matched rollout without token usage says no-data, never zero-looking columns
+    p = _codextokens1227_rollout(home, "2026/12/27", "rollout-2026-12-27T11-00-00-abc.jsonl",
+                 _codextokens1227_meta("/w2", ts="2026-12-27T11:00:00Z"), [])
+    st2, en2 = _codextokens1227_NOW + _codextokens1227_dt.timedelta(hours=1) - _codextokens1227_dt.timedelta(minutes=5), _codextokens1227_NOW + _codextokens1227_dt.timedelta(hours=1, minutes=10)
+    nodata = _codextokens1227_TP.codex_job_vals("j2", "codex", st2, en2, cwd="/w2")
+    assert nodata == {"usage_note": "no-data: codex rollout exposes no token usage"}, nodata
+
+
+def test_codex_rollout_meta_parsed_once_per_file(tmp_path, monkeypatch):
+    home = tmp_path / "h" / ".codex"
+    _codextokens1227_rollout(tmp_path / "h", "2026/12/27", "rollout-a.jsonl", _codextokens1227_meta("/x/work/j1", "sha1"), [])
+    real, calls = _codextokens1227_TP.codex_session_meta, []
+    monkeypatch.setattr(_codextokens1227_TP, "codex_session_meta", lambda p: (calls.append(p), real(p))[1])
+    st, en = _codextokens1227_NOW, _codextokens1227_NOW + _codextokens1227_dt.timedelta(minutes=10)
+    for job in ("j1", "j2"):
+        assert _codextokens1227_TP.codex_match_rollout(job, "codex", st, en, homes=home)[1] == "ok"
+    assert len(calls) == 1
+
+
+def test_codex_is_out_of_no_usage_tools():
+    assert "codex" not in NO_USAGE_TOOLS
+    assert _codextokens1227_TP.codex_rollout_usage  # the parser exists
+
+
+def test_codex_rerun_same_repo_does_not_take_other_session(tmp_path, monkeypatch):
+    monkeypatch.setattr(_codextokens1227_TP, "HOME", tmp_path)
+    home = tmp_path
+    st, en = _codextokens1227_NOW - _codextokens1227_dt.timedelta(minutes=5), _codextokens1227_NOW + _codextokens1227_dt.timedelta(minutes=10)
+    _codextokens1227_rollout(home, "2026/12/27", "rollout-2026-12-27T10-00-00-aaa.jsonl",
+             _codextokens1227_meta("/repo", "aaa111", ts="2026-12-27T10:00:00Z"), [_token_count(100, 0, 0, 10, 4)])
+    _codextokens1227_rollout(home, "2026/12/27", "rollout-2026-12-27T10-05-00-bbb.jsonl",
+             _codextokens1227_meta("/repo", "bbb222", ts="2026-12-27T10:05:00Z"), [_token_count(200, 0, 0, 20, 8)])
+    a = _codextokens1227_TP.codex_job_vals("j1", "codex", st, en, cwd="/repo", head="aaa111")
+    assert a["tokens_in"] == 100 and a["tokens_out"] == 10, a
+    b = _codextokens1227_TP.codex_job_vals("j2", "codex", st, en, cwd="/repo", head="bbb222")
+    assert b["tokens_in"] == 200 and b["tokens_out"] == 20, b
+    assert _codextokens1227_TP.codex_job_vals("j3", "codex", st, en, cwd="/repo", head="ccc333")["usage_note"].startswith("no rollout")
+
+
+def test_session_meta_stops_at_the_meta_line(tmp_path, monkeypatch):
+    """Matching a job reads each rollout's meta for every candidate; a long rollout must not be parsed past its first line."""
+    meta = {"type": "session_meta", "payload": {"id": "s1", "timestamp": "2026-12-27T09:00:00Z", "cwd": "/w", "git": {"commit_hash": "abc"}}}
+    usage = [{"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": i}}}} for i in range(5000)]
+    p = _codextokens1227_rollout(tmp_path, "2026/12/27", "rollout-long.jsonl", meta, usage)
+    parsed = []
+    real = _codextokens1227_TP.json.loads
+    monkeypatch.setattr(_codextokens1227_TP.json, "loads", lambda s, *a, **k: (parsed.append(1), real(s, *a, **k))[1])
+    assert _codextokens1227_TP.codex_session_meta(p)["id"] == "s1"
+    assert len(parsed) == 1, len(parsed)
+
+# merged from test_codex_box_rollout_1228.py
+"""A codex job that ran on a box never takes a host rollout (ask 1080 recount: another job's tokens matched by base commit)."""
+from swarm.core import telemetry_parse as _codexboxrollout1228_TP
+
+
+def test_a_box_run_takes_no_host_rollout(monkeypatch):
+    monkeypatch.setattr(_codexboxrollout1228_TP, "codex_match_rollout", lambda *a, **k: (_ for _ in ()).throw(AssertionError("matched a host rollout")))
+    vals = _codexboxrollout1228_TP.codex_job_vals("j", "codex", text="sandbox ssh job1\nwork\ntokens used\n134,917\n")
+    assert set(vals) == {"usage_note"} and "box" in vals["usage_note"] and "134917" in vals["usage_note"]
+
+
+def test_a_host_retry_appended_to_a_box_log_still_matches_on_its_cwd(monkeypatch):
+    seen = []
+    monkeypatch.setattr(_codexboxrollout1228_TP, "codex_match_rollout", lambda *a, **k: seen.append(k["cwd"]) or (None, "none"))
+    _codexboxrollout1228_TP.codex_job_vals("j", "codex", cwd="/w/j", text="sandbox ssh job1\nbox failed\n")
+    assert seen == ["/w/j"]

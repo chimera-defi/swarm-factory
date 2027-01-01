@@ -1,4 +1,4 @@
-"""ASKS 830 step 3: grouped-vs-ungrouped box cost surfaces in swarm pulse and stats."""
+"""step 3: grouped-vs-ungrouped box cost surfaces in swarm pulse and stats."""
 import datetime as dt
 import json, sqlite3
 import pytest

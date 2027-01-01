@@ -196,9 +196,9 @@ def test_an_installations_own_verdict_word_is_recorded_as_given(tmp_path, monkey
     for yes in ("SHIP-OK", "VERDICT: land"):   # a later no takes back a yes; prose about the yes never undoes a no
         assert ready.parse_verdict(f"{yes}\n**NOT SHIP-OK.**\nSHIP-OK needs a clean run.\n") == "NOT SHIP-OK"
     (tmp_path / "out").mkdir()
-    (tmp_path / "out" / "rv-kes.a.log").write_text("**NOT SHIP-OK.** Report committed.\n")
+    (tmp_path / "out" / "rv-desk.a.log").write_text("**NOT SHIP-OK.** Report committed.\n")
     ready._STATES.clear()
-    assert ready.verdict("rv", "kes", root=tmp_path) == "NOT SHIP-OK"
+    assert ready.verdict("rv", "desk", root=tmp_path) == "NOT SHIP-OK"
 
 
 def test_second_approval_on_an_old_commit_does_not_make_a_changed_branch_ready(tmp_path, monkeypatch):
@@ -258,3 +258,13 @@ def test_a_review_waiting_in_a_batch_is_not_queued_again(tmp_path, monkeypatch):
     assert run.review_exists("a-1") and run.review_exists("b-1") and not run.review_exists("a")
     (tmp_path / "queue" / "rvb-x-1.md").rename(tmp_path / "taken" / "rvb-x-1.md")
     assert run.review_exists("a-1")
+
+# merged from test_ready_note_rows_1094.py
+from swarm.core.landing import ready
+
+
+def test_a_note_row_does_not_replace_the_job_outcome(tmp_path):
+    (tmp_path / "STATUS.tsv").write_text(
+        "12:29Z\tcommandcode\tj-1\tok\tcommits=1\t2026-12-28T12:29Z\n"
+        "12:29Z\t-\tj-1\ttask row skipped\tOperationalError: database is locked\t2026-12-28T12:29Z\n")
+    assert ready._job_states(tmp_path)["j-1"] == "ok"

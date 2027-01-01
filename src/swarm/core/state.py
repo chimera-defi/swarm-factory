@@ -148,12 +148,12 @@ def boxload_alarm(st, *, env, runner=None):
     if env.DRY or not (runner or _config.site("box_host")): return   # no box configured: nothing to watch
     now = time.time()
     if now - st.get("boxload_at", 0) < 3300: return
-    st["boxload_at"] = now
     got = boxload_read(runner)
     if got is None:
         n = st["boxload_unreach"] = st.get("boxload_unreach", 0) + 1
         if n >= 2: _box_alarm(st, env, "boxload-unreach", f"job server unreachable {n} runs in a row")
-        return
+        return   # a failed read does not touch boxload_at: the next tick retries instead of freezing boxload_seen
+    st["boxload_at"] = now
     st["boxload_unreach"] = 0
     load15, cores, use, mem = got
     st["boxload_seen"] = {"at": now, "load15": load15, "cores": cores, "disk_used": use, "mem": mem}

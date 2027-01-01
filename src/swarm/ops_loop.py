@@ -248,7 +248,7 @@ _guard = _LazyBound("swarm.addons.operator", "guard_duty")
 SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
 TICK_BUDGET_S = float(os.environ.get("SWARM_OPS_TICK_BUDGET_S", "540") or 0)   # one tick's soft wall budget; slow duties resume next tick
-TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest"))
+TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest", "quota_probe_tick"))
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     def streaks():
@@ -322,7 +322,9 @@ def duties():
 
     The PULSE refreshes (status_snap, pulse_snapshot) run first, before even the possibly long
     telemetry_tick, and telemetry_tick and digest run before the slow grooming/landing/tidy/drops
-    steps, so a long step cannot leave telemetry or PULSE.md stale."""
+    steps, so a long step cannot leave telemetry or PULSE.md stale.
+    quota_probe_tick (the hourly job-server reading and quota probe) is also always, so a budget-starved tick
+    still takes the reading instead of deferring it to a later tick."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
     return [d for d in (paid_guard, credit_todo_clear, config_check, health, status_snap, pulse_snapshot, telemetry_tick, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, feedback, due, tidy, quota_probe_tick, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)

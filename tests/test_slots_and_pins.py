@@ -501,7 +501,7 @@ def test_a_forbidden_file_is_neither_needed_nor_written(repo):
     for body in ("Never edit code; update STATUS.tsv.", "Edit STATUS.tsv in place."):
         assert need(body), body
     assert claim.write_files({}, "Do not touch merge.py or archive.py: another job is editing them. Edit run.py.") == {"run.py"}
-    assert claim.write_files({}, "Write it under /srv/x/.local/share/trial/blood-1") == set()
+    assert claim.write_files({}, "Write it under /srv/x/.local/share/trial/other-1") == set()
 
 
 def test_a_write_word_that_does_not_target_the_live_file_does_not_pin(repo):
@@ -1272,6 +1272,28 @@ def test_a_full_ssh_box_waits_for_a_slot_instead_of_running_on_host(boxed, monke
     got = r.offload("free", task, tree, task["brief"], 60)
     assert (got and got[0]) == state and task.get("host_reason") == reason
     assert events and events[-1][0] == "box full"
+
+
+def test_offload_commit_error_keeps_box_text_and_group_state_bound(boxed, monkeypatch, tmp_path):
+    r, tree = boxed
+    from swarm.boxes import offload
+    finished = []
+    gt = {"id": "gq-two", "file": tmp_path / "gq-two.md", "cwd": tree[0], "brief": "Add another line.\n", "opts": {}, "tree": tree}
+
+    def once(lane, task, tree, log, fresh, **kw):
+        log.write_text("sandbox agent37 box-1 rc=0\nwork done\n")
+        task["group_results"] = [{"id": "gq-two", "rc": 0, "log": "done"}]
+        raise offload.CommitError("commit failed")
+
+    monkeypatch.setattr(r, "sandbox_once", once)
+    monkeypatch.setattr(r, "group_claim", lambda *a, **k: ["gq-two"])
+    monkeypatch.setattr(r, "group_open", lambda *a, **k: [gt])
+    monkeypatch.setattr(r, "group_finish", lambda *a, **k: finished.append((a, k)) or ["gq-two"])
+    monkeypatch.setattr(r, "note", lambda *a, **k: None)
+    task = {"id": "fix-1", "cwd": tree[0], "brief": "Fix the parser bug in a.txt and commit.\n", "opts": {}}
+    got = r.offload("free", task, tree, task["brief"], 60)
+    assert got[0] == "fail commit" and got[2] == "fix-1.free.log"
+    assert finished and finished[0][0][3] == "agent37" and finished[0][0][2] == [{"id": "gq-two", "rc": 0, "log": "done"}]
 
 
 def test_an_urgent_brief_still_spills_when_the_ssh_pool_is_full(boxed, monkeypatch):
@@ -2292,3 +2314,469 @@ def test_a_file_passed_after_equals_reaches_the_box(repo, tmp_path):
     (work / "key.txt").write_text('api_key = "|abcdef123456"\n'.replace("|", ""))
     r = run.host_only_reason("ask-eq-secret", {}, str(work), "Run --input=key.txt and report.\n")
     assert r and r["kind"] == "brief names a live file", r
+
+def test_a_tracked_relative_folder_named_in_paths_is_box_eligible(repo):
+    repo_dir, run = repo
+    (repo_dir / "spawn").mkdir(); (repo_dir / "spawn" / "a.py").write_text("x = 1\n")
+    git(repo_dir, "add", "spawn/a.py"); git(repo_dir, "commit", "-qm", "spawn")
+    for body in ("paths: spawn/\nWork on the job.\n", "Work in spawn/ now.\n"):
+        task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+        assert run.host_only_reason("fix-1", {}, str(repo_dir), body) is None, body
+        assert run.host_file_brief(task) is False, body
+
+
+def test_a_produced_relative_folder_named_in_output_is_box_eligible(repo):
+    repo_dir, run = repo
+    (repo_dir / "spawn").mkdir(); (repo_dir / "spawn" / "out.txt").write_text("old\n")
+    body = "output: spawn/\nWrite the summary there.\n"
+    task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+    assert run.host_only_reason("fix-1", {}, str(repo_dir), body) is None
+    assert run.host_file_brief(task) is False
+
+
+def test_a_produced_relative_file_named_in_output_is_box_eligible(repo):
+    repo_dir, run = repo
+    (repo_dir / "out.txt").write_text("old\n")
+    body = "output: out.txt\nWrite the summary into out.txt.\n"
+    task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+    assert run.host_only_reason("fix-1", {}, str(repo_dir), body) is None
+    assert run.host_file_brief(task) is False
+
+
+def test_a_live_untracked_file_named_only_in_paths_keeps_the_host_pin(repo):
+    repo_dir, run = repo
+    (repo_dir / "out.txt").write_text("live\n")
+    body = "paths: out.txt\nWrite the summary into out.txt.\n"
+    task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+    r = run.host_only_reason("fix-1", {}, str(repo_dir), body)
+    assert r and r["kind"] == "brief names a live file", r
+    assert run.host_file_brief(task)
+
+
+def test_a_cwd_root_output_does_not_void_the_live_file_pin(repo):
+    repo_dir, run = repo
+    (repo_dir / "live.txt").write_text("live\n")
+    for root in (".", "./"):
+        body = f"output: {root}\nEdit live.txt and report.\n"
+        task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+        r = run.host_only_reason("fix-1", {}, str(repo_dir), body)
+        assert r and r["kind"] == "brief names a live file", (root, r)
+        assert run.host_file_brief(task), root
+
+
+def test_a_denied_produced_file_keeps_the_host_pin(repo, monkeypatch):
+    repo_dir, run = repo
+    p = repo_dir / "denied.txt"; p.write_text("plain\n")
+    monkeypatch.setattr(run.sandbox_ssh, "denied", lambda path: str(path).endswith("denied.txt"))
+    body = "output: denied.txt\nWrite there.\n"
+    task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+    r = run.host_only_reason("fix-1", {}, str(repo_dir), body)
+    assert r and r["kind"] == "brief names a live file", r
+    assert run.host_file_brief(task)
+
+
+def test_an_untracked_live_folder_not_produced_by_the_job_keeps_the_host_pin(repo):
+    repo_dir, run = repo
+    (repo_dir / "held").mkdir(); (repo_dir / "held" / "x.md").write_text("live\n")
+    body = "Read the briefs in held/.\n"
+    task = {"id": "fix-1", "cwd": str(repo_dir), "brief": body}
+    r = run.host_only_reason("fix-1", {}, str(repo_dir), body)
+    assert r and r["kind"] == "brief names a live file", r
+    assert run.host_file_brief(task)
+
+# merged from test_pin_family_1226.py
+"""Model-family pins survive relaning; merged briefs inherit their parts' pin and family."""
+import os as _pinfamily1226_os
+import pathlib as _pinfamily1226_pathlib
+import time as _pinfamily1226_time
+
+from conftest import lane as _pinfamily1226_lane, mkrepo as _pinfamily1226_mkrepo, point_root as _pinfamily1226_point_root
+from swarm.core import pools
+
+
+def _lanes():
+    return {"ds": {"model": "prov/deepseek-x", "models": ["prov/exact-deepseek"]},
+            "other": {"model": "prov/intellect-y"}}
+
+
+def test_model_family_gate_matches_family_exact_ids_and_no_pin():
+    from swarm.core import claim
+    saved = pools.R.get("lanes")
+    pools.R["lanes"] = _lanes()
+    try:
+        assert claim._model_family_ok("ds", "") is True
+        assert claim._model_family_ok("ds", "deepseek") is True          # family name inside the lane model
+        assert claim._model_family_ok("ds", "exact-deepseek") is True    # exact id from the lane models list
+        assert claim._model_family_ok("other", "deepseek") is False      # wrong family
+        assert claim._model_family_ok("other", "") is True
+    finally:
+        pools.R["lanes"] = saved or {}
+
+
+def test_merged_text_inherits_the_parts_model_family_and_strictest_pin():
+    from swarm.core.landing import batch
+    items = []
+    for tid in ("sw-a", "sw-b"):
+        p = _pinfamily1226_pathlib.Path(f"/q/{tid}.md")
+        items.append((p, f"cwd: /r\nlane: any\nmodel: deepseek\nby: a\nFix {tid}.\n",
+                      {"lane": "any", "model": "deepseek", "by": "a"}, f"Fix {tid}.\n"))
+    text = batch._merged_text("/r", items, None)
+    assert "lane: any\n" in text and "model: deepseek\n" in text
+    assert ". sw-a" in text and ". sw-b" in text
+
+
+def test_merged_text_keeps_conflicting_families_apart_and_a_pinned_lane_strictest():
+    from swarm.core.landing import batch
+    items = [(_pinfamily1226_pathlib.Path("/q/sw-a.md"), "t", {"lane": "any", "model": "deepseek"}, "Fix a.\n"),
+             (_pinfamily1226_pathlib.Path("/q/sw-b.md"), "t", {"lane": "ds", "model": "claude"}, "Fix b.\n")]
+    text = batch._merged_text("/r", items, None)
+    assert text.splitlines()[1] == "lane: ds"
+    assert "model:" not in text[:120]
+    assert ". sw-a" in text and ". sw-b" in text
+
+
+def test_review_fixes_inherit_the_build_brief_pin_and_model_family(tmp_path):
+    import datetime as dt
+    import types
+    from swarm.addons import operator
+    from swarm.core.landing import ready
+    for d in ("out", "done", "queue", "taken", "queue-merged", "queue-parked"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "out" / "rv-a-1.fw.log").write_text("Review of the branch:\nFix it.\nVERDICT: fix first\n")
+    dt.datetime.now(dt.timezone.utc).timestamp()
+    (tmp_path / "done" / "rv-a-1.md").write_text("cwd: /tmp\nlane: ds\nmodel: deepseek\nReview the branch.\n")
+    added = []
+    git = lambda repo, *a: ".git" if "--git-common-dir" in a else ("abc" if "--verify" in a else "")
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, DRY=False, FIX_DAYS=7, FIX_PER_RUN=5,
+        land_ready=types.SimpleNamespace(review_outcome=ready.review_outcome, wants_fix=ready.wants_fix,
+                                         dropped_branches=lambda root: set(), listing=ready.listing,
+                                         starting=ready.starting, base_of=lambda repo: "main", git=git),
+        landed_branch=lambda repo, branch: False,
+        add_brief=lambda bid, text: added.append((bid, text)) or True,
+        swarm=lambda *a: (0, ""),
+    )
+    operator.review_fixes({}, env=env)
+    assert added and added[0][0] == "fx-a-1"
+    text = added[0][1]
+    assert "\nlane: ds\n" in text and "\nmodel: deepseek\n" in text, text
+
+
+def test_groom_small_keeps_different_model_families_apart(swarm_stack, tmp_path, monkeypatch):
+    import os
+    import time
+    from conftest import lane, mkrepo
+    monkeypatch.setenv("SWARM_COPY_ACTS", "1")
+    st = swarm_stack({"plain": _pinfamily1226_lane()})
+    from swarm import ops_loop  # noqa: F401
+    from swarm.core import groom
+    (st.root / "queue-merged").mkdir()
+    repo = _pinfamily1226_mkrepo(tmp_path / "repo")
+
+    def brief(tid, model):
+        p = st.root / "queue" / f"{tid}.md"
+        p.write_text(f"cwd: {repo}\nlane: any\nby: alice\nmodel: {model}\nFix {tid}; REPORT: result.\n")
+        _pinfamily1226_os.utime(p, (_pinfamily1226_time.time() - 120,) * 2)
+
+    brief("sw-a", "deepseek")
+    brief("sw-b", "deepseek")
+    brief("sw-c", "claude")
+    groom.groom(st.root, False, {})
+    got = sorted(p.stem for p in (st.root / "queue").glob("*.md"))
+    carriers = [t for t in got if t.startswith("merged-sw-")]
+    assert len(carriers) == 1 and "sw-c" in got and "sw-a" not in got and "sw-b" not in got, got
+    text = (st.root / "queue" / f"{carriers[0]}.md").read_text()
+    assert "model: deepseek\n" in text and ". sw-a" in text and ". sw-b" in text and "sw-c" not in text
+
+def _put(queue, name, cwd, body, extra=""):
+    f = queue / f"{name}.md"
+    f.write_text(f"cwd: {cwd}\nlane: any\n{extra}{body}\n")
+    _pinfamily1226_os.utime(f, (_pinfamily1226_time.time() - 60,) * 2)
+    return f
+
+
+def test_a_private_repo_drops_a_second_review_pin_whose_family_is_public_only(swarm_stack, tmp_path):
+    stack = swarm_stack({
+        "subq": _pinfamily1226_lane(model="test/subq", privacy="public", cap=1),
+        "other": _pinfamily1226_lane(model="test/other", privacy="any", cap=1),
+    })
+    root = stack.root
+    from swarm.app import runner as _runner
+    run = _runner()
+    _pinfamily1226_point_root(root, run)
+    repo = _pinfamily1226_mkrepo(tmp_path / "unlisted-repo")   # unlisted: private
+    f = _put(root / "queue", "rv2-supply-unlisted-repo", repo,
+             "Second review.\n", extra="model: subq\npri: 7\n")
+    assert run.take("subq") is None, "public-only lane must refuse the private repo review"
+    text = f.read_text()
+    assert "model:" not in text[:120], f"the unusable pin must be dropped, got: {text[:120]!r}"
+    task = run.take("other")
+    assert task and task["id"] == "rv2-supply-unlisted-repo", "the unpinned review is claimable by any lane"
+
+
+def test_a_public_repo_keeps_the_pin_and_only_its_family_takes_it(swarm_stack, tmp_path):
+    repos = {"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "pub")],
+             "safe": [], "private": [], "shared_dirs": []}
+    stack = swarm_stack({
+        "subq": _pinfamily1226_lane(model="test/subq", privacy="public", cap=1),
+        "other": _pinfamily1226_lane(model="test/other", privacy="any", cap=1),
+    }, repos=repos)
+    root = stack.root
+    from swarm.app import runner as _runner
+    run = _runner()
+    _pinfamily1226_point_root(root, run)
+    repo = _pinfamily1226_mkrepo(tmp_path / "pub")
+    f = _put(root / "queue", "rv2-supply-pub", repo,
+             "Second review.\n", extra="model: subq\npri: 7\n")
+    assert f.exists()
+    assert "model: subq" in f.read_text(), "a public repo keeps the pin"
+    assert run.take("other") is None, "another family must not take the pinned review"
+    task = run.take("subq")
+    assert task and task["id"] == "rv2-supply-pub", "the family lane takes it"
+
+# merged from test_ignored_lane_pins_1229.py
+"""brief.ignored_lane_pins: a pin to a listed lane runs as lane: any, never waiting for that lane."""
+import os as _ignoredlanepins1229_os
+import time as _ignoredlanepins1229_time
+
+from conftest import lane as _ignoredlanepins1229_lane, mkrepo as _ignoredlanepins1229_mkrepo
+from swarm.core import settings
+
+CFG = {"brief": {"ignored_lane_pins": ["devin", "devinhaiku", "devinsonnet"]}}
+
+
+def test_effective_lane_and_unpinned_text_follow_the_config_key():
+    assert settings.effective_lane("devinsonnet", CFG) == "any"
+    assert settings.effective_lane("other", CFG) == "other"
+    assert settings.effective_lane("devin", {"brief": {"ignored_lane_pins": []}}) == "devin"
+    text = "cwd: /r\nlane: devinhaiku\nBrowse the page and report.\n"
+    assert settings.unpinned_text(text, CFG) == "cwd: /r\nlane: any\nBrowse the page and report.\n"
+    assert settings.unpinned_text(text, {}) == text
+
+
+def test_an_ignored_pin_is_taken_by_a_non_devin_lane_at_once(swarm_stack, tmp_path, monkeypatch):
+    lanes = {"devin": _ignoredlanepins1229_lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1, keep_pins="wait"),
+             "other": _ignoredlanepins1229_lane(model="f/m", gateway="g", cap=1)}
+    st = swarm_stack(lanes, brief=CFG["brief"])
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    repo = _ignoredlanepins1229_mkrepo(tmp_path / "repo")
+    body = "Browse the page in a browser and commit the fix.\n"
+    assert r.kept_pin("devin", "other") is False, "keep_pins on an ignored lane holds nothing"
+    assert r.lane_refuses_brief("other", "browser-job", "devin", str(repo), body, {}, False, 1, 60) == ""
+    f = st.root / "queue" / "browser-job.md"
+    f.write_text(f"cwd: {repo}\nlane: devin\n{body}")
+    _ignoredlanepins1229_os.utime(f, (_ignoredlanepins1229_time.time() - 60,) * 2)   # one minute old: the old 10-minute relane cannot be what takes it
+    t = r.take("other")
+    assert t and t["id"] == "browser-job", "a non-Devin lane takes the Devin-pinned brief without waiting"
+    assert "lane: any" in (st.root / "taken" / "browser-job.md").read_text()
+
+
+def test_queue_brief_never_writes_an_ignored_lane(swarm_stack, tmp_path, monkeypatch):
+    lanes = {"devin": _ignoredlanepins1229_lane(tool="devin", model="swe-2-1-max", gateway="d", cap=1),
+             "other": _ignoredlanepins1229_lane(model="f/m", gateway="g", cap=1)}
+    st = swarm_stack(lanes, brief=CFG["brief"])
+    r = st.load("run")
+    repo = _ignoredlanepins1229_mkrepo(tmp_path / "repo")
+    f = st.root / "queue" / "retry-job.md"
+    assert r.queue_brief(f, f"cwd: {repo}\nlane: devinhaiku\nBrowse the page and commit.\n", hold_running=False)
+    text = f.read_text()
+    assert "lane: any" in text and "devinhaiku" not in text
+
+
+def test_hamster_review_uses_any_when_its_lane_is_ignored(tmp_path, monkeypatch):
+    from swarm.addons import feedback
+    from swarm.core.landing import proof
+
+    root, ws = tmp_path / "state", tmp_path / "workspace"
+    repo = ws / "pubrepo"
+    repo.mkdir(parents=True)
+    (root / "done").mkdir(parents=True)
+    (root / "done" / "job.md").write_text(f"cwd: {repo}\nlane: any\nBuild the source change and run its narrow test.\n")
+    proof.landed_file(root).write_text("lane/job-swarm\n")
+    cfg = {"brief": {"ignored_lane_pins": ["hamster"]}, "repos": {"workspace": str(ws), "public": ["pubrepo"], "safe": [], "private": []}}
+    monkeypatch.setattr(feedback.config, "load", lambda: cfg)
+    sha = "a" * 40
+
+    def fake_git(cwd, *args):
+        if args[:1] == ("rev-parse",): return sha + "\n"
+        if args[:1] == ("rev-list",): return f"{sha} {'b' * 40}\n"
+        if args[:1] == ("diff",): return "diff --git a/x b/x\n+answer\n"
+        if args[:1] == ("log",): return "small change\n"
+        return ""
+
+    monkeypatch.setattr(feedback, "git", fake_git)
+    picks = list(feedback.hamster_reviews(set(), root, "hamster"))
+    assert len(picks) == 1
+    _key, _stem, text = picks[0]
+    assert "\nlane: any\n" in text and "\nlane: hamster\n" not in text
+
+# merged from test_subq_pin_box_1229.py
+"""A brief pinned to lane subq (keep_pins always) must run on subq, not on another lane, box or host."""
+import os as _subqpinbox1229_os
+import time as _subqpinbox1229_time
+
+from conftest import commit, git as _subqpinbox1229_git, lane as _subqpinbox1229_lane, mkrepo as _subqpinbox1229_mkrepo
+
+
+def _stack(swarm_stack, tmp_path):
+    repos = {"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "pub")],
+             "safe": [], "private": [], "shared_dirs": []}
+    st = swarm_stack({
+        "subq": _subqpinbox1229_lane(tool="subq", model=None, gateway="subq", privacy="public", cap=1, only="rv", keep_pins="always"),
+        "prime": _subqpinbox1229_lane(model="test/prime", gateway="prime", cap=1),
+    }, repos=repos)
+    r = st.load("run")
+    return st, r
+
+
+def test_pinned_subq_rv_sandbox_brief_stays_on_subq(swarm_stack, monkeypatch, tmp_path):
+    st, r = _stack(swarm_stack, tmp_path)
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "devin_ok", lambda _subqpinbox1229_lane=None: True)
+    monkeypatch.setattr(r, "box_available", lambda: True)
+    repo = _subqpinbox1229_mkrepo(tmp_path / "pub")
+    base = _subqpinbox1229_git(repo, "rev-parse", "HEAD").strip()
+    sha = commit(repo, "change", _subqpinbox1229_time.time())
+    f = st.root / "queue" / "rv-subq-delegate-1229.md"
+    f.write_text(f"cwd: {repo}\nlane: subq\nwhere: sandbox\nrun: boxrun . true\ncommits {base[:12]}..HEAD\nReview the branch.\n")
+    _subqpinbox1229_os.utime(f, (_subqpinbox1229_time.time() - 60,) * 2)
+    assert r.take("prime") is None, "keep_pins always: another lane must not take the pinned sandbox review"
+    import swarm.core.claim as _c
+    task = r.take("subq")
+    assert task and task["id"] == "rv-subq-delegate-1229", "the pinned lane takes it (host when the box cannot)"
+
+
+def test_pinned_subq_sandbox_brief_runs_on_host_when_box_cannot_take_it(swarm_stack, monkeypatch, tmp_path):
+    st, r = _stack(swarm_stack, tmp_path)
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "box_available", lambda: False)
+    monkeypatch.setattr(r, "sandbox_once", lambda *a, **k: (_ for _ in ()).throw(AssertionError("box must not run a blocked lane")))
+    repo = _subqpinbox1229_mkrepo(tmp_path / "pub")
+    base = _subqpinbox1229_git(repo, "rev-parse", "HEAD").strip()
+    commit(repo, "change", _subqpinbox1229_time.time())
+    tree = (str(repo), str(repo), "main", base)
+    f = st.root / "queue" / "rv-subq-sample-repo-1229.md"
+    f.write_text(f"cwd: {repo}\nlane: subq\nwhere: sandbox\nrun: boxrun . true\ncommits {base[:12]}..HEAD\nReview the branch.\n")
+    _subqpinbox1229_os.utime(f, (_subqpinbox1229_time.time() - 60,) * 2)
+    assert r.take("prime") is None, "keep_pins always: another lane must not take the pinned sandbox review"
+    task = r.take("subq")
+    assert task and task["id"] == "rv-subq-sample-repo-1229", "the pinned lane takes it"
+    assert "no box support" in r.box_block_reason("subq")
+    assert r.sandbox_run("subq", task, tree, str(repo)) is None, "a lane that cannot use a box runs the pinned brief on host"
+
+
+def test_pinned_subq_rv_host_brief_stays_on_subq(swarm_stack, monkeypatch, tmp_path):
+    st, r = _stack(swarm_stack, tmp_path)
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "devin_ok", lambda _subqpinbox1229_lane=None: True)
+    repo = _subqpinbox1229_mkrepo(tmp_path / "pub")
+    base = _subqpinbox1229_git(repo, "rev-parse", "HEAD").strip()
+    sha = commit(repo, "change", _subqpinbox1229_time.time())
+    f = st.root / "queue" / "rv-rows-verify-subq-1229.md"
+    f.write_text(f"cwd: {repo}\nlane: subq\ncommits {base[:12]}..HEAD\nReview the rows.\n")
+    _subqpinbox1229_os.utime(f, (_subqpinbox1229_time.time() - 60,) * 2)
+    assert r.take("prime") is None, "keep_pins always: another lane must not take the pinned review"
+    task = r.take("subq")
+    assert task and task["id"] == "rv-rows-verify-subq-1229", "the pinned lane takes it"
+
+
+def test_pinned_subq_review_stays_off_another_subq_lane(swarm_stack, monkeypatch, tmp_path):
+    repos = {"workspace": str(tmp_path / "workspace"), "public": [str(tmp_path / "pub")],
+             "safe": [], "private": [], "shared_dirs": []}
+    st = swarm_stack({
+        "subq": _subqpinbox1229_lane(tool="subq", model="test/subq", gateway="subq", privacy="public", cap=1, only="rv", keep_pins="always"),
+        "subq2": _subqpinbox1229_lane(tool="subq", model="test/subq2", gateway="subq2", privacy="public", cap=1, only="rv"),
+    }, repos=repos)
+    r = st.load("run")
+    monkeypatch.setattr(r, "host_hold", lambda l: False)
+    monkeypatch.setattr(r, "host_full", lambda: False)
+    monkeypatch.setattr(r, "draining", lambda root=None: "")
+    monkeypatch.setattr(r, "devin_ok", lambda _subqpinbox1229_lane=None: True)
+    repo = _subqpinbox1229_mkrepo(tmp_path / "pub")
+    base = _subqpinbox1229_git(repo, "rev-parse", "HEAD").strip()
+    commit(repo, "change", _subqpinbox1229_time.time())
+    f = st.root / "queue" / "rv-subq-delegate-1229.md"
+    f.write_text(f"cwd: {repo}\nlane: subq\ncommits {base[:12]}..HEAD\nReview the branch.\n")
+    _subqpinbox1229_os.utime(f, (_subqpinbox1229_time.time() - 60,) * 2)
+    assert r.take("subq2") is None, "keep_pins always: another subq lane must not take the pinned review"
+    task = r.take("subq")
+    assert task and task["id"] == "rv-subq-delegate-1229", "the pinned lane takes it"
+
+# merged from test_hostpins_fp_1231.py
+"""FX-973 hostpin false positives: mention-only paths and words, a repo the mirror holds branch-for-branch, and read-only scans."""
+import pathlib as _hostpinsfp1231_pathlib, subprocess as _hostpinsfp1231_subprocess, sys as _hostpinsfp1231_sys
+
+import pytest as _hostpinsfp1231_pytest
+
+from swarm.boxes import mirror, pins
+
+
+def _hostpinsfp1231_git(_hostpinsfp1231_repo, *a):
+    return _hostpinsfp1231_subprocess.run(["git", "-C", str(_hostpinsfp1231_repo), "-c", "user.name=t", "-c", "user.email=t@t", *a], capture_output=True, text=True, check=True).stdout.strip()
+
+
+@_hostpinsfp1231_pytest.fixture
+def _hostpinsfp1231_repo(swarm_stack, tmp_path, monkeypatch):
+    home = tmp_path / "home"; r_dir = home / "repo"; r_dir.mkdir(parents=True); monkeypatch.setenv("HOME", str(home))
+    st = swarm_stack({})
+    run_mod = st.load("run")
+    pins.configure(run_mod)
+    _hostpinsfp1231_git(r_dir, "init", "-q", "-b", "main"); (r_dir / "f").write_text("x"); _hostpinsfp1231_git(r_dir, "add", "f"); _hostpinsfp1231_git(r_dir, "commit", "-qm", "i")
+    return r_dir, run_mod
+
+
+def host(run, tid, cwd, body, opts=None):
+    r = run.host_only_reason(tid, opts or {}, str(cwd), body)
+    return None if r is None else r["kind"]
+
+
+def test_a_read_prohibition_does_not_pin_a_host_path(_hostpinsfp1231_repo):
+    r_dir, run = _hostpinsfp1231_repo
+    assert host(run, "fix-1", r_dir, "Do not read /etc/hosts; fix f.\n") is None
+    assert host(run, "fix-1", r_dir, "Read /etc/hosts; fix f.\n") is None, "/etc is on every box: a read mention is not a pin"
+    assert host(run, "fix-1", r_dir, "Do not read /usr/bin/env; fix f.\n") is None
+
+
+def test_a_path_only_mentioned_incidentally_does_not_pin_a_read_only_scan(_hostpinsfp1231_repo):
+    r_dir, run = _hostpinsfp1231_repo
+    assert host(run, "rv-1", r_dir, "Review f; see also ~/other-repo.\n") is None, "an incidental home path mention is no need"
+    assert host(run, "rv-1", r_dir, "Review f; Write ~/reports/rv.md.\n") == "writes a host path", "a read-only review's written report stays on the host"
+    assert host(run, "rv-1", r_dir, "Review f; Read ~/secrets/k.md.\n") in ("writes a host path", "brief names host path"), "a read need of a host path stays on the host"
+    (_hostpinsfp1231_pathlib.Path.home() / "secrets").mkdir(exist_ok=True)
+    (_hostpinsfp1231_pathlib.Path.home() / "secrets" / "k.md").write_text("s")
+    assert host(run, "rv-1", r_dir, "Review f; read ~/secrets/k.md fully.\n") in ("writes a host path", "brief names host path"), "an existing secret the scan reads stays pinned"
+    assert host(run, "rv-1", r_dir, "Review f; Do not read ~/secrets/k.md.\n") is None, "a read prohibition unpins even a secret"
+
+
+def test_a_ref_reading_scan_unpins_when_the_mirror_holds_every_branch(_hostpinsfp1231_repo, monkeypatch):
+    r_dir, run = _hostpinsfp1231_repo
+    pf = _hostpinsfp1231_sys.modules.get("swarm.boxes.pins") or pins
+    mf = _hostpinsfp1231_sys.modules.get("swarm.boxes.mirror") or mirror
+    home = r_dir.parent
+    sha = _hostpinsfp1231_git(r_dir, "rev-parse", "HEAD")
+    rel = str(r_dir.relative_to(home))
+
+    def fake_git(top, *a, **k):
+        if "refs/heads" in a: return f"{sha} main\n"
+        return ""
+    monkeypatch.setattr(mf, "manifest", lambda ssh: {"repos": {rel: {"head": sha, "refs": {"main": sha}}}})
+    monkeypatch.setattr(run, "git", fake_git)
+    assert host(run, "hunt-refs-20261231", r_dir, "Run git for-each-ref and report.\n") is None
+    assert host(run, "fix-1", r_dir, "Run git for-each-ref and report.\n") == "brief reads all refs", "a build brief keeps the ref pin"
+    _hostpinsfp1231_git(r_dir, "tag", "v1")
+
+    def fake_tag(top, *a, **k):
+        if "refs/heads" in a: return f"{sha} main\n"
+        if "refs/tags" in a: return "refs/tags/v1\n"
+        return ""
+    monkeypatch.setattr(run, "git", fake_tag)
+    assert host(run, "hunt-tags-20261231", r_dir, "Run git for-each-ref and report.\n") == "brief reads all refs", "tags the mirror does not hold keep the pin"
+    monkeypatch.setattr(run, "git", fake_git)
+    assert host(run, "hunt-refs-20261231", r_dir, "git stash list check.\n") == "brief reads all refs", "stash reads keep the pin"

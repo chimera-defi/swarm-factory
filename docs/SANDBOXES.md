@@ -115,6 +115,8 @@ is the brief's `timeout:` header, else the lane's `time_limit_s` (for a `where: 
 on the command line, and no host folder is mounted into the container. The container shares the host kernel;
 it is not a virtual machine. Its network is the runtime's default container network.
 
+Live proof (Docker 29.1.3, 12-31, image built with `docker build -t swarm-sandbox:latest -f examples/docker/Dockerfile examples/docker`): one job through the provider end to end — `open` created `swarm-live-...-<hex>`, `drs` ran commands (marker text `<<<X>>>` returned between the marks, else stdout+stderr), `put`/`get` round-tripped raw bytes and a local file, `delete` removed the container mid-exec (the running command died rc=137, later `drs` said `No such container`), a `timeout` returned `(124, "container command timed out after Ns")` and force-removed the container, and `docker ps -a` was empty afterwards. `docker inspect` on a live box showed the limits took effect: `PidsLimit 512, Memory 4294967296, NanoCpus 2000000000, CapDrop ["ALL"], SecurityOpt no-new-privileges, AutoRemove true`, workdir `/workspace`, user `sandbox`. A secret in the job env reached the runtime through the env-file: `drs(did, "echo SECRET_IS:$JOB_SECRET", env={"JOB_SECRET": "env-file-value-123"})` printed `SECRET_IS:env-file-value-123`; the temp 0600 env-file was deleted before the call returned (hermetic tests pin that no argv ever carries the value).
+
 ### Your own server (SSH)
 
 The server needs the root helper `/usr/local/sbin/jobctl`. [examples/ssh-server](../examples/ssh-server/README.md)

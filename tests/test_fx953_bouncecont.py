@@ -1,4 +1,4 @@
-"""ASKS 953: a repeat bounce of the same base id and reason stops waking the submitter; an unchanged bounced brief is not continued."""
+"""a repeat bounce of the same base id and reason stops waking the submitter; an unchanged bounced brief is not continued."""
 import pathlib
 import time
 

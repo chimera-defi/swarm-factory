@@ -1,5 +1,5 @@
 """Merge-train test running: pick a command for a branch, run it on the host or in an Agent37 box, batch ready branches into one stack, and keep the tested rows in train.json current. swarm.app injects the names this one may not import and forwards every moved name back."""
-import contextlib, shlex
+import concurrent.futures, contextlib, shlex, tempfile
 import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.core import history
@@ -295,10 +295,12 @@ def _narrow(cmd, files):
     """The stack's pytest command with its `tests` directory argument swapped for the named files, or None when it has no such argument."""
     return cmd.replace(" tests ", " " + " ".join(shlex.quote(f) for f in files) + " ", 1) if files and " tests " in cmd else None
 
-def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext, req_file="", untested_sources=None):
+def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, conflicts=None, unlocked=contextlib.nullcontext, req_file="", untested_sources=None, run_tests=None, workers=1):
     """Merge READY branches into one stack and test it once; a red stack is halved to its longest green start.
     Returns (branches in stack order, {tree of each: whether a test ran on that very tree}); a branch outside it, or whose tree differs later, gets its own test.
-    Review fix commits are applied before the test, so a branch whose tree a review changed stacks instead of waiting for its own run."""
+    Review fix commits are applied before the test, so a branch whose tree a review changed stacks instead of waiting for its own run.
+    With workers > 1 a red stack's branches are tested on their own trees side by side, then the green ones as one stack in order."""
+    run_tests = run_tests or _run_tests
     stack, ran, base = [], set(), _git(repo, "rev-parse", main)
     if limit < 2 or len(ready) < 2 or _WORKTREE(repo, wt, base): return [], {}
     size = st.setdefault("stack_max", {})   # repo -> stack size: halved when a stack's test gave no answer (timeout), doubled when it passed whole
@@ -308,6 +310,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         reviews = _review_branches(repo, root, job_tid)
         if reviews and _take_review_commits(repo, wt, reviews, ref, main, branch, _review_refs(repo, root, job_tid)): return False
         return not req_file or not _dedupe_requirements(wt, repo, req_file, ref) or _run(wt, "commit", "-qam", f"Keep one row per requirement in {req_file}")[0] == 0
+    meta = []
     for branch, job_tid, _, _ in ready:
         if len(stack) >= limit: break   # skip branches that conflict with main or the stack; later clean ones still fill it
         v = st["branches"].get(branch, {})
@@ -328,24 +331,111 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
             _run(wt, "reset", "-q", "--hard", prev); continue
         head = _git(wt, "rev-parse", "HEAD")
         stack.append((branch, head, _tests_for(repo, wt, prev, head, tests, name)))   # each step's own command: one without tests keeps its syntax check
+        meta.append((branch, job_tid, ref))
     red = []   # the test files the last red run named: a probe reruns those first, and a red one costs no full run
+    def run_probe(worktree, cmd, red0):
+        narrow = _narrow(cmd, red0)
+        ok, tail = run_tests(narrow, worktree) if narrow else (None, "")
+        if ok is False and not tail.startswith("timeout") and not _red_files(tail): ok, tail = (None, "")   # a narrow that names no test file is not a verdict (a named file is missing here): the full suite decides
+        if ok is not False or tail.startswith("timeout"): ok, tail = run_tests(cmd, worktree)   # a named file still red refuses the probe; else the full suite decides
+        return ok, tail
     def test(n):
         if _run(wt, "checkout", "-q", "--detach", stack[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None
         cmd = " && ".join(dict.fromkeys(c for _, _, c in stack[:n]))
         with unlocked():
-            narrow = _narrow(cmd, red)
-            ok, tail = _run_tests(narrow, wt) if narrow else (None, "")
-            if ok is False and not tail.startswith("timeout") and not _red_files(tail): ok, tail = (None, "")   # a narrow that names no test file is not a verdict (a named file is missing here): the full suite decides
-            if ok is not False or tail.startswith("timeout"): ok, tail = _run_tests(cmd, wt)   # a named file still red refuses the probe; else the full suite decides
+            ok, tail = run_probe(wt, cmd, red)
         if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != stack[n - 1][1]: return None   # no answer, or the command moved off what it tested
         if ok: ran.add(_git(repo, "rev-parse", f"{stack[n - 1][1]}^{{tree}}"))
         else: red[:] = _red_files(tail)
         return ok
+    def side_by_side(jobs):
+        """Test each (head, cmd) on its own detached worktree at the same time; returns [(ok, tail)] in order."""
+        parent = pathlib.Path(wt).parent; parent.mkdir(parents=True, exist_ok=True)
+        dirs = []
+        for i, (head, cmd) in enumerate(jobs):
+            d = pathlib.Path(tempfile.mkdtemp(prefix=f".{pathlib.Path(wt).name}-probe-{i}-", dir=str(parent))) / "wt"
+            if _run(repo, "worktree", "add", "-q", "--detach", str(d), head)[0]:
+                shutil.rmtree(d.parent, ignore_errors=True); dirs.append(None)
+            else: dirs.append(d)
+        from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL as ttl_cv
+        pid, ttl = _PASS_GIT_ID.get(), ttl_cv.get()
+        def one(i):
+            if dirs[i] is None: return None, ""
+            if pid is not None and ttl:
+                _PASS_GIT_ID.set(pid); ttl_cv.set(ttl)
+            head, cmd = jobs[i]
+            if _git(dirs[i], "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
+                return None, ""
+            ok, tail = run_probe(dirs[i], cmd, red0_copy)
+            if _git(dirs[i], "rev-parse", "HEAD") != head: return None, "the test command moved HEAD"
+            return ok, tail
+        red0_copy = list(red)
+        try:
+            with unlocked():
+                with concurrent.futures.ThreadPoolExecutor(max(1, min(workers, len(jobs)))) as pool:
+                    results = list(pool.map(one, range(len(jobs))))
+        finally:
+            for d in dirs:
+                if d is not None:
+                    _run(repo, "worktree", "remove", "--force", str(d))
+                    shutil.rmtree(d.parent, ignore_errors=True)
+        return results
+    def parallel_red():
+        """A red stack with workers > 1: test every member on its own tree side by side, then the green ones as one stack in order."""
+        def build(pairs, cumulative=True):
+            out = []
+            _run(wt, "checkout", "-q", "--detach", base)
+            for branch, job_tid, ref in pairs:
+                if not cumulative: _run(wt, "checkout", "-q", "--detach", base)
+                prev = _git(wt, "rev-parse", "HEAD")
+                if _run(wt, "merge", "--no-ff", "-q", "-m", f"stack {branch}", ref)[0]:
+                    _run(wt, "merge", "--abort"); break
+                if not fixes(branch, job_tid, ref):
+                    _run(wt, "reset", "-q", "--hard", prev); break
+                head = _git(wt, "rev-parse", "HEAD")
+                out.append((branch, head, _tests_for(repo, wt, prev, head, tests, name), (job_tid, ref)))
+            _run(wt, "checkout", "-q", "--detach", base)
+            return out
+        solo = build(meta, cumulative=False)
+        if not solo: return [], {}
+        results = side_by_side([(h, c) for _, h, c, _ in solo])
+        green = [(b, t, r) for (b, h, c, (t, r)), (ok, _) in zip(solo, results) if ok is True]
+        if not green: return [], {}
+        combined = build(green)
+        if not combined: return [], {}
+        def trees(sl, last):
+            lt = _git(repo, "rev-parse", f"{last}^{{tree}}")
+            return {t: t == lt for _, h, _, _ in sl if (t := _git(repo, "rev-parse", f"{h}^{{tree}}"))}
+        ok, tail = test_against(combined, len(combined))
+        if ok is True:
+            return [b for b, _, _, _ in combined], trees(combined, combined[-1][1])
+        if ok is None: return [], {}
+        red[:] = _red_files(tail)
+        good, bad, n = 0, len(combined), len(combined) // 2
+        while bad - good > 1 and time.monotonic() < deadline:
+            ok2, tail2 = test_against(combined, n)
+            if ok2 is None: break
+            if ok2: good = n
+            else: bad = n; red[:] = _red_files(tail2)
+            n = (good + bad) // 2
+        if good: return [b for b, _, _, _ in combined[:good]], trees(combined[:good], combined[good - 1][1])
+        return [], {}
+    def test_against(sl, n):
+        if _run(wt, "checkout", "-q", "--detach", sl[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None, ""
+        cmd = " && ".join(dict.fromkeys(c for _, _, c, *_ in sl[:n]))
+        with unlocked():
+            ok, tail = run_probe(wt, cmd, red)
+        if ok is None or not ok and tail.startswith("timeout") or _git(wt, "rev-parse", "HEAD") != sl[n - 1][1]: return None, tail
+        return ok, tail
     good, bad, n = 0, len(stack) + 1, len(stack)
     while len(stack) > 1 and bad - good > 1 and (n == len(stack) or time.monotonic() < deadline):
         ok = test(n)
         if ok is None or ok and n == len(stack): size[name] = max(2, len(stack) * 2 if ok else len(stack) // 2)
         if ok is None: break
+        if not ok and n == len(stack) and workers > 1 and time.monotonic() < deadline:
+            branches, trees = parallel_red()
+            if branches: return branches, trees
+            good = 0; break
         good, bad = (n, bad) if ok else (good, n); n = (good + bad) // 2
     _run(wt, "checkout", "-q", "--detach", base)
     return [b for b, _, _ in stack[:good]], {t: t in ran for _, h, _ in stack[:good] if (t := _git(repo, "rev-parse", f"{h}^{{tree}}"))}

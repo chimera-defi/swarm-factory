@@ -2,19 +2,24 @@
 
 The event log (`job_events`) is the total order; `job_state`, `landing_state` and
 `drops` are projections updated in the same short write transaction as their event.
-This module is standalone: no existing caller imports it yet.
+Dropped-branch writes go through `append_dropped`: the store records the drop
+first, then the old `dropped.tsv` file is still appended for readers.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sqlite3
+import threading
 import time
 from urllib.parse import quote
 
-from . import history as _history
+from . import status_line as _status
+from .landing.state import successor_id
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_events (
@@ -92,6 +97,101 @@ def open_store(path, readonly: bool = False) -> sqlite3.Connection:
     con.execute("PRAGMA synchronous=FULL")
     ensure_schema(con)
     return con
+
+
+def store_path(root) -> pathlib.Path:
+    """Path of the state store database under a state root."""
+    return pathlib.Path(root) / "state.sqlite"
+
+
+def _drop_rows(root):
+    """Non-blank, non-comment dropped.tsv rows as (branch, why, successor)."""
+    try:
+        lines = (pathlib.Path(root) / "dropped.tsv").read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    out = []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        cells = (line.split("\t") + ["", "", ""])[:3]
+        out.append(tuple(c.strip() for c in cells))
+    return out
+
+
+def _drop_key(index: int, branch: str, why: str, successor: str) -> str:
+    digest = hashlib.sha1(f"{why}\0{successor}".encode("utf-8", "replace")).hexdigest()[:20]
+    return f"drop:{index}:{branch}:{digest}"
+
+
+def migrate_dropped(con: sqlite3.Connection, root) -> int:
+    """Idempotently import existing dropped.tsv rows into the drops projection."""
+    rows = _drop_rows(root)
+    existing = {r[0] for r in con.execute(
+        "SELECT idempotency_key FROM job_events WHERE idempotency_key IS NOT NULL")}
+    inserted = 0
+    for i, (branch, why, successor) in enumerate(rows):
+        if not branch or branch == "-":
+            continue
+        key = _drop_key(i, branch, why, successor)
+        if key in existing:
+            continue
+        payload = {"legacy": "drop", "branch": branch, "why": why, "successor": successor}
+        _, new = _emit(con, "-", "baseline.drop", payload=payload, idempotency_key=key)
+        inserted += int(new)
+        existing.add(key)
+    return inserted
+
+
+def open_root(root, readonly: bool = False) -> sqlite3.Connection:
+    """Open the store under `root`; a writable open migrates existing dropped.tsv rows first."""
+    con = open_store(store_path(root), readonly=readonly)
+    if not readonly:
+        try:
+            migrate_dropped(con, root)
+        except Exception:
+            con.close()
+            raise
+    return con
+
+
+_THREAD = threading.local()
+
+
+def _thread_store(root) -> sqlite3.Connection:
+    """One writable connection per thread and store file: appends pay one commit, not an open and a checkpoint."""
+    conns = _THREAD.__dict__.setdefault("conns", {})
+    path = str(store_path(root))
+    if path not in conns:
+        conns[path] = open_store(path)
+    return conns[path]
+
+
+def append_dropped(root, branches, why, successor=None):
+    """Record dropped branches in the store, then append the same rows to dropped.tsv."""
+    root, branches = pathlib.Path(root), [str(b) for b in branches if b] or ["-"]
+    succ = successor_id(why) if successor is None else str(successor or "")
+    clean = lambda x: re.sub(r"\s+", " ", str(x)).strip()
+    rows = [(clean(br), clean(why), clean(succ)) for br in branches]
+    lines = "".join("\t".join(row) + "\n" for row in rows)
+    parent = os.path.dirname(os.path.abspath(root / "dropped.tsv"))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(root / "dropped.tsv", "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            start = len(_drop_rows(root))
+            con = _thread_store(root)
+            migrate_dropped(con, root)
+            for j, (branch, clean_why, clean_succ) in enumerate(rows):
+                payload = {"branch": branch, "why": clean_why, "successor": clean_succ}
+                emit_event(con, "-", "drop", payload=payload,
+                           idempotency_key=_drop_key(start + j, branch, clean_why, clean_succ))
+            f.write(lines)
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def _json_payload(payload) -> str:
@@ -282,6 +382,19 @@ def _brief_lane(path: pathlib.Path) -> str:
     return ""
 
 
+def _latest_status(path):
+    try:
+        text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    out = {}
+    for line in text.splitlines():
+        row = _status.parse_line(line)
+        if row is not None:
+            out[row.job_id] = row
+    return out
+
+
 def import_baseline(con: sqlite3.Connection, root) -> dict:
     """Idempotently import current job, drop and brief-location state from `root`.
 
@@ -292,8 +405,8 @@ def import_baseline(con: sqlite3.Connection, root) -> dict:
     inserted = {"status": 0, "drops": 0, "briefs": 0}
     seen_jobs: dict[str, dict] = {}
 
-    status_path = _history.status_file(root)
-    latest = _history.latest_by_id(status_path)
+    status_path = _status.status_file(root)
+    latest = _latest_status(status_path)
     for job_id in sorted(latest):
         row = latest[job_id]
         if not job_id or job_id == "-":
@@ -310,29 +423,7 @@ def import_baseline(con: sqlite3.Connection, root) -> dict:
         inserted["status"] += int(new)
         seen_jobs[job_id] = {"lane": row.lane or "", "status": row.status}
 
-    dropped_path = root / "dropped.tsv"
-    drops: dict[str, dict] = {}
-    try:
-        lines = dropped_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        cells = (line.split("\t") + ["", "", ""])[:3]
-        branch, why, successor = (c.strip() for c in cells)
-        if branch and branch != "-":
-            drops[branch] = {"why": why, "successor": successor}
-    for branch in sorted(drops):
-        rec = drops[branch]
-        payload = {"legacy": "drop", "branch": branch, "why": rec["why"],
-                   "successor": rec["successor"]}
-        drop_key = "baseline:drop:" + branch + ":" + hashlib.sha1(
-            f"{rec['why']}\0{rec['successor']}".encode("utf-8", "replace")
-        ).hexdigest()[:20]
-        _, new = _emit(con, "-", "baseline.drop", payload=payload,
-                       idempotency_key=drop_key)
-        inserted["drops"] += int(new)
+    inserted["drops"] += migrate_dropped(con, root)
 
     for place in ("queue", "taken", "done"):
         folder = root / place

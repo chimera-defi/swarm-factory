@@ -453,7 +453,7 @@ def test_a_review_whose_landhost_worktree_is_gone_reads_commit_from_job_brief_re
     st = swarm_stack({"free": lane()})
     run = st.load("run")
     repo, base, head = _repo_with_change(tmp_path)
-    landhost = "landhost-chimericlabs-llc-202612300149"
+    landhost = "landhost-example-org-202612300149"
     gone = st.root / "work" / landhost
     (st.root / "done").mkdir(exist_ok=True)
     (st.root / "done" / f"{landhost}.md").write_text(f"cwd: {repo}\nlane: commandcode\nrepo: {repo}\nLand it.\n")

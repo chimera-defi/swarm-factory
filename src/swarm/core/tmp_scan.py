@@ -2,6 +2,7 @@
 import os
 import stat
 import subprocess
+import time
 
 MAX_BYTES = 50 * 1024 * 1024
 
@@ -74,6 +75,7 @@ def inspect_entry(path, info, kind, cut):
         def scan(root):
             """Scan in os.walk's top-down order. Once a non-unsigned tree is known recent, only repo guards still matter."""
             nonlocal newest, size, label, recent, result, result_size
+            future = time.time() + 86400   # a test fixture's far-future mtime is not use
             dirs, files, entries = _entries(root)
             if root == path and not dirs and not files:
                 label = "tmp empty"
@@ -83,12 +85,13 @@ def inspect_entry(path, info, kind, cut):
                 return True
             for entry, is_dir in [x for x in entries if x[1]] + [x for x in entries if not x[1]]:
                 item = entry.stat(follow_symlinks=False)
-                newest = item.st_mtime if newest is None else max(newest, item.st_mtime)
+                used = item.st_mtime if item.st_mtime <= future else 0.0
+                newest = used if newest is None else max(newest, used)
                 if not stat.S_ISDIR(item.st_mode): size += item.st_size
                 if unsigned and size > MAX_BYTES:
                     result, result_size = "tmp over 50 MB", size
                     return True
-                if item.st_mtime >= cut:
+                if used >= cut:
                     if kind == "own":
                         result = "tmp recent"
                         return True

@@ -194,7 +194,7 @@ assert run is m and m.active["fw"] == 3 and m.pools._run is m
 """
     routing = write_routing(tmp_path / "routing.json", _state())
     repo = REPO
-    env = {**os.environ, "SWARM_TEST": "1", "SWARM_ROUTING": str(routing), "SWARM_ROOT": str(tmp_path), "PYTHONPATH": str(repo)}
+    env = {**os.environ, "SWARM_TEST": "1", "SWARM_ROUTING": str(routing), "SWARM_ROOT": str(tmp_path), "PYTHONPATH": str(REPO / "src")}
     r = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr[-800:]
 

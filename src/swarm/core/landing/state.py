@@ -576,16 +576,3 @@ def dropped_branches(root):
     return out
 
 
-def append_dropped(root, branches, why, successor=None):
-    root, branches = pathlib.Path(root), [str(b) for b in branches if b] or ["-"]
-    succ = successor_id(why) if successor is None else str(successor or "")
-    clean = lambda x: re.sub(r"\s+", " ", str(x)).strip()
-    lines = "".join("\t".join((clean(br), clean(why), clean(succ))) + "\n" for br in branches)
-    parent = os.path.dirname(os.path.abspath(root / "dropped.tsv"))
-    if parent: os.makedirs(parent, exist_ok=True)
-    with open(root / "dropped.tsv", "a", encoding="utf-8") as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try: f.write(lines); f.flush()
-        finally: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-

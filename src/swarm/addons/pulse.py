@@ -2,22 +2,144 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
+import sqlite3
 import datetime as dt
 import json
 import os
 import pathlib
 import re
+import select
 import sys
 import subprocess
+import time
 from swarm.boxes import providers
 from swarm.core import history as sr
 from swarm.core import release, settings, tools as _tools, telemetry_views as _tv
+from swarm.core.config import git_process
 from swarm.core.landing.restack import _active_holds, _branch_aliases
+from swarm.core.landing.state import read_cache as _read_cache
 
 from .reports import PLAN_PERIOD_DAYS, PULSE, UTC, columns, flat_lane, fmt_tokens, iso_minute, job_cost_rollup, median, month_day_time, parse_day, parse_ts, plan_cost, plan_renewal, quota_report_rows, quota_row, row, rows, scalar, study_lines
 from .unlanded import done_unlanded, done_unlanded_line
 from .weekly import weekly_lines, weekly_trend
+from .daily import _merged_lines
+
+# ---- ASKS 1220 ratios: tokens (cache reads included) per landed job, per commit, per good source line
+GOOD_SKIP_DIR = re.compile(r"(^|/)(vendor|node_modules|third_party|dist|build|generated|data)/", re.I)
+GOOD_SKIP_FILE = re.compile(r"(\.(lock|csv|tsv|jsonl|db|sqlite|parquet)$|(package|npm|yarn|pnpm|poetry|Cargo|uv|composer|Gem|Pipfile)[-.]lock)", re.I)
+def _default_branch(root):
+    return (_git_text(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip() or "main"
+
+
+def _git_text(root, *args):
+    try: r = git_process(root, *args, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired): return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def _good_file(path):
+    """True when an added line of this path counts as a good source line: not generated, vendored, data or lock."""
+    if GOOD_SKIP_DIR.search("/" + str(path).replace("\\", "/")): return False
+    if GOOD_SKIP_FILE.search(str(path)): return False
+    return True
+
+
+_LOG_HEAD = re.compile(r"(?m)^(?=\x01[0-9a-f]{40,64} \d+$)")
+_HEAD_LINE = re.compile(r"\x01([0-9a-f]{40,64}) (\d+)$")
+
+
+def good_lines(root, now, days=8):
+    """{UTC day: good source lines} added on the default branch's no-merge commits in the window and still present 24 h later;
+    a day younger than 24 h cannot be checked yet and is left out. A fixed number of git calls, however long the history."""
+    branch = _default_branch(root)
+    since = f"--since={(now - dt.timedelta(days=days)).strftime('%Y-%m-%dT00:00Z')}"
+    every = _git_text(root, "log", "--format=%ct %H", since, branch, "--")
+    if every is None: return None, set()
+    entries = [(int(ct), sha) for ct, sha in (ln.split() for ln in every.splitlines() if ln)]
+    tips = sorted(reversed(entries), key=lambda x: x[0])
+    times = [ct for ct, _ in tips]
+    per, partial, added = {}, set(), []   # added: (day, "tip:path", line)
+    proc = subprocess.Popen(["git", "-C", str(root), "log", "--no-merges", "-p", "-U0", "--no-color", "--no-ext-diff", "--format=\x01%H %ct", since, branch, "--"], stdout=subprocess.PIPE)
+    try:
+        block, head, started = [], None, False
+        def flush():
+            nonlocal block, head
+            if not started or head is None: block, head = [], None; return
+            lines = block
+            h = head.split()
+            if len(h) < 2: block, head = [], None; return
+            ct = int(h[1])
+            day = dt.datetime.fromtimestamp(ct, UTC).strftime("%Y-%m-%d")
+            per.setdefault(day, 0)
+            if ct + 86400 > now.timestamp():
+                partial.add(day)
+            else:
+                tip = tips[bisect.bisect_right(times, ct + 86400) - 1][1]
+                path, hunk, renamed = None, False, False
+                for l in lines:
+                    if l.startswith("diff --git "): path, hunk, renamed = None, False, False
+                    elif l.startswith("rename from"): renamed = True
+                    elif l.startswith("@@"): hunk = True
+                    elif not hunk and not renamed and l.startswith("+++ b/"): path = l[6:].rstrip("\t") if _good_file(l[6:].rstrip("\t")) else None
+                    elif hunk and path and l.startswith("+") and not l.startswith("+++") and l[1:].rstrip("\r"):
+                        added.append((day, f"{tip}:{path}", l[1:].rstrip("\r")))
+            block, head = [], None
+        deadline = time.monotonic() + 60
+        buf = b""
+        fd = proc.stdout.fileno()
+        while True:
+            while b"\n" not in buf:
+                if time.monotonic() > deadline: raise subprocess.TimeoutExpired("git log", 60)
+                r, _, _ = select.select([fd], [], [], 0.5)
+                if not r:
+                    if proc.poll() is not None: break
+                    continue
+                chunk = os.read(fd, 1 << 16)
+                if not chunk: break
+                buf += chunk
+            if b"\n" not in buf: break
+            raw, buf = buf.split(b"\n", 1)
+            l = raw.decode(errors="replace")
+            if _HEAD_LINE.match(l):
+                flush(); started = True; head = l
+            elif started:
+                block.append(l)
+        flush()
+        rc = proc.wait(timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        proc.kill(); proc.wait(); return None, set()
+    finally:
+        if proc.poll() is None: proc.kill()
+    if rc != 0: return None, set()
+    present = _lines_of(root, sorted({spec for _, spec, _ in added}))
+    if present is None: return None, set()
+    for day, spec, content in added:
+        if content in present.get(spec, ()): per[day] += 1
+    return per, partial
+
+
+def _lines_of(root, specs):
+    """{"commit:path": set of its lines} through two cat-file batches, each distinct blob read once; None when git fails."""
+    def batch(flag, names):
+        try: r = git_process(root, "cat-file", flag, input="".join(n + "\n" for n in names).encode(), timeout=120)
+        except (OSError, subprocess.TimeoutExpired): return None
+        return r.stdout if r.returncode == 0 else None
+    if not specs: return {}
+    checked = batch("--batch-check", specs)
+    if checked is None: return None
+    oids = {spec: p[0] for spec, row in zip(specs, checked.decode(errors="replace").split("\n")) if len(p := row.split()) == 3 and p[1] == "blob"}
+    wanted = sorted(set(oids.values()))
+    data = batch("--batch", wanted)
+    if data is None: return None
+    blobs, at = {}, 0
+    for oid in wanted:
+        eol = data.index(b"\n", at)
+        size = int(data[at:eol].split()[2])
+        blobs[oid] = set(data[eol + 1:eol + 1 + size].decode(errors="replace").splitlines())
+        at = eol + size + 2
+    return {spec: blobs[oid] for spec, oid in oids.items()}
 
 # ---- the known bottlenecks, measured now (swarm pulse); an unreadable figure is None ("?"), never zero
 # key: (label, unit). Your own earlier figures and targets come from pulse.baselines and pulse.targets; a target is "at most" except the ones in BOTTLENECKS_MORE
@@ -628,7 +750,9 @@ def collect(root=None, cfg=None, now=None, hours=24, only=None, load=None, cores
         except Exception: cl = []
         try: weekly = weekly_trend(con, now, root)
         except Exception: weekly = None
-        return dict(weekly=weekly, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores, costs=costs), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
+        try: ratios = ratio_day_rows(con, root, now)
+        except Exception: ratios = None
+        return dict(weekly=weekly, ratios=ratios, undeployed=release.behind(root), unrecorded=unrecorded(con, root, now), slots=slot_stats(con, root, cfg, now), box_table=box_table(con, cfg, now, hours), box_group=box_group_lines(con), now_ts=now.timestamp(), offload=offload_stats(con, root, cfg, now, cores, costs=costs), now=now.strftime("%Y-%m-%d %H:%MZ"), hours=hours, queue=dict(sorted(q.items(), key=lambda kv: (-kv[1], kv[0]))), run=dict(run), cap={k: v.get("cap", 0) for k, v in LC.items()}, load=load if load is not None else os.getloadavg()[0], cores=cores or os.cpu_count() or 1, agent37_balance=box_balance, agent37_boxes=boxes, box_provider=box_provider, quota_report=dict(file=report["file"], read=report["read"], age_h=report["age_h"], stale=report["stale"]), lanes=lanes, brief_types=bts, degradation=deg, routed_less=routed, landing=landing, tidy=dict(gb_freed_today=float(gm[1]) if gm else None, line=tidy), failures=failures, noop_sub=dict(noop_sub), value=value, lane_table=table, model_table=model_table, common_causes=common_causes, study_lines=study, compare=compare_lines(con), claude_top5=cl, claude_total=cltot, claude_lane=any(v.get("tool") == "claude" for v in LC.values()), lane_backlog=(b := PULSE["archive_land"].backlog(root, R=cfg)), backlog_daily=(PULSE["archive_land"].backlog_daily(root, now=now.timestamp() if hasattr(now, "timestamp") else now, R=cfg, write=not dry, counts=(b or {}).get("by_repo")) if hasattr(PULSE["archive_land"], "backlog_daily") else {}), done_unlanded=done_unlanded(root, now, ostate.get("done_unlanded")))
     finally: con.close(); T.ROOT = old
 
 def per_repo_line(daily):
@@ -723,11 +847,76 @@ def status_snap(st, *, env):
     if env.DRY: return "dry: would write PULSE_SNAPSHOT.md"
     try:
         now = dt.datetime.now(dt.timezone.utc)
-        lines = snapshot_lines(root=env.ROOT, cfg=env.sw.load(), now=now)
+        with _read_cache():
+            lines = snapshot_lines(root=env.ROOT, cfg=env.sw.load(), now=now)
         env.put("PULSE_SNAPSHOT.md", "\n".join(lines) + "\n")
     except Exception as e:
         return f"status snapshot failed: {e!r}"
     return ""
+
+def ratio_day_rows(con, root, now):
+    """ASKS 1220: per UTC day and trailing 7 days, tokens (cache reads included) per landed job, per commit and per good source
+    line, for Claude (claude_usage, rebuilt) and for the swarm broken down by model (jobs ended that day). Commit and line counts
+    cover the swarm repo's default branch; landed jobs cover every repo in lands."""
+    days7 = [(now - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
+    cutoff = (now - dt.timedelta(days=7)).strftime("%Y-%m-%dT00:00Z")
+    merged = _merged_lines(root, now, 8) or {}
+    _g = good_lines(root, now, 8) or ({}, set())
+    good, partial = _g[0] or {}, _g[1]
+    commits = {d: (merged.get(d) or [0, 0, 0])[0] for d in days7}
+    goodd = {d: good.get(d) for d in days7}
+    young_days = {d for d in days7 if (now - dt.datetime.fromisoformat(d + "T00:00").replace(tzinfo=UTC)).total_seconds() < 86400}
+    for d in young_days:
+        goodd[d] = None   # younger than 24 h: say so instead of a number
+    landed = collections.defaultdict(lambda: collections.defaultdict(int))
+    for day, m, n in con.execute("SELECT substr(l.ts,1,10), coalesce(j.model_key,j.model_res,j.model,'unknown'), count(*) FROM lands l LEFT JOIN jobs j ON j.id=l.job_row_id WHERE l.outcome IS NULL AND l.ts>=? GROUP BY 1,2", (cutoff,)):
+        landed[day][m] += n
+    toks = collections.defaultdict(lambda: collections.defaultdict(int))
+    for day, m, t in con.execute("SELECT substr(j.ended,1,10), coalesce(j.model_key,j.model_res,j.model,'unknown'), sum(CASE WHEN j.tok_in_fresh IS NOT NULL THEN j.tok_in_fresh WHEN j.where_run IN ('box','agent37') AND coalesce(j.tok_cache_read,j.tok_cache_combined,0)>0 THEN max(0,coalesce(j.tokens_in,0)-coalesce(j.tok_cache_read,j.tok_cache_combined,0)) ELSE coalesce(j.tokens_in,0) END+(coalesce(j.tok_cache_read,j.tok_cache_combined,0)+coalesce(j.tok_cache_write,0))+CASE WHEN j.tok_output IS NOT NULL THEN j.tok_output+coalesce(j.tok_reasoning,0) ELSE coalesce(j.tokens_out,0) END) FROM jobs j WHERE j.ended>=? GROUP BY 1,2", (cutoff,)):
+        toks[day][m] += t
+    claude = collections.defaultdict(lambda: collections.defaultdict(int))
+    try:
+        for day, m, ti, to, cr, cw in con.execute("SELECT day, model, tokens_in, tokens_out, cache_read, cache_write FROM claude_usage WHERE day>=?", (days7[0],)):
+            claude[day][m] += (ti or 0) + (to or 0) + (cr or 0) + (cw or 0)
+    except sqlite3.Error:
+        claude = collections.defaultdict(lambda: collections.defaultdict(int))
+    def cell(v):
+        return "-" if v is None else f"{v / 1000:.0f}k"
+    rows = []
+    all_landed = {d: sum(landed[d].values()) for d in days7}
+    for day in days7:
+        c = sum(claude[day].values())
+        entries = [("claude:all", c)]
+        models = sorted(set(toks[day]) | set(landed[day]))
+        entries += [(f"swarm:{m}", toks[day][m]) for m in models if toks[day][m] or landed[day][m]]
+        if not entries: continue
+        lines = [f"-- day {day}" + (" (part day)" if day == now.strftime("%Y-%m-%d") else "") + " --"]
+        young = day in young_days
+        ld_all = all_landed[day]
+        cm = commits.get(day) or 0
+        gd = goodd.get(day)
+        for label, tok in entries:
+            src, m = label.split(":", 1)
+            ld = ld_all if src == "claude" else landed[day].get(m, 0)
+            gc = "-" if not gd else (cell(tok / gd) + ("~" if day in partial else ""))
+            lines.append(f"  {label:26} landed {ld or '-'} tok/landed {cell(tok / ld) if ld else '-'} tok/commit {cell(tok / cm) if cm else '-'} tok/goodline {'young <24h' if young else gc}")
+        rows.append("\n".join(lines))
+    c7 = sum(sum(claude[d].values()) for d in days7)
+    models7 = sorted({m for d in days7 for m in set(toks[d]) | set(landed[d])})
+    l7all = sum(all_landed[d] for d in days7)
+    cm7 = sum(commits[d] or 0 for d in days7)
+    gdays = [d for d in days7 if goodd.get(d) is not None]
+    g7 = sum(goodd[d] or 0 for d in gdays)
+    young7 = bool(young_days & set(days7))
+    out7 = ["-- trailing 7 days --", f"  claude:all                 landed {l7all or '-'} tok/landed {cell(c7 / l7all) if l7all else '-'} tok/commit {cell(c7 / cm7) if cm7 else '-'} tok/goodline {cell(c7 / g7) if g7 else '-'}{' excl-young' if young7 else ''}"]
+    for m in models7:
+        t7 = sum(toks[d].get(m, 0) for d in days7)
+        l7 = sum(landed[d].get(m, 0) for d in days7)
+        if not t7 and not l7: continue
+        out7.append(f"  swarm:{m:26} landed {l7 or '-'} tok/landed {cell(t7 / l7) if l7 else '-'} tok/commit {cell(t7 / cm7) if cm7 else '-'} tok/goodline {cell(t7 / g7) if g7 else '-'}{' excl-young' if young7 else ''}")
+    head = "-- tokens per landed job | commit | good line (cache reads included; Claude = rebuilt claude_usage, swarm by model; commits/lines: swarm repo default branch, landed jobs: all repos in lands) --"
+    return [head] + rows + out7
+
 
 def render(d):
     T = PULSE["telemetry"]; out = []; o = out.append
@@ -792,6 +981,7 @@ def render(d):
     byc = collections.Counter({c: sum(bl.values()) for c, bl in d["failures"].items()}); byb = collections.Counter({b: sum(bl.get(b, 0) for bl in d["failures"].values()) for b in {k for bl in d["failures"].values() for k in bl}})
     out.append(f"-- failures 24h ({sum(byc.values())}) -- by cause: " + (", ".join(f"{k} {v}" for k, v in byc.most_common()) or "none") + " | by blame: " + (", ".join(f"{k} {v}" for k, v in byb.most_common()) or "none"))
     if d.get("weekly"): out.extend(weekly_lines(d["weekly"]))
+    if d.get("ratios"): out.extend(d["ratios"])
     if d.get("bottlenecks"): out.extend(bottleneck_lines(d["bottlenecks"]))
     if d.get("common_causes"): out += ["-- common causes 7d (short) --", *d["common_causes"]]
     if d.get("noop_sub"): out.append("-- noop sub-causes 24h -- " + ", ".join(f"{k} {v}" for k, v in sorted(d["noop_sub"].items())))
@@ -823,9 +1013,11 @@ def render(d):
 def main(argv=None):
     """swarm pulse: one-screen swarm picture from the telemetry store, METERS.md, provider_costs.tsv and the newest reports/QUOTA_CHROME_*.md."""
     p = argparse.ArgumentParser(prog="swarm pulse", description=main.__doc__); p.add_argument("--json", action="store_true"); p.add_argument("--lane"); p.add_argument("--hours", type=int, default=24)
-    a = p.parse_args(argv); d = collect(hours=max(1, a.hours), only=a.lane)
-    if not a.lane:
-        con = PULSE["telemetry"].open_ro()
-        try: d["bottlenecks"] = measure_bottlenecks(con, dt.datetime.now(dt.timezone.utc), PULSE["ROOT"], unmerged=(d["lane_backlog"] or {}).get("unmerged"), quota_age=d["quota_report"]["age_h"], telemetry_age=d["offload"]["age_min"])
-        finally: con.close()
+    a = p.parse_args(argv)
+    with _read_cache():
+        d = collect(hours=max(1, a.hours), only=a.lane)
+        if not a.lane:
+            con = PULSE["telemetry"].open_ro()
+            try: d["bottlenecks"] = measure_bottlenecks(con, dt.datetime.now(dt.timezone.utc), PULSE["ROOT"], unmerged=(d["lane_backlog"] or {}).get("unmerged"), quota_age=d["quota_report"]["age_h"], telemetry_age=d["offload"]["age_min"])
+            finally: con.close()
     print(json.dumps(d, default=str, indent=1) if a.json else render(d))

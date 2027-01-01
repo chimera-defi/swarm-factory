@@ -97,6 +97,44 @@ def test_a_retry_member_with_a_prior_failed_branch_patch_applies(swarm_stack, tm
     assert not any("fail box-patch" in c for row in rows_for(r, "rc-two-cont") for c in row), rows_for(r, "rc-two-cont")
 
 
+def test_two_same_project_review_briefs_share_one_box_setup(swarm_stack, tmp_path, monkeypatch):
+    """Read-only rv reviews of one repo share one box setup like builds, each closing its own review."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+
+    repo = mkrepo(tmp_path / "repo")
+    base = git(repo, "rev-parse", "--short", "HEAD").strip()
+    (repo / "reviewed.txt").write_text("change\n")
+    git(repo, "add", "-A"); git(repo, "commit", "-qm", "reviewed change")
+    tip = git(repo, "rev-parse", "HEAD").strip()
+    extra = f"repo: {repo}\ncommit: {tip}\n"
+    put_brief(st.root / "queue", "rv-alpha", str(tmp_path / "gone-alpha"), f"Independent review of commits {base}..HEAD in this repo.", extra=extra, age=120)
+    put_brief(st.root / "queue", "rv-beta", str(tmp_path / "gone-beta"), f"Independent review of commits {base}..HEAD in this repo.", extra=extra, age=110)
+
+    boots = {"n": 0}
+    real_boot = job._boot
+
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+
+    def opencode_cmd(model, prompt, **kw):
+        return "echo 'VERDICT: land'"
+
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+
+    state, detail = _drive(st, r, worker, "rv-alpha")
+
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served both review briefs"
+    assert (st.root / "done" / "rv-alpha.md").exists() and (st.root / "done" / "rv-beta.md").exists()
+    assert (st.root / "out" / "rv-beta.free.log").exists()
+
+
 def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})

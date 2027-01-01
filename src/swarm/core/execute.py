@@ -428,7 +428,7 @@ def restart_row(lane, task, tree):
     tid = task["id"]; parked = task.get("parked_cont"); cont = (QUEUE / f"{_paths.fit_id('', tid, '-cont')}.md").exists() and not parked
     n = (_run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") or "0") if tree else "0"; pp = OUT / f"{tid}.patch"
     saved = " ".join(([f"commits={n}"] if n != "0" else []) + ([f"patch={pp}"] if pp.exists() else []))
-    box = (f" box={_run.BOXED[tid]}" if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
+    box = ((f" box={_run.BOXED[tid]}" + (f" provider={task['box_provider']}" if task.get("box_provider") else "")) if tid in _run.BOXED else "") + (f" age={int(time.time() - task['t_start'])}s" if task.get("t_start") else "")
     why = "; ".join((["runner stopped"] if pools.STOPPING[0] else []) + ([m] if (m := _run.missing_output_detail(task)) else []))
     reason = "parked cont cap" if parked else ("cont queued" if cont else "requeued"); target = None if parked else (DONE if cont else QUEUE)
     close_job(lane, task, "stopped", reason, row_extra=(f"saved: {saved or 'none'}{box}" + (f" ({why})" if why else ""),), receipt=False, task_state=False, move_to=target)

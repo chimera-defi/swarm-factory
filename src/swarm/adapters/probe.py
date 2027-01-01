@@ -619,8 +619,6 @@ def probe_all(root=None, cfg=None, now=None, opener=urllib.request.urlopen, slee
     return ", ".join(done) + (f"; stopped on {', '.join(stopped.values())}" if stopped else "") or "up to date"
 def probe_run(root=None, cfg=None, now=None, dry=False): return "dry: would probe quota" if dry else probe_all(root, cfg, now)
 
-CHROME_SESSION = "chrome-op-1221"
-
 def chrome_pages(root, cfg):
     """[(lane, url, note)] for lanes whose usage is only on a signed-in page: no-API lanes and browser-meter lanes."""
     root = pathlib.Path(root); lanes = cfg.get("lanes") or {}; out, seen = [], set()
@@ -631,9 +629,11 @@ def chrome_pages(root, cfg):
     return out
 
 def chrome_request(root, cfg, now=None, send=None):
-    """Send chrome-op one read-only request for the signed-in-page lanes; returns a one-line receipt ("" when none)."""
+    """Send the configured quota session one read-only request for the signed-in-page lanes; returns a one-line receipt ("" when none)."""
     pages = chrome_pages(root, cfg)
     if not pages: return ""
+    session = settings.get("site.quota_session", cfg)
+    if not session: return "chrome: no quota session configured"
     day = time.strftime("%Y-%m-%d", time.gmtime(_now(now)))
     rows = "; ".join(f"{lane}: {url} ({note})" for lane, url, note in pages)
     msg = ("Read-only quota check for the signed-in pages below. Navigate and read only: no clicks, forms, typing, or sign-in; stop at a login form. "
@@ -644,10 +644,10 @@ def chrome_request(root, cfg, now=None, send=None):
         if not crss: return "chrome: no session cli"
         send = lambda argv: subprocess.run(argv, capture_output=True, text=True, timeout=60)
     try:
-        send([crss or "crss", "send", CHROME_SESSION, msg])
+        send([crss or "crss", "send", session, msg])
     except Exception as e:
         return f"chrome: send failed: {type(e).__name__}"
-    return f"chrome: requested {len(pages)} page(s) from {CHROME_SESSION}"
+    return f"chrome: requested {len(pages)} page(s) from {session}"
 
 def quota_snapshot(root=None, cfg=None, now=None, opener=urllib.request.urlopen, sleep=time.sleep, send=None, chrome=True):
     """Timer duty: force-read every API lane, append its dated reading, and send Chrome one read-only request for page-only lanes."""

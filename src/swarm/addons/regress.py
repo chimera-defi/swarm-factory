@@ -103,6 +103,13 @@ def land6h(root, lo, hi):
     return got
 
 
+def _log_time(mo, d, h, mi, end):
+    """Epoch of a year-less log stamp: the latest such date before end (December lines stay in the old year in January)."""
+    year = dt.datetime.fromtimestamp(end, UTC).year
+    when = dt.datetime(year, mo, d, h, mi, tzinfo=UTC).timestamp()
+    return when if when < end else dt.datetime(year - 1, mo, d, h, mi, tzinfo=UTC).timestamp()
+
+
 def train_pass(root, lo, hi):
     """Seconds of the landing pass that ended in [lo, hi): max per pass, from OPS_LOOP.log."""
     best = None
@@ -116,7 +123,7 @@ def train_pass(root, lo, hi):
             continue
         mo, d, h, mi = int(m[1]), int(m[2]), int(m[3]), int(m[4])
         try:
-            when = dt.datetime(dt.datetime.now(UTC).year, mo, d, h, mi, tzinfo=UTC).timestamp()
+            when = _log_time(mo, d, h, mi, hi)
         except ValueError:
             continue
         if lo <= when < hi:
@@ -179,7 +186,6 @@ def fill_yield(root, lo, hi):
         lines = (pathlib.Path(root) / "OPS_LOOP.log").read_text(errors="replace").splitlines()
     except OSError:
         return None
-    now = dt.datetime.now(UTC)
     for line in lines:
         m = re.match(r"(\d\d)-(\d\d) (\d\d):(\d\d)Z\t(\w+)\t(.*)", line)
         if not m:
@@ -189,7 +195,7 @@ def fill_yield(root, lo, hi):
         if not rx:
             continue
         try:
-            when = dt.datetime(now.year, mo, d, h, mi, tzinfo=UTC).timestamp()
+            when = _log_time(mo, d, h, mi, hi)
         except ValueError:
             continue
         if not (lo <= when < hi):

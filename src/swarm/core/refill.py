@@ -52,7 +52,7 @@ def parked(cells, now):
 def names(rid, ids, rids):
     """True when one of the job ids, or a brief's campaign line, names ask row rid.
 
-    A bare number inside another repo's job id (blood-trial-python-1-1223) is not row 1 here: only an
+    A bare number inside another repo's job id (other-trial-python-1-1223) is not row 1 here: only an
     explicit asks-<rid> token or the swarm's own <prefix>-<rid>-<stamp> id shape names the row."""
     rx = re.compile(r"(?<![0-9A-Za-z])asks?[ \t]*" + re.escape(rid) + r"(?![0-9A-Za-z])", re.I)
     pre = tuple(p.rstrip("-") for p in (*_config.noop_ids(), "bf", "refill", "rv-bf"))
@@ -148,8 +148,7 @@ def unowned_text(text, names):
 def _ledger_changed(env):
     """Latest mtime of the ledger files an ask row lives in."""
     changed = 0.0
-    for name in (_queue.asks_file(), "ASKS_OPEN.json", "FLEET_TASKS.md"):
-        if not name: continue
+    for name in _queue.ledger_file_names():
         try: changed = max(changed, (pathlib.Path(env.LEDGER) / name).stat().st_mtime)
         except OSError: pass
     return changed

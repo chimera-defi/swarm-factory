@@ -1,4 +1,4 @@
-"""ASKS 828: per-brief Claude turn attribution, not just a day-level ratio."""
+"""per-brief Claude turn attribution, not just a day-level ratio."""
 import datetime as dt
 import json
 

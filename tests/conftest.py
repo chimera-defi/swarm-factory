@@ -23,6 +23,8 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 for p in (REPO / "src", REPO):
     if str(p) not in sys.path: sys.path.insert(0, str(p))
+_py = [str(REPO / "src"), str(REPO)]
+os.environ["PYTHONPATH"] = os.pathsep.join([*_py, *(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and p not in _py)])
 if str(REPO / "tests") not in sys.path:
     sys.path.append(str(REPO / "tests"))
 import tmpiso  # noqa: E402  (the shared tempdir-isolation helper: pytest's session fixture and plain-script test files both use it)

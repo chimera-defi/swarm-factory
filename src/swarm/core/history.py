@@ -13,7 +13,6 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
 
 from . import brief as _brief, settings
 from . import config as _config
@@ -23,71 +22,12 @@ from .paths import json_load
 from .state import NOT_CODE as _NOT_CODE
 from .landing.state import (
     REJECT_REASONS, WHY_RE, default_branch, parse_why, repo_of, verify_landed_sha, lacks, validate_why,
-    ahead_counts, ahead_note, successor_id, rejected_branches, dropped_branches, append_dropped,
+    ahead_counts, ahead_note, successor_id, rejected_branches, dropped_branches,
 )
-
-OLD_TS = re.compile(r"^(\d{1,2}):(\d{2})Z$")
-ISO_TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z?$")
-PREFIX_TS = re.compile(r"^(\d{2})-(\d{2}) (\d{2}):(\d{2})Z$")
-EPOCH_TS = re.compile(r"^\d{9,}(?:\.\d+)?$")
-
-
-@dataclass
-class Row:
-    """One STATUS.tsv line, columns named; `raw` keeps the original text."""
-    ts: str = ""
-    job_id: str = ""
-    lane: str = ""
-    status: str = ""
-    detail: str = ""
-    raw: str = ""
-    cells: list[str] = field(default_factory=list)
-
-
-def _is_clock(cell):
-    """True for any of the ledger's timestamp shapes (used for the leading cell)."""
-    if not cell[:1].isdigit(): return False
-    rx = OLD_TS if len(cell) <= 8 and cell.endswith("Z") and ":" in cell else PREFIX_TS if len(cell) == 12 and cell[2:3] == "-" and cell[11:] == "Z" else ISO_TS if len(cell) > 15 and cell[4:5] == "-" else EPOCH_TS
-    return bool(rx.match(cell))
-
-
-def _is_stamp(cell):
-    """True only for an exact trailing stamp: a full ISO stamp or an epoch."""
-    return bool((ISO_TS if len(cell) > 15 and cell[4:5] == "-" and cell[10:11] in ("T", " ") else EPOCH_TS).match(cell)) if cell[:1].isdigit() else False
-
-
-def epoch(text) -> float | None:
-    """Epoch seconds for an ISO stamp or epoch number, else None."""
-    if isinstance(text, (int, float)):
-        return float(text)
-    t = (text or "").strip()
-    if EPOCH_TS.match(t):
-        try: return float(t)
-        except ValueError: return None
-    m = ISO_TS.match(t)
-    if not m: return None
-    y, mo, d, h, mi = (int(m.group(i)) for i in range(1, 6))
-    try: return float(calendar.timegm((y, mo, d, h, mi, int(m.group(6) or 0))))
-    except (ValueError, OverflowError): return None
-
-
-def parse_line(line: str) -> Row | None:
-    """Parse one STATUS.tsv line; None for blank or torn rows."""
-    if line is None: return None
-    raw = line.rstrip("\n")
-    if not raw.strip(): return None
-    cells, ts = raw.split("\t"), ""
-    for i in range(len(cells) - 1, 0, -1):
-        if _is_stamp(cells[i]): ts = cells.pop(i); break
-    if cells and _is_clock(cells[0]):
-        if not ts: ts = cells[0]
-        del cells[0]
-    elif ts: del cells[0]
-    elif cells: ts = cells[0]; del cells[0]
-    if len(cells) < 3: return None
-    lane, job_id, status = cells[:3]
-    return Row(ts=ts, job_id=job_id, lane=lane, status=status, detail="\t".join(cells[3:]),
-               raw=raw, cells=[ts, lane, job_id, status, *cells[3:]])
+from .state_store import append_dropped
+from .status_line import (
+    OLD_TS, ISO_TS, PREFIX_TS, EPOCH_TS, Row, _is_clock, _is_stamp, epoch, parse_line, status_file,
+)
 
 
 # A line's text never goes stale, so after an append only new lines are read; the tick asks status_rows over 100 times with 48,000 rows.
@@ -346,11 +286,6 @@ def current_session(run=None):
             return v if re.fullmatch(r"[\w.:-]+", v) else ""
         except (OSError, subprocess.SubprocessError): pass
     return ""
-
-
-def status_file(root):
-    """Path of a state root's STATUS.tsv ledger (callers get the filename from here)."""
-    return pathlib.Path(root) / "STATUS.tsv"
 
 
 def _lines_rev(path, chunk=1 << 18):

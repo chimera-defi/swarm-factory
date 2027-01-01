@@ -90,6 +90,24 @@ def test_train_pass_and_fill_yield_parse_logs(tmp_path):
     assert reg.fill_yield(root, lo, hi) == 3
 
 
+def test_train_pass_and_fill_yield_across_new_year(tmp_path):
+    root = tmp_path / "swarm"; root.mkdir()
+    (root / "OPS_LOOP.log").write_text(
+        "12-31 23:30Z\ttrain\ttook 1111.0s\n"
+        "12-31 23:40Z\trefill\trows 2: a b\n"
+        "01-01 00:15Z\ttrain\ttook 2222.0s\n"
+        "01-01 00:25Z\trefill\trows 3: c d e\n")
+    dec = dt.datetime(2026, 12, 31, 23, tzinfo=UTC).timestamp()
+    jan = dt.datetime(2027, 1, 1, 1, tzinfo=UTC).timestamp()
+    assert reg.train_pass(root, dec, jan) == 2222.0
+    assert reg.fill_yield(root, dec, jan) == 5
+    midnight = dt.datetime(2027, 1, 1, 0, tzinfo=UTC).timestamp()
+    assert reg.train_pass(root, dec, midnight) == 1111.0
+    assert reg.fill_yield(root, dec, midnight) == 2
+    assert reg.train_pass(root, midnight, jan) == 2222.0
+    assert reg.fill_yield(root, midnight, jan) == 3
+
+
 def test_regress_to_site_setting_is_read(monkeypatch):
     from swarm.core import config as conf
     monkeypatch.setattr(conf, "_block", lambda name: {"regress_to": "swarm-status"})

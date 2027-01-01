@@ -39,7 +39,7 @@ The command table below covers the common ones. The full registry, with aliases 
 | Command | What it does |
 |---|---|
 | `train [--dry]` | One landing pass: rebase, test, merge what is approved. |
-| `land [ID] [--dry]` | Refresh the list of branches ready to land. With an ID, show its diff stat. It does not merge. |
+| `land [ID] [--dry]` | Refresh the list of branches ready to land. With an ID: the diff stat of the branch's own changes (its fork point, so a base that moved on shows no deletions), and without `--dry` the branch lands through the merge train when it is reviewed, else one plain line why not. It merges only through the train. |
 | `tidy [--dry-run]` | Remove finished worktrees, scratch paths and old logs. |
 | `groom [--dry-run]` | Clean the queue: drop dead briefs, merge duplicates. |
 | `sync-public` | Publish `main` to the [public copy](#public-copy), if it changed. |
@@ -253,6 +253,9 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `site.host_name` | `""` | Label for this machine in telemetry. Empty: the host name. |
 | `site.job_rules` | `""` | Text added to every job prompt, for example your tool-chain rules. |
 | `site.asks_file` | `""` | Path of a Markdown file with your open requests, one table row each (number, date, request, who, state). Empty: not used. |
+| `site.asks_file_name` | `"ASKS.md"` | File name of the asks table in the ledger folder when site.asks_file is not set. |
+| `site.asks_open_file` | `"ASKS_OPEN.json"` | File in the ledger folder with open asks cached as JSON. Empty: not read. |
+| `site.fleet_tasks_file` | `"FLEET_TASKS.md"` | File in the ledger folder with fleet task rows. Empty: not read. |
 | `site.gated_words` | `[]` | Regular expressions. A request that matches waits for you: no brief is drafted from it. |
 | `site.automated_prefixes` | `[]` | First words of the ids of jobs that nobody waits for, besides the swarm's own; they end silently. |
 | `site.todo_file` | `""` | A Markdown list of steps only you can do; a dated entry for `operator` adds its line there. Empty: not used. |
@@ -303,6 +306,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `site.box_host` | `""` | SSH target of the job server the load alarm reads. Empty: skipped. |
 | `site.box_key` | `""` | SSH key file for it. |
 | `site.regress_to` | `""` | Session that gets the regression alarms. Empty: they are printed only. |
+| `site.quota_session` | `""` | Session that reads signed-in browser pages for quota. Empty: no browser page request. |
 | `ops.addons` | `[]` | Optional housekeeping groups the tick runs: operator (host upkeep, digest, ledgers) and feedback (briefs from user feedback). |
 | `ops.duties_off` | `[]` | Names of single tick duties to skip. |
 | `ops.brief_tail` | `"Keep the change small and run its check end to end."` | Text added to every brief the tick writes itself. |
@@ -362,7 +366,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `tick.self_fix` | `false` | Let the swarm write briefs against its own code. |
 | `landing.no_merge` | `[]` | Parts of a remote URL whose repos are never merged by the swarm. |
 | `landing.lane` | `"any"` | Lane for landing jobs. |
-| `landing.parallel_tests` | `1` | Repos whose landing tests run at the same time. |
+| `landing.parallel_tests` | `1` | Repos whose landing tests run at the same time, and branches of one red-approved stack tested side by side on their own trees. |
 | `landing.host_parallel` | `2` | Landing tests that may run on this host at once when boxes are down; the pass already serves repos side by side. |
 | `landing.per_tick` | `15` | Branches of one repo tested in one landing pass. |
 | `landing.wait_s` | `600` | Seconds swarm-land waits for another landing pass to end. |
@@ -450,6 +454,8 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `tidy.tmp_globs` | `[]` | Extra name patterns in the temp directory that clean-up may delete after a day. "name-*/file": only when that file is inside. The swarm's own are built in. |
 | `tidy.tmp_dirs` | `[]` | Folders in the temp directory whose entries clean-up may delete after three days, for example one a tool keeps its scratch files in. |
 | `tidy.archive_dirs` | `[]` | Extra folders in the swarm directory whose week-old briefs move to done/. |
+| `tidy.idle_tmp_days` | `0` | Delete temp entries and session scratch files unused for this many days, unless open or holding unlanded git work. 0: off. |
+| `tidy.box_env` | `""` | The box.env file of a second machine that clean-up also tidies over ssh. Empty: none. |
 | `privacy.markers` | `{}` | Extra private words: name -> regular expression. A brief that matches never goes to a public lane. |
 | `review.sensitive` | `[]` | Regular expressions. A change with a matching path or changed line keeps a full review; the low-risk shrink does not apply, for example "(^|/)auth/". |
 | `review.shrink_low_risk` | `false` | Skip the review of docs-only changes and shorten the review of tiny ones. |

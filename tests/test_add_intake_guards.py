@@ -146,27 +146,27 @@ def test_add_checks_a_named_file_in_the_commit_the_brief_names(swarm_stack, tmp_
 def test_missing_test_on_a_named_local_branch_does_not_warn(tmp_path):
     from swarm.core.landing import state
     repo = mkrepo(tmp_path / "repo")
-    git(repo, "checkout", "-q", "-b", "sm-mycelium-branch-1226")
+    git(repo, "checkout", "-q", "-b", "sm-widget-branch-1226")
     (repo / "tests").mkdir()
-    (repo / "tests" / "test_mycelium.py").write_text("def test_x():\n    assert True\n")
+    (repo / "tests" / "test_widget.py").write_text("def test_x():\n    assert True\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "hold the test")
     git(repo, "checkout", "-q", "main")
-    path = "tests/test_mycelium.py"
-    assert state.input_file_warnings(str(repo), f"Merge sm-mycelium-branch-1226 and run {path}.") == []
+    path = "tests/test_widget.py"
+    assert state.input_file_warnings(str(repo), f"Merge sm-widget-branch-1226 and run {path}.") == []
     assert any(path in w for w in state.input_file_warnings(str(repo), f"Run {path}."))
 
 
 @pytest.mark.parametrize("text", [
-    "Run tests/test_mycelium.py on sm-mycelium-branch-1226.",
-    "Run tests/test_mycelium.py on refs/heads/sm-mycelium-branch-1226 now.",
+    "Run tests/test_widget.py on sm-widget-branch-1226.",
+    "Run tests/test_widget.py on refs/heads/sm-widget-branch-1226 now.",
 ])
 def test_a_test_held_only_on_a_named_local_branch_is_not_warned_missing(tmp_path, text):
     from swarm.core.landing import state
     repo = mkrepo(tmp_path / "repo")
-    git(repo, "checkout", "-q", "-b", "sm-mycelium-branch-1226")
+    git(repo, "checkout", "-q", "-b", "sm-widget-branch-1226")
     (repo / "tests").mkdir()
-    (repo / "tests" / "test_mycelium.py").write_text("def test_x():\n    assert True\n")
+    (repo / "tests" / "test_widget.py").write_text("def test_x():\n    assert True\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "hold the test")
     git(repo, "checkout", "-q", "main")
@@ -377,7 +377,7 @@ def test_add_allows_a_follow_up_review_id_on_its_own_chain_branch(swarm_stack, t
 
 
 def test_a_review_of_a_changed_commit_with_no_recorded_sha_is_queued(swarm_stack, tmp_path):
-    """Feedback ced4d7: a re-review of a new commit (header commit:) is queued even when the old verdict names no sha."""
+    """A re-review of a new commit (header commit:) is queued even when the old verdict names no sha."""
     st, sw = _cli(swarm_stack)
     repo = mkrepo(tmp_path / "repo")
     git(repo, "checkout", "-q", "-b", "lane/build-swarm")

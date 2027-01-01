@@ -987,7 +987,7 @@ def test_named_lane_supplies_missing_test_to_intake_and_box(tmp_path, swarm_stac
     repo, wt = _repo_with_worktree(tmp_path)
     _git(repo, "checkout", "-qb", "lane/hold")
     (repo / "tests").mkdir()
-    path = "tests/test_mycelium.py"
+    path = "tests/test_widget.py"
     (repo / path).write_text("from sibling\n")
     _git(repo, "add", path)
     _git(repo, "commit", "-qm", "hold the test")

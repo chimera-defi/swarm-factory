@@ -114,7 +114,7 @@ def _file_tokens(text):
     files = set()
     for tok in FILE_TOKEN.findall(text or ""):
         tok = tok.strip(".,;:()[]{}\"'`"); tok = tok[2:] if tok.startswith("./") else tok
-        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$|(?:FILE|ID|NAME)\.[a-z]+$", tok): files.add(tok)   # "1.day", "127.0.0.1" and the placeholder "FILE.blood" are no files
+        if tok and not tok.startswith("http") and ".." not in tok and len(tok) < 200 and not re.match(r"\d+(?:\.[a-z]+|[\d.]*)$|(?:FILE|ID|NAME)\.[a-z]+$", tok): files.add(tok)   # "1.day", "127.0.0.1" and the placeholder "FILE.name" are no files
     return files
 
 def _intent_line_tokens(line):

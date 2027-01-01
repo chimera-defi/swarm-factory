@@ -1212,8 +1212,10 @@ def with_headers(text, flags):
     return "".join(f"{k}: {h[k]}\n" for k in keys + [k for k in h if k not in keys]) + body
 
 def unpushed(repo):
-    """Commits of HEAD that no remote-tracking ref holds; 0 when git cannot say."""
+    """Commits of HEAD that no remote-tracking ref holds; 0 when git cannot say or the repo has no remote at all."""
     if not repo: return 0
+    r = subprocess.run(["git", "-C", repo, "remote"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip(): return 0   # no remote at all: nothing to warn about
     r = subprocess.run(["git", "-C", repo, "rev-list", "--count", "HEAD", "--not", "--remotes"], capture_output=True, text=True)
     return int(r.stdout) if r.returncode == 0 and r.stdout.strip().isdigit() else 0
 
@@ -1332,7 +1334,7 @@ def host_only_line(tid, h, body):
         reason = fn(tid, _brief.options(h), (h.get("cwd") or "").strip(), body)
         line = offload.host_why_line(reason)
         if reason and reason.get("kind") == "brief names a live file":
-            line += "; if that file is not needed, add where: sandbox with run: CMD to run the brief on a box"
+            line += "; if that file is not needed, add where: sandbox with run: CMD to run the brief on a box; if a box must read it, git add it (git add -f if git ignores it)"
         return line
     except Exception: return ""
 
@@ -1469,6 +1471,32 @@ def cmd_restart(a):
     state = "soaked" if "takes effect at the next" in msg else "pending" if "already pending" in msg else "scheduled" if "scheduled" in msg else "restarted"
     print(json.dumps({"state": state, "message": msg}))
 
+def _land_one(root, repo, br, base):
+    """Land one branch through the merge train (the one lander), else say in one line why not."""
+    repo = str(repo)
+    res, waited = "", 0
+    limit = float(_settings.get("landing.wait_s") or 600)
+    while True:
+        with contextlib.redirect_stdout(io.StringIO()):   # the pass's phase lines are diagnostics, not the verdict
+            res = _train.run_tick(root=root, only_repo=repo, only_branch=br)
+        if "another pass is running" not in res: break
+        waited += 1
+        time.sleep(5)
+        if waited * 5 >= limit: return "merge train still busy; rerun the land command"
+    name = pathlib.Path(repo).name
+    mine = [p.split(" [briefs")[0] for p in res.split("; ") if p.startswith(f"{name} {br}: ")]
+    anc = _branch._g(repo, "merge-base", "--is-ancestor", br, base)[0] == 0
+    if anc and mine and ": merged" in mine[0]: return mine[0]
+    if anc: return f"{br} already in {base}"
+    if mine: return mine[0]
+    if "another pass is running" in res: return "merge train busy; rerun the land command"
+    if br in _ready.dropped_branches(root): return f"{br} dropped, not landed"
+    for c in ready_rows(root):
+        if len(c) > 5 and br in (c[0], c[1]):
+            return f"{br}: {c[6] or c[5] or 'not ready to land'}"
+    return f"{br}: no LAND_READY row (nothing reviewed to land)"
+
+
 def cmd_land(a):
     as_json = bool(getattr(a, "json", False))
     tid = getattr(a, "id", None)
@@ -1484,16 +1512,19 @@ def cmd_land(a):
         common = lr.git(str(w), "rev-parse", "--path-format=absolute", "--git-common-dir")
         repo = str(pathlib.Path(common).parent) if common else ""
         base = lr.base_of(repo) if repo else "HEAD"
-        diff = lr.git(str(w), "diff", "--stat", f"{base}..{br}") or "(no changes)"
+        fork = lr.git(str(w), "merge-base", base, br) or base   # the branch's own changes start at its fork point
+        diff = lr.git(str(w), "diff", "--stat", f"{fork}..{br}") or "(no changes)"
         if not as_json: print(f"{tid}: {br} vs {base}\n" + diff)
         if getattr(a, "dry", False):
             if as_json: print(json.dumps({"id": tid, "branch": br, "base": base, "state": "dry", "diff": diff}))
             return
+        land_line = _land_one(ROOT, repo, br, base) if repo else f"{br}: no repo worktree to land"
+        if land_line and not as_json: print(land_line)
     _ready.save_table(ROOT)
     out = ready_path(ROOT).read_text(errors="replace")
     rows = [l for l in out.splitlines() if "\t" in l]
     nready = sum(1 for l in rows if l.endswith("READY") or "\tREADY\t" in l)
-    if as_json: print(json.dumps({"state": "ok", "ready": nready, "rows": len(rows), **({"id": tid} if tid else {})}))
+    if as_json: print(json.dumps({"state": "ok", "ready": nready, "rows": len(rows), **({"id": tid} if tid else {}), **({"land": land_line} if tid and land_line else {})}))
     else: print(f"LAND_READY: {nready} READY of {len(rows)} branches")
 
 def cmd_nudge(a):
@@ -1822,11 +1853,15 @@ def cmd_study(a):
     d = getattr(a, "days", 7) or 7; views.study_view(_telemetry, d); print("\n".join([*reports.north_star_lines(days=d, tele=_telemetry), reports.rework_line(d)]))
 
 def cmd_telemetry(a):
-    """swarm telemetry backfill [--dry-run] | swarm telemetry export --hours 48 [--out FILE]: fill old rows; public JSON export."""
+    """swarm telemetry backfill [--dry-run] | swarm telemetry export --hours 48 [--out FILE] | rebuild-claude [--since DATE]: fill old rows; public JSON export; rebuild the Claude usage tables."""
     if getattr(a, "action", None) == "export":
         try: data = _telemetry.export(hours=getattr(a, "hours", 48) or 48, out=getattr(a, "out", None), root=a.root, db=a.db)
         except Exception as e: sys.exit(f"swarm telemetry export: {type(e).__name__}: {e}")
         if not getattr(a, "out", None): print(json.dumps(data, indent=2))
+        return
+    if getattr(a, "action", None) == "rebuild-claude":
+        rep = _telemetry._ingest.rebuild_claude_usage(root=a.root, db=a.db, since=getattr(a, "since", "2026-12-14") or "2026-12-14")
+        print(" ".join(f"{k}={v}" for k, v in rep.items()))
         return
     rep = _telemetry.backfill(dry=a.dry_run, root=a.root, db=a.db)
     for c, (before, after) in rep.pop("nulls").items(): print(f"{c}\t{before}\t{after}")
@@ -2035,7 +2070,7 @@ def cmd_landed_verify(a):
 
 def _asks_file():
     """The table of asks that campaign ids name: site.asks_file, else ASKS.md in site.ledger; a file that is not there reads as empty."""
-    return _settings.path("site.asks_file") or pathlib.Path(_config.site("ledger") or ROOT / "ledger").expanduser() / "ASKS.md"
+    return _settings.path("site.asks_file") or pathlib.Path(_config.site("ledger") or ROOT / "ledger").expanduser() / _settings.get("site.asks_file_name")
 
 def cmd_trace(a):
     """One ASKS row's jobs, reviews, commit tips, landing, token/cost totals and wait/run times from telemetry."""

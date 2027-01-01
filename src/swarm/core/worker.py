@@ -639,7 +639,7 @@ def _mark_tried(task, lane):
 def _next_lane(lane, task):
     return _run.retry_lane(pools.R, lane, _mark_tried(task, lane))
 def _lane_family(lane):
-    """A lane's family: same tool on the same gateway retries its own blind spot, not another's (12-26 blood-pkgv)."""
+    """A lane's family: same tool on the same gateway retries its own blind spot, not another's."""
     try:
         L = (pools.R.get("lanes") or {}).get(lane, {})
         return (str(L.get("tool") or lane), str(L.get("gateway") or lane))

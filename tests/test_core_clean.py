@@ -590,6 +590,37 @@ def test_tmp_sweep_checks_the_inner_file_of_a_listed_pattern(env, monkeypatch, t
     assert all(p.exists() for p in kept.values())
 
 
+def test_idle_sweep_takes_old_scratch_and_keeps_work_that_exists_only_there(env, monkeypatch, tmp_path):
+    root, repo, e = env
+    tmp = tmp_path / "tmp"; tmp.mkdir()
+    monkeypatch.setattr(clean, "TMP", os.path.realpath(tmp))
+    old = time.time() - 9 * 86400
+    def put(rel, when=old):
+        f = tmp / rel; f.parent.mkdir(parents=True, exist_ok=True); f.write_text("x"); return f
+    pad = f"claude-{os.getuid()}/s/123/scratchpad"
+    put("checkout/a"); put("future/a"); put("young/a"); put(f"{pad}/shots/a"); put("node-compile-cache/a"); put("held/a")
+    git(tmp, "clone", "-q", str(repo), str(tmp / "cloned"))
+    git(tmp, "clone", "-q", str(repo), str(tmp / "committed"))
+    (tmp / "committed" / "new").write_text("only here")
+    git(tmp / "committed", "add", "new"); git(tmp / "committed", "commit", "-qm", "only here")
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp / pad / "wt"))
+    age(tmp, old)
+    put("young/b", time.time())
+    put(f"{pad}/wt/uncommitted", time.time())
+    os.utime(tmp / "future" / "a", (old + 3650 * 86400,) * 2)
+    fh = open(tmp / "held" / "a")
+    try:
+        clean.tidy({}, dry=False, conf=CONF, env=e)
+        assert (tmp / "checkout").exists(), "off by default"
+        clean.tidy({}, dry=False, conf={**CONF, "idle_tmp_days": 3}, env=e)
+    finally:
+        fh.close()
+    gone = ["checkout", "future", "cloned", f"{pad}/shots"]
+    assert [p for p in gone if (tmp / p).exists()] == []
+    kept = ["young", "committed", "held", "node-compile-cache", f"{pad}/wt"]
+    assert [p for p in kept if not (tmp / p).exists()] == []
+
+
 def test_tmp_private_and_empty_guards(env, monkeypatch, tmp_path):
     root, _, e = env
     tmp = tmp_path / "sweep"

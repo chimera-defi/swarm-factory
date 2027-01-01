@@ -1,5 +1,7 @@
 """Queue standing repo work (bug hunt, test gaps, docs drift). Skips ids already queued, taken or done."""
 import os, pathlib, re, subprocess, sys, tempfile, time, types
+if __name__ == "__main__" and (src := str(pathlib.Path(__file__).resolve().parents[1])) not in sys.path:
+    sys.path.insert(0, src)
 from swarm.core import settings
 from swarm.core.config import load
 from swarm.core.landing.restack import _active_holds
@@ -196,7 +198,7 @@ REFUSED_LINES = 20
 def refusal_lines(): return [f"refused {w}" for w in WHY[:REFUSED_LINES]]
 
 
-def add(tid, cwd, lane, text):
+def add(tid, cwd, lane, text, model=""):
     if os.path.realpath(os.path.normpath(cwd.rstrip("/") or "/")) in HOLD: return _ref("hold", tid)
     if cwd in (OWNED if OWNED is not None else owned()): return _ref("owned", tid)
     if os.path.basename(os.path.normpath(cwd.rstrip("/") or "/")) in UNOWNED: return _ref("unowned", tid)
@@ -218,12 +220,110 @@ def add(tid, cwd, lane, text):
     if kind.lower() in ("sec", "supply"):
         ran = finished(base)
         if ran: note = repeat_note(cwd, max(ran))
-    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {settings.effective_lane(lane, CONF)}\n{text}{note}{TAIL}"
+    extra = f"model: {model}\n" if model else ""
+    sw, brief = _swarm(), f"cwd: {cwd}\nlane: {settings.effective_lane(lane, CONF)}\n{extra}{text}{note}{TAIL}"
     if sw.dup_of(cwd, sw.header(brief)[1], ROOT, dirs=("queue", "taken")): return _ref("dup", tid)
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / f"{tid}.md"; f.write_text(brief)
         try: sw.cmd_add(types.SimpleNamespace(file=str(f), id=tid)); return 1
         except SystemExit as e: print(f"fill: {tid} not queued: {e.code}", file=sys.stderr); return 0
+
+
+def _repo_private(cwd):
+    """True when cwd is a private repo or an extra_private path: only a privacy-any lane may take it."""
+    allowed = _norm_paths((CONF.get("repos") or {}).get("extra_private") or [])
+    norm = os.path.normpath(os.path.expanduser(cwd.rstrip("/") or "/"))
+    return norm in allowed or os.path.realpath(norm) in allowed or os.path.basename(norm) in PRIVATE
+
+
+def _lane_takes(kind, cwd, lane):
+    """True when this configured lane can take a sweep brief pinned to it: cap above zero, privacy allows the repo, and its tool builds; lane any always qualifies."""
+    lanes = CONF.get("lanes") or {}
+    if lane == "any" or lane not in lanes: return lane == "any"
+    L = lanes.get(lane) or {}
+    if int(L.get("cap") or 0) <= 0: return False
+    if _repo_private(cwd) and L.get("privacy") != "any": return False
+    try:
+        from swarm.core import tools
+        if not tools.of(L).builds: return False
+    except Exception:
+        pass
+    return True
+
+
+def _pick_lane(kind, cwd, cursor, active):
+    """Rotate across lanes that can take this brief, preferring lanes with room under their existing cap; None when no lane can take it."""
+    lanes = [n for n in (CONF.get("lanes") or {}) if _lane_takes(kind, cwd, n)]
+    if not lanes:
+        return "any" if not (CONF.get("lanes") or {}) else None
+    room = [n for n in lanes if active.get(n, 0) < int((CONF["lanes"][n] or {}).get("cap") or 0)]
+    pool = room or lanes
+    start = cursor % len(pool)
+    order = pool[start:] + pool[:start]
+    return order[0]
+
+
+def _spread(pairs):
+    """Order (kind, repo) pairs so neighbours differ in both repo and kind as far as the sets allow."""
+    if not pairs: return []
+    repos = list(dict.fromkeys(r for _, r in pairs))
+    kinds = list(dict.fromkeys(k for k, _ in pairs))
+    have = set(pairs); out = []
+    for off in range(max(len(repos), len(kinds))):
+        for i, r in enumerate(repos):
+            k = kinds[(i + off) % len(kinds)]
+            if (k, r) in have and (k, r) not in out: out.append((k, r))
+    out += [p for p in pairs if p not in out]
+    return out
+
+
+def _taken_briefs():
+    """(stem, text) of every brief in taken/; unreadable files are skipped."""
+    try:
+        files = list((ROOT / "taken").glob("*.md"))
+    except OSError:
+        return []
+    out = []
+    for f in files:
+        try: out.append((f.stem, f.read_text()))
+        except OSError: continue
+    return out
+
+
+def _active_by_lane():
+    """Specific-lane briefs already in taken/, so idle lanes with room are picked before busy ones."""
+    out = {}
+    for stem, text in _taken_briefs():
+        m = re.search(r"(?m)^lane:[ \t]*(\S+)", text)
+        if m and m[1] != "any": out[m[1]] = out.get(m[1], 0) + 1
+    return out
+
+
+def _parallel_repo(cwd):
+    p = (CONF.get("repos") or {}).get("parallel")
+    if p is not True and not isinstance(p, list): return False
+    if p is True: return True
+    dirs = {os.path.normpath(os.path.expanduser(cwd)), os.path.realpath(cwd)}
+    for x in p:
+        xp = os.path.expanduser(x)
+        xp = xp if os.path.isabs(xp) else os.path.join(W, xp)
+        if os.path.normpath(xp) in dirs or os.path.realpath(xp) in dirs: return True
+    return False
+
+
+def _busy_repos():
+    """Repos whose existing one-writer repo cap is taken in taken/: a worktree-parallel or shared repo is not capped."""
+    shared = {os.path.realpath(os.path.expanduser(x)) for x in ((CONF.get("repos") or {}).get("shared_dirs") or [])}
+    out = set()
+    for stem, text in _taken_briefs():
+        if stem.startswith("rv"): continue
+        m = re.search(r"(?m)^cwd:[ \t]*(\S+)", text)
+        if not m: continue
+        cwd = m[1]
+        if cwd in shared or os.path.realpath(cwd) in shared or _parallel_repo(cwd): continue
+        if re.search(r"(?im)^(?:parallel:[ \t]*yes|where:[ \t]*(?:sandbox|sandbox-or-local))", text) and re.search(r"(?m)^run:", text): continue
+        out.add(cwd)
+    return out
 
 
 def check_args(argv):
@@ -239,9 +339,33 @@ def main(round=None, kinds=None):
     if unknown := sorted((ONLY or set()) - set(KIND) - {""}): raise SystemExit(f"fill.py: unknown kind {', '.join(unknown)} (kinds: {', '.join(KIND)})")
     OWNED = owned()
     REFUSED.clear(); WHY.clear()
-    n = sum(add(f"{k}-{os.path.basename(repo_path(r).rstrip(os.sep))}", repo_path(r), DOCS_LANE if k == "docs" else "any", KIND[k]) for r in [*PUBLIC, *SAFE] for k in KIND if k not in skip_kinds())
-    for r, cwd in [*((os.path.basename(repo_path(r).rstrip(os.sep)), repo_path(r)) for r in PRIVATE), *((os.path.basename(p), p) for p in EXTRA)]:
-        n += sum(add(f"{k}-{r}", cwd, "any", KIND[k]) for k in ("hunt", "gaps", "audit", "slim", "sec", "perf", "edge"))
+    skip = skip_kinds()
+    pub = [(os.path.basename(repo_path(r).rstrip(os.sep)), repo_path(r)) for r in [*PUBLIC, *SAFE]]
+    priv = [*((os.path.basename(repo_path(r).rstrip(os.sep)), repo_path(r)) for r in PRIVATE), *((os.path.basename(p), p) for p in EXTRA)]
+    pub_pairs = [(k, r, cwd) for r, cwd in pub for k in KIND if k not in skip]
+    priv_kinds = [k for k in ("hunt", "gaps", "audit", "slim", "sec", "perf", "edge") if k not in skip]
+    priv_pairs = [(k, r, cwd) for r, cwd in priv for k in priv_kinds]
+    # spread candidates across repos and kinds; a brief pinned to a lane whose tool takes it reaches lanes that refuse lane:any work
+    active = _active_by_lane(); busy = _busy_repos(); n = cursor = 0
+    cwds = {(k, r): cwd for k, r, cwd in [*pub_pairs, *priv_pairs]}
+    all_pairs = _spread([(k, r) for k, r, _ in pub_pairs]) + _spread([(k, r) for k, r, _ in priv_pairs])
+    # repos under their existing writer cap first, so the head of the queue is work an idle lane can take now
+    all_pairs = [p for p in all_pairs if cwds[p] not in {os.path.normpath(x) for x in busy}] + [p for p in all_pairs if cwds[p] in {os.path.normpath(x) for x in busy}]
+    for k, r in all_pairs:
+        cwd = cwds[(k, r)]
+        if k == "docs" and DOCS_LANE != "any": lane = DOCS_LANE
+        else: lane = _pick_lane(k, cwd, cursor, active)
+        if lane is None: continue
+        cursor += 1
+        model = ""
+        if lane != "any":
+            L = (CONF.get("lanes") or {}).get(lane) or {}
+            try:
+                from swarm.core import tools
+                if not tools.of(L).any_model: model = L.get("model") or ""
+            except Exception:
+                pass
+        n += add(f"{k}-{r}", cwd, lane, KIND[k], model)
     if n:
         print("queued", n)
     else:

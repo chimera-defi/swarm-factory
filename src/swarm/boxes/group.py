@@ -27,7 +27,7 @@ def group_key(cwd, body="", opts=None, tid=""):
 
 
 def _risky(tid):
-    return str(tid or "").startswith(("rv", "rb-", "rbb-", "res-", "resb-", "split-", "hamster-rv")) or kind_prefix(tid, "land") or kind_prefix(tid, "solo")
+    return str(tid or "").startswith(("rb-", "rbb-", "res-", "resb-", "split-", "hamster-rv")) or kind_prefix(tid, "land") or kind_prefix(tid, "solo")
 
 
 def _entry(f):
@@ -52,16 +52,22 @@ def _eligible(lane, f, key0, stuck=False):
     if not got: return None
     headers, body, opts = got
     cwd, want = headers["cwd"], headers.get("lane", "any")
-    if want not in ("any", lane) or not _plain(f.stem, opts) or not os.path.isdir(cwd): return None
+    if want not in ("any", lane) or not _plain(f.stem, opts): return None
+    rv = _run.base(f.stem).startswith("rv")
+    try:
+        if rv: cwd, body = _run.rv_retarget(f.stem, cwd, body, opts)
+    except Exception: return None
+    if not os.path.isdir(cwd): return None
     if group_key(cwd, body, opts, f.stem) != key0: return None
     if pools.LANES.get(lane, (None, None, False))[2] and _run.public_start_reason(f.stem, cwd, body, opts): return None
     if _run.host_only(f.stem, opts, cwd, body, lane): return None   # no box can run it, so it joins no box group
     if time.time() < _run.cooling.get(f.stem, 0) or _run.skip_reason(f.stem, cwd, body, commit=opts.get("commit", "")): return None
     if lane in _run.tried.get(_run.base(f.stem), ()) or lane in _run.fast_tried.get(_run.base(f.stem), ()): return None
+    if rv and _run.same_model(f.stem, lane, age): return None
     try:
         L = pools.R["lanes"].get(lane, {}); tier = _run.tier_of(f)
-        mine, _diff = _run.lane_brief_mine(lane, want, f.stem, cwd, body, opts, False, tier, age, bool(L.get("pinned_only")), stuck)
-        if not mine or pools.over_go(lane, f.stem, want, cwd, body, opts, False, tier, age): return None
+        mine, _diff = _run.lane_brief_mine(lane, want, f.stem, cwd, body, opts, rv, tier, age, bool(L.get("pinned_only")), stuck)
+        if not mine or pools.over_go(lane, f.stem, want, cwd, body, opts, rv, tier, age): return None
     except Exception: return None
     return {"id": f.stem, "cwd": cwd, "brief": body, "opts": opts, "file": f}
 

@@ -12,6 +12,7 @@ import datetime, fcntl, fnmatch, hashlib, importlib, json, os, pathlib, re, sys,
 from swarm.addons import bench
 from swarm.boxes import hamster
 from swarm.core.config import default_branch
+from swarm.core.landing.state import read_cache as _read_cache
 from swarm.core import config, secrets, settings, telemetry, telemetry_parse as _tp
 from swarm.core.brief import parse_headers
 from swarm.core.paths import fit_id
@@ -420,7 +421,8 @@ def write_daily_digest(now=None, loops="", *, env):
 def pulse_snapshot(st, *, env):
     """Keep the menu's pulse artifact current on every tick; healthy refreshes stay out of OPS_LOOP.log.
     Also refresh the daily scorecard TSV from telemetry state (same tick, no model tokens)."""
-    env.write_pulse(st=st)
+    with _read_cache():
+        env.write_pulse(st=st)
     if not env.DRY:
         try:
             env.reports.save_daily(root=env.ROOT)

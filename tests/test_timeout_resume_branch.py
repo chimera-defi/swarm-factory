@@ -1,4 +1,4 @@
-"""ASKS 541: a job timeout must not drop work in progress — the -cont brief resumes the job's branch.
+"""a job timeout must not drop work in progress — the -cont brief resumes the job's branch.
 
 The timed-out job's commits stay on lane/<tid>-swarm; the continuation builds on them (its brief names the
 branch's work) and lands with them, never a fresh branch off main."""

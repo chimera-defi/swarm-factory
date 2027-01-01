@@ -544,13 +544,13 @@ def _m37(con, T=None):
     con.execute(WASTE_VIEW)
 
 def _m38(con, T=None):
-    """ASKS 1109: clear lands.repaired_brief/repaired_ts filled by the old same-ask-or-brief rule (normal follow-up work counted as a repair); the next after-landing fill refills them under the narrowed rule (fix of the same brief, merge-sha naming, or reverted). asked_again_ts is untouched."""
+    """clear lands.repaired_brief/repaired_ts filled by the old same-ask-or-brief rule (normal follow-up work counted as a repair); the next after-landing fill refills them under the narrowed rule (fix of the same brief, merge-sha naming, or reverted). asked_again_ts is untouched."""
     have = {r[1] for r in con.execute("PRAGMA table_info(lands)")}
     if {"repaired_brief", "repaired_ts"} <= have:
         con.execute("UPDATE lands SET repaired_brief=NULL, repaired_ts=NULL WHERE repaired_brief IS NOT NULL OR repaired_ts IS NOT NULL")
 
 def _m39(con, T=None):
-    """ASKS 830: v_box_group covers every box provider (box, agent37, devin and configured own providers), not only rows with a group id and setup time; it adds covered_jobs and coverage_pct so setup/token figures say how much of the box population they rest on."""
+    """v_box_group covers every box provider (box, agent37, devin and configured own providers), not only rows with a group id and setup time; it adds covered_jobs and coverage_pct so setup/token figures say how much of the box population they rest on."""
     con.execute("DROP VIEW IF EXISTS v_box_group"); con.execute(next(s for s in _views() if s.startswith("CREATE VIEW v_box_group ")))
 
 def _m40(con, T=None):
@@ -562,7 +562,7 @@ def _m40(con, T=None):
     con.execute(f"CREATE VIEW v_attempts AS SELECT w.win, a.* FROM v_attempts_all a JOIN {_WIN} w ON a.ended>=w.cut")
 
 def _m41(con, T=None):
-    """ASKS 1198: jobs.write_tps (output+reasoning tokens over text/reasoning part time, messages with no tool call) and jobs.ttft_s (wait to the first text/reasoning part); v_attempts_all carries both."""
+    """jobs.write_tps (output+reasoning tokens over text/reasoning part time, messages with no tool call) and jobs.ttft_s (wait to the first text/reasoning part); v_attempts_all carries both."""
     _add_cols(con, "jobs", dict(write_tps="REAL", ttft_s="REAL"))
     _m40(con, T)
 

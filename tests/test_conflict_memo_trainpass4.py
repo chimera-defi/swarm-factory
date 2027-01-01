@@ -36,3 +36,48 @@ def test_clean_merge_is_zero_and_unknown_ref_is_not_kept(repo):
     g("checkout", "-q", "-b", "lane/clean-swarm", "main"); (r / "h").write_text("y\n"); g("add", "h"); g("commit", "-qm", "h"); g("checkout", "-q", "main")
     assert resolve._conflict_count(str(r), "main", "lane/clean-swarm") == 0
     assert resolve._conflict_count(str(r), "main", "lane/clean-swarm") == 0 and len(resolve._CONFLICTS) == 1
+
+
+def test_cached_count_is_read_only_and_miss_is_zero(repo, monkeypatch):
+    r, g = repo
+    resolve._CONFLICTS.clear()
+    calls = []
+    real = resolve._merge_tree
+    monkeypatch.setattr(resolve, "_merge_tree", lambda *a, **k: calls.append(a) or real(*a, **k))
+    assert resolve._conflict_count_cached(str(r), "main", "lane/a-swarm") == 0
+    assert calls == [] and resolve._CONFLICTS == {}   # miss reads cache only: no merge-tree, no fill
+    assert resolve._conflict_count(str(r), "main", "lane/a-swarm") >= 1
+    assert len(calls) == 1
+    calls.clear()
+    assert resolve._conflict_count_cached(str(r), "main", "lane/a-swarm") >= 1
+    assert calls == []   # warm cache answers without merge-tree
+
+
+def test_train_sort_uses_cached_conflict_count(repo, monkeypatch):
+    # _repo() sort must not run merge-tree; it uses cached counts (miss => 0).
+    from swarm.core.landing.train import Pass
+    r, g = repo
+    resolve._CONFLICTS.clear()
+    calls = []
+    real = resolve._merge_tree
+    monkeypatch.setattr(resolve, "_merge_tree", lambda *a, **k: calls.append(a) or real(*a, **k))
+    p = Pass.__new__(Pass)
+    p.root = r.parent
+    p.cfg = {}
+    p.st = {"branches": {}}
+    p.by_repo = {str(r): [("lane/a-swarm", "t1", "repo", True)]}
+    p.runs = {}
+    p.auto = set()
+    p.per_tick = 5
+    p.tests = {}
+    p.now = 0
+    p.reported = set()
+    p.results = []
+    p.tips = {}
+    p.local = ()
+    p.opt = lambda k: {"landing.undo_file": "", "landing.per_tick": 5}.get(k, "")
+    try:
+        p._repo(str(r))
+    except Exception:
+        pass
+    assert calls == []

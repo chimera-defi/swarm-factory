@@ -9,7 +9,7 @@ TOP = pathlib.Path(__file__).resolve().parents[1]
 DOC = (TOP / "docs" / "ARCHITECTURE.md").read_text()
 PKG = TOP / "src" / "swarm"
 MOST = {"cycle": 0, "STATUS.tsv": 0, "landed.txt": 0, "routing.json": 0, "telemetry.db": 0}   # only ever lowered; 0 since the root modules moved into the package
-STATE_OWNER = {"STATUS.tsv": "core/history", "landed.txt": "core/landing", "LAND_READY.tsv": "core/landing", "train.json": "core/landing",
+STATE_OWNER = {"STATUS.tsv": ("core/history", "core/status_line"), "landed.txt": "core/landing", "LAND_READY.tsv": "core/landing", "train.json": "core/landing",
                "rebase.json": "core/landing", "routing.json": "core/config", "telemetry.db": "core/telemetry",
                "queue/": "core/queue", "releases/": "core/release", "unlanded_rows.json": "addons/unlanded"}
 
@@ -122,7 +122,8 @@ def test_old_modules_only_untangle():
 
 
 def _owner_ok(mod, owner):
-    return mod == owner or mod.startswith(owner + "/") or mod.startswith(owner + ".")
+    owners = owner if isinstance(owner, tuple) else (owner,)
+    return any(mod == o or mod.startswith(o + "/") or mod.startswith(o + ".") for o in owners)
 
 
 def test_single_state_owner():

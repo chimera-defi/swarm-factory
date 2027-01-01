@@ -1,4 +1,4 @@
-"""ASKS 1005: one list of outside programs with one host installer, honest doctor/status, a missing session runner,
+"""one list of outside programs with one host installer, honest doctor/status, a missing session runner,
 a missing systemd user session, mergiraf check order, and unknown telemetry without opencode.db."""
 import json, pathlib, subprocess, sys
 

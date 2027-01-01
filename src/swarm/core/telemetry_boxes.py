@@ -1,5 +1,5 @@
 """Agent37 busy-vs-billed time: box create/delete events, recorded box jobs and daily spend; read-only, caller names via `_T`."""
-import datetime as dt, json, pathlib, sqlite3
+import datetime as dt, json, pathlib, re, sqlite3
 
 from swarm.core import tools
 
@@ -87,6 +87,13 @@ def box_fill(con, now):
         best = min(((abs(t - ts.timestamp()), rid) for rid, t in cand.get((job, lane), []) if rid not in used), default=None)
         if best and best[0] <= 1800:
             used.add(best[1]); n += con.execute("UPDATE jobs SET box_provider=?, box_id=? WHERE id=? AND box_provider IS NULL", (prov, bid, best[1])).rowcount
+    for ts, lane, job, ev, det, dur in events:   # a stopped box job never reached its closing sandbox row: take the provider from its restart row
+        if ev != "stopped": continue
+        m, mp = re.search(r"\bbox=(\S+)", dur or ""), re.search(r"\bprovider=([\w-]+)", dur or "")
+        if not m or not mp: continue
+        best = min(((abs(t - ts.timestamp()), rid) for rid, t in cand.get((job, lane), []) if rid not in used), default=None)
+        if best and best[0] <= 1800:
+            used.add(best[1]); n += con.execute("UPDATE jobs SET box_provider=?, box_id=? WHERE id=? AND box_provider IS NULL", (mp.group(1), m.group(1), best[1])).rowcount
     return n
 
 def hamster_fill(con):

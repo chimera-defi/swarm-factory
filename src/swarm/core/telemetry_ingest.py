@@ -169,6 +169,25 @@ def _claude_records_cached(root, max_age_d=None, keys=None):
     return out
 
 
+def _claude_days(now, n):
+    """The last n UTC day dates, today first."""
+    return {(now - dt.timedelta(days=i)).strftime("%Y-%m-%d") for i in range(n)}
+
+
+def _merge_claude_noshrink(con, table, keys, cols, rows):
+    """INSERT OR REPLACE per row, but a later partial scan never shrinks a day: a column keeps its old value unless the new scan holds more."""
+    ks, vs = list(keys), [c for c in cols if c not in keys]
+    where = " AND ".join(f"{c}=?" for c in ks)
+    sel = ",".join(vs)
+    for r in rows:
+        k = tuple(r[c] for c in ks)
+        old = con.execute(f"SELECT {sel} FROM {table} WHERE {where}", k).fetchone() if where else None
+        vals = [r[c] for c in vs]
+        if old is not None:
+            vals = [v if (o is None or (v is not None and v > o)) else o for v, o in zip(vals, old)]
+        con.execute(f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", (*k, *vals))
+
+
 def _tlog(ts, lane, job, msg):
     try:
         with open(_T["ROOT"] / "TELEMETRY.log", "a") as fh: fh.write(f"{_tp.iso(ts)}\t{lane}\t{job}\t{msg}\n")
@@ -1003,12 +1022,16 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
         stamp = root / ".claude_usage_ts"   # the day/model table is rebuilt at most hourly: a scan reads recent multi-GB transcripts (~20 s)
         if has_claude and not (stamp.exists() and _time.time() - stamp.stat().st_mtime < 3600):
             cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
-            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in _tp.claude_usage(days=3, records=_claude_records_cached(root, max_age_d=4))])
+            # a day's row is the sum over every transcript that holds messages of that day (closed, old and subagent sessions
+            # under ~/.claude/projects included), each message id counted once; files touched in the last 30 days cover it, and
+            # the merge below never lets a later partial scan shrink a day.
+            recs = [r for r in _claude_records_cached(root, max_age_d=30) if r["day"] in _claude_days(now, 9)]
+            _merge_claude_noshrink(con, "claude_usage", ("day", "model"), cu_cols, _tp.claude_usage(records=recs))
             con.commit()
-            prows, psess = _tp.claude_usage_proj(records=_claude_records_cached(root, max_age_d=2))   # the per-project cut: usage fields and the dir name only, files touched in the last 2 days
+            prows, psess = _tp.claude_usage_proj(records=recs)
             cp_cols = ("day", "project", *cu_cols[1:])
-            con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
-            con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
+            _merge_claude_noshrink(con, "claude_usage_proj", ("day", "project", "model"), cp_cols, prows)
+            _merge_claude_noshrink(con, "claude_usage_proj_sess", ("day", "project"), ("day", "project", "sessions"), [dict(day=k[0], project=k[1], sessions=v) for k, v in sorted(psess.items())])
             con.commit()
             try: stamp.write_text("")
             except OSError: pass
@@ -1167,6 +1190,34 @@ def _nulls(con):
     n = con.execute("SELECT count(*) FROM jobs").fetchone()[0]
     return n, {c: con.execute(f"SELECT count(*) FROM jobs WHERE {c} IS NULL").fetchone()[0] if c in have else n for c in BACKFILL_COLS}
 
+def rebuild_claude_usage(root=None, db=None, since="2026-12-14"):
+    """Rebuild claude_usage, claude_usage_proj and claude_usage_proj_sess since `since` (UTC day) from every transcript that holds
+    messages of those days (closed, old and subagent sessions included, each message id counted once). Rows before since stay."""
+    old = _T["ROOT"]
+    _T["ROOT"] = pathlib.Path(root or old)
+    path = pathlib.Path(db) if db else _T["db_path"](_T["ROOT"])
+    try:
+        con = _T["connect"](path=path)
+        try:
+            recs = [r for r in _tp._claude_records(max_age_d=100000) if r["day"] >= since]
+            cu_cols = ("day", "model", "messages", "tokens_in", "tokens_out", "cache_read", "cache_write", "cost_usd")
+            rows = _tp.claude_usage(records=recs)
+            con.execute("DELETE FROM claude_usage WHERE day>=?", (since,))
+            con.executemany("INSERT OR REPLACE INTO claude_usage VALUES (?,?,?,?,?,?,?,?)", [tuple(u[c] for c in cu_cols) for u in rows])
+            prows, psess = _tp.claude_usage_proj(records=recs)
+            cp_cols = ("day", "project", *cu_cols[1:])
+            con.execute("DELETE FROM claude_usage_proj WHERE day>=?", (since,))
+            con.executemany("INSERT OR REPLACE INTO claude_usage_proj VALUES (?,?,?,?,?,?,?,?,?)", [tuple(r[c] for c in cp_cols) for r in prows])
+            con.execute("DELETE FROM claude_usage_proj_sess WHERE day>=?", (since,))
+            con.executemany("INSERT OR REPLACE INTO claude_usage_proj_sess VALUES (?,?,?)", [(k[0], k[1], v) for k, v in sorted(psess.items())])
+            con.commit()
+            return dict(rows=len(rows), proj_rows=len(prows), since=since)
+        finally:
+            con.close()
+    finally:
+        _T["ROOT"] = old
+
+
 def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
     """Exact keys only, NULL-only, tagged in prov; root is the swarm dir, db the telemetry db; dry works on an in-memory copy and writes nothing."""
     old = _T["ROOT"]
@@ -1200,7 +1251,7 @@ def backfill(dry=False, root=None, db=None, ocdb=None, lanes=None, now=None):
 def _backfill(con, lanes, now, ocdb):
     root = _T["ROOT"]
     unknown, events, counts, nxts = [], {}, collections.Counter(), {}
-    _T["box_fill"](con, now); _T["hamster_fill"](con)
+    _T["hamster_fill"](con)
     for job, lane, _own, st, t, e, det, dur, sn, nxt in _terminals(status_events(now, 24 * 400, unknown)):
         nxts[job, lane, _tp.iso(t)] = nxt
         events.setdefault((job, lane), []).append((t, st, e, det, dur, sn))
@@ -1226,6 +1277,7 @@ def _backfill(con, lanes, now, ocdb):
                 counts["attempts_inserted"] += insert_job(con, sid, job, lane, L, _model_of(det, L), o, st, t, dur,
                                                           prov=json.dumps({"provider_key": "inferred", "row": "status backfill"}))
                 have.append(((sid, ts, o["success"]), t.timestamp()))
+    _T["box_fill"](con, now)
     for rid, queued, ended, dur, raw_prov in con.execute("SELECT id, queued, ended, dur_s, prov FROM jobs WHERE started=ended AND dur_s>0").fetchall():
         st = _epoch(ended) - dt.timedelta(seconds=dur)
         if _tp.iso(st) == ended: continue

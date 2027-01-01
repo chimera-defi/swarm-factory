@@ -78,8 +78,8 @@ def test_a_job_its_own_asker_rejects_is_not_redone(swarm_stack, tmp_path):
     root, repo = _root(swarm_stack, tmp_path)
     (root / "done").mkdir(exist_ok=True)
     status = ""
-    for tid, asker, who in (("mine", "kes-1", "ah_kes-1"), ("theirs", "kes-1", "ah_coorch"), ("nobody", "", "ah_kes-1"),
-                            ("tool", "run:ah_kes-1", "ah_kes-1"), ("later", "kes-1", "ah_kes-1")):
+    for tid, asker, who in (("mine", "desk-1", "ah_desk-1"), ("theirs", "desk-1", "ah_other"), ("nobody", "", "ah_desk-1"),
+                            ("tool", "run:ah_desk-1", "ah_desk-1"), ("later", "desk-1", "ah_desk-1")):
         by = f"by: {asker}\n" if asker else ""
         (root / "done" / f"{tid}.md").write_text(f"cwd: {repo}\nlane: any\n{by}fix {tid}\n")
         status += f"{time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime())}\t-\t{tid}\tdropped\trejected:incomplete\tby={who}\n"
@@ -309,14 +309,14 @@ def test_only_a_named_replacement_that_can_still_land_blocks_the_redo(swarm_stac
 
 
 @pytest.mark.parametrize("reason,cls", [
-    ("superseded: landed on main via its port or merge, checked at ba27fce608 (ASKS 1094 cls b07)", "replaced-landed"),
+    ("superseded: landed on main via its port or merge, checked at ba27fce608", "replaced-landed"),
     ("superseded: fewest-behind-main-first ordering on main: src/swarm/core/landing/train.py:243-249", "replaced-landed"),
     ("superseded: Main keeps the behaviour without the refactor: reviews.brief_review searches suffixes", "replaced-landed"),
     ("rejected: owner: paired readings were reworked in games/readings.js, nothing to land", "closed"),
     ("drop: adds only the asks-open.new script; its reviews already ruled drop", "closed"),
     ("drop: only adds a root asks-open.new data file and no code or test; not landable", "closed"),
     ("rejected: result recorded, do not use; branch kept", "closed"),
-    ("rejected:rv-hunt-kimi-delegate-skill-t123005 verdict drop", "closed"),
+    ("rejected:rv-hunt-kimi-sample-repo-t123005 verdict drop", "closed"),
     ("rejected:hamster-rv-hunt-example-123 verdict drop", "closed"),
 ])
 def test_a_terminal_closeout_reason_is_not_requeued_as_lost(swarm_stack, tmp_path, monkeypatch, reason, cls):
@@ -451,17 +451,17 @@ def test_read_dropped_maps_fix_and_land_artifact_rows_to_the_base_job(tmp_path):
 def test_collision_letter_reviews_join_their_base_target_family():
     from swarm.core import dropped
     idx = dropped._index({
-        "rv-combined-agent-skills-bus-20261230",
-        "rv-combined-agent-skills-bus-20261230c",
-        "rv-combined-agent-skills-bus-20261230c-retry",
-        "res-combined-agent-skills-bus-20261230c",
-        "rv-merged-sw-film-kit-80307f",
+        "rv-example-project-20261230",
+        "rv-example-project-20261230c",
+        "rv-example-project-20261230c-retry",
+        "res-example-project-20261230c",
+        "rv-merged-sw-other-project-80307f",
     })
-    fam = dropped._family(idx, "combined-agent-skills-bus-20261230")
-    assert "rv-combined-agent-skills-bus-20261230c" in fam
-    assert "rv-combined-agent-skills-bus-20261230c-retry" in fam
-    assert "res-combined-agent-skills-bus-20261230c" in fam
-    assert "rv-merged-sw-film-kit-80307f" not in dropped._family(idx, "merged-sw-film-kit-80307")
+    fam = dropped._family(idx, "example-project-20261230")
+    assert "rv-example-project-20261230c" in fam
+    assert "rv-example-project-20261230c-retry" in fam
+    assert "res-example-project-20261230c" in fam
+    assert "rv-merged-sw-other-project-80307f" not in dropped._family(idx, "merged-sw-other-project-80307")
 
 
 def test_status_summary_and_drop_events_split_status_rows():
@@ -515,8 +515,8 @@ def test_rejected_by_asker_matches_only_its_own_drop_event():
     from types import SimpleNamespace
     from swarm.core import dropped
     dr = SimpleNamespace(owner_part=lambda x: x)
-    src = {"header": {"by": "ah_kes-1"}}
-    event = {"a": ("rejected: bad\tby=ah_kes-1\tother", 1)}
+    src = {"header": {"by": "ah_desk-1"}}
+    event = {"a": ("rejected: bad\tby=ah_desk-1\tother", 1)}
     assert dropped._rejected_by_asker(dr, src, "rejected: bad", "a", event)
     assert not dropped._rejected_by_asker(dr, src, "rejected: bad", "a", {"a": ("rejected: bad\tby=ah_other", 1)})
     assert not dropped._rejected_by_asker(dr, None, "rejected: bad", "a", event)

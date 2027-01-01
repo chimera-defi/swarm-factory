@@ -398,10 +398,60 @@ def _live_globs(cwd, body):
         if hits: out.append((w, hits))
     return out
 
+_OUTPUT_HEADERS = ("output", "collect", "scratch", "report")
+def _declared_roots(cwd, body, opts):
+    """Declared job-output roots: headers and opts entries under cwd, normalised to resolved absolute paths."""
+    vals = []
+    try: hdrs = parse_headers(body or "")[0] or {}
+    except Exception: hdrs = {}
+    for src in (hdrs, opts or {}):
+        for k in _OUTPUT_HEADERS:
+            v = src.get(k)
+            if v: vals.extend(re.split(r"[,\s]+", str(v).strip()))
+    out = []
+    try: base = pathlib.Path(cwd or "/nowhere").resolve()
+    except (OSError, RuntimeError): base = None
+    for e in vals:
+        e = e.strip().strip("`'\"").strip()
+        if not e or e.startswith(".."): continue
+        w = e[2:] if e.startswith("./") else e
+        w = w.split("#")[0].split("?")[0].rstrip("/") or w.rstrip("/")
+        try: r = pathlib.Path(os.path.expanduser(w) if os.path.isabs(w) else base / w).resolve()
+        except OSError: continue
+        if base is not None and (r == base or not r.is_relative_to(base)): continue
+        out.append(r)
+    return out
+def _produced(p, roots):
+    try: q = pathlib.Path(p)
+    except (OSError, RuntimeError): return False
+    return any(r == q or r in q.parents for r in roots)
+def _folder_boxable(cwd, w, p, roots, home=None):
+    """A folder under cwd a box may be sent: git holds it, or the job itself produces it and nothing live under it stays behind untracked outside the declared roots."""
+    if _ls_files(cwd, "--", w): return True
+    if not _produced(p, roots): return False
+    if home is not None and not _in_bounds(p, home, cwd): return False
+    if _secret_path().search(str(p)) or box_denied(p): return False
+    tracked = set((_ls_files(cwd, "-z", "--", w) or "").split("\0"))
+    live = 0
+    try:
+        for root, dirs, files in os.walk(p):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            if any((pathlib.Path(root) / d).is_symlink() for d in dirs): return False
+            for f in files:
+                live += 1
+                if live > 400: return False
+                fp = pathlib.Path(root) / f
+                rel = os.path.relpath(fp, cwd).replace(os.sep, "/") if cwd else f
+                if rel in tracked: continue
+                if not _produced(fp, roots) or box_denied(fp) or not box_ships_file(fp, fp): return False
+    except OSError: return False
+    return True
+
 def live_file_named(cwd, body, dirs=False):
     here = _live_words(cwd, body, dirs)
     if not here or not _run.repo_path(cwd, "--show-toplevel"): return ""
-    return next((f"names {w}, which git does not hold" for w in here if not _ls_files(cwd, "--", w)), "")
+    roots = _declared_roots(cwd, body, {})
+    return next((f"names {w}, which git does not hold" for w in here if not _ls_files(cwd, "--", w) and not _produced((pathlib.Path(cwd) / w).resolve(), roots)), "")
 
 live_file_named.cache_clear = lambda _w=_live_words.cache_clear: (_HB.clear(), _HB_ANY.clear(), _w())
 def _at(text, needle, m=None):
@@ -485,25 +535,33 @@ def _folder_pin(task, cwd, body, home, opts):
         except (OSError, RuntimeError): under = False
         if under and not reads_only(allowed, raw, p): return _why("writes a host path", body, raw)   # a box run leaves a temp-dir output behind: it never comes back
     if g := _live_globs(cwd, body): return _why("brief names a live file", body, g[0][0])
+    roots = _declared_roots(cwd, body, opts)
     for w in _live_words(cwd, body, True):
         try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
         except OSError: continue
         if not p.is_file(): continue
+        if _in_bounds(p, home, cwd) and _produced(p, roots) and not box_denied(p) and box_ships_file(p, orig): continue
         r = read_file(p, orig, w, "brief names a live file")
         if r: return r
     for w in _live_words(cwd, body, True):
         try: p = (pathlib.Path(cwd) / w).resolve()
         except OSError: continue
-        if p.is_dir() and p not in seen:
+        if p.is_dir() and p not in seen and not _folder_boxable(cwd, w, p, roots, home):
             return _why("brief names a live file", body, w)
     op = (opts or {}).get("output")
     if op:
         raw = os.path.expanduser(str(op))
-        try: p = (pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(cwd) / raw).resolve()
+        try:
+            orig = pathlib.Path(raw) if os.path.isabs(raw) else pathlib.Path(cwd) / raw
+            p = orig.resolve()
         except OSError: p = None
         if p:
             count += 1
-            if p.exists() or not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
+            if p.exists():
+                ok = (_in_bounds(p, home, cwd) and _produced(p, roots) and not box_denied(p)
+                      and (box_ships_file(p, orig) if p.is_file() else p.is_dir() and _folder_boxable(cwd, raw, p, roots, home)))
+                if not ok: return _why("writes a host path", body, raw)
+            elif not write_ok(p, home, None, False): return _why("writes a host path", body, raw)
     return None
 def ref_reads_pin(m, task, tree):
     """Keep the pin unless a read-only scan reads local refs the mirrored box holds identically."""
@@ -553,17 +611,19 @@ def _paths_uncached(task, tree, home):
     except OSError: root = None
     seen = set()
     ro_write = read_only
+    roots = _declared_roots(cwd, body, opts)
     for w in _live_words(cwd, body, True):
         try: orig = pathlib.Path(cwd) / w; p = orig.resolve()
         except OSError: continue
         if not p.is_file(): continue
         if cwd_top and _ls_files(cwd, "--", w): continue
+        if _in_bounds(p, home, cwd) and _produced(p, roots) and not box_denied(p) and box_ships_file(p, orig): continue
         if p not in seen and not ships_ref(p, orig, body, w, home, read_only, cwd): return True, False, _why("brief names a live file", body, w)
         seen.add(p)
     for w in _live_words(cwd, body, True):
         try: p = (pathlib.Path(cwd) / w).resolve()
         except OSError: continue
-        if p.is_dir() and not (cwd_top and _ls_files(cwd, "--", w)):
+        if p.is_dir() and not _folder_boxable(cwd, w, p, roots, home):
             return True, False, _why("brief names a live file", body, w)
     for w, hits in _live_globs(cwd, body):
         rels = [os.path.relpath(h, cwd) for h in hits]

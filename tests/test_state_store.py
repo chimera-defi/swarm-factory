@@ -267,3 +267,90 @@ def test_import_baseline_tolerates_empty_root(tmp_path):
         assert ss.snapshot(con)["max_seq"] == 0
     finally:
         con.close()
+
+
+def test_migration_keeps_existing_dropped_rows_and_append_mirrors_file(tmp_path):
+    from swarm.core import history
+    existing = (
+        "lane/old-swarm\trejected: stale\tj4\n"
+        "lane/gone-swarm\tsuperseded-by:j5\tj5\n"
+        "-\tplaceholder\n"
+    )
+    (tmp_path / "dropped.tsv").write_text(existing)
+
+    con = ss.open_root(tmp_path)
+    try:
+        drops = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT branch, why, successor FROM drops")}
+        assert drops == {
+            "lane/old-swarm": ("rejected: stale", "j4"),
+            "lane/gone-swarm": ("superseded-by:j5", "j5"),
+        }
+        assert ss.migrate_dropped(con, tmp_path) == 0
+    finally:
+        con.close()
+
+    history.append_dropped(tmp_path, ["lane/new\tbranch"], "operator: no\nsplit")
+    lines = (tmp_path / "dropped.tsv").read_text().splitlines()
+    assert len(lines) == 4
+    assert lines[-1] == "lane/new branch\toperator: no split\t"
+
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        assert con.execute("SELECT count(*) FROM job_events").fetchone()[0] == 3
+        drops = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT branch, why, successor FROM drops")}
+        assert drops["lane/old-swarm"] == ("rejected: stale", "j4")
+        assert drops["lane/gone-swarm"] == ("superseded-by:j5", "j5")
+        assert drops["lane/new branch"] == ("operator: no split", "")
+        assert ss.migrate_dropped(con, tmp_path) == 0
+    finally:
+        con.close()
+
+
+def test_concurrent_dropped_writers_keep_file_and_store_complete(tmp_path):
+    import pathlib
+    import subprocess
+    import sys
+    src = pathlib.Path(__file__).resolve().parents[1] / "src"
+    (tmp_path / "dropped.tsv").write_text("lane/pre-swarm\toperator: old\t\n")
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from swarm.core import history\n"
+        "root, n = sys.argv[2], int(sys.argv[3])\n"
+        "for i in range(20):\n"
+        "    history.append_dropped(root, [f'lane/w{n}-{i}-swarm'],"
+        " f'rejected:tests-fail\\tbad\\nline {i}')\n"
+    )
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(src), str(tmp_path), str(n)])
+             for n in range(4)]
+    for proc in procs:
+        assert proc.wait(timeout=60) == 0
+
+    lines = (tmp_path / "dropped.tsv").read_text().splitlines()
+    assert len(lines) == 81
+    for line in lines:
+        cells = line.split("\t")
+        assert len(cells) == 3, line
+        assert "\n" not in line and "\r" not in line
+
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        drops = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT branch, why, successor FROM drops")}
+        expected = {"lane/pre-swarm"} | {
+            f"lane/w{n}-{i}-swarm" for n in range(4) for i in range(20)}
+        assert set(drops) == expected
+        assert drops["lane/pre-swarm"] == ("operator: old", "")
+        for n in range(4):
+            for i in range(20):
+                branch = f"lane/w{n}-{i}-swarm"
+                assert drops[branch] == (f"rejected:tests-fail bad line {i}", "")
+        events = con.execute(
+            "SELECT count(*) FROM job_events WHERE kind IN ('drop','baseline.drop')"
+        ).fetchone()[0]
+        assert events == 81
+        assert ss.migrate_dropped(con, tmp_path) == 0
+    finally:
+        con.close()

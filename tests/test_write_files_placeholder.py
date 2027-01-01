@@ -2,7 +2,7 @@ from swarm.core import brief
 
 
 def test_placeholders_and_run_scripts_are_not_written_files():
-    line = "Write each program in one file, then run `python3 programs.py try ID FILE.blood` until clean."
+    line = "Write each program in one file, then run `python3 programs.py try ID FILE.name` until clean."
     assert brief.body_write_files(line) == set()
 
 

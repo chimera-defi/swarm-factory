@@ -20,7 +20,7 @@ import tarfile
 import time
 
 from swarm.core import config as _config
-from swarm.core import history, settings, tmp_scan
+from swarm.core import history, idle, settings, tmp_scan
 
 MARK = {".venv": ("pyvenv.cfg",), "target": ("CACHEDIR.TAG", ".rustc_info.json")}
 REGEN = {"node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"} | set(MARK)
@@ -65,7 +65,7 @@ ARCHIVE_DIRS = ("queue-parked", "queue-rejected")
 
 
 def tidy_conf(conf=None, env=None):
-    base = {k: settings.SETTINGS["tidy." + k][0] for k in ("out_days", "archive_days", "min_free_pct", "min_free_gb", "work_max_gb", "roots", "load_max", "tmp_globs", "tmp_dirs", "archive_dirs")}
+    base = {k: settings.SETTINGS["tidy." + k][0] for k in ("out_days", "archive_days", "min_free_pct", "min_free_gb", "work_max_gb", "roots", "load_max", "tmp_globs", "tmp_dirs", "archive_dirs", "idle_tmp_days", "box_env")}
     if conf is None:
         try: r = env.load_routing(); conf = r.get("tidy", {}) if isinstance(r, dict) else {}
         except (Exception, SystemExit): conf = {}
@@ -1250,6 +1250,7 @@ def _tidy_sweep_tmp(run, ctx, known):
     for d in (os.path.join(TMP, x) for x in ctx.conf["tmp_dirs"]):
         if os.path.isdir(d) and not os.path.islink(d):
             _tmp_sweep(run, ctx, opens, live, d, os.listdir(d), ctx.now - 3 * 86400, f"{os.path.basename(d)} tmp old", every=True)
+    idle.sweep(run, ctx, opens, live, TMP)
 
 
 def _tidy_finish(run, ctx, sweep_repos, archived, st):
@@ -1272,6 +1273,7 @@ def _tidy_finish(run, ctx, sweep_repos, archived, st):
                 f"kept {sum(run.kept.values())} ({kept_s}); guard {'on' if ctx.guard else 'off'}; free {ctx.free_pct:.0f}%, work {ctx.work_gb:.2f} GB before, {after_gb:.2f} GB after")
         history.save_work_disk(env.root, {"tidy": conf})
     if archived: line += f"; {archived}"
+    if not dry and (second := idle.box(conf["box_env"])): line += f"; {second}"
     st["tidy"] = line
     if ctx.guard and not dry:
         env.post(st, _config.status_recipient(), f"swarm tidy disk guard: free {ctx.free_pct:.0f}% (min {conf['min_free_pct']}% or {conf['min_free_gb']} GB), work {ctx.work_gb:.1f} GB (max {conf['work_max_gb']}); age limits halved; {line}")
@@ -1418,4 +1420,32 @@ def tidy_reap(repo, branches, root=None, dry=False, env=None):
         if env.niced("git", "-C", info["repo"] or repo, "worktree", "remove", str(rp))[0]: continue
         removed.append((rp, size))
     if removed and not dry: env.niced("git", "-C", repo, "worktree", "prune")
-    return removed
+    left = env.gq(repo, "worktree", "list", "--porcelain") or ""
+    gone = {p for p, _ in removed}
+    for block in left.split("\n\n"):
+        lines = block.splitlines()
+        wtp = next((l[9:].strip() for l in lines if l.startswith("worktree ")), "")
+        if os.path.realpath(wtp) not in gone: branches -= {l[18:].strip() for l in lines if l.startswith("branch refs/heads/")}
+    return removed + _reap_scratch(env, r0, repo, branches, dry)
+
+
+def _reap_scratch(env, root, repo, branches, dry):
+    """Remove the scratch: paths the landed or dropped jobs behind these branches declared."""
+    out, ids = [], [b[5:-6] for b in branches if b.startswith("lane/") and b.endswith("-swarm")]
+    roots = tidy_roots(tidy_conf(None, env), env) if ids else []
+    pending = [env.read(p) for d in ("queue", "taken") for p in (root / d).glob("*.md")] if ids else []
+    for bid in ids:
+        for f in [root / "done" / f"{bid}.md"]:
+            if not f.is_file() or (root / "taken" / f.name).exists() or (root / "queue" / f.name).exists(): continue
+            for raw in re.findall(r"^scratch:[ \t]*(.+?)[ \t]*$", env.read(f), re.M):
+                ap, err = tidy_safe(os.path.expanduser(raw), roots, {os.path.realpath(repo)}, env)
+                if err or not os.path.lexists(ap) or any(ap in t or raw in t for t in pending): continue
+                real_dir = os.path.isdir(ap) and not os.path.islink(ap)
+                size = env.du(ap) if real_dir else os.lstat(ap).st_size
+                if not dry:
+                    if real_dir:
+                        if env.rmtree(ap): continue
+                    else: os.unlink(ap)
+                    env.log_line("tidy", f"scratch at landing ({bid}): {ap}")
+                out.append((ap, size))
+    return out

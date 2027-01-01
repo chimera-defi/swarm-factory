@@ -25,6 +25,26 @@ def asks_file():
     return str(settings.path("site.asks_file") or "")
 
 
+def asks_open_file():
+    """File name of the open-asks cache in the ledger folder; "" when not read."""
+    return settings.get("site.asks_open_file")
+
+
+def fleet_tasks_file():
+    """File name of the fleet task rows in the ledger folder; "" when not read."""
+    return settings.get("site.fleet_tasks_file")
+
+
+def asks_table_file(root):
+    """The asks table for a checkout root: site.asks_file, else site.asks_file_name beside the root."""
+    return settings.path("site.asks_file") or pathlib.Path(root).parent / settings.get("site.asks_file_name")
+
+
+def ledger_file_names():
+    """The ledger files an ask row lives in, skipping any that are unset."""
+    return [name for name in (asks_file(), asks_open_file(), fleet_tasks_file()) if name]
+
+
 def base(tid):
     """The job id without its -cont, -retry and -rq suffixes."""
     return CHAIN.sub("", tid or "")
@@ -78,12 +98,12 @@ def open_rows(*, env):
     """(id, title, check, whole line) for every open row in both ledgers; none without site.asks_file."""
     if not asks_file(): return
     closed = env.asks_closed()
-    for r in env.jload(env.LEDGER / "ASKS_OPEN.json", []):
+    for r in (env.jload(env.LEDGER / asks_open_file(), []) if asks_open_file() else []):
         c = r["cells"]
         if r.get("open_status") and len(c) >= 6 and str(c[0]) not in closed:
             m = re.search(r"(?:RECEIPT owed|RECEIPT:|receipt =|closes (?:on|when))\s*(.+)", " ".join(c[5:]), re.I)
             yield c[0], c[2], m[1] if m else "", " | ".join(c)
-    for line in env.read(env.LEDGER / "FLEET_TASKS.md").splitlines():
+    for line in (env.read(env.LEDGER / fleet_tasks_file()).splitlines() if fleet_tasks_file() else []):
         c = [x.strip() for x in line.split(" | ")]
         if line.startswith("- [ ] ") and len(c) >= 5:
             yield c[0][6:].strip(), c[2], c[4], line
@@ -530,7 +550,7 @@ def ask_step_blocked(rid, line, *, env):
             if ep is not None and (last_noop is None or ep > last_noop): last_noop = ep
     if last_noop is not None:
         changed = 0.0
-        for name in (asks_file(), "ASKS_OPEN.json", "FLEET_TASKS.md"):
+        for name in ledger_file_names():
             try: changed = max(changed, (env.LEDGER / name).stat().st_mtime)
             except OSError: pass
         if changed <= last_noop + 5:
@@ -689,7 +709,12 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
     cheap = env.sw.offpeak_backlog(R, env.jload(env.ROOT / "pauses.json", {}).get("holds", {}), now)
     fm = env.fillmod()
     kinds = [k for k in fm.KIND if k not in fm.skip_kinds(R)]
-    pairs = [(k, r) for k in kinds for r in env.sweep_repos(R)]
+    repos = env.sweep_repos(R)
+    pairs = []
+    for off in range(max(len(kinds), len(repos))):
+        for i, r in enumerate(repos):
+            p = (kinds[(i + off) % len(kinds)], r) if kinds and repos else None
+            if p and p not in pairs: pairs.append(p)
     cand = len(pairs)
     pending = lambda k, r: bool((st.get("loops", {}).get(sweep_key(k, r), {}) or {}).get("outcome") == "pending")
     if floor:
@@ -1008,7 +1033,7 @@ def close_row(rid, receipt, *, env):
         if len(c) < 9: return None
         c[6] = f" CLOSED {receipt}; was: {c[6].strip()} "
         return "|".join(c)
-    return env.edit_ledger(asks_file(), rid, asks) or env.edit_ledger("FLEET_TASKS.md", rid, lambda l: l.replace("- [ ]", "- [x]", 1) + f" | {receipt}")
+    return env.edit_ledger(asks_file(), rid, asks) or (fleet_tasks_file() and env.edit_ledger(fleet_tasks_file(), rid, lambda l: l.replace("- [ ]", "- [x]", 1) + f" | {receipt}"))
 
 
 def fold_duplicates(*, env):

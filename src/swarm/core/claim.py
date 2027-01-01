@@ -370,6 +370,51 @@ def _host_held(root=None):
         return bool(held) and held[-1]
     return False
 
+def _hold_reason(root=None):
+    """(why, waits) for the host-load hold a queued brief prints: why it holds and what it waits for."""
+    try: load = float(os.getloadavg()[0])
+    except OSError: load = None
+    high = low = None
+    lim = getattr(_run, "load_limits", None)
+    if callable(lim):
+        try: high, low = lim()
+        except Exception: high = low = None
+    mem = getattr(_run, "mem_ok", None)
+    if callable(mem) and not mem():
+        return "low memory", "free memory"
+    if load is not None and high is not None and load > high:
+        return f"host load {load:.0f} over stop {high:g}", f"host load under {low:g}" if low is not None else "host load under the resume threshold"
+    if load is not None and low is not None and load > low:
+        try:
+            rows = _history.rows(_history.status_file(pathlib.Path(root) if root else _run.ROOT))
+            held = [r.status.startswith("start hold") for r in rows if r.lane == "host" and r.status.startswith(("start hold", "load ok"))]
+            if held and held[-1]:
+                return f"host load {load:.0f} over resume {low:g}", f"host load under {low:g}"
+        except Exception: pass
+    return "host load hold", "host load under the resume threshold"
+
+
+def _box_wait(root, tid):
+    """What a box-eligible brief waits for beside the load: busy boxes and its queue position."""
+    root = pathlib.Path(root) if root else _run.ROOT
+    try:
+        live = lambda n: (root / "live" / n).read_text().strip() if (root / "live" / n).is_file() else ""
+        busy, ssh = live("a37_busy"), sum(1 for l in live("ssh_dids").splitlines() if l.strip())
+        if ssh:
+            m = re.fullmatch(r"(\d+)(/.*)?", busy)
+            busy = f"{int(m[1]) + ssh}{m[2] or '/?'}" if m else str(ssh)
+    except Exception: busy, ssh = "", 0
+    files = sorted((root / "queue").glob("*.md"), key=lambda f: f.stat().st_mtime) if (root / "queue").is_dir() else []
+    try:
+        files.sort(key=lambda f: (tier_of(f), -priority_of(f), f.stat().st_mtime))
+    except Exception: pass
+    names = [f.stem for f in files]
+    if tid not in names: pos = ""
+    else: pos = f"queue position {names.index(tid) + 1} of {len(names)}"
+    boxes = f"boxes {busy} busy" if busy else ""
+    return ", ".join(p for p in (boxes, pos) if p)
+
+
 def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     """Show's blocking rule for a queued brief: repo cap N/N, overlap FILE with ID, cooling, hold, or ""."""
     root = pathlib.Path(root) if root else _run.ROOT
@@ -380,7 +425,15 @@ def blocked_detail(cwd, opts, body, tid, keys=None, root=None):
     if ov := _overlap_reason(cwd, rv, opts, body, tid + ".md", root / "taken"): return ov
     if why := _cooling_reason(tid, base_too=True): return why
     if draining(root): return "hold"
-    if _host_held(root): return f"hold ({'host only' if _run.host_only(tid, opts, cwd, body) else 'box eligible'})"
+    if _host_held(root):
+        kind = "host only" if _run.host_only(tid, opts, cwd, body) else "box eligible"
+        why, waits = _hold_reason(root)
+        if kind == "box eligible": waits = f"{waits} or a free box slot"
+        line = f"hold ({kind}): {why}; waiting for {waits}"
+        if kind == "box eligible":
+            more = _box_wait(root, tid)
+            if more: line += f"; {more}"
+        return line
     return ""
 
 def queue_reasons(root, held=""):

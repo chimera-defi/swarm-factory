@@ -158,6 +158,22 @@ def available():
     return bool(row and row["load"] + row["inflight"] + 1 <= row["cores"])
 
 
+def admit_why():
+    """Why the ssh box does not admit a job now: 'unavailable' (host unset), 'unreachable', 'no reading', or 'full by load' with the numbers."""
+    if not host():
+        return "ssh box unavailable (host unset)"
+    row = load_reading()
+    if row is None:
+        down = cached_down()
+        if down:
+            if "unreachable" in down or "not ready" in down: return down
+            return "ssh box no reading" if down == "ssh load unavailable" else f"ssh box unreachable: {down}"
+        return "ssh box no reading"
+    if row["load"] + row["inflight"] + 1 > row["cores"]:
+        return f"ssh box full by load (load {row['load']:.2f}, inflight {row['inflight']}, cores {row['cores']}, slots {cfg('slots')})"
+    return "ssh box unavailable"
+
+
 SSH_FULL_LOAD = 1.0   # load per core at or over which the free server counts as full for ordering
 
 

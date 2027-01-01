@@ -14,9 +14,9 @@ def _pt(value):
 
 
 def _claude_tok_per_branch(con, lo, hi):
-    """Claude tokens spent per branch landed in the window (lands rows that count, outcome NULL); (None, None) without the columns."""
+    """Claude tokens per branch landed in the window, from the rebuilt claude_usage table (cache reads included); (None, None) without the table."""
     try:
-        tok = con.execute("SELECT coalesce(sum(x.tok),0) FROM (SELECT coalesce(j.tok_in_fresh,0)+coalesce(j.tok_cache_read,0)+coalesce(j.tok_cache_write,0)+coalesce(j.tok_output,0) tok FROM jobs j JOIN lands l ON l.job_row_id=j.id WHERE l.outcome IS NULL AND l.ts>=? AND l.ts<? AND (j.provider_key='anthropic api' OR j.lane LIKE 'api%' OR j.model LIKE 'claude-%')) x", (iso(lo), iso(hi))).fetchone()[0] or 0
+        tok = con.execute("SELECT coalesce(sum(tokens_in+tokens_out+cache_read+cache_write),0) FROM claude_usage WHERE day>=? AND day<=?", (lo.strftime("%Y-%m-%d"), hi.strftime("%Y-%m-%d"))).fetchone()[0] or 0
         br = con.execute("SELECT count(DISTINCT branch) FROM lands WHERE outcome IS NULL AND ts>=? AND ts<?", (iso(lo), iso(hi))).fetchone()[0] or 0
     except sqlite3.Error: return None, None
     return (tok / br) if br else None, br

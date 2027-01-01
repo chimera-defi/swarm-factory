@@ -31,7 +31,7 @@ def test_quota_snapshot_forces_a_read_appends_history_and_sends_one_chrome_reque
     cfg = {"lanes": {"omp": {"gateway": "stencil", "key": str(key), "plan_usd": 49.89, "plan_period": "month"},
                      "opendesign": {"gateway": "opendesign"},
                      "fireworks": {"gateway": "fireworks", "meter": "browser"}},
-           "site": {"session_cli": "crss"}}
+           "site": {"session_cli": "crss", "quota_session": "browser-meter"}}
     _wire_probe(cfg)
     (tmp_path / "METERS.md").write_text("omp weekly=5 plan=Core at=2026-12-29 15:00Z\n")
     calls, sent = [], []
@@ -47,9 +47,17 @@ def test_quota_snapshot_forces_a_read_appends_history_and_sends_one_chrome_reque
     assert "chrome: requested 2 page(s)" in out
     lines = [l for l in (tmp_path / "METERS.md").read_text().splitlines() if l.startswith("omp ")]
     assert len(lines) == 2 and "plan=Pro" in lines[-1] and "weekly=20" in lines[-1]
-    assert len(sent) == 1 and sent[0][1:3] == ["send", "chrome-op-1221"]
+    assert len(sent) == 1 and sent[0][1:3] == ["send", "browser-meter"]
     msg = sent[0][3]
     assert "Read-only" in msg and "open-design.ai" in msg and "nexus.fireworks.ai" in msg
+
+
+def test_chrome_request_without_a_configured_session_sends_nothing(tmp_path):
+    cfg = {"lanes": {"fireworks": {"gateway": "fireworks", "meter": "browser"}}, "site": {"session_cli": "crss"}}
+    _wire_probe(cfg)
+    sent = []
+    out = PR.chrome_request(tmp_path, cfg, send=sent.append)
+    assert out == "chrome: no quota session configured" and sent == []
 
 
 def _db(tmp_path):

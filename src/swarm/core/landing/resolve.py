@@ -42,8 +42,11 @@ def _merge_tree(repo, main, branch, base=None):
 
 _CONFLICTS = {}   # (repo, main sha, branch sha, base sha) -> conflict count; a merge-tree answer is a function of those shas
 
+def _conflict_key(repo, main, branch, base=None):
+    return (str(repo), _git(repo, "rev-parse", "--verify", "-q", main), _git(repo, "rev-parse", "--verify", "-q", branch), _git(repo, "rev-parse", "--verify", "-q", base) if base else "")
+
 def _conflict_count(repo, main, branch, base=None):
-    key = (str(repo), _git(repo, "rev-parse", "--verify", "-q", main), _git(repo, "rev-parse", "--verify", "-q", branch), _git(repo, "rev-parse", "--verify", "-q", base) if base else "")
+    key = _conflict_key(repo, main, branch, base)
     if key in _CONFLICTS: return _CONFLICTS[key]
     rc, out = _merge_tree(repo, main, branch, base)
     n = 0 if rc == 0 else len([l for l in out.splitlines()[1:] if l.strip()]) or 1
@@ -51,6 +54,10 @@ def _conflict_count(repo, main, branch, base=None):
         if len(_CONFLICTS) >= 4096: _CONFLICTS.clear()
         _CONFLICTS[key] = n
     return n
+
+def _conflict_count_cached(repo, main, branch, base=None):
+    """Conflict count from cache only: unknown counts as 0 so sort skips a merge-tree; the actual merge/stack probe still finds conflicts."""
+    return _CONFLICTS.get(_conflict_key(repo, main, branch, base), 0)
 
 def _conflict_hash(repo, main, branch, base=None):
     """The conflicted stage entries (mode, oid, stage, path): an unrelated main move leaves them alone."""

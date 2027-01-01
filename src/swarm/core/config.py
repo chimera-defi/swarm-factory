@@ -80,6 +80,7 @@ SITE_NEUTRAL = {
     "usual_places": [], "project_prefixes": [],
     "box_host": "", "box_key": "",   # ssh target and key of the CPU box the load alarm reads; empty host skips it
     "regress_to": "",   # session the regression alarms message; empty prints only
+    "quota_session": "",   # session that reads signed-in browser pages for quota; empty sends nothing
 }
 
 
@@ -881,7 +882,7 @@ def rulings_done(jid, brief, log_text="", rulings_dir=None):
     return len({tuple(l.split("\t")[:key]) for l in rows if l.count("\t") >= 2 and not l.lower().startswith(("branch\t", "repo\t"))}) >= want
 
 
-FAST_NOWORK_S = 30      # a no_work this fast never really tried: it spends no lane attempt (12-26 blood-pkgv)
+FAST_NOWORK_S = 30      # a no_work this fast never really tried: it spends no lane attempt
 FAST_NOWORK_BOUNCE = 2   # free bounces per base before the lane spends attempts again
 
 def fast_nowork_row(c):
