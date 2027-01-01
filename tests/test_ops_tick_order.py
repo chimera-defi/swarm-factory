@@ -91,7 +91,7 @@ def test_queue_supply_duties_run_even_when_telemetry_and_pulse_exceed_the_budget
     ds = [_duty(n, calls) for n in ("telemetry_tick", "pulse_snapshot", "refill", "supply", "standing_fill", "groom_unreviewed", "landing")]
     monkeypatch.setattr(ops_loop, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "strftime": staticmethod(__import__("time").strftime), "gmtime": staticmethod(__import__("time").gmtime)}))
     def guard(st, duty, day=None):
-        clock[0] += 300.0   # each always pass alone exceeds the budget
+        clock[0] += 300.0 if duty.__name__ in ("telemetry_tick", "pulse_snapshot", "refill", "supply", "standing_fill") else 600.0
         return duty(st, day)
     monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)
     monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: lines.append((duty, text)))
@@ -100,3 +100,4 @@ def test_queue_supply_duties_run_even_when_telemetry_and_pulse_exceed_the_budget
     ops_loop.run_duties(st, ds=ds, budget=540.0)
     for name in ("refill", "supply", "standing_fill"):
         assert name in calls, (name, calls)
+    assert "landing" not in calls, calls

@@ -2235,6 +2235,12 @@ def test_a_denied_folder_and_a_parent_relative_file_keep_a_no_git_scan_here(repo
     nested = "Read sub/../../up.txt and report.\n"
     assert run.host_only_reason("rfd-y", {}, str(work), nested)["text"] == "sub/../../up.txt"
     assert run.done_reports_named(nested, cwd=str(work)) == []
+    dotted = "Read ./../up.txt and report.\n"
+    assert run.host_only_reason("rfd-y", {}, str(work), dotted)["text"] == "./../up.txt"
+    assert run.done_reports_named(dotted, cwd=str(work)) == []
+    dotted_nested = "Read ./sub/../../up.txt and report.\n"
+    assert run.host_only_reason("rfd-y", {}, str(work), dotted_nested)["text"] == "./sub/../../up.txt"
+    assert run.done_reports_named(dotted_nested, cwd=str(work)) == []
     monkeypatch.setattr(run.sandbox_ssh, "denied", lambda path: str(path).endswith("scan"))
     assert run.host_only_reason("rfd-y", {}, str(work), "Read a.txt and report.\n")["kind"] == "repo denied on box"
 
