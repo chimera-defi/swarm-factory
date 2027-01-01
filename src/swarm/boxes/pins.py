@@ -374,15 +374,21 @@ def _live_words(cwd, body, dirs=False):
     text = allowed_text(pin_text(body))
     marks = PATH_END.replace(".", "") + "`'\"()*"
     words = dict.fromkeys(x.lstrip(marks).rstrip(marks + ".").removeprefix("./") for x in text.split())
+    def escapes(w):
+        if ".." not in pathlib.PurePosixPath(w).parts: return False
+        try:
+            base = pathlib.Path(cwd or "/nowhere").resolve()
+            return not (base / w).resolve().is_relative_to(base)
+        except (OSError, RuntimeError): return True
     for x in text.split():
         if x.startswith("-") and "=" in x:   # --input=data.csv: the value is a file in cwd the box must be sent too
             v = x.split("=", 1)[1].lstrip(marks).rstrip(marks + ".").removeprefix("./")
-            if v and not v.startswith(("/", "~", "-", "..")): words.setdefault(v, None)
+            if v and not v.startswith(("/", "~", "-", "..")) and not escapes(v): words.setdefault(v, None)
     def there(w):
         try: return getattr(pathlib.Path(cwd or "/nowhere") / w, "exists" if dirs else "is_file")()
         except OSError: return False
     plain = lambda w: "." in w or "/" in w or (pathlib.Path(cwd or "/nowhere") / w).is_file()   # "Makefile" is a file; "queue" or "work" is mostly prose
-    here = [w for w in words if w and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and len(w) < 200 and there(w) and plain(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", text)))]
+    here = [w for w in words if w and not w.startswith(("/", "~", "-", "..", ".git", ".venv")) and not escapes(w) and len(w) < 200 and there(w) and plain(w) and (dirs or "/" in w or not w.endswith((".tsv", ".db", ".txt", ".json")) or not there("src/swarm/boxes/offload.py") or re.search(rf"(?<!\w){re.escape(w)}(?!\w)", re.sub(_CODE_USE.replace("NAME", re.escape(w)), " ", text)))]
     return tuple(here)
 def _live_globs(cwd, body):
     """(token, matching paths) for glob tokens in the brief that match at least one existing path in cwd or as an absolute path."""
@@ -517,9 +523,14 @@ def _folder_pin(task, cwd, body, home, opts):
         if p in seen: return None
         seen.add(p)
         return None if ships_ref(p, orig, body, raw, home, False, cwd) else _why(kind, body, raw)
+    try: cwd_root = pathlib.Path(cwd).resolve() if cwd else None
+    except OSError: cwd_root = None
     for x in allowed.split():
         w = x.strip("`'\"()*.,:;?!" if not x.startswith("..") else "`'\"()*,:;?!").rstrip(".")
-        if w.startswith("../") and cwd and (pathlib.Path(cwd) / w).exists(): return _why("brief names a live file", body, w)
+        if cwd_root and "/" in w and not os.path.isabs(w) and ".." in pathlib.PurePosixPath(w).parts:
+            try: p = (pathlib.Path(cwd) / w).resolve()
+            except OSError: continue
+            if p.exists() and not p.is_relative_to(cwd_root): return _why("brief names a live file", body, w)
     for orig, p, raw in named_mentions(allowed):
         if _system_path(p, home) or mention_unread(allowed, raw): continue
         if p.exists():

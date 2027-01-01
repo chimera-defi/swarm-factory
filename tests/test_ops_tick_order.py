@@ -84,3 +84,19 @@ def test_tidy_runs_when_earlier_duties_exhaust_the_budget(monkeypatch):
     assert "tidy" in calls, calls   # the always pass runs tidy even though earlier duties exhausted the budget
     assert "groom_unreviewed" in calls   # the starvation bypass still lets the first rest duty through
     assert "landing" not in calls   # and the rest after it stays deferred to the next tick
+
+
+def test_queue_supply_duties_run_even_when_telemetry_and_pulse_exceed_the_budget(monkeypatch):
+    calls, lines, clock = [], [], [0.0]
+    ds = [_duty(n, calls) for n in ("telemetry_tick", "pulse_snapshot", "refill", "supply", "standing_fill", "groom_unreviewed", "landing")]
+    monkeypatch.setattr(ops_loop, "time", type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "strftime": staticmethod(__import__("time").strftime), "gmtime": staticmethod(__import__("time").gmtime)}))
+    def guard(st, duty, day=None):
+        clock[0] += 300.0   # each always pass alone exceeds the budget
+        return duty(st, day)
+    monkeypatch.setitem(vars(ops_loop), "guard_duty", guard)
+    monkeypatch.setattr(ops_loop, "log_line", lambda duty, text: lines.append((duty, text)))
+    monkeypatch.setattr(ops_loop, "put", lambda *a: None)
+    st = {}
+    ops_loop.run_duties(st, ds=ds, budget=540.0)
+    for name in ("refill", "supply", "standing_fill"):
+        assert name in calls, (name, calls)

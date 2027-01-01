@@ -508,11 +508,15 @@ def post_command(summary, key, to, kind="report"):
     try: return subprocess.run([os.path.expanduser(argv[0]), *argv[1:]], capture_output=True, text=True, timeout=CALL_TIMEOUT_S, stdin=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.TimeoutExpired): return False
 
+def meta_evidence_args(sender):
+    """The bus post flag marking a post as script-triggered by sender."""
+    return ["--evidence-json", json.dumps([{"type": "meta", "value": {"name": sender, "trigger": "script"}}], separators=(",", ":"))]
+
 def post_bus(summary, key, to="", sender=""):
     if not BUS: return post_command(summary, key, _config.successor(bus_recipient(to or _config.site("coordinator"))))
     to, sender = _config.successor(bus_recipient(to or _config.site("coordinator"))), _config.successor(sender or _config.site("status"))
     try:
-        r = run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
+        r = run_notice([sys.executable, str(BUS), "post", "--idempotency-key", key, "--sender", sender, "--recipient", to, "--kind", "report", "--summary", summary, *meta_evidence_args(sender)], strict=True, cwd=BUS.parents[1], capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return r if r.returncode == 0 else False

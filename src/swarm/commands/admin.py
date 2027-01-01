@@ -472,7 +472,8 @@ def _cmd_tick(a):
         if bus:
             args = ["python3", str(bus), "post", "--idempotency-key", f"swarm-stuck-{stuck}", "--sender", "swarm-tick",
                     "--recipient", recipient.bus_recipient(_config.site("launcher")), "--kind", "report",
-                    "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see STUCK.md"]
+                    "--summary", f"swarm: STUCK list now {stuck} (was {st['stuck']}); see STUCK.md",
+                    *recipient.meta_evidence_args("swarm-tick")]
             recipient.run_notice(args, strict=True, cwd=bus.parents[1], capture_output=True)
         st["stuck"] = stuck
     tmp = ROOT / f".tick.json.{os.getpid()}.tmp"; tmp.write_text(json.dumps(st)); os.replace(tmp, ROOT / "tick.json")

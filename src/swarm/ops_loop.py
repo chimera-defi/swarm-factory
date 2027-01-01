@@ -176,7 +176,8 @@ def post(st, to, text, key=None, limit=900):
     if not bus: return False
     if recipient.notice_blocked([sys.executable, str(bus)]): return False
     rc, out = run(sys.executable, str(bus), "post", "--idempotency-key", key, "--sender", "swarm-ops-loop",
-                  "--recipient", to, "--kind", "report", "--summary", text[:limit], cwd=pathlib.Path(bus).parents[1], timeout=5)
+                  "--recipient", to, "--kind", "report", "--summary", text[:limit], *recipient.meta_evidence_args("swarm-ops-loop"),
+                  cwd=pathlib.Path(bus).parents[1], timeout=5)
     # IDEMPOTENCY_CONFLICT: the key already posted, with other text, so a retry can never pass
     if rc == 0 or "IDEMPOTENCY_CONFLICT" in out: st["posted"] = (st["posted"] + [key])[-500:]; return True
     return False
@@ -340,7 +341,7 @@ _guard = _LazyBound("swarm.addons.operator", "guard_duty")
 SLOW_DUTY_S = 60
 CPU_DUTY_S = 30
 TICK_BUDGET_S = float(os.environ.get("SWARM_OPS_TICK_BUDGET_S", "540") or 0)   # one tick's soft wall budget; slow duties resume next tick
-TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest", "quota_probe_tick", "tidy"))   # tidy keeps its hourly schedule even when slow duties eat the budget
+TICK_ALWAYS = frozenset(("paid_guard", "credit_todo_clear", "config_check", "health", "telemetry_tick", "pulse_snapshot", "status_snap", "digest", "quota_probe_tick", "tidy", "refill", "supply", "standing_fill"))   # tidy keeps its hourly schedule and the queue supply duties keep the floor even when slow duties eat the budget
 def guard_duty(st, duty, day=None):
     """The shared guard, timed: all three passes (tick, train, tune) run their steps through here."""
     def streaks():
@@ -417,7 +418,9 @@ def duties():
     steps, so a long step cannot leave telemetry or PULSE.md stale; tidy is always too, so slow
     duties cannot defer its hourly sweep off its schedule.
     quota_probe_tick (the job-server reading, taken each tick, and the hourly quota probe) is also always and runs before the
-    possibly slow pulse/telemetry passes, so a budget-starved or long tick still takes the reading."""
+    possibly slow pulse/telemetry passes, so a budget-starved or long tick still takes the reading.
+    The queue supply duties (refill, supply, standing_fill) are always too: when the telemetry and PULSE passes eat the
+    budget, the rotating rest would otherwise leave them unrun for many ticks and drain the queue."""
     on = settings.get("ops.addons")
     off = {*settings.get("ops.duties_off"), *(d for group, names in ADDON_DUTIES.items() if group not in on for d in names)}
     return [d for d in (paid_guard, credit_todo_clear, config_check, health, quota_probe_tick, status_snap, pulse_snapshot, telemetry_tick, digest, groom_file, requeue, pinned_watchdog, sweep_states, refill, supply, standing_fill, backfill, surge, reconcile, groom, groom_unreviewed, landing, review_fixes, landed_notify, push, status_now, verify, deps_merge, upgrades, self_improve, speed_trial, feedback, due, tidy, brief_bounces, insights, regress, drops_duty, drops_neverland, sweep_line, queue_low_wake, watch, lane_bench, failures_digest, lane_silent)

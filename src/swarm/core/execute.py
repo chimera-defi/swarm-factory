@@ -201,7 +201,7 @@ def _submitter(task):
 def _post_stuck(task, key, text, resolve=False):
     to = _submitter(task)
     if resolve: to = _run.recipient.resolve(_run.done_push.recorded_of(task["id"], _run.base(task["id"])), f"cwd: {task.get('cwd', '')}\n{task.get('brief', '')}", to)
-    if _run.BUS: cmd = ["python3", _run.BUS, "post", "--idempotency-key", key, "--sender", "swarm-run", "--recipient", _run.recipient.bus_recipient(to), "--kind", "report", "--summary", text[:900]]
+    if _run.BUS: cmd = ["python3", _run.BUS, "post", "--idempotency-key", key, "--sender", "swarm-run", "--recipient", _run.recipient.bus_recipient(to), "--kind", "report", "--summary", text[:900], *_run.recipient.meta_evidence_args("swarm-run")]
     else: cmd = settings.alert_cmd(key, text[:900])
     if not cmd: return
     try: _run.recipient.run_notice(cmd, capture_output=True, text=True, timeout=30)

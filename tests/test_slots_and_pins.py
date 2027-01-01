@@ -2229,9 +2229,12 @@ def test_a_no_git_scan_under_local_state_ships_its_text_file_to_a_box(repo):
 def test_a_denied_folder_and_a_parent_relative_file_keep_a_no_git_scan_here(repo, monkeypatch):
     repo_dir, run = repo
     home = repo_dir.parent
-    work = home / "scan"; work.mkdir(); (work / "a.txt").write_text("plain\n"); (home / "up.txt").write_text("plain\n")
+    work = home / "scan"; work.mkdir(); (work / "sub").mkdir(); (work / "a.txt").write_text("plain\n"); (home / "up.txt").write_text("plain\n")
     body = "Read a.txt and ../up.txt and report.\n"
     assert run.host_only_reason("rfd-y", {}, str(work), body)["text"] == "../up.txt"
+    nested = "Read sub/../../up.txt and report.\n"
+    assert run.host_only_reason("rfd-y", {}, str(work), nested)["text"] == "sub/../../up.txt"
+    assert run.done_reports_named(nested, cwd=str(work)) == []
     monkeypatch.setattr(run.sandbox_ssh, "denied", lambda path: str(path).endswith("scan"))
     assert run.host_only_reason("rfd-y", {}, str(work), "Read a.txt and report.\n")["kind"] == "repo denied on box"
 

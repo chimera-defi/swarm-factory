@@ -824,7 +824,7 @@ def sandbox_run(lane, task, tree, cwd):
     else:
         _run.note(lane, task["id"], "sandbox FAILED (no host run)", err)
         _run.recipient.run_notice(["python3", _run.BUS, "post", "--idempotency-key", f"sbxfail-{task['id']}", "--sender", settings.get("site.sender"), "--recipient", _run.recipient.bus_recipient(_config.site("launcher")), "--kind", "report",
-                        "--summary", f"swarm sandbox job {task['id']} failed twice, not run on host: {err[:200]}"], capture_output=True, cwd=_config.site_path("bus").parents[1] if _config.site("bus") else None)
+                        "--summary", f"swarm sandbox job {task['id']} failed twice, not run on host: {err[:200]}", *_run.recipient.meta_evidence_args(settings.get("site.sender"))], capture_output=True, cwd=_config.site_path("bus").parents[1] if _config.site("bus") else None)
     log.write_text(f"sandbox failed: {_run.scrub(err)}\n"); return "fail sandbox", "no-run", log.name
 def stream_error(log, size, model, last_grow):
     if not model or time.time() - last_grow < _run.STREAM_QUIET_S: return False

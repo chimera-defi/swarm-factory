@@ -1,4 +1,5 @@
 """Snapshot the CLI surface (top-level help and command/subcommand names): a refactor may move wiring but must not change what `swarm` offers."""
+import json
 import pathlib
 
 import pytest
@@ -74,3 +75,18 @@ def test_drop_help_says_plain_words_are_recorded_as_operator_reason(monkeypatch,
     assert e.value.code == 0
     out = " ".join(capsys.readouterr().out.split())
     assert "plain words are recorded as 'operator: <reason>'" in out
+
+
+def test_a_bad_passthrough_type_does_not_hide_config_check(tmp_path, monkeypatch, capsys):
+    cfg = json.loads((pathlib.Path(__file__).resolve().parents[1] / "examples/routing.example.json").read_text())
+    cfg["site"]["passthrough"] = []
+    path = tmp_path / "routing.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("SWARM_ROUTING", str(path))
+    monkeypatch.setattr("sys.argv", ["swarm", "config", "--check"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert e.value.code == 1
+    out = capsys.readouterr()
+    assert "site.passthrough: must be an object (got list)" in out.out
+    assert "Traceback" not in out.err

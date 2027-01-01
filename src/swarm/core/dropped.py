@@ -46,7 +46,7 @@ _LANDED_VIA_SHA = re.compile(r"(?i)\b(?:landed|merged)\s+via\s+commits?\s+(" + _
 _CLOSED_RESULT = re.compile(
     r"(?i)\breport[- ]only\b|\bnot landable\b|\bnothing to land\b|\bdo not use\b"
     r"|\breviews?\s+(?:already\s+)?(?:ruled|said)\s+drop\b|\b(?:hamster-)?rv2?(?:-[\w.-]+)?\s+verdict\s+drop\b"
-    r"|\breport files?\b[^.;\n]{0,80}\bonly\b|\bno code(?: or tests?)?\b(?!\s+(?:yet|needed|required))"
+    r"|\breport files?\b(?:(?!\bnot\b)[^.;\n]){0,80}\bonly\b|\bno code\b(?!\s+(?:or\s+tests?\s+)?(?:yet|needed|required))(?:\s+or\s+tests?\b)?"
 )
 
 

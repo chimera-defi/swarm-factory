@@ -507,3 +507,29 @@ def test_settle_skips_the_full_run_when_the_prefix_trees_are_already_green(tmp_p
                                   pending=[pend], approved=[pend.item], count=1, passed=[], conflicts=set())
     p.settle(run2)
     assert calls == ["true"], calls
+
+
+def test_settle_cut_by_the_pass_budget_defers_without_caching_a_verdict(tmp_path, repo, monkeypatch):
+    """A budget-cut no-answer in settle bounds its wait by the pass budget left and unstackes: no verdict cached."""
+    import types as _types
+    git(repo, "checkout", "-qb", "lane/x-swarm")
+    commit(repo, "x", xx="x")
+    git(repo, "checkout", "-q", "main")
+    main_sha = git(repo, "rev-parse", "main")
+    merged = git(repo, "rev-parse", "lane/x-swarm")
+    wt = tmp_path / "work" / "train-repo"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+    p = M.Pass(tmp_path, {"auto": [str(repo)], "tests": {"repo": "true"}}, time.time())
+    p.st["branches"] = {}
+    p.deadline = time.monotonic() + 300   # a binding budget: left 300 s under landing.test_timeout_s
+    calls = []
+    p._test = lambda cmd, w, cap=None: (calls.append((cmd, cap)), (None, "timeout 300 s"))[1]
+    p._move_main = lambda run, new: "no"
+    pend = _types.SimpleNamespace(branch="lane/x-swarm", candidate="lane/x-swarm", source="lane/x-swarm", tid="x",
+                                  merged=merged, sha_main=main_sha, tcmd="true", item=None, repo=str(repo), main="main", train=merged)
+    run = _types.SimpleNamespace(repo=str(repo), wt=wt, base_ref="main", main="main", green={},
+                                pending=[pend], approved=[pend.item], count=1, passed=[], conflicts=set())
+    p.settle(run)
+    assert calls and calls[-1][1] is not None and calls[-1][1] <= 300, calls   # the settle wait is bounded by the budget left
+    assert run.pending == [] and pend.item in run.approved, "a budget cut unstackes instead of landing"
+    assert p.st["branches"] == {}, "a budget cut caches no verdict"

@@ -5,7 +5,7 @@ import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.core import history
 from swarm.core import pools, settings
-from swarm.core.config import GIT_CACHE
+from swarm.core.config import GIT_CACHE, _forget_pass_refs
 from swarm.core.landing import proof, ready, restack, state as landing_state
 from swarm.core.landing.resolve import _git, _review_branches, _review_refs, _run, _take_review_commits   # the train's git helpers, one copy in the package
 from swarm.core.boxcmd import _uv_pytest, box_cmd
@@ -229,6 +229,7 @@ def _run_tests(cmd, wt, cap=None):
     start = time.monotonic()
     ok, tail = _run_tests_where(cmd, wt, cap)
     GIT_CACHE.clear()   # a test may move refs behind the pass (a commit, a verdict): reads after it must be live, not the pass's cache
+    _forget_pass_refs(wt)   # the pass ref view too, not only the argv cache
     print(f"testrun: {pathlib.Path(wt).name} {time.monotonic() - start:.0f}s {'pass' if ok else 'no answer' if ok is None else 'fail'}", flush=True)   # where a pass's time goes
     return ok, tail
 

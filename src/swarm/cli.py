@@ -74,7 +74,9 @@ def _command_names():
 
 def _own_command(word, args):
     """Run a command of site.passthrough in place of this process; a word nobody knows ends in one line."""
-    if cmd := _settings.get("site.passthrough").get(word):
+    passthrough = _settings.get("site.passthrough")
+    if not isinstance(passthrough, dict): passthrough = {}
+    if cmd := passthrough.get(word):
         cmd = [os.path.expanduser(x) for x in ([cmd] if isinstance(cmd, str) else cmd)]
         try: os.execvp(cmd[0], [*cmd, *args])
         except OSError as e: sys.exit(f"swarm {word}: cannot run {cmd[0]} ({e.strerror}); see site.passthrough")

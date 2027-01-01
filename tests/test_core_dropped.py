@@ -49,6 +49,8 @@ def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
     ("rejected: README on main already links that article by=ah_land-repos-1223", "replaced-landed"),
     ("rejected:judge trial branch adds report files and a REQUIREMENTS row only (git diff main...branch), no code or tests by=ah_land-repos-1223", "closed"),
     ("rejected: no code yet, still needs the fix", "LOST"),
+    ("rejected: no code or tests yet, still needs the fix", "LOST"),
+    ("rejected: report files are not the only change, still needs the fix", "LOST"),
 ])
 def test_terminal_rejected_reasons_do_not_spawn_redo(swarm_stack, tmp_path, why, expect):
     root, repo = _root(swarm_stack, tmp_path)
