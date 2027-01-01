@@ -26,7 +26,7 @@ def test_free_slot_refusal_of_the_oldest_queued_brief_is_logged_once_a_minute(sw
     repo = mkrepo(tmp_path / "repo")
     _old(root, "priv", f"cwd: {repo}\nlane: any\nread ~/secrets/crss_gateway.key\n")
     run.running.clear()
-    run.active.update({k: 0 for k in run.active})
+    run.pools.active.update({k: 0 for k in run.pools.active})
     worker._refusal_throttle["at"] = 0.0
     log = pathlib.Path(root) / "SLOT_REFUSALS.log"
 
@@ -52,7 +52,7 @@ def test_no_log_when_the_oldest_brief_is_takable_or_the_queue_is_empty(swarm_sta
     worker = stack.load("swarm.core.worker")
     repo = mkrepo(repo_path)
     run.running.clear()
-    run.active.update({k: 0 for k in run.active})
+    run.pools.active.update({k: 0 for k in run.pools.active})
     worker._refusal_throttle["at"] = 0.0
     log = pathlib.Path(root) / "SLOT_REFUSALS.log"
 

@@ -63,7 +63,7 @@ def test_failure_timeout_ratelimit_and_attempt_cap_end_in_the_right_place(swarm_
     assert (root / "queue" / "t-prov.md").exists(), "a provider rate limit must requeue the brief unchanged"
     assert not (root / "queue" / "t-prov-cont.md").exists()
     assert any(c[3] == "stopped" and "provider-retry" in c[4] for c in rows_for(run, "t-prov")), states(run, "t-prov")
-    assert run.paused.get("test", 0) > time.time(), "the provider must be paused after a rate limit"
+    assert run.pools.paused.get("test", 0) > time.time(), "the provider must be paused after a rate limit"
 
     # attempt cap: a lane already failed it (STATUS), the next lane reaches max_attempts -> STUCK, not a loop
     stack = swarm_stack(LANES, tuning={"max_attempts": 2})
@@ -326,13 +326,15 @@ def _drive_stub(run, root, lane_name, name, state, out="x", brief="do it", opts=
     run.running.append(name)
     jobs = [task]
     run.take = lambda l, sbx_only=False: jobs.pop() if jobs and not sbx_only else None
+    run.claim.take = lambda l, sbx_only=False: jobs.pop() if jobs and not sbx_only else None
 
     def fake_run(l, t):
         (run.OUT / "x.log").write_text(out.ljust(500) if out != "banner" else out)
         (root / "STOP").touch()
         return state, "-", "x.log"
 
-    run.run = fake_run
+    import swarm.core.worker as _w
+    _w.run = fake_run
     run.worker(lane_name)
     (root / "STOP").unlink()
 
@@ -342,12 +344,15 @@ def test_sigterm_requeues_oom_requeues_once_and_scope_oom_maps_rc(swarm_stack, f
     stack = swarm_stack({"free": lane(tool="opencode", model="test/free", gateway="test", cap=1)})
     root, run = boot(stack, fake_bin)
     (root / "repo").mkdir()
-    run.STOPPING[0] = 0
+    run.pools.STOPPING[0] = 0
     run.SPACING = 0
     monkeypatch.setattr(run, "host_busy", lambda: False)
+    monkeypatch.setattr(run._offload, "host_busy", lambda: False)
     monkeypatch.setattr(run, "plan_used", lambda lane: 0)
+    monkeypatch.setattr(run._worker, "plan_used", lambda lane: 0)
     monkeypatch.setattr(run, "go_ok", lambda: True)
-    run.cap["free"], run.stepped["free"] = 1, 1e12
+    monkeypatch.setattr(run.pools, "go_ok", lambda: True)
+    run.pools.cap["free"], run.stepped["free"] = 1, 1e12
     run.tried.clear()
 
     for _ in range(5):
@@ -400,7 +405,7 @@ def test_provider_outage_and_credit_depletion_pause_only_no_operator_row(swarm_s
 
     set_out("Error: CREDIT_DEPLETED", 1)
     state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
-    assert state == "quota" and run.paused["deepseek"] > time.time() + 4 * 3600 and run.paused.get("zen", 0) <= time.time(), (state, run.paused)
+    assert state == "quota" and run.pools.paused["deepseek"] > time.time() + 4 * 3600 and run.pools.paused.get("zen", 0) <= time.time(), (state, run.pools.paused)
     run.run("deepseek", {"id": "tcr2", "cwd": str(root), "brief": "x\n", "opts": {}})
     todo = (root / "TODO.md").read_text()
     assert "zen credit" not in todo and "top up" not in todo, todo
@@ -418,7 +423,7 @@ def test_credit_depleted_paid_lane_pauses_only_itself_and_lets_siblings_work(swa
     fake_bin.add("opencode", 'echo "Error: CREDIT_DEPLETED"; exit 1')
     state, _, _ = run.run("deepseek", {"id": "tcr", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state == "quota", state
-    assert run.paused["deepseek"] > time.time() + 4 * 3600 and run.paused.get("zen", 0) <= time.time(), run.paused
+    assert run.pools.paused["deepseek"] > time.time() + 4 * 3600 and run.pools.paused.get("zen", 0) <= time.time(), run.pools.paused
     fake_bin.add("opencode", "echo ok")
     state2, _, _ = run.run("zen", {"id": "tok", "cwd": str(root), "brief": "x\n", "opts": {}})
     assert state2 == "ok", state2
@@ -551,6 +556,7 @@ def test_recover_taken_saves_dirty_worktree_as_cont_and_requeues_untouched(swarm
     for i in ("a1", "b2"):
         (root / "taken" / f"{i}.md").write_text(f"cwd: {repo}\nlane: deepseek\nbuild {i}\n")
     monkeypatch.setattr(run, "git", lambda cwd, *a: git(cwd, *a, check=False).strip())
+    monkeypatch.setattr(run._worker, "git", lambda cwd, *a: git(cwd, *a, check=False).strip())
     run.recover_taken()
     assert not list((root / "taken").glob("*.md")), "taken not emptied"
     assert (root / "queue" / "a1-cont.md").exists() and "lane/a1-swarm" in (root / "queue" / "a1-cont.md").read_text()
@@ -572,6 +578,7 @@ def test_saved_work_continuation_records_who_asked(swarm_stack, tmp_path, monkey
     (root / "work" / "a2" / "f.txt").write_text("half done")
     (root / "taken" / "a2.md").write_text(f"cwd: {repo}\nlane: deepseek\nby: run:alice\nbuild a2\n")
     monkeypatch.setattr(run, "git", lambda cwd, *a: git(cwd, *a, check=False).strip())
+    monkeypatch.setattr(run._worker, "git", lambda cwd, *a: git(cwd, *a, check=False).strip())
     run.recover_taken()
     text = (root / "queue" / "a2-cont.md").read_text()
     assert "\nby: run:alice\n" in text, text
@@ -583,12 +590,15 @@ def test_split_on_fail_is_dropped(swarm_stack, fake_bin, monkeypatch):
     stack = swarm_stack({k: lane() for k in ("free", "devin", "grok", "subq", "spare")})
     root, run = boot(stack, fake_bin)
     (root / "repo").mkdir()
-    run.STOPPING[0] = 0
+    run.pools.STOPPING[0] = 0
     run.SPACING = 0
     monkeypatch.setattr(run, "host_busy", lambda: False)
+    monkeypatch.setattr(run._offload, "host_busy", lambda: False)
     monkeypatch.setattr(run, "plan_used", lambda lane: 0)
+    monkeypatch.setattr(run._worker, "plan_used", lambda lane: 0)
     monkeypatch.setattr(run, "go_ok", lambda: True)
-    run.cap["free"], run.stepped["free"] = 1, 1e12
+    monkeypatch.setattr(run.pools, "go_ok", lambda: True)
+    run.pools.cap["free"], run.stepped["free"] = 1, 1e12
     run.tried.clear()
 
     _drive_stub(run, root, "free", "big", "fail rc=1", "\x1b[31mboom-tail\x1b[0m", brief=None)
@@ -665,6 +675,7 @@ def test_a_repeat_timeout_doubles_the_continuation_timeout(swarm_stack, tmp_path
     run = stack.load("run")
     point_root(root, run)
     monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(run._execute, "_post_stuck", lambda *a, **k: None, raising=False)
     repo = mkrepo(tmp_path / "repo")
     wt = root / "work" / "t-124"
     git(repo, "worktree", "add", "-q", "-b", "lane/t-124-swarm", str(wt))
@@ -687,6 +698,7 @@ def test_a_cont_brief_maps_its_worktree_output_back_to_the_repo(swarm_stack, tmp
     (wt / "wip.txt").write_text("partial\n")
     base = git(repo, "rev-parse", "HEAD").strip()
     monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(run._execute, "_post_stuck", lambda *a, **k: None, raising=False)
     task = {"id": "t-125-cont", "cwd": str(repo), "brief": "Continue t-125.", "opts": {"output": str(wt / "unlanded.md")}, "file": root / "taken" / "t-125-cont.md"}
     run.save_wip("free", task, (str(repo), str(wt), "lane/t-125-swarm", base), "timed out, continue", rc=124)
     text = (root / "queue" / "t-125-cont-cont.md").read_text()
@@ -835,6 +847,7 @@ def test_service_stop_saves_the_other_jobs_when_one_save_fails(swarm_stack, tmp_
         return real(lane_, task, tree, why, rc)
 
     monkeypatch.setattr(run, "save_wip", flaky)
+    monkeypatch.setattr(run._execute, "save_wip", flaky)
     monkeypatch.setattr(run.os, "_exit", lambda code: (_ for _ in ()).throw(SystemExit(code)))
     try:
         with pytest.raises(SystemExit):
@@ -926,11 +939,11 @@ def test_a_balance_402_holds_the_lane_or_gateway_even_with_a_live_probe_marker(s
         (root / "live" / ln).write_text("")   # a live doctor/probe marker must not lift a balance hold
         state, _, _ = run.run(ln, {"id": f"t402-{ln}", "cwd": str(root), "brief": "x\n", "opts": {}})
         assert state == "quota", (ln, state)
-        assert run.pools.hold_active(ln, time.time()), (ln, run.paused, run.hold_causes)
+        assert run.pools.hold_active(ln, time.time()), (ln, run.pools.paused, run.pools.hold_causes)
         assert not (root / "live" / ln).exists(), "credit hold clears the live marker"
-    assert run.paused["deepseek"] > time.time() + 4 * 3600
-    assert run.paused["free"] > time.time() + 4 * 3600, "a free lane holds its gateway"
-    assert run.hold_causes.get("deepseek") == "balance-lane" and run.hold_causes.get("free") == "credit"
+    assert run.pools.paused["deepseek"] > time.time() + 4 * 3600
+    assert run.pools.paused["free"] > time.time() + 4 * 3600, "a free lane holds its gateway"
+    assert run.pools.hold_causes.get("deepseek") == "balance-lane" and run.pools.hold_causes.get("free") == "credit"
     saved = __import__("json").loads((root / "pauses.json").read_text())
     assert saved["holds"].get("deepseek", 0) > time.time() + 4 * 3600
     assert saved["holds"].get("free", 0) > time.time() + 4 * 3600
@@ -951,11 +964,11 @@ def test_a_zen_free_limit_stream_error_holds_the_lane_until_the_utc_reset(swarm_
     worker_once(run, root, "free")
     assert "quota" in states(run, "t402-zen"), rows_for(run, "t402-zen")
     (root / "live" / "free").write_text("")
-    assert run.pools.hold_active("free", time.time()), (run.paused, run.hold_causes)
+    assert run.pools.hold_active("free", time.time()), (run.pools.paused, run.pools.hold_causes)
     reset = (time.time() // 86400 + 1) * 86400
-    assert run.hold_causes.get("free") == "free-limit", run.hold_causes
-    assert reset <= run.paused["free"] <= reset + 120, run.paused
-    assert not run.paused.get("zen-free"), "the gateway other lanes share is not held"
+    assert run.pools.hold_causes.get("free") == "free-limit", run.pools.hold_causes
+    assert reset <= run.pools.paused["free"] <= reset + 120, run.pools.paused
+    assert not run.pools.paused.get("zen-free"), "the gateway other lanes share is not held"
     assert not run.pools.balance_held("free"), "not labelled credit"
 
 

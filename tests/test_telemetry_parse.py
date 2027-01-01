@@ -200,20 +200,19 @@ def test_ssh_header_log_gives_tokens_speed_and_resources(tmp_path):
     assert P.box_res("j", "fw", start, end, root=tmp_path) == {"box_mem_peak_kb": 2048, "box_cpu_s": 12.5}
 
 
-def test_flat_module_patches_reach_moved_code(tmp_path, monkeypatch):
-    from swarm.core import telemetry as T
-    monkeypatch.setattr(T, "ROOT", tmp_path)
+def test_owner_patches_reach_moved_code(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "ROOT", tmp_path)
     (tmp_path / "out").mkdir()
-    monkeypatch.setattr(T, "scrub", lambda s: "patched:" + s)
-    assert T.last_error("boom") == "patched:boom"
-    monkeypatch.setattr(T, "_base", lambda tid: "base")
+    monkeypatch.setattr(P, "scrub", lambda s: "patched:" + s)
+    assert P.last_error("boom") == "patched:boom"
+    monkeypatch.setattr(P, "_base", lambda tid: "base")
     st = en = dt.datetime.fromtimestamp(0, dt.timezone.utc)
     rec = {"ts": 0, "project": "p base", "cwd": "", "path": "", "session": ""}
-    assert T.claude_job_records([rec], "j1", st, en) == [rec]
-    monkeypatch.setattr(T, "_base", lambda tid: "missing")
-    assert T.claude_job_records([rec], "j1", st, en) == []
+    assert P.claude_job_records([rec], "j1", st, en) == [rec]
+    monkeypatch.setattr(P, "_base", lambda tid: "missing")
+    assert P.claude_job_records([rec], "j1", st, en) == []
     (tmp_path / "out" / "j1.fw.json").write_text('{"started": %s}' % st.timestamp())
-    assert T.settings_of("j1", "fw", st) == {"started": st.timestamp()}
+    assert P.settings_of("j1", "fw", st) == {"started": st.timestamp()}
 
 
 def test_job_cost_per_billing_class():

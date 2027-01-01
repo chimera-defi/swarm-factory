@@ -5,7 +5,7 @@ import argparse, contextlib, importlib.machinery, importlib.util, io, os, pathli
 
 import pytest
 
-from conftest import REPO, lane
+from conftest import REPO, lane, point_root
 from swarm.boxes import agent37 as sandbox_a37
 from swarm.core import brief as B
 
@@ -72,8 +72,7 @@ def git_repo(r):
 
 
 def set_root(r):
-    run.ROOT = r
-    run.QUEUE, run.TAKEN, run.DONE, run.OUT, run.WORK = (r / d for d in ("queue", "taken", "done", "out", "work"))
+    point_root(r, run, run._execute, run._worker)
     return load_swarm(r)
 
 
@@ -226,6 +225,7 @@ esac
         (pathlib.Path(tree[1]) / "wip.txt").write_text("half done\n")
         return cwd, tree
     monkeypatch.setattr(run, "worktree", dirty)
+    monkeypatch.setattr(run._worktree, "worktree", dirty)
     f = r / "taken" / "sc1.md"; f.write_text(f"cwd: {repo}\nlane: free\nsession: owner-sc1\nDo the thing.\n")
     task = {"id": "sc1", "cwd": str(repo), "brief": "Do the thing.\n", "file": f, "opts": {"session": "owner-sc1"}}
     state, _got, _log = run._observe("free", task)
@@ -238,13 +238,18 @@ def _worker_setup(r, task):
     run.running.append(task["key"])
     jobs = [task]
     run.take = lambda *a, **k: jobs.pop() if jobs else None
+    run.claim.take = lambda *a, **k: jobs.pop() if jobs else None
     run.host_slot = lambda *a, **k: True
+    run._offload.host_slot = lambda *a, **k: True
     run.host_hold = lambda *a, **k: False
+    run._offload.host_hold = lambda *a, **k: False
     run.host_full = lambda: False
+    run._offload.host_full = lambda: False
     run.write_settings = lambda *a, **k: None
+    run._worker.write_settings = lambda *a, **k: None
     run.SPACING = 0
     run.R["limits"] = {"job_mem_max": "1G"}
-    run.cap["free"], run.active["free"], run.stepped["free"] = 1, 0, time.time()
+    run.pools.cap["free"], run.pools.active["free"], run.stepped["free"] = 1, 0, time.time()
     real_run = run.run
 
     def job_run(lane, current):
@@ -252,7 +257,8 @@ def _worker_setup(r, task):
             return real_run(lane, current)
         finally:
             (r / "STOP").touch()
-    run.run = job_run
+    import swarm.core.worker as _w
+    _w.run = job_run
     return real_run
 
 
@@ -321,8 +327,10 @@ def test_box_job_cancel():
             deleted.append(did); entered_delete.set(); return True
         sandbox_a37.delete = fake_delete
         run.offload_why = lambda *a, **k: "load"
+        run._offload.offload_why = lambda *a, **k: "load"
         run.A37_SLOTS.free = lambda: True
         run.api_key = lambda *a, **k: "testkey"
+        run.pools.api_key = lambda *a, **k: "testkey"
 
         def fake_once(lane, t2, tree, log, fresh, timeout=None, only=None, branches=()):
             run.BOXED[t2["id"]] = t2["box_id"] = "box1"
@@ -330,6 +338,7 @@ def test_box_job_cancel():
             assert entered_delete.wait(15), "the watcher must stop the box"
             raise RuntimeError("box stopped under cancel")
         run.sandbox_once = fake_once
+        run._offload.sandbox_once = fake_once
         run.BOX_FAILS.clear()
         sw = load_swarm(r)
         errors = []

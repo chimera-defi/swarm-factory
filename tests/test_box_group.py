@@ -222,7 +222,9 @@ def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack
     monkeypatch.setattr(agent37, "watch", lambda *a, **kw: None)
     monkeypatch.setattr(job, "_boot", counting_boot)
     monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a, **kw: "test")
     monkeypatch.setattr(r, "api_key", lambda *a, **kw: "testkey")
+    monkeypatch.setattr(r.pools, "api_key", lambda *a, **kw: "testkey")
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(worker, "_command", lambda *a, **kw: (None, ("fail host-fallback", "-", "-")))
 
@@ -279,8 +281,11 @@ def _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd, drs=None, spy
     monkeypatch.setattr(agent37, "opencode_cmd", opencode_cmd)
     monkeypatch.setattr(agent37, "watch", lambda *a, **kw: None)
     monkeypatch.setattr(r, "group_finish", wrapped)
+    monkeypatch.setattr(r._box_group, "group_finish", wrapped)
     monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a, **kw: "test")
     monkeypatch.setattr(r, "api_key", lambda *a, **kw: "testkey")
+    monkeypatch.setattr(r.pools, "api_key", lambda *a, **kw: "testkey")
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(worker, "_command", lambda *a, **kw: (None, ("fail host-fallback", "-", "-")))
 
@@ -902,7 +907,9 @@ def test_a_competing_lane_cannot_take_a_same_project_brief_before_the_box_group_
     monkeypatch.setattr(agent37, "watch", lambda *a, **kw: None)
     monkeypatch.setattr(job, "_boot", counting_boot)
     monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a, **kw: "test")
     monkeypatch.setattr(r, "api_key", lambda *a, **kw: "testkey")
+    monkeypatch.setattr(r.pools, "api_key", lambda *a, **kw: "testkey")
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     monkeypatch.setattr(worker, "_command", lambda *a, **kw: (None, ("fail host-fallback", "-", "-")))
     task = worker._claim_scan("free", "agent37")
@@ -929,6 +936,7 @@ def test_disk_low_after_claim_puts_preclaimed_group_members_back(swarm_stack, tm
     put_brief(st.root / "queue", "dl-one", repo, "Make one.txt ONE.", extra="review: none\n", age=120)
     put_brief(st.root / "queue", "dl-two", repo, "Make two.txt TWO.", extra="review: none\n", age=110)
     monkeypatch.setattr(r, "offload_why", lambda *a, **kw: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a, **kw: "test")
     task = worker._claim_scan("free", "agent37")
     assert task and task["id"] == "dl-one"
     assert [t["id"] for t in (task.get("pre_group") or [])] == ["dl-two"]
@@ -943,6 +951,7 @@ def test_disk_low_after_claim_puts_preclaimed_group_members_back(swarm_stack, tm
     monkeypatch.setattr(worker, "_claim", claim)
     monkeypatch.setattr(worker, "_ready", lambda *a: True)
     monkeypatch.setattr(r, "disk_low", lambda: True)
+    monkeypatch.setattr(r._offload, "disk_low", lambda: True)
     monkeypatch.setattr(r, "give_back", give_back)
     worker.worker("free")
     assert (st.root / "queue" / "dl-one.md").exists()

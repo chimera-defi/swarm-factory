@@ -163,7 +163,7 @@ sys.exit(subprocess.run(["bash", "-c", " ".join(rest)]).returncode)
 
         # provider choice: ssh preferred over Agent37, slot busy or unreachable falls back to Agent37
         for n in ("out", "queue"): (T / n).mkdir(exist_ok=True)
-        run.ROOT, run.OUT = T, T / "out"; run.STOPPING[0] = 0
+        run.ROOT, run.OUT = T, T / "out"; run.pools.STOPPING[0] = 0
         run.R.setdefault("sandbox", {}); run.R["sandbox"].update(provider=["agent37"], run_timeout_s=60, host_repo="x/y")
         run.R.setdefault("tick", {}); run.R.setdefault("lanes", {}).setdefault("free", {"tool": "opencode", "model": "free"})
         run.LANES["free"] = ("free", "free", False, 1)
@@ -361,8 +361,11 @@ def test_exit3_nonurgent_tries_the_next_provider_with_a_free_slot(monkeypatch, t
         raise sandbox_ssh.BoxFull("ssh box acquire failed: jobctl: no free user in swarm")
 
     monkeypatch.setattr(run, "reset_tree", lambda *a, **k: None)
+    monkeypatch.setattr(run._execute, "reset_tree", lambda *a, **k: None)
     monkeypatch.setattr(run, "write_settings", lambda *a, **k: None)
+    monkeypatch.setattr(run._worker, "write_settings", lambda *a, **k: None)
     monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
+    monkeypatch.setattr(run.claim, "brief_private", lambda *a, **k: False)
     monkeypatch.setattr(boxes.job, "prepare", lambda *a, **k: {"snap": Snap()})
     monkeypatch.setattr(boxes.agent37, "available", lambda: True)
     import contextlib

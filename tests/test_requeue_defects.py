@@ -32,7 +32,7 @@ def test_a_brief_parked_stuck_is_not_put_back_in_the_queue(swarm_stack):
     taken = root / "taken" / "s.md"
     taken.write_text(f"cwd: {root}\nlane: any\nTask\n")
     for _ in range(3): run.note("laneA", "s", "fail rc=1", "x")
-    run.lane_stops["laneA"] = time.time() + 900
+    run.pools.lane_stops["laneA"] = time.time() + 900
     run.provider_requeue("laneA", {"id": "s", "cwd": str(root), "brief": "Task", "file": taken})
     assert "`s`" in (root / "STUCK.md").read_text()
     assert not list((root / "queue").glob("s*.md")), "a stuck brief ran again"
@@ -46,7 +46,7 @@ def test_provider_failure_reason_rows_do_not_spend_the_requeue_cap(swarm_stack):
     run.note("laneA", "p", "failure-reason", "http_500")
     run.note("laneA", "p", "stopped", "provider-retry 1/2")
     run.note("laneA", "p", "failure-reason", "http_500")
-    run.lane_stops["laneA"] = time.time() + 900
+    run.pools.lane_stops["laneA"] = time.time() + 900
     run.provider_requeue("laneA", {"id": "p", "cwd": str(root), "brief": "Task", "file": taken})
     retry = root / "queue" / "p-retry.md"
     assert retry.exists(), "provider diagnostics are not attempts; the rerouted brief must stay in the queue"

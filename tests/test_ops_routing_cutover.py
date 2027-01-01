@@ -81,11 +81,18 @@ def test_routing_read_and_git_cache(tmp_path):
     assert routing.git_writes(["git", "branch", "-D", "gone"]) and not routing.git_writes(["git", "status"])
 
 
-@pytest.mark.parametrize("flat, owner, name", [(telemetry, telemetry_parse, "ROOT"), (telemetry, telemetry_parse, "time")])
-def test_patch_reaches_owner_and_is_undone(flat, owner, name):
-    """Flat modules forward patches to the package code that moved out of them."""
+@pytest.mark.parametrize("owner, name", [(telemetry_parse, "ROOT"), (telemetry_parse, "time")])
+def test_patch_on_owner_is_undone(owner, name):
+    """Moved code is patched on its owner module, and monkeypatch restores it."""
     real, fake = getattr(owner, name), object()
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(flat, name, fake)
-        assert getattr(owner, name) is fake and getattr(flat, name) is fake
-    assert getattr(owner, name) is real and getattr(flat, name) is real
+        mp.setattr(owner, name, fake)
+        assert getattr(owner, name) is fake
+    assert getattr(owner, name) is real
+
+
+def test_telemetry_reexports_its_owners():
+    from swarm.core import telemetry_ingest, telemetry_schema
+    assert telemetry.ROOT is telemetry_parse.ROOT
+    assert telemetry.migrate is telemetry_schema.migrate
+    assert telemetry.status_events is telemetry_ingest.status_events

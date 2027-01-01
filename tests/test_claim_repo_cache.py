@@ -9,6 +9,7 @@ def test_repo_path_asks_git_once_for_a_cwd_that_is_not_a_repo(swarm_stack, tmp_p
     monkeypatch.setattr(claim, "_REPO", {})
     calls, real = [], r.git
     monkeypatch.setattr(r, "git", lambda cwd, *a: (calls.append(a), real(cwd, *a))[1])
+    monkeypatch.setattr(r._worker, "git", lambda cwd, *a: (calls.append(a), real(cwd, *a))[1])
     nongit = tmp_path / "refusals-work"
     nongit.mkdir()
     for _ in range(100):

@@ -33,6 +33,7 @@ def test_a_no_git_brief_pinned_by_its_files_keeps_their_reason_not_no_git_tree(s
     monkeypatch.setattr(r.sandbox_ssh, "denied", lambda p: False)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r, "offload_why", lambda *a: "load")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a: "load")
     _boxed_out(monkeypatch)
     got = r.offload("free", task, None, brief, 60)
     assert got is None
@@ -55,6 +56,7 @@ def test_a_no_git_brief_in_a_denied_folder_keeps_the_deny_reason(swarm_stack, tm
     monkeypatch.setattr(r.sandbox_ssh, "denied", lambda p: True)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r, "offload_why", lambda *a: "load")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a: "load")
     _boxed_out(monkeypatch)
     got = r.offload("free", task, None, brief, 60)
     assert got is None
@@ -81,6 +83,7 @@ def test_an_unborn_repo_keeps_the_no_git_tree_pin(swarm_stack, tmp_path, monkeyp
     monkeypatch.setattr(r.sandbox_ssh, "denied", lambda p: False)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r, "offload_why", lambda *a: "load")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a: "load")
     _boxed_out(monkeypatch)
     got = r.offload("free", task, tree, brief, 60)
     assert got is None

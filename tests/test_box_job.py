@@ -386,6 +386,7 @@ def test_sandbox_once_does_not_use_a_paused_agent37_pool(swarm_stack, tmp_path, 
     monkeypatch.setattr(run.sandbox_ssh, "available", lambda: True)
     monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda tree: True)
     monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
+    monkeypatch.setattr(run.claim, "brief_private", lambda *a, **k: False)
     monkeypatch.setattr(run.sandbox_ssh, "take_slot", lambda: False)
     with pytest.raises(RuntimeError, match="no sandbox provider|no free slot"):
         offload.sandbox_once(
@@ -472,6 +473,7 @@ def test_an_ssh_only_brief_never_reaches_agent37_during_a_restart_drain(swarm_st
     monkeypatch.setattr(run.sandbox_ssh, "allowed", lambda p: True)
     monkeypatch.setattr(run.sandbox_ssh, "slot_free", lambda: True)
     monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
+    monkeypatch.setattr(run.claim, "brief_private", lambda *a, **k: False)
     monkeypatch.setattr(offload, "ssh_open", lambda: False)
     monkeypatch.setattr(agent37, "available", lambda: True)
     monkeypatch.setattr(agent37, "create", lambda *a, **k: pytest.fail("an ssh_only brief reached Agent37 during a restart drain"))
@@ -501,6 +503,7 @@ def test_an_ssh_only_brief_starts_on_the_ssh_box_while_a_restart_waits(swarm_sta
     monkeypatch.setattr(run.sandbox_ssh, "create", lambda *a, **k: did)
     monkeypatch.setattr(run.sandbox_ssh, "cleanup", lambda d: None)
     monkeypatch.setattr(run, "brief_private", lambda *a, **k: False)
+    monkeypatch.setattr(run.claim, "brief_private", lambda *a, **k: False)
     monkeypatch.setattr(offload.job, "prepare", lambda *a, **k: {"snap": type("S", (), {"cleanup": lambda self: None})()})
     ran = []
     def fake_run(did_, tid, tree_dir, cmd, collect="", timeout=60, paths="", backend=None, branches=(), **kw):
@@ -547,8 +550,10 @@ def _own_commit_box(swarm_stack, tmp_path, monkeypatch, cmd):
     monkeypatch.setattr(agent37, "BOOTS", {})
     monkeypatch.setattr(r.sandbox_a37, "watch", lambda *a, **k: None)
     monkeypatch.setattr(r, "api_key", lambda *a, **k: "testkey")
+    monkeypatch.setattr(r.pools, "api_key", lambda *a, **k: "testkey")
     monkeypatch.setattr(r, "paused", {})
     monkeypatch.setattr(r, "offload_why", lambda *a: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a: "test")
     monkeypatch.setattr(r, "host_file_brief", lambda *a, **k: False)
     r.BOX_FAILS.clear()
     base = _git(wt, "rev-parse", "HEAD")

@@ -227,6 +227,7 @@ def test_take_frontmatter_and_parked_bad_briefs(swarm_stack, monkeypatch, tmp_pa
     st = swarm_stack({"deepseek": lane()})
     T, run = st.root, st.load("run")
     monkeypatch.setattr(run, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(run._offload, "host_hold", lambda *a, **k: False)
     repo = mkrepo(tmp_path / "repo-b")
 
     def put(name, text):

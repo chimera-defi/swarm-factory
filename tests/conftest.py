@@ -351,6 +351,10 @@ def healthy_host(monkeypatch, *mods):
     for m in mods:
         monkeypatch.setattr(m, "host_busy", lambda: False, raising=False)
         monkeypatch.setattr(m, "mem_avail", lambda: 64_000_000, raising=False)
+        owner = getattr(m, "_offload", None)
+        if owner is not None:
+            monkeypatch.setattr(owner, "host_busy", lambda: False, raising=False)
+            monkeypatch.setattr(owner, "mem_avail", lambda: 64_000_000, raising=False)
 
 
 class Stack:

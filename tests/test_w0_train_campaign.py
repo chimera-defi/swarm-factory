@@ -116,9 +116,9 @@ def test_overlapping_write_sets_never_run_at_once(swarm_stack, tmp_path):
         p = _brief(st.root, "queue", tid, f"cwd: {repo}\nlane: any\npaths: {paths}\nChange {tid} and test.\n")
         os.utime(p, (time.time() - 60 + i,) * 2)
     assert run.take("one")["id"] == "o1"
-    run.running.clear(); run.active.clear()
+    run.running.clear(); run.pools.active.clear()
     assert run.take("two")["id"] == "o3", "o2 writes what o1 is writing"
-    run.running.clear(); run.active.clear()
+    run.running.clear(); run.pools.active.clear()
     assert run.take("one") is None
     (st.root / "taken" / "o1.md").unlink()
     assert run.take("one")["id"] == "o2"

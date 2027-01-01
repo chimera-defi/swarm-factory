@@ -11,7 +11,7 @@ def _stack(swarm_stack, only="review,plan"):
     L = {"work": lane(tool="opencode", model="m", gateway="g", cap=2),
          "codex": lane(tool="codex", model="gpt-6.3-astra", gateway="codex", cap=1, only=only)}
     r = swarm_stack(L).load("run")
-    r.active.update(work=0, codex=0)
+    r.pools.active.update(work=0, codex=0)
     return r
 
 

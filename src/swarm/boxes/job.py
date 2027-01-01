@@ -7,6 +7,7 @@ import base64, copy, fcntl, hashlib, io, os, pathlib, re, shlex, shutil, subproc
 from swarm.core.config import git_process as _git
 from swarm.core import secrets, settings
 from swarm.core.landing import restack as rebase
+from swarm.core.contexts import BoxContext
 from . import devin
 from .agent37 import UV_CACHE_DIR, repo_key
 from .shared import stage_shared_inputs, project_shared_inputs, _project_top, _restore_shared_cmd
@@ -663,10 +664,17 @@ def _run_box_job(b, did, st, job_id, tree_path, cmd, collect, timeout, branches=
     return rc, (f"[setup] {installed.strip()}\n" if include_setup and installed.strip() else "") + log, patch, files, refs
 
 
-def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None, routing_cfg=None, transcript=None, key_b64=None):
+def run_job(did, tid, tree_path, cmd, collect, timeout, paths="", backend=None, branches=(), env=None, extra_paths=(), include_setup=True, history=None, collect_patch=True, lane_refs=None, snapshot=None, before_run=None, attach=None, on_start=None, routing_cfg=None, transcript=None, key_b64=None, ctx=None):
     """Returns (exit code, log text, patch bytes, files tar bytes) for a job in a box; before_run runs once.
     on_start gets the run state just before a detached launch; attach (that state) collects this job without starting it again."""
     b = backend or devin
+    if ctx is None:
+        ctx = BoxContext(lane="", job_id=tid, tree_path=tree_path, box=b,
+                         exec=getattr(b, "drs", None), branch=(branches[0] if branches else ""), env=dict(env or {}), extra_paths=tuple(extra_paths or ()))
+    else:
+        b, tid, tree_path = ctx.box or b, ctx.job_id or tid, ctx.tree_path if ctx.tree_path is not None else tree_path
+        env, extra_paths = (dict(ctx.env) if ctx.env else env), (ctx.extra_paths or extra_paths)
+        branches = branches or ((ctx.branch,) if ctx.branch else ())
     step = getattr(b, "step", lambda name: None)
     beat = getattr(b, "touch", None) or (lambda did: None)
     beat(did)

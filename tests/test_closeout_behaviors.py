@@ -129,15 +129,18 @@ def test_a_host_job_waits_when_memory_headroom_cannot_fit_the_configured_job_cap
     repo = mkrepo(tmp_path / "repo")
     seen = []
     monkeypatch.setattr(run, "disk_low", lambda: False, raising=False)
+    monkeypatch.setattr(run._offload, "disk_low", lambda: False, raising=False)
     monkeypatch.setattr(run, "sandbox_run", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(run, "offload", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(run, "host_slot", lambda *a, **k: True, raising=False)
+    monkeypatch.setattr(run._offload, "host_slot", lambda *a, **k: True, raising=False)
 
     def no_headroom(mem):
         seen.append(mem)
         return False
 
     monkeypatch.setattr(run, "host_mem_ok", no_headroom, raising=False)
+    monkeypatch.setattr(run._offload, "host_mem_ok", no_headroom, raising=False)
     task = {"id": "memhold", "cwd": str(repo), "brief": "Build the change.\n", "opts": {}}
 
     state, got, log = run.run("plain", task)

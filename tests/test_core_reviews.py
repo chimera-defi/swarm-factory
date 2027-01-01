@@ -227,6 +227,7 @@ def test_a_target_landed_between_scan_and_start_is_not_started(swarm_stack, tmp_
     f.write_text(f"cwd: {repo}\nlane: any\n{body}")
     os.utime(f, (time.time() - 60,) * 2)
     monkeypatch.setattr(run, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(run._offload, "host_hold", lambda *a, **k: False)
     assert run.take("plain") is None, "a cached scan answer must not start a target that just landed"
     assert (root / "done" / "res-live3.md").exists()
     assert "target already landed" in (root / "STATUS.tsv").read_text()
@@ -252,7 +253,7 @@ def test_a_review_without_a_verdict_is_retried_once(swarm_stack, tmp_path):
         if log_name != "-":
             log_name = f"{tid}.plain.log"
             (root / "out" / log_name).write_text(log_text)
-        run.active["plain"] = 1
+        run.pools.active["plain"] = 1
         task = {"id": tid, "cwd": str(repo), "key": f"{repo}#rv", "brief": "Independent review.\n", "file": f, "opts": {}}
         run.running.append(task["key"])
         _worker._finish("plain", task, "ok", got, log_name, 0.0)
@@ -326,6 +327,7 @@ def test_the_review_only_lane_does_not_ask_git_about_builds_and_worked_bases_fol
     point_root(st.root, run)
     repo, asked = mkrepo(tmp_path / "repo"), []
     monkeypatch.setattr(run, "skip_reason", lambda tid, *a, **k: asked.append(tid))
+    monkeypatch.setattr(run.reviews, "skip_reason", lambda tid, *a, **k: asked.append(tid))
     for tid in ("build-a", "rv-a"): run.claim.lane_refuses_brief("subq", tid, "any", str(repo), "do it\n", {}, tid.startswith("rv"), 1, 60, check_host=False)
     assert asked == ["rv-a"], "asking for every queued build holds the start lock for minutes"
     asked.clear()

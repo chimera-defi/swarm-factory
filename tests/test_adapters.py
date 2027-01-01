@@ -78,6 +78,7 @@ def test_the_command_and_environment_of_each_tool(stack, monkeypatch, name, tid,
     for key in {*env, "DEVIN_DELEGATE_TIMEOUT"}: monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(run, "subq_diff", lambda *a, **k: "DIFFTEXT"); monkeypatch.setattr(run, "skip_reason", lambda *a, **k: "")
     monkeypatch.setattr(run, "public_brief", lambda cwd, body, o, tid: o.get("public", True))
+    monkeypatch.setattr(run.claim, "public_brief", lambda cwd, body, o, tid: o.get("public", True))
     got, extra = built(stack, name, stack.repo, tid, **opts)
     got[-1] = got[-1].split(" List only real defects")[0]
     assert (got, extra) == (cmd, {**env, "SWARM_JOB": tid})

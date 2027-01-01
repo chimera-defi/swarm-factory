@@ -133,19 +133,19 @@ def test_pool_decisions_match_old_run(swarm_stack):
     lanes = _state()
     st = swarm_stack(lanes)
     run = st.load("run")
-    run.active = {"go": 0, "fw": 2, "free": 0, "plain": 0, "api": 0, "held": 0}
-    run.paused = {"heldgw": NOW + 99999}
-    run.backoff = {"api": NOW + 99999}
-    run.gated = {}
-    run.look_after = {}
-    run.lane_stops = {}
-    run.METER = {}
-    run.METER_RESET = {}
-    run.STOPPING = [False]
-    run.hold_causes = {}
+    run.pools.active = {"go": 0, "fw": 2, "free": 0, "plain": 0, "api": 0, "held": 0}
+    run.pools.paused = {"heldgw": NOW + 99999}
+    run.pools.backoff = {"api": NOW + 99999}
+    run.pools.gated = {}
+    run.pools.look_after = {}
+    run.pools.lane_stops = {}
+    run.pools.METER = {}
+    run.pools.METER_RESET = {}
+    run.pools.STOPPING = [False]
+    run.pools.hold_causes = {}
     from swarm.core.quota import reset_window
     cur = reset_window("rolling:18000", NOW)[0]
-    run.starts = {"go": [cur, 2], "fw": [cur, 3]}
+    run.pools.starts = {"go": [cur, 2], "fw": [cur, 3]}
 
     res = {}
     def rec(k, fn):
@@ -307,6 +307,7 @@ def test_over_target_yield_at_take_time(swarm_stack, monkeypatch, tmp_path):
     r = st.load("run")
     r.SPACING = 0
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     T = st.root
     repo = mkrepo(tmp_path / "repo")
 
@@ -324,7 +325,7 @@ def test_over_target_yield_at_take_time(swarm_stack, monkeypatch, tmp_path):
     (T / "METERS.md").write_text(f"fireworks 5h=33% at={iso}\ncommandcode 5h=10% at={iso}\nopendesign 5h=50% at={iso}\n")
 
     def take(ln):
-        r.running.clear(); r.active[ln] = 0
+        r.running.clear(); r.pools.active[ln] = 0
         t = r.take(ln)
         if t:
             t["file"].unlink()
@@ -342,6 +343,7 @@ def test_take_never_starts_a_lane_whose_meter_says_it_is_out_of_quota(swarm_stac
     st = swarm_stack({"fw": lane(model="fw/m", gateway="fw", cap=2, quota_windows=[{"kind": "5h"}])})
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     repo = mkrepo(tmp_path / "repo")
     stamp = lambda t: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
     (st.root / "METERS.md").write_text(f"fw 5h=100% at={stamp(time.time())}\n")
@@ -420,6 +422,7 @@ def test_a_spent_devin_quota_blocks_until_the_reading_goes_stale(swarm_stack, mo
     st = swarm_stack({"devin": lane(tool="devin", model="claude-x", gateway="devin", quota_windows=[{"kind": "daily"}])})
     r = st.load("run")
     monkeypatch.setattr(r, "live_ok", lambda lane: False)
+    monkeypatch.setattr(r._offload, "live_ok", lambda lane: False)
     stamp = lambda t: time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(t))
     (st.root / "METERS.md").write_text(f"devin daily=100 (out_of_quota 403) at={stamp(time.time())}\n")
     assert not r.devin_ok("devin")
@@ -482,6 +485,7 @@ def test_starved_yield_keeps_brief_when_peer_cannot_start(swarm_stack, monkeypat
     r = st.load("run")
     r.SPACING = 0
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     T = st.root
     repo = mkrepo(tmp_path / "repo")
     now = time.time()
@@ -501,8 +505,8 @@ def test_starved_yield_keeps_brief_when_peer_cannot_start(swarm_stack, monkeypat
         os.utime(f, (time.time() - 60, time.time() - 60))
 
     def take(ln, fill=None):
-        r.running.clear(); r.active[ln] = 0
-        if fill: r.active.update(fill)
+        r.running.clear(); r.pools.active[ln] = 0
+        if fill: r.pools.active.update(fill)
         t = r.take(ln)
         if t: t["file"].unlink(missing_ok=True)
         return t
@@ -513,7 +517,7 @@ def test_starved_yield_keeps_brief_when_peer_cannot_start(swarm_stack, monkeypat
     brief("b2")
     t = take("fw", fill={"zz": 8})
     assert t and t["id"] == "b2", t
-    r.active.pop("zz", None)
+    r.pools.active.pop("zz", None)
     brief("b3")
     r.skip_yields["cc"] = "share"
     t = take("fw")
@@ -532,6 +536,7 @@ def test_flat_plans_yield_by_common_quota_rate_not_plan_price(swarm_stack, monke
     st = swarm_stack(lanes)
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     ratios = {"dear": 0.2, "cheap": 0.8}
     monkeypatch.setattr(r.pools, "quota_ratio", lambda lane, now=None: ratios[lane])
     monkeypatch.setattr(r.pools, "over_quota_target", lambda lane, now=None: ratios[lane] > 1.0)
@@ -551,12 +556,13 @@ def test_mutual_yield_targets_never_hold_a_shared_brief_for_each_other(swarm_sta
     st = swarm_stack(lanes)
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     monkeypatch.setattr(r.pools, "pool_yield_targets", lambda lane, now=None: {"b"} if lane == "a" else {"a"})
     repo = mkrepo(tmp_path / "repo")
     f = st.root / "queue" / "shared.md"
     f.write_text(f"cwd: {repo}\nlane: any\nDo the thing and test it.\n")
     os.utime(f, (time.time() - 60, time.time() - 60))
-    r.running.clear(); r.active.update({"a": 0, "b": 0})
+    r.running.clear(); r.pools.active.update({"a": 0, "b": 0})
     assert r.pool_yield("a") == "share" and r.pool_yield("b") == "share"
     r.skip_yields.clear()
     t = r.take("a")
@@ -586,12 +592,13 @@ def test_a_box_eligible_brief_is_not_yielded_to_a_load_held_peer(swarm_stack, mo
     (T / "METERS.md").write_text(f"fw 5h=90% at={iso}\ncc 5h=5% at={iso}\n")
     monkeypatch.setattr(os, "getloadavg", lambda: (44.0, 44.0, 44.0))
     monkeypatch.setattr(r, "mem_avail", lambda: 64_000_000)
+    monkeypatch.setattr(r._offload, "mem_avail", lambda: 64_000_000)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     f = T / "queue" / "b1.md"
     f.write_text(f"cwd: {repo}\nlane: any\nDo the thing and test it.\n")
     os.utime(f, (time.time() - 60, time.time() - 60))
-    r.active.update({"fw": 0, "cc": 0}); r.look_after.clear(); r.start_due.clear()
+    r.pools.active.update({"fw": 0, "cc": 0}); r.pools.look_after.clear(); r.start_due.clear()
     assert r.host_hold("fw") and r.pool_yield("fw") == "share", "fw yields to the starved cc while the host is held"
     t = worker._claim("fw", "fw")
     assert t and t["id"] == "b1" and t["box_only"], "fw boxes the brief itself instead of yielding it to a load-held peer"

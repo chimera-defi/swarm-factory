@@ -29,7 +29,8 @@ def test_burst_reserves_deny_and_host_slots(swarm_stack, tmp_path, monkeypatch):
     monkeypatch.setattr(run.A37_SLOTS, "held", 8)
     monkeypatch.setattr(run, "mem_ok", lambda: True)
     monkeypatch.setattr(run, "host_mem_ok", lambda *a: True)
-    monkeypatch.setattr(run, "host_floor", lambda: run.active["normal"] >= 4)
+    monkeypatch.setattr(run._offload, "host_mem_ok", lambda *a: True)
+    monkeypatch.setattr(run, "host_floor", lambda: run.pools.active["normal"] >= 4)
     for i, name in enumerate(["one", "two", "three", "four", "restricted", "local"]):
         path = tmp_path / name
         subprocess.run(["git", "clone", "-q", str(repo), str(path)], check=True)
@@ -37,7 +38,7 @@ def test_burst_reserves_deny_and_host_slots(swarm_stack, tmp_path, monkeypatch):
         pin = "where: host\nhost_why: needs systemctl\n" if name == "local" else ""
         f.write_text(f"cwd: {path}\nlane: any\n{pin}\nFix the parser bug in a.txt and commit.\n")
         os.utime(f, (time.time() - 60 + i,) * 2)
-    run.cap["normal"] = 8
+    run.pools.cap["normal"] = 8
     for name in ("one", "two", "three", "restricted", "local"):
         task = run._claim("normal", "test")
         assert task and task["id"] == name, (task, run.refuse_why)
@@ -115,8 +116,9 @@ def test_filter_before_claim_and_free_capacity(swarm_stack, monkeypatch, tmp_pat
     assert run.box_candidate("free", task)
     assert not run.box_candidate("free", dict(task, opts={"privacy": "private"}))
     assert not run.box_candidate("free", dict(task, opts={"where": "host", "host_why": "needs gpu"}))
-    run.active["free"] = 1
+    run.pools.active["free"] = 1
     monkeypatch.setattr(run, "used_up", lambda L, k: k != "free")
+    monkeypatch.setattr(run.pools, "used_up", lambda L, k: k != "free")
     assert run.slot_cap("free") == 4
     with monkeypatch.context() as config:
         config.setitem(run.R, "sandbox", {"provider": ["ssh"]})
@@ -162,7 +164,9 @@ def test_a_started_ssh_wait_timeout_retries_fresh_not_the_host(swarm_stack, monk
     repo = mkrepo(tmp_path / "repo")
     monkeypatch.setattr(r, "paused", {})
     monkeypatch.setattr(r, "offload_why", lambda *a: "test")
+    monkeypatch.setattr(r._offload, "offload_why", lambda *a: "test")
     monkeypatch.setattr(r, "api_key", lambda *a, **k: "testkey")
+    monkeypatch.setattr(r.pools, "api_key", lambda *a, **k: "testkey")
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r.sandbox_a37, "opencode_cmd", lambda *a, **k: "cmd")
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
@@ -181,6 +185,7 @@ def test_a_started_ssh_wait_timeout_retries_fresh_not_the_host(swarm_stack, monk
 
     from swarm.boxes import offload
     monkeypatch.setattr(r, "sandbox_once", once)
+    monkeypatch.setattr(r._offload, "sandbox_once", once)
     monkeypatch.setattr(offload, "sandbox_once", once)
     task = {"id": "sshwait-1", "cwd": tree[0], "brief": "Survey the box pool and report the count.\n", "opts": {}}
     try:

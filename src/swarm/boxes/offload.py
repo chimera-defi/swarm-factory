@@ -5,6 +5,7 @@ from swarm.core import config as _config, history, pools, secrets as _secrets, s
 from swarm.core.execute import CommitError
 from swarm.core.brief import options, parse_headers, without_retry_note
 from swarm.core.paths import fit_id
+from swarm.core.contexts import BoxContext
 from . import agent37, job, mirror, outputs, providers
 from .outputs import _tar_has_secret
 from .pins import HOST_SAID, REF_READS, _REF_GLOB_CARRY, _live_words, _negated, allowed_text, box_brief, box_report, box_ships_report, done_reports_named, host_file_brief, host_need, host_pin, kind_prefix, live_file_named, named_mentions, pin_text, read_only_job, same_path_brief, ship_over, write_ok, write_targets
@@ -15,11 +16,11 @@ BOX_WAIT = {}   # job id -> when its hold for a box began; after sandbox.box_wai
 SSH_DIDS = set()
 OWN = ("snapshot", "upload size", "bad paths", "uv bootstrap", "Expecting value", "pathspec", "JSONDecode")
 def configure(run_module=None):
-    global _run, A37_SLOTS
+    global _run
     if run_module is None: return
     _run = run_module
     HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); SSH_DIDS.clear(); BOX_DELETE.clear()
-    A37_SLOTS = _A37Slots()
+    A37_SLOTS.__init__()
 def ssh_did(did): return did in SSH_DIDS
 def stop_box(did):
     """Stop and remove a box now on cancel: the open provider's delete when it has one, else the built-in by id kind."""
@@ -696,6 +697,11 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
     def run_box(backend, did, run_timeout, **kw):
         """run_job for one brief, or run_group for a same-project group; a group record is kept under its primary id."""
         kw = dict(kw); kw.pop("backend", None); kw.pop("branches", None)
+        class _Exec:
+            def run(self, cmd, *a, **k):
+                return backend.drs(did, cmd, *a, **k)
+        ctx = BoxContext(lane=lane, job_id=task["id"], tree_path=tree[1], box=backend, exec=_Exec(),
+                         branch=branches[0] if branches else "", env=dict(o.get("env") or {}) if prov.ENV else {}, extra_paths=tuple(carried or ()))
         if task.get("group"):
             orig_start, att_rec = kw.pop("on_start", None), kw.pop("attach", None)
             if orig_start:
@@ -710,7 +716,7 @@ def sandbox_once(lane, task, tree, log, fresh, timeout=None, only=None, branches
             task["group_results"] = results
             return rc, text, patch, files
         return job.run_job(did, task["id"], tree[1], o["run"], collect, run_timeout, paths, backend=backend, branches=branches,
-                           extra_paths=carried, lane_refs=got, snapshot=prepared, **kw)
+                           extra_paths=carried, lane_refs=got, snapshot=prepared, ctx=ctx, **kw)
     def run_providers():
         nonlocal prepared, ran, p, did, prov, setup0
         full = None

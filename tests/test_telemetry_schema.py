@@ -87,16 +87,15 @@ def test_seeded_user_version_zero_database_migrates_to_main_golden(isolated_root
     assert (isolated_root / f"telemetry.db.v{len(T.MIGRATIONS)}.bak").exists()
 
 
-def test_flat_reads_and_patches_reach_schema_owner():
+def test_schema_names_are_re_exported_from_the_owner():
     assert T.SCHEMA is S.SCHEMA and T.FAIL_SCHEMA is S.FAIL_SCHEMA
     assert T.VIEW == S.VIEW and T.V_ATTEMPTS_ALL == S.V_ATTEMPTS_ALL
     assert T.agg() == S.agg() and list(T._views()) == list(S._views())
     assert T.MIGRATIONS is S.MIGRATIONS and T.migrate is S.migrate
     marker = object()
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(T, "_m5", marker)
-        assert S._m5 is marker and T._m5 is marker
-    assert S._m5 is not marker
+        mp.setattr(S, "_m5", marker)
+        assert S._m5 is marker
 
 
 def test_metric_views_have_per_hour_and_per_lane_model_day_granularity(isolated_root):

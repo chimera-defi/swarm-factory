@@ -571,7 +571,7 @@ def rulings_done(task, log_name):
     """True when a residue-*/rnl-* brief returned a ruling for every branch it names (the rule lives in routing.rulings_done)."""
     try: log_text = _tp.oc2_plain((_run.OUT / log_name).read_text(errors="replace"))
     except OSError: log_text = ""
-    return _run.routing.rulings_done(_run.base_all(task["id"]), task.get("brief", ""), log_text, RULINGS)
+    return _run.routing.rulings_done(_run.base_all(task["id"]), task.get("brief", ""), log_text, getattr(_run, "RULINGS", None) or RULINGS)
 
 
 CODE_FILE = re.compile(r"(?i)(?<![\w./-])[\w./-]+\.(?:py|[cm]?js|jsx|tsx?|go|rs|rb|java|c|h|cc|cpp|cs|php|sh|sql|json|ya?ml|toml|html?|s?css|vue|svelte|swift|kt|lua|tf|proto)\b")

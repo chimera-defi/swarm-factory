@@ -252,15 +252,16 @@ def test_box_group_id_and_setup_seconds_ingest_from_settings(tmp_path, monkeypat
 
 
 def test_flat_patches_reach_moved_ingest(tmp_path, monkeypatch):
-    """A patch on the flat module must reach the moved code: T.box_tokens, T.credit_lands and T._study are read there."""
+    """A patch on the moved module reaches its code: box_tokens, credit_lands and _study are read there."""
     root = build(tmp_path)
     monkeypatch.setattr(T, "ROOT", root)
     monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
     calls = []
-    real_box, real_credit = T.box_tokens, T.credit_lands
-    monkeypatch.setattr(T, "box_tokens", lambda *a, **k: calls.append("box") or None)
+    from swarm.core import telemetry_parse as P
+    real_box, real_credit = P.box_tokens, T.credit_lands
+    monkeypatch.setattr(P, "box_tokens", lambda *a, **k: calls.append("box") or None)
     monkeypatch.setattr(T, "credit_lands", lambda *a, **k: calls.append("credit") or 0)
-    monkeypatch.setattr(T, "rollup_day", lambda *a, **k: 0)
+    monkeypatch.setattr(telemetry_ingest, "rollup_day", lambda *a, **k: 0)
     assert T.ingest(NOW, LANES, db=root / "oc.db") == 5
     assert "box" in calls and "credit" in calls
 
@@ -276,11 +277,12 @@ def test_a_second_writer_succeeds_while_an_ingest_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "ROOT", root)
     monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
     monkeypatch.setattr(T, "credit_lands", lambda *a, **k: 0)
-    monkeypatch.setattr(T, "rollup_day", lambda *a, **k: 0)
+    monkeypatch.setattr(telemetry_ingest, "rollup_day", lambda *a, **k: 0)
     started, release = threading.Event(), threading.Event()
     def slow_box(*a, **k):
         started.set(); release.wait(5); return None
-    monkeypatch.setattr(T, "box_tokens", slow_box)
+    from swarm.core import telemetry_parse as P
+    monkeypatch.setattr(P, "box_tokens", slow_box)
     out = {}
     def run_ingest():
         try: out["n"] = T.ingest(NOW, LANES, db=root / "none.db")
@@ -326,10 +328,10 @@ def test_ingest_survives_a_missing_study_checkout(tmp_path, monkeypatch):
     def gone():
         raise ImportError("no study")
 
-    monkeypatch.setattr(T, "_study", gone)
+    monkeypatch.setattr(telemetry_ingest, "_study", gone)
     assert T.ingest(NOW, LANES, db=root / "oc.db") == 5
     assert not (root / "TELEMETRY.log").exists() or "swarm_day" not in (root / "TELEMETRY.log").read_text(), "no study configured: nothing to say"
-    monkeypatch.setattr(T, "TOKEN_USAGE", tmp_path)
+    monkeypatch.setattr(telemetry_ingest, "TOKEN_USAGE", tmp_path)
     assert T.ingest(NOW, LANES, db=root / "oc.db") == 5
     assert "swarm_day rollup skipped" in (root / "TELEMETRY.log").read_text()
 

@@ -161,10 +161,13 @@ def test_cli_offload_uses_only_ssh_and_host_argv(tool, swarm_stack, tmp_path, mo
     monkeypatch.setattr(ssh, "available", lambda: True)
     monkeypatch.setattr(boxes.mirror, "manifest", lambda _: {})
     monkeypatch.setattr(r, "brief_private", lambda *a: False)
+    monkeypatch.setattr(r.claim, "brief_private", lambda *a: False)
     monkeypatch.setattr(r, "api_key", lambda: "fake-scrub-key")  # local result scrubber
+    monkeypatch.setattr(r.pools, "api_key", lambda: "fake-scrub-key")  # local result scrubber
     monkeypatch.setattr(ssh, "put", lambda *a: pytest.fail("host key uploaded"))
     monkeypatch.setattr(boxes.job, "prepare", lambda *a, **kw: None)
     monkeypatch.setattr(r, "receipt", lambda *a: "done")
+    monkeypatch.setattr(r._execute, "receipt", lambda *a: "done")
     calls = []
     def ctl(*args):
         calls.append(args)
@@ -237,9 +240,12 @@ def _hamster_box_run(swarm_stack, tmp_path, monkeypatch, task, patch=b"", tree=N
     monkeypatch.setattr(ssh, "available", lambda: True)
     monkeypatch.setattr(boxes.mirror, "manifest", lambda _: {})
     monkeypatch.setattr(r, "brief_private", lambda *a: False)
+    monkeypatch.setattr(r.claim, "brief_private", lambda *a: False)
     monkeypatch.setattr(r, "api_key", lambda: "fake-scrub-key")
+    monkeypatch.setattr(r.pools, "api_key", lambda: "fake-scrub-key")
     monkeypatch.setattr(boxes.job, "prepare", lambda *a, **kw: None)
     monkeypatch.setattr(r, "receipt", lambda *a: "done")
+    monkeypatch.setattr(r._execute, "receipt", lambda *a: "done")
     calls = []
     monkeypatch.setattr(ssh, "_jobctl", lambda *args: calls.append(args) or "job1")
     uploads = []

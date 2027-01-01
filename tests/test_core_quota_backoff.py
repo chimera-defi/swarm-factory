@@ -41,7 +41,7 @@ def test_last_attempt_rate_limit_pauses_the_lane_and_requeues(swarm_stack, fake_
     task = {"id": "t-last", "cwd": str(tmp_path), "brief": "x\n", "opts": {}}
     state, _, _ = run.run("devin", task)
     assert state == "requeued", state
-    assert run.paused.get("devin", 0) > time.time(), run.paused
+    assert run.pools.paused.get("devin", 0) > time.time(), run.pools.paused
     assert 70 in sleeps, sleeps
 
 
@@ -67,7 +67,7 @@ def test_a_failure_after_a_rate_limited_attempt_is_not_counted_as_rate_limit(swa
     state, _, _ = run.run("devin", task)
     assert 70 in sleeps, sleeps
     assert state.startswith("fail"), state
-    assert not run.paused.get("devin"), run.paused
+    assert not run.pools.paused.get("devin"), run.pools.paused
 
 
 def test_an_outage_pauses_and_requeues_unchanged_and_neither_it_nor_a_rate_wait_counts_in_lane_rate(swarm_stack, fake_bin, tmp_path, monkeypatch):
@@ -81,7 +81,7 @@ def test_an_outage_pauses_and_requeues_unchanged_and_neither_it_nor_a_rate_wait_
     worker_once(run, root, "opencode")
     assert (root / "queue" / "t-out.md").read_text() == before, "an outage requeues the brief unchanged"
     assert not (root / "queue" / "t-out-cont.md").exists()
-    assert run.paused.get("g", 0) > time.time(), run.paused
+    assert run.pools.paused.get("g", 0) > time.time(), run.pools.paused
     rows = rows_for(run, "t-out")
     assert any(c[3] == "outage" for c in rows), rows
     monkeypatch.setattr(cli, "_telemetry", SimpleNamespace(status_success=lambda r: True))

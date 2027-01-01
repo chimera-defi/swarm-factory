@@ -42,7 +42,7 @@ def test_take_end_requeue_land_fills_the_task_tables(swarm_stack, tmp_path):
     repo = mkrepo(tmp_path / "repo")
     db = run._task_db()
 
-    run.running.clear(); run.active.update({k: 0 for k in run.active})
+    run.running.clear(); run.pools.active.update({k: 0 for k in run.pools.active})
     _queued(root, "foo", repo)
 
     # 1. take: the brief is claimed and the task row opens at running
@@ -65,7 +65,7 @@ def test_take_end_requeue_land_fills_the_task_tables(swarm_stack, tmp_path):
     assert run.requeue_once(task, "fail rc=1") is True
     assert (root / "queue" / "foo-retry.md").exists()
     os.utime(root / "queue" / "foo-retry.md", (time.time() - 60,) * 2)
-    run.running.clear(); run.active.update({k: 0 for k in run.active})
+    run.running.clear(); run.pools.active.update({k: 0 for k in run.pools.active})
     retry = run.take("any")
     assert retry and retry["id"] == "foo-retry", retry
     run._task_open("any", retry)

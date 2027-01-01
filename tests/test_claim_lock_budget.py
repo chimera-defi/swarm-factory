@@ -23,17 +23,17 @@ def _setup(swarm_stack, tmp_path, nlanes=4, nbriefs=5):
         f.write_text(f"cwd: {repo}\nlane: locked\nDo the thing and run its test.\n")
         old = time.time() - 300 - i
         os.utime(f, (old, old))
-    run.active = {k: 0 for k in lanes}
-    run.active["locked"] = 1
-    for i in range(min(3, nlanes)): run.active[f"l{i}"] = 1
-    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
-    run.METER, run.cooling, run.start_due = {}, {}, {}
+    run.pools.active = {k: 0 for k in lanes}
+    run.pools.active["locked"] = 1
+    for i in range(min(3, nlanes)): run.pools.active[f"l{i}"] = 1
+    run.pools.paused, run.pools.backoff, run.pools.gated, run.pools.look_after, run.pools.lane_stops = {}, {}, {}, {}, {}
+    run.pools.METER, run.cooling, run.start_due = {}, {}, {}
     run.SPACING = 0
     return st, run, st.root
 
 
 def _claim(run, i):
-    run.look_after = {}; run.start_due = {}
+    run.pools.look_after = {}; run.start_due = {}
     run._claim(f"l{i}", f"g{i}")
 
 
@@ -71,17 +71,18 @@ def test_pass_memos_see_a_mid_pass_host_change(swarm_stack, tmp_path, monkeypatc
     st = swarm_stack(lanes)
     run = st.load("run")
     run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
-    run.active = {k: 0 for k in lanes}; run.active["l1"] = 2
-    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    run.pools.active = {k: 0 for k in lanes}; run.pools.active["l1"] = 2
+    run.pools.paused, run.pools.backoff, run.pools.gated, run.pools.look_after, run.pools.lane_stops = {}, {}, {}, {}, {}
     held = [True]   # peers held at first: l1 borrows their slots; then the hold lifts and they reclaim them
     monkeypatch.setattr(run, "host_hold", lambda ln: held[0])
+    monkeypatch.setattr(run._offload, "host_hold", lambda ln: held[0])
     with run.pools.claim_pass():
         assert run.pools.slot_cap("l1") == 5
         assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1")
         held[0] = False
         assert run.pools.slot_cap("l1") == run.pools._slot_cap("l1") == 2, "mid-pass host_hold change served the old slot cap"
         assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1") is True, "mid-pass host_hold change served the old yield answer"
-        run.active["l1"] = 1
+        run.pools.active["l1"] = 1
         assert run.pools.slot_cap("l1") == run.pools._slot_cap("l1")
         assert run.pools.pool_yield("l1") == run.pools._pool_yield("l1")
 
@@ -106,9 +107,9 @@ def test_claim_pass_shares_the_delivery_scan_across_lanes(swarm_stack, tmp_path,
         f.write_text(f"cwd: {repo}\nlane: any\nDo the thing number {i} and run its test for a while.\n")
         old = time.time() - 300 - i
         os.utime(f, (old, old))
-    run.active = {k: 0 for k in lanes}
-    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
-    run.METER, run.cooling, run.start_due = {}, {}, {}
+    run.pools.active = {k: 0 for k in lanes}
+    run.pools.paused, run.pools.backoff, run.pools.gated, run.pools.look_after, run.pools.lane_stops = {}, {}, {}, {}, {}
+    run.pools.METER, run.cooling, run.start_due = {}, {}, {}
     run.SPACING = 0
     calls = []
     monkeypatch.setattr(tools.of({"tool": "hamster"}), "connected",
@@ -212,14 +213,14 @@ def test_pass_memos_key_now_a_mid_pass_stop_is_not_let_through(swarm_stack, tmp_
     st = swarm_stack(lanes)
     run = st.load("run")
     run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
-    run.active = {k: 2 for k in lanes}
-    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    run.pools.active = {k: 2 for k in lanes}
+    run.pools.paused, run.pools.backoff, run.pools.gated, run.pools.look_after, run.pools.lane_stops = {}, {}, {}, {}, {}
     t0 = time.time()
     with run.pools.claim_pass():
-        for now, mutate in [(t0, None), (t0 + 1, lambda: run.look_after.__setitem__("l0", t0 + 50)),
-                            (t0 + 2, lambda: run.look_after.pop("l0")),
-                            (t0 + 3, lambda: run.gated.__setitem__("l0", ("x", t0 + 50))),
-                            (t0 + 4, lambda: run.gated.__setitem__("l0", ("x", t0 - 5)))]:
+        for now, mutate in [(t0, None), (t0 + 1, lambda: run.pools.look_after.__setitem__("l0", t0 + 50)),
+                            (t0 + 2, lambda: run.pools.look_after.pop("l0")),
+                            (t0 + 3, lambda: run.pools.gated.__setitem__("l0", ("x", t0 + 50))),
+                            (t0 + 4, lambda: run.pools.gated.__setitem__("l0", ("x", t0 - 5)))]:
             if mutate: mutate()
             new, old = run.pools.wants_slot("l0", now), run.pools._wants_slot("l0", now)
             assert new == old, f"wants_slot memo served {new} where the fresh check says {old} at now={now:.1f}"
@@ -235,8 +236,8 @@ def test_pass_memos_see_a_halt_written_between_two_asks(swarm_stack, tmp_path):
     st = swarm_stack(lanes)
     run = st.load("run")
     run.pools.R["bounds"] = {k: [0, 5] for k in lanes}
-    run.active = {k: 2 for k in lanes}; run.active["l0"] = 0
-    run.paused, run.backoff, run.gated, run.look_after, run.lane_stops = {}, {}, {}, {}, {}
+    run.pools.active = {k: 2 for k in lanes}; run.pools.active["l0"] = 0
+    run.pools.paused, run.pools.backoff, run.pools.gated, run.pools.look_after, run.pools.lane_stops = {}, {}, {}, {}, {}
     stop = st.root / "PAID_STOP.json"
     day = time.strftime("%Y-%m-%d", time.gmtime())
     t0 = time.time()

@@ -1,6 +1,6 @@
 """ops_loop: hourly maintenance duties with receipts in OPS_LOOP.log; --dry changes nothing."""
 import logging
-import collections, contextlib, datetime, fcntl, hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
+import collections, functools, contextlib, datetime, fcntl, hashlib, importlib, importlib.machinery, importlib.util, inspect, json, os, pathlib, re, shutil, sqlite3, subprocess, sys, tempfile, time
 from swarm import app, cli as sw
 from swarm.app import routing
 from swarm.core import paths
@@ -8,7 +8,6 @@ from swarm.core.paths import CODE, ROOT, json_load, json_save, tool
 from swarm.core import brief as brief_reason, campaign
 from swarm.adapters import probe as qp
 from swarm.core.landing import restack as rebase, proof as lp
-from swarm.core import flat as _flat
 from swarm.core import allocator as _alloc
 from swarm.core import clean as _clean
 from swarm.core import queue as _queue, supply as _supply
@@ -17,10 +16,69 @@ from swarm.core import scheduler as _scheduler
 from swarm.core import state as _state
 from swarm.addons import lazy
 from swarm.core import history as sr, settings
+from swarm.core.state import (
+    CHAIN, _DB, _LANDED_TXT, _LIVE, UNREVIEWED_PER_RUN, UNREVIEWED_CHAIN, NOT_CODE, LANDING_INTERVAL_S,
+    RESTART_DEFERRALS, ARCHIVE_MAX, NOTIFY_GAP_S, BRIEF_FIX, health, land_table, land_rate_line, invariants,
+    boxload_read, _box_alarm, boxload_line, boxload_alarm, quota_probe_tick, live_ids, telemetry_tick, sync_docs,
+    land, training, groom_conf, groom, groom_file, _wt_gitdir, _groom_repos, _wt_branch, _reconcile_queued,
+    _groom_mains, groom_unreviewed, _groom_unreviewed, landing, no_change_streaks, deploy_companion,
+    landing_batch_hold, drift_skip, drift_swarm, verify, newest, _gather_base, gather, gather_live, reflog_tips,
+    pin_tidy, pin_dirty, archive_ignored, _landed_info, landed_notify, push, status_now, notify_once,
+    _missing_sessions, watch_causes, watch, heartbeat, brief_bounces,
+)
+from swarm.core.allocator import (
+    SRC, SPIKE_N, SPIKE_S, SPIKE, CAP_STEP, CAP_MAX, CAP_FLOOR, Lane, _now, _iso, _as_int, _lanes_dict, _off, _payg,
+    _ahead, _info, _elig_map, _has_elig, _no_elig, _better, allocate, ASK_S, MIN_JOBS, _waits, _moves_line, _quota,
+    _onset, doctor, ask_held, cap_rate, rate_cut, slowed, pool_used, pool_held, queue_wait_min, cap_total,
+    PROVIDER_PARK_N, PROVIDER_PARK_S, provider_park, quota_ahead, spiking, cap_mult_up, cap_mult_down, cap_from_mult,
+    _cap_entry, _iso_ts, cap_events, lane_facts, conf, _off_now, rebalance, save_caps, TUNE_KEYS, lift_holds,
+    _below_floor, tune, set_caps,
+)
+from swarm.core.clean import (
+    MARK, REGEN, GIB, STEP_LOG_S, _step_log, SWEEP_EVERY, TIDY_PRESSURE_MIN, TMP, OWN_TMP_GLOBS, _MKDTEMP, _tmp_kind,
+    PROVEN, PROVEN_BASE, ARCHIVE_DIRS, tidy_conf, _zstd, _archive_names, _pack_out_archive, _inside, tidy_roots,
+    tidy_safe, _brief_archive, tidy_briefs, tidy_statuses, tidy_base, tidy_merged, PROOF_NEG, PROOF_NEG_KEEP, FACTS,
+    FACTS_KEEP, _FACTS, _FACTS_DIRTY, _facts, _fact_note, _facts_flush, _NEG, _NEG_DIRTY, _proof_neg,
+    _proof_neg_flush, _branch_tip, _landed_proof, _tidy_candidates, _tidy_statuses, _tidy_proof, tidy_picked,
+    _picked_fact_key, tidy_changes, _git_fast, _head_file, _pass_ref_sha, tidy_wt, tidy_scan_wt, AGENT_ARGV0,
+    IGNORE_ARGV0, tidy_busy, tidy_routing, tidy_repos, tidy_reconcile, tidy_leftover_dir, tidy_committed,
+    _tidy_pressure, _systemd_unit_paths, _unit_protects, _TidyRun, _TidyContext, _tidy_worktrees_under,
+    _tidy_discover_repos, _wt_ct, _tidy_dirty_worktree, _tidy_worktree_why, _tidy_sweep_worktrees,
+    _tidy_sweep_deferred, _tidy_sweep_other_worktrees, _tidy_prune_repos, _tidy_known_paths, _tidy_scratch_index,
+    _tidy_sweep_scratch, _tidy_pack_out, _tidy_expire_archives, _tidy_sweep_out, _tidy_archive_dirs,
+    _tidy_clean_leftovers, _tmp_sweep, _tidy_sweep_tmp, _tidy_finish, _tidy_run, tidy, tidy_repo_of, _queued_briefs,
+    tidy_reap, _reap_scratch,
+)
+from swarm.core.scheduler import (
+    SWEEP_INTERVAL_S, SWEEP_WORK_CACHE_S, INSIGHTS, QUEUE_LOW_N, QUEUE_LOW_S, _num, sweep_queue_counts,
+    sweep_restart, sweep_offload_count, sweep_merges_per_hour, sweep_paid, sweep_work_bytes, sweep_work_fmt,
+    sweep_queue_briefs, sweep_public, sweep_lane_match, sweep_idle_lane, sweep_finished_unmerged, sweep_flag,
+    north_star, sweep_line, queue_low_wake, insight_since, insight, rv_findings, lane_findings, wait_findings,
+    frame_ab, noop_finding, noop_lane_findings, claude_finding, lane_table_rows, insights,
+)
+from swarm.core.queue import (
+    _GATED, RECEIPT, CHECKABLE, LOOP_STEPS_H, LOOP_START, RUNNERS, gated, GATED, asks_file, asks_open_file,
+    fleet_tasks_file, asks_table_file, ledger_file_names, base, BOX_GROUP_BLOCK, box_project_key,
+    box_groupable_options, _hdr, _stems, _landed_set, _asks_cells, asks_closed, open_rows, repo_of, repo_name,
+    runnable_check, bounded, brief_text, row_busy, seen, loop_key, loop_due, loop_outcome, ID_PLACES, id_holder,
+    _explicit_repo, review_id_collision, ask_rid_of, add_brief, model_loop, _SAID, _row_status, said_done,
+    row_work_exists, queued_count, QUEUE_FLOOR_H, queue_target, lanes_with_room, queue_floor, intake, draft_slot,
+    draft, _draft, ask_row_cells, ask_step_blocked, backfill, fillmod, surge_used, _surge_pat, surge_done,
+    active_surge, next_surge_id, sweep_key, sweep_parts, sweep_repos, ensure_dirs, sweep_states, _sweep_pending,
+    _floor, standing_fill, _why, surge, _surge, covered, _row_age_h, brief_work_exists, _has_successor, _stuck_line,
+    _notify_stuck, _allow_nochange_answered_job, _tried_lanes, _lane_left, requeue, STATIC_QUEUE_S, PROPOSE_GAP_S,
+    pinned_watchdog, mentions, _brief_cwds, proof, checked, edit_ledger, close_row, fold_duplicates, reconcile,
+    _branch_known, _landed_equivalent, drop, cancel,
+)
+from swarm.core.supply import (
+    SUPPLY_SRC, SUPPLY_SKIP, SUPPLY_VENDOR_HEAD, SUPPLY_DAYS, SUPPLY_DRY, SUPPLY_JUDGE_S, SUPPLY_BRANCH_DAYS,
+    SUPPLY_RETAKE_DAYS, SUPPLY_FLOOR_RETAKE_S, SUPPLY_GATES, _gate, _gates_line, supply_lanes, vendored, marked,
+    marked_many, _landed_passes, _pass_branches, _touched_since, supply_repo, supply,
+)
 _operator, pulse, reports, fb = lazy("operator"), lazy("pulse"), lazy("reports"), lazy("feedback")
 scorecard = lazy("scorecard")
 def status_snap(st):
-    return pulse.status_snap(st, env=_flat._Env(None, globals(), _ENV))
+    return pulse.status_snap(st, env=_Env(None, globals(), _ENV))
 
 def _addon_duty(modname, name):
     def duty(*a, **k):
@@ -239,7 +297,26 @@ def runway_flags(st, text):
     for w in _operator.runway_warnings(text, datetime.datetime.now(datetime.timezone.utc)):
         flag(st, "runway " + w)
 
-_flat.forward(globals(), _state, _alloc, _clean, _scheduler, _queue, _supply, ctx=_ENV)
+def _bind_env(fn):
+    def duty(*a, **k):
+        k.setdefault("env", _ENV)
+        return fn(*a, **k)
+    duty.__name__, duty._orig = fn.__name__, fn
+    functools.wraps(fn)(duty)
+    return duty
+
+for _name in ('health', 'land_table', 'land_rate_line', 'invariants', '_box_alarm', 'boxload_alarm', 'quota_probe_tick', 'telemetry_tick', 'sync_docs', 'land', 'training', 'groom_conf', 'groom', 'groom_file', '_groom_repos', '_reconcile_queued', '_groom_mains', 'groom_unreviewed', '_groom_unreviewed', 'landing', 'no_change_streaks', 'deploy_companion', 'drift_skip', 'drift_swarm', 'verify', 'newest', '_gather_base', 'gather', 'gather_live', 'reflog_tips', 'pin_tidy', 'pin_dirty', 'archive_ignored', '_landed_info', 'landed_notify', 'push', 'status_now', 'notify_once', '_missing_sessions', 'watch_causes', 'watch', 'heartbeat', 'brief_bounces', '_waits', '_quota', '_onset', 'doctor', 'ask_held', 'cap_rate', 'slowed', 'pool_used', 'pool_held', 'queue_wait_min', 'provider_park', 'quota_ahead', 'spiking', 'cap_events', 'lane_facts', '_off_now', 'rebalance', 'save_caps', 'lift_holds', '_below_floor', 'tune', '_step_log', 'tidy_conf', 'tidy_roots', 'tidy_safe', 'tidy_briefs', 'tidy_statuses', 'tidy_base', 'tidy_merged', '_facts', '_fact_note', '_facts_flush', '_proof_neg', '_proof_neg_flush', '_branch_tip', '_landed_proof', '_tidy_candidates', '_tidy_statuses', '_tidy_proof', 'tidy_picked', 'tidy_changes', '_pass_ref_sha', 'tidy_wt', 'tidy_scan_wt', 'tidy_busy', 'tidy_routing', 'tidy_repos', 'tidy_reconcile', 'tidy_leftover_dir', 'tidy_committed', '_tidy_pressure', '_TidyRun', '_TidyContext', '_tidy_discover_repos', '_wt_ct', '_tidy_known_paths', '_tidy_run', 'tidy', 'tidy_repo_of', '_queued_briefs', 'tidy_reap', '_reap_scratch', 'sweep_queue_counts', 'sweep_restart', 'sweep_offload_count', 'sweep_merges_per_hour', 'sweep_paid', 'sweep_work_bytes', 'sweep_work_fmt', 'sweep_queue_briefs', 'sweep_public', 'sweep_lane_match', 'sweep_idle_lane', 'sweep_finished_unmerged', 'sweep_flag', 'north_star', 'sweep_line', 'queue_low_wake', 'insight_since', 'insight', 'rv_findings', 'lane_findings', 'wait_findings', 'frame_ab', 'noop_finding', 'noop_lane_findings', 'claude_finding', 'lane_table_rows', 'insights', '_landed_set', 'asks_closed', 'open_rows', 'repo_of', 'repo_name', 'bounded', 'brief_text', 'row_busy', 'seen', 'loop_outcome', 'add_brief', 'model_loop', '_row_status', 'said_done', 'row_work_exists', 'queued_count', 'queue_target', 'lanes_with_room', 'queue_floor', 'intake', 'draft_slot', 'draft', '_draft', 'ask_step_blocked', 'backfill', 'fillmod', 'surge_used', 'surge_done', 'active_surge', 'next_surge_id', 'sweep_states', '_sweep_pending', '_floor', 'standing_fill', 'surge', '_surge', 'covered', '_row_age_h', 'brief_work_exists', '_has_successor', '_stuck_line', '_notify_stuck', '_allow_nochange_answered_job', '_tried_lanes', 'requeue', 'pinned_watchdog', '_brief_cwds', 'proof', 'checked', 'edit_ledger', 'close_row', 'fold_duplicates', 'reconcile', 'supply_lanes', 'vendored', 'marked', '_pass_branches', '_touched_since', 'supply_repo', 'supply'):
+    globals()[_name] = _bind_env(globals()[_name])
+del _name
+
+
+class _Env:
+    """Live view of this module's globals plus _ENV's hooks, for owner functions taking env."""
+    def __init__(self, mod, flat, hooks):
+        self._mod, self._flat, self._hooks = mod, flat, hooks
+    def __getattr__(self, name):
+        if self._hooks is not None and hasattr(self._hooks, name): return getattr(self._hooks, name)
+        return getattr(self._mod, name) if self._mod is not None else self._flat[name]
 for _name in ("paid_guard", "review_fixes", "credit_todo_clear", "deps_merge", "upgrades", "self_improve", "speed_trial", "due", "drops_duty", "drops_neverland", "pulse_snapshot", "lane_bench", "digest"):
     globals()[_name] = _addon_duty("swarm.addons.operator", _name)
 for _name in ("feedback", "failures_digest", "lane_silent"):
@@ -396,7 +473,7 @@ def refill_tune(st):
 
 def refill_env():
     """The live view of this module plus _ENV's hooks that core/refill takes as env."""
-    return _flat._Env(sys.modules[__name__], globals(), _ENV)
+    return _Env(sys.modules[__name__], globals(), _ENV)
 
 def cli(argv):
     """Pick the pass from argv; unknown arguments stop before acting."""

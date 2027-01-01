@@ -34,6 +34,7 @@ def test_take_parks_unreadable_private_host_path_1228(swarm_stack, monkeypatch, 
     st = swarm_stack({"free": lane()})
     T, run = st.root, st.load("run")
     monkeypatch.setattr(run, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(run._offload, "host_hold", lambda *a, **k: False)
     repo = mkrepo(tmp_path / "repo")
     f = T / "queue" / "privhost.md"
     f.write_text(f"cwd: {repo}\nlane: free\nwhere: host\nprivacy: private\n"

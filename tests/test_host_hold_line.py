@@ -183,13 +183,14 @@ def test_a_box_denied_lanes_pinned_box_eligible_brief_goes_to_a_box_during_a_hos
     repo = mkrepo(tmp_path / "repo")
     monkeypatch.setattr(os, "getloadavg", lambda: (20.0, 20.0, 20.0))
     monkeypatch.setattr(r, "mem_avail", lambda: 64_000_000)
+    monkeypatch.setattr(r._offload, "mem_avail", lambda: 64_000_000)
     monkeypatch.setattr(r.sandbox_a37, "available", lambda: True)
     monkeypatch.setattr(r.A37_SLOTS, "free", lambda: True)
     assert r.box_block_reason("denied") and not r.box_block_reason("boxer")
     f = st.root / "queue" / "b1.md"
     f.write_text(f"cwd: {repo}\nlane: denied\nDo the thing and test it.\n")
     os.utime(f, (time.time() - 700,) * 2)
-    r.active.update(denied=0, boxer=0); r.look_after.clear(); r.start_due.clear(); r.HOST.clear()
+    r.pools.active.update(denied=0, boxer=0); r.pools.look_after.clear(); r.start_due.clear(); r.HOST.clear()
     assert r.host_hold("denied") and r.host_floor() and not r.host_full()
     assert w._claim("denied", "h") is None, "the hold stands on the denied lane itself"
     text = f.read_text()

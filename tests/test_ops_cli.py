@@ -1038,6 +1038,7 @@ def test_a_waiting_review_is_taken_before_a_build_of_equal_or_lower_priority(swa
     _queue(st, "fix-old", repo, age=120)
     _queue(st, "rv-new", repo, "Review the branch.\n", age=30)
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     assert r.take("a")["id"] == "rv-new"
     _queue(st, "rv-low", repo, "priority: 4\nReview.\n", age=10)
     _queue(st, "fix-high", repo, "priority: 7\nFix.\n", age=5)

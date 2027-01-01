@@ -68,6 +68,7 @@ def test_save_wip_ignores_an_unchanged_pre_existing_non_ascii_untracked_file(swa
     stack = swarm_stack({"free": lane(time_limit_s=60)})
     root, run = boot(stack, fake_bin)
     monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(run._execute, "_post_stuck", lambda *a, **k: None, raising=False)
     repo = mkrepo(tmp_path / "repo")
     wt = root / "work" / "t-na"
     git(repo, "worktree", "add", "-q", "-b", "lane/t-na-swarm", str(wt))

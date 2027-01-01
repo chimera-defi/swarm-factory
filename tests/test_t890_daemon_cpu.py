@@ -23,6 +23,7 @@ def test_take_sees_a_new_brief_and_an_ended_job_at_once(swarm_stack, tmp_path, m
     st = swarm_stack({"free": lane(model="f/m", gateway="g", cap=1)})
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     repo = mkrepo(tmp_path / "repo")
 
     def put(name):

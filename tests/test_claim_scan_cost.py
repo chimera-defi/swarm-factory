@@ -29,6 +29,7 @@ def test_a_sandbox_pass_of_a_lane_without_delivery_skips_plain_briefs(swarm_stac
     r = st.load("run")
     queued(st, "fix-plain", mkrepo(tmp_path / "repo"))
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     asked = []
     from swarm.core import claim
     retarget = claim.rv_retarget

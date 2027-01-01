@@ -127,7 +127,7 @@ def test_a_plain_final_free_limit_error_is_a_quota_on_the_host(swarm_stack):
     task = {"id": "plain", "opts": {}}
     assert run.quota_check(task, "free", "Error: Free usage limit reached.", 1, "opencode/x-free")
     run._execute.quota_hold("free", task, task["quota_line"])
-    assert run.hold_causes.get("free") == "free-limit" and not run.paused.get("g"), "a lane hold, not a credit hold on the gateway"
+    assert run.pools.hold_causes.get("free") == "free-limit" and not run.pools.paused.get("g"), "a lane hold, not a credit hold on the gateway"
 
 
 def test_a_free_limit_on_one_box_kind_sends_the_job_to_the_other(swarm_stack, monkeypatch):
@@ -150,7 +150,7 @@ def test_a_free_limit_with_a_402_status_is_not_credit_and_keeps_its_named_reset(
     run = st.load("run")
     task = {"id": "p", "opts": {}}
     assert run.quota_check(task, "free", "Error: HTTP 402 Free usage limit reached.", 1, "opencode/x-free")
-    assert not run.paused.get("g") and not run.paused.get("free"), "no credit hold"
+    assert not run.pools.paused.get("g") and not run.pools.paused.get("free"), "no credit hold"
     assert "2 hours" in run.free_limit_line("Error: Free usage limit reached.\n  Resets in 2 hours", "free", "opencode/x-free")
     assert not run.free_limit_line("Error: providerID=opencode modelID=other Free usage limit reached.", "free", "opencode/x-free")
 

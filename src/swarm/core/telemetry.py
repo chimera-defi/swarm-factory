@@ -4,7 +4,7 @@ Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v
 ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and the runner's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
 import sqlite3
-import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, urllib.request
+import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, types, urllib.request
 
 from swarm.core import brief as _brief
 from swarm.core import config as routing
@@ -25,7 +25,9 @@ from swarm.core import telemetry_host as _host
 from swarm.core import telemetry_export as _export
 from swarm.core import telemetry_ingest as _ingest
 from swarm.core import task as _task
-from swarm.core.flat import forward as _forward
+from swarm.core.telemetry_parse import iso, job_cost
+from swarm.core.telemetry_schema import GAP_COVER, MIGRATIONS, _Median, migrate
+from swarm.core.telemetry_ingest import status_events
 from swarm.core.telemetry_views import (RESULTS, WAIT_CAUSES, TOKEN_CLASSES, REQUIRED,
     success_sql, not_restart_sql, restart_sql, _gw, provider_of, model_key, lineage_of, model_of, _eff_ok, _job_keys, _p90, _class_of, class_sql, live_success,
     coverage_alarms, results_split, lane_rows, lane_times_outcome, failure_rows, model_provider_rows, waste_day, WASTE_CAUSES)
@@ -788,5 +790,13 @@ def limits(lane):
 _tp.brief_reason = _brief
 _tp._cfg_lanes = _cfg_lanes
 _tv._cfg_lanes = _cfg_lanes
-_forward(globals(), _tp, _tschema, _boxes, _host, _export, _ingest)
+_owners = {}
+for _mod in (_tp, _tschema, _boxes, _host, _export, _ingest):   # the moved modules' names, one snapshot in this module's globals
+    for _name, _value in vars(_mod).items():
+        if _name.startswith("__") or _name == "annotations" or isinstance(_value, types.ModuleType): continue
+        globals().setdefault(_name, _value)
+        _owners.setdefault(_name, []).append(_mod)
+for _name, _mods in _owners.items():
+    if len(_mods) > 1: globals()[_name] = vars(_mods[-1])[_name]   # a shared name keeps the last owner's, as before
+del _mod, _name, _value, _owners
 _boxes._T = _export._T = _ingest._T = globals()

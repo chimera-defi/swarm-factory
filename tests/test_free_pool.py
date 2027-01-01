@@ -18,9 +18,11 @@ def _brief(st, name, repo, want="any", age=60, extra=""):
 def _run(st, monkeypatch, **active):
     r = st.load("run")
     monkeypatch.setattr(r, "host_hold", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "host_hold", lambda *a, **k: False)
     monkeypatch.setattr(r, "live_ok", lambda *a, **k: False)
+    monkeypatch.setattr(r._offload, "live_ok", lambda *a, **k: False)
     for k, v in active.items():
-        r.active[k] = v
+        r.pools.active[k] = v
     return r
 
 
@@ -60,7 +62,7 @@ def test_a_paid_lane_takes_when_every_free_lane_cannot_start(swarm_stack, tmp_pa
         "off": lane(model="o/m", gateway="o", cap=2, billing="free", any=False),
     }, repos={"public": [str(repo)]})
     r = _run(st, monkeypatch, full=1)
-    r.paused["held"] = time.time() + 3600
+    r.pools.paused["held"] = time.time() + 3600
     _brief(st, "b1", repo)
     t = r.take("paid")
     assert t and t["id"] == "b1", "held, full, boxes_only without a box and any:false lanes cannot hold up public work"

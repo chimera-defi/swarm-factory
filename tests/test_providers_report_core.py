@@ -562,10 +562,11 @@ def test_rework_line_and_study_report_reworked_share(tmp_path, monkeypatch):
     want = "rework: landed=1 kept=1 fixed=0 reverted=0 reworked=0.0%"
     assert R.rework_line(days=3, root=tmp_path, now=NOW, tele=tele) == want
     from swarm import cli
-    monkeypatch.setitem(R.PULSE, "telemetry", tele)
-    monkeypatch.setattr(cli.views, "study_view", lambda *a, **k: None)
-    monkeypatch.setattr(R, "north_star_lines", lambda **k: [])
-    monkeypatch.setattr(cli, "_telemetry", tele)
+    cmd = sys.modules[cli.cmd_study.__module__]   # another file's swarm_stack may have reloaded modules: patch the ones cmd_study reads
+    monkeypatch.setitem(cmd.reports.PULSE, "telemetry", tele)
+    monkeypatch.setattr(cmd.views, "study_view", lambda *a, **k: None)
+    monkeypatch.setattr(cmd.reports, "north_star_lines", lambda **k: [])
+    monkeypatch.setattr(cmd, "_telemetry", tele)
     import contextlib, io
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):

@@ -163,6 +163,7 @@ def test_queue_brief_continuation_inherits_source_privacy(swarm_stack, tmp_path,
     repo.mkdir()
     _source(st.root, "job", repo, private=True)
     monkeypatch.setattr(run, "skip_reason", lambda *a, **k: "")
+    monkeypatch.setattr(run.reviews, "skip_reason", lambda *a, **k: "")
     out = st.root / "queue" / "job-cont.md"
     assert run.queue_brief(out, f"cwd: {repo}\nlane: any\nContinue job from its saved worktree and finish it.\n")
     assert "privacy: private" in out.read_text()[:400]
@@ -177,6 +178,7 @@ def test_legacy_headerless_review_is_refused_on_prime_and_taken_by_a_private_cap
     run = runner()
     point_root(st.root, run)
     monkeypatch.setattr(run, "skip_reason", lambda *a, **k: "")
+    monkeypatch.setattr(run.reviews, "skip_reason", lambda *a, **k: "")
     repo = mkrepo(tmp_path / "pubrepo")
     _source(st.root, "job", repo, private=True)
     queued = _put(st.root / "queue", "rv-job", repo, "Independent review of the source branch. Report the verdict.")

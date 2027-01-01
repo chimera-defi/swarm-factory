@@ -67,6 +67,7 @@ def test_receipt_names_the_branch_commit_and_its_files(tmp_path):
 def test_scrub_removes_whole_keys_and_keeps_words(monkeypatch):
     """A key a job prints never reaches a log or a report; an ordinary word always does."""
     monkeypatch.setattr(run, "pool_key", lambda L: L["key"])
+    monkeypatch.setattr(run.pools, "pool_key", lambda L: L["key"])
     monkeypatch.setitem(run.R, "lanes", {"a": {"key": "local"}, "b": {"key": f"zz-{'0123456789'}abcdef"}})
     begin, end = ("-----%s RSA PRIVATE KEY-----" % w for w in ("BEGIN", "END"))
     out = run.scrub(f"local main zz-0123456789abcdef\n{begin}\nMIIbody\nmore\n{end}\nafter\n{begin}\nMIIcut")

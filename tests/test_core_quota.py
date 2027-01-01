@@ -167,10 +167,11 @@ def test_reset_s_parses_banners_and_iso_timestamps(swarm_stack):
 def test_vercel_used_windows_pass_share_and_paid(swarm_stack, monkeypatch):
     st = swarm_stack({"gV": {"tool": "opencode", "model": "x/y", "cap": 1, "cost": "plan", "gateway": "direct", "privacy": "any", "time_limit_s": 60}})
     run = st.load("run")
+    pools = st.load("swarm.core.pools")
 
     def used(body, L=None):
-        monkeypatch.setattr(run, "PAID", {})
-        monkeypatch.setattr(run, "BAL", {})
+        monkeypatch.setattr(pools, "PAID", {})
+        monkeypatch.setattr(pools, "BAL", {})
         return run.vercel_used("gV", body, L or {})
 
     body = {"balance": "95.50", "token_pass": {"remaining": "12.34", "resets_at": "2026-12-01T00:00:00.000Z",
@@ -184,7 +185,7 @@ def test_vercel_used_windows_pass_share_and_paid(swarm_stack, monkeypatch):
     u2 = used(body2, {"plan_usd": 5})
     assert abs(u2["pass"] - (1 - 0.9134 / 5.0)) < 1e-9
     assert u2["pass"] > 0.8
-    assert run.PAID.get("gV") == round(14.0 - (5 - 0.9134), 2)
+    assert pools.PAID.get("gV") == round(14.0 - (5 - 0.9134), 2)
 
     u3 = used({"token_pass": {"remaining": "4.0", "window": {"limit": "0", "used": "0"}}, "total_used": "0"})
     assert u3 == {}

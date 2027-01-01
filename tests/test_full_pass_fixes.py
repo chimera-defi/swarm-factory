@@ -16,6 +16,7 @@ RESET = "\x1b[0m"
 
 def test_the_shared_key_is_never_in_a_box_command_and_scrub_knows_its_base64(monkeypatch):
     monkeypatch.setattr(run, "api_key", lambda *a: KEY)
+    monkeypatch.setattr(run.pools, "api_key", lambda *a: KEY)
     monkeypatch.setattr(run, "R", {"lanes": {}})
     enc = base64.b64encode(KEY.encode()).decode()
     cmd = sandbox_a37.opencode_cmd("m/x", "Do it.")
@@ -25,6 +26,7 @@ def test_the_shared_key_is_never_in_a_box_command_and_scrub_knows_its_base64(mon
 
 def test_every_opencode_job_gets_the_same_small_config(monkeypatch):
     monkeypatch.setattr(run, "pool_key", lambda L: KEY)
+    monkeypatch.setattr(run.pools, "pool_key", lambda L: KEY)
     plain = {"model": "opencode/m"}
     lanes = {"plain": plain, "low": {**plain, "options": {"reasoningEffort": "low"}}, "keyed": {"model": "p/m", "key": "f", "base_url": "http://u"}}
     for name, L in lanes.items():
@@ -131,6 +133,7 @@ def test_a_lane_is_degraded_by_jobs_that_end_ok_without_success(tmp_path, monkey
 
 def test_a_custom_provider_lane_passes_its_effort_variant_as_reasoning_effort(monkeypatch):
     monkeypatch.setattr(run, "pool_key", lambda L: KEY)
+    monkeypatch.setattr(run.pools, "pool_key", lambda L: KEY)
     mod = "PrimeIntellect/INTELLECT-4-free"
     L = {"model": "prime/" + mod, "gateway": "prime", "key": "k", "base_url": "https://api.pinference.ai/api/v1", "variant": "low"}
     cfg = lambda x: json.loads(pools.pool_env_attempt(x)["OPENCODE_CONFIG_CONTENT"])["provider"]["prime"]["models"]

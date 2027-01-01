@@ -13,10 +13,10 @@ def test_a_rate_limit_hold_keeps_a_longer_existing_hold_and_is_persisted(swarm_s
     fake_bin.add("devin", 'echo "Error: Reached free model rate limit. Your limit will reset in 1 minute (at 02:01 UTC)."; exit 1\n')
     monkeypatch.setattr(time, "sleep", lambda *a: None)
     longer = time.time() + 3600
-    run.paused["devin"] = longer; run.hold_causes["devin"] = "quota"
+    run.pools.paused["devin"] = longer; run.pools.hold_causes["devin"] = "quota"
     state, _, _ = run.run("devin", {"id": "t-long", "cwd": str(tmp_path), "brief": "x\n", "opts": {}})
     assert state == "requeued", state
-    assert run.paused["devin"] == longer, run.paused
+    assert run.pools.paused["devin"] == longer, run.pools.paused
     saved = json.loads((root / "pauses.json").read_text())
     assert saved["holds"].get("devin") == longer, saved
 
@@ -27,7 +27,7 @@ def test_a_quota_hold_on_a_lane_without_a_pool_is_persisted(swarm_stack, monkeyp
     for d in ("paused", "backoff", "hold_causes", "held_at"):
         monkeypatch.setattr(r.pools, d, {})
     r._execute.quota_hold("g", {"id": "q"}, "status 429 rate limit exceeded, resets in 2 hours")
-    assert r.paused.get("g", 0) > time.time() + 3600, r.paused
+    assert r.pools.paused.get("g", 0) > time.time() + 3600, r.pools.paused
     saved = json.loads((st.root / "pauses.json").read_text())
     assert saved["holds"].get("g", 0) > time.time() + 3600, saved
 
@@ -46,7 +46,7 @@ def test_a_review_with_dirty_area_and_no_verdict_requeues_as_wait(swarm_stack, t
     f = root / "taken" / "rv-dirty.md"
     f.write_text(f"cwd: {repo}\nlane: any\nIndependent review.\n")
     (root / "out" / "rv-dirty.plain.log").write_text("findings only, no verdict\n")
-    run.active["plain"] = 1
+    run.pools.active["plain"] = 1
     task = {"id": "rv-dirty", "cwd": str(repo), "key": f"{repo}#rv", "brief": "Independent review.\n", "file": f, "opts": {}}
     run.running.append(task["key"])
     _worker._finish("plain", task, "ok", "commits=0 sha=abc dirty=1", "rv-dirty.plain.log", 0.0)

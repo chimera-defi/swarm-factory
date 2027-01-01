@@ -151,7 +151,11 @@ def test_host_hold_line_and_save_wip_keep_where_host(tmp_path, monkeypatch):
     for n in ("queue", "taken", "done", "out", "work", "queue-parked"): (tmp_path / n).mkdir(exist_ok=True)
     monkeypatch.setattr(run, "ROOT", tmp_path)
     for a in ("QUEUE", "TAKEN", "DONE", "OUT", "WORK"): monkeypatch.setattr(run, a, tmp_path / a.lower())
+    for mod in (run._execute, run._worker):
+        monkeypatch.setattr(mod, "ROOT", tmp_path)
+        for a in ("QUEUE", "TAKEN", "DONE", "OUT", "WORK"): monkeypatch.setattr(mod, a, tmp_path / a.lower(), raising=False)
     monkeypatch.setattr(run, "git", lambda cwd, *a: " M work" if a[:1] == ("status",) else ("3" if a[:1] == ("rev-list",) else ""))
+    monkeypatch.setattr(run._worker, "git", lambda cwd, *a: " M work" if a[:1] == ("status",) else ("3" if a[:1] == ("rev-list",) else ""))
     monkeypatch.setattr(run.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=""))
     (tmp_path / "work" / "wh-1").mkdir()
     task = {"id": "wh-1", "cwd": str(tmp_path), "brief": "do it", "opts": {"where": "host", "host_why": "no box", "output": "o.txt"}}

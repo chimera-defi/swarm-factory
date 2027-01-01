@@ -31,10 +31,11 @@ def test_over_go_delivery_recursion_real(swarm_stack, tmp_path, monkeypatch):
     _point(root, run); _healthy(monkeypatch, run)
     import swarm.core.pools as pools, swarm.core.claim as claim
     monkeypatch.setattr(run, "api_key", lambda path="~/secrets/a.key": "testkey")
+    monkeypatch.setattr(run.pools, "api_key", lambda path="~/secrets/a.key": "testkey")
     import swarm.boxes.hamster as _hb
     monkeypatch.setattr(_hb, "connected", lambda cwd: ("repo", "url"))
     body = "Do the work and test it."
-    run.active["plan"] = 2; run.active["go"] = 0; run.active["sb"] = 1
+    run.pools.active["plan"] = 2; run.pools.active["go"] = 0; run.pools.active["sb"] = 1
     assert pools.over_go("plan", "og", "any", str(repo), body, {}, False, 1, 60) is True
     assert claim._delivery_ready("sb", "og", "any", str(repo), body, {}, False, 1, 60) is False
     assert claim.lane_refuses_brief("plan", "og", "any", str(repo), body, {}, False, 1, 60) == "over twice Go"

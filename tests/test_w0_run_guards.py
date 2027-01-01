@@ -101,11 +101,11 @@ def test_idle_lane_summary_names_the_refusal_reason(swarm_stack, tmp_path):
     f.write_text(f"cwd: {repo}\nlane: any\nread ~/secrets/crss_gateway.key\n")
     os.utime(f, (time.time() - 60,) * 2)
 
-    run.running.clear(); run.active.update({k: 0 for k in run.active})
+    run.running.clear(); run.pools.active.update({k: 0 for k in run.pools.active})
     assert run.take("pub") is None, "a public-only lane must refuse the private-marker brief"
     assert run.refuse_why.get("pub") == "privacy", run.refuse_why
 
-    run.look_after["pub"] = time.time() + 100
+    run.pools.look_after["pub"] = time.time() + 100
     run.dump_idle_lanes()
     import json
     idle = json.loads((root / "live" / "idle_lanes.json").read_text())
@@ -121,7 +121,7 @@ def test_take_clears_the_refusal_reason_when_it_starts_a_brief(swarm_stack, tmp_
     bad = root / "queue" / "bad.md"
     bad.write_text(f"cwd: {repo}\nlane: any\nread ~/secrets/crss_gateway.key\n")
     os.utime(bad, (time.time() - 60,) * 2)
-    run.running.clear(); run.active.update({k: 0 for k in run.active})
+    run.running.clear(); run.pools.active.update({k: 0 for k in run.pools.active})
     assert run.take("pub") is None and run.refuse_why.get("pub") == "privacy", run.refuse_why
 
     good = root / "queue" / "good.md"
@@ -284,6 +284,7 @@ def test_cont_chain_parks_at_three_and_restart_stops_do_not_count(swarm_stack, t
     root, run = stack.root, stack.load("run")
     repo = mkrepo(tmp_path / "repo")
     monkeypatch.setattr(run, "_post_stuck", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr(run._execute, "_post_stuck", lambda *a, **k: None, raising=False)
 
     def timed_out(tid):
         wt = root / "work" / tid
@@ -494,7 +495,7 @@ def test_host_run_guard_points_repo_paths_and_fails_on_main_checkout_edit(swarm_
     seen = []
     monkeypatch.setattr(run._execute, "close_job", lambda *a, **k: (seen.append(a[2]), (None, a[2]))[1])
     monkeypatch.setattr(run.pools, "boost_failure", lambda *a, **k: None)
-    run.active.update({k: 0 for k in run.active}); run.active["any"] = 1
+    run.pools.active.update({k: 0 for k in run.pools.active}); run.pools.active["any"] = 1
     run._finish("any", task, "ok", "no-change", "host1.any.log", time.time(), slot_release=False)
     assert seen == ["fail shared-checkout"], seen
     assert any("fail shared-checkout" in "\t".join(r) for r in _rows(root)), _rows(root)

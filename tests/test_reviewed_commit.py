@@ -140,6 +140,7 @@ def test_a_branch_made_by_hand_gets_a_second_review_when_it_moved(repo, monkeypa
 def test_a_failed_new_review_gets_its_retry(repo, monkeypatch):
     for k, v in dict(ROOT=repo.root, OUT=repo.root / "out", QUEUE=repo.root / "queue", TAKEN=repo.root / "taken", DONE=repo.root / "done").items(): monkeypatch.setattr(run, k, v)
     monkeypatch.setattr(run, "queue_brief", lambda f, text: f.write_text(text))
+    monkeypatch.setattr(run.claim, "queue_brief", lambda f, text: f.write_text(text))
     late = repo.commit("h.py", "x = 1\n"); f = repo.root / "done/rv-a-1-rq.md"
     f.write_text(f"cwd: {repo.path}\nlane: any\ncommit: {late}\nIndependent review of commits abc..{late} in this repo.\n")
     assert run.requeue_once({"id": "rv-a-1-rq", "file": f, "cwd": str(repo.path)}, "Provider errors on x; requeued to y.")
@@ -270,6 +271,7 @@ def _no_checkout_land(repo, monkeypatch, name, text):
     (repo.root / "out/rv-a-1.x.log").unlink()
     (repo.root / "out/rv-a-1.hs.log").write_text("VERDICT: land\n")
     monkeypatch.setattr(run, "queue_brief", lambda p, t: p.write_text(t))
+    monkeypatch.setattr(run.claim, "queue_brief", lambda p, t: p.write_text(t))
     run.report_review({"id": "rv-a-1", "cwd": str(repo.path), "file": f, "brief": "Review.\n", "opts": {"commit": tip}}, "rv-a-1.hs.log")
     return repo.root / "queue/rv-a-1-retry.md"
 
