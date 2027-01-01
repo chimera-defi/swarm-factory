@@ -2,8 +2,8 @@
 
 The event log (`job_events`) is the total order; `job_state`, `landing_state` and
 `drops` are projections updated in the same short write transaction as their event.
-Dropped-branch writes go through `append_dropped`: the store records the drop
-first, then the old `dropped.tsv` file is still appended for readers.
+Dropped-branch and STATUS writes go through `append_dropped` and `append_status`:
+the store records the event first, then the old file is still appended for readers.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import time
 from urllib.parse import quote
 
 from . import status_line as _status
-from .landing.state import successor_id
+from .landing.state import json_read, ready_path, successor_id, train_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_events (
@@ -144,12 +144,158 @@ def migrate_dropped(con: sqlite3.Connection, root) -> int:
     return inserted
 
 
+def _status_key(index: int, raw: str) -> str:
+    digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
+    return f"status:{index}:{digest}"
+
+
+def _status_lines(root):
+    """Parseable status ledger rows as (line_index, Row, raw)."""
+    try:
+        lines = (_status.status_file(root)).read_text(
+            encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        lines = []
+    out = []
+    for i, raw in enumerate(lines):
+        row = _status.parse_line(raw)
+        if row is not None:
+            out.append((i, row, raw))
+    return out
+
+
+def migrate_status(con: sqlite3.Connection, root) -> int:
+    """Idempotently import existing status ledger rows into the job_events/job_state projection."""
+    inserted = 0
+    for i, row, raw in _status_lines(root):
+        payload = {"legacy": "status", "ts": row.ts, "status": row.status,
+                   "detail": row.detail, "raw": raw}
+        _, new = _emit(con, row.job_id, "baseline.status", lane=row.lane or "",
+                       payload=payload, idempotency_key=_status_key(i, raw))
+        inserted += int(new)
+    return inserted
+
+
+def append_status(root, line: str) -> str:
+    """Record one STATUS line in the store, then append the same line to status ledger."""
+    root = pathlib.Path(root)
+    path = _status.status_file(root)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    row = _status.parse_line(line)
+    with open(path, "a", encoding="utf-8") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            index = len(path.read_text(encoding="utf-8", errors="replace").splitlines()) if path.exists() else 0
+            con = _thread_store(root)
+            if not con.execute(
+                    "SELECT 1 FROM job_events WHERE kind IN ('status','baseline.status') LIMIT 1"
+            ).fetchone():
+                migrate_status(con, root)
+            if row is not None:
+                payload = {"ts": row.ts, "lane": row.lane, "status": row.status,
+                           "detail": row.detail, "raw": line}
+                emit_event(con, row.job_id, "status", lane=row.lane or "",
+                           payload=payload, idempotency_key=_status_key(index, line))
+            f.write(line + "\n")
+            f.flush()
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    return line
+
+
+def _ready_key(index: int, raw: str) -> str:
+    digest = hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:20]
+    return f"ready:{index}:{digest}"
+
+
+def _ready_rows_from_text(text):
+    """Non-blank, non-comment landing-board rows as (line_index, raw, cells)."""
+    out = []
+    for i, raw in enumerate(text.splitlines()):
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        out.append((i, raw, raw.split("\t")))
+    return out
+
+
+def _emit_ready(con: sqlite3.Connection, root, text: str) -> int:
+    inserted = 0
+    for i, raw, cells in _ready_rows_from_text(text):
+        if len(cells) < 2 or not cells[0].strip() or not cells[1].strip():
+            continue
+        repo, branch = cells[0].strip(), cells[1].strip()
+        state = cells[5].strip() if len(cells) > 5 else ""
+        payload = {
+            "legacy": "ready", "repo": repo, "branch": branch, "state": state,
+            "ahead": cells[2].strip() if len(cells) > 2 else "",
+            "rv": cells[3].strip() if len(cells) > 3 else "",
+            "rv2": cells[4].strip() if len(cells) > 4 else "",
+            "warning": cells[6].strip() if len(cells) > 6 else "",
+            "raw": raw,
+        }
+        _, new = _emit(con, "-", "landing.ready", payload=payload,
+                       idempotency_key=_ready_key(i, raw))
+        inserted += int(new)
+    return inserted
+
+
+def migrate_ready(con: sqlite3.Connection, root) -> int:
+    """Idempotently import existing landing-board rows into the landing_state projection."""
+    try:
+        text = pathlib.Path(ready_path(root)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    return _emit_ready(con, root, text)
+
+
+def record_ready(root, text: str) -> int:
+    """Record the landing-board rows in the store before the table is replaced for readers."""
+    con = _thread_store(root)
+    return _emit_ready(con, root, text)
+
+
+def _emit_train(con: sqlite3.Connection, data) -> int:
+    branches = data.get("branches") if isinstance(data, dict) else None
+    if not isinstance(branches, dict):
+        return 0
+    inserted = 0
+    for branch, row in branches.items():
+        if not isinstance(row, dict):
+            continue
+        payload = {
+            "legacy": "train", "repo": str(row.get("repo", "")),
+            "branch": str(branch), "state": str(row.get("state", "")),
+            "sha": str(row.get("sha", "")), "row": row,
+        }
+        digest = hashlib.sha1(json.dumps([branch, row], sort_keys=True, default=str)
+                              .encode("utf-8", "replace")).hexdigest()[:20]
+        _, new = _emit(con, "-", "landing.train", payload=payload,
+                       idempotency_key=f"train:{digest}")
+        inserted += int(new)
+    return inserted
+
+
+def migrate_train(con: sqlite3.Connection, root) -> int:
+    """Idempotently import merge-train branch rows into the landing_state projection."""
+    return _emit_train(con, json_read(train_path(root), {}))
+
+
+def record_train(root, data) -> int:
+    """Record merge-train branch rows in the store alongside the merge-train file mirror."""
+    return _emit_train(_thread_store(root), data)
+
+
 def open_root(root, readonly: bool = False) -> sqlite3.Connection:
-    """Open the store under `root`; a writable open migrates existing dropped.tsv rows first."""
+    """Open the store under `root`; a writable open migrates existing dropped.tsv, status ledger, landing-board and train rows first."""
     con = open_store(store_path(root), readonly=readonly)
     if not readonly:
         try:
             migrate_dropped(con, root)
+            migrate_status(con, root)
+            migrate_ready(con, root)
+            migrate_train(con, root)
         except Exception:
             con.close()
             raise
@@ -405,21 +551,19 @@ def import_baseline(con: sqlite3.Connection, root) -> dict:
     inserted = {"status": 0, "drops": 0, "briefs": 0}
     seen_jobs: dict[str, dict] = {}
 
-    status_path = _status.status_file(root)
-    latest = _latest_status(status_path)
+    latest = {}
+    for i, row, raw in _status_lines(root):
+        if row.job_id and row.job_id != "-":
+            latest[row.job_id] = (i, row, raw)
     for job_id in sorted(latest):
-        row = latest[job_id]
-        if not job_id or job_id == "-":
-            continue
+        i, row, raw = latest[job_id]
         payload = {
             "legacy": "status", "ts": row.ts, "status": row.status,
-            "detail": row.detail, "raw": row.raw,
+            "detail": row.detail, "raw": raw,
         }
-        key = "baseline:status:" + hashlib.sha1(
-            f"{job_id}\0{row.raw}".encode("utf-8", "replace")
-        ).hexdigest()[:20]
         _, new = _emit(con, job_id, "baseline.status",
-                       lane=row.lane or "", payload=payload, idempotency_key=key)
+                       lane=row.lane or "", payload=payload,
+                       idempotency_key=_status_key(i, raw))
         inserted["status"] += int(new)
         seen_jobs[job_id] = {"lane": row.lane or "", "status": row.status}
 

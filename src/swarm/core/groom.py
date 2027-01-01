@@ -416,7 +416,7 @@ def _rbb_chunk_n(s, cwd, items, limit_s, min_bm):
 
 
 def _rbb_batch_id(cwd, brs):
-    repo = pathlib.Path(cwd).name
+    repo = id_name(pathlib.Path(cwd).name)
     return fit_id("rbb-", f"{repo}-{hashlib.sha1(','.join(sorted(b for b, _ in brs)).encode()).hexdigest()[:6]}")
 
 

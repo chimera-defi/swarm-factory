@@ -300,7 +300,7 @@ def _speed_trial(st, *, env):
     i = int(rec.get("next_repo", 0) or 0) % len(repos)
     repo = repos[i]
     slug = re.sub(r"[^a-z0-9]+", "-", repo.name.lower()).strip("-") or "project"
-    bid = f"speed-{slug}-{time.strftime('%m%d%H%M', time.gmtime())}"
+    bid = fit_id("speed-", f"{slug}-{time.strftime('%m%d%H%M', time.gmtime())}")
     text = (f"cwd: {repo}\nlane: any\nby: ops-speed-trial\ncampaign: ASKS 1252\n\n"
             "Trial this method on this repo, as the operator asked (X, 12-13): \"Massively improve this project. Target a 100x speedup and 99.9% reductions in CPU, RAM, storage, and bandwidth usage. Study real workloads. Implement improvements I'd never think to ask for. Benchmark before and after, prevent regressions, and iterate until gains are marginal.\"\n\n"
             "Work on your branch. Find the code that runs most often in real use, measure it, improve it, keep behaviour and tests. A real find is an honest before/after gain of at least 5% in wall time, CPU, RAM, storage, bandwidth or tokens. Commit each real find with its before/after numbers. If the best measured gain is under 5%, commit nothing and end the report with `SPEED_TRIAL: empty pct=<best>`; otherwise end with `SPEED_TRIAL: find pct=<measured>` (pct is the positive percent improvement: 8.8 for an 8.8% cut).\n"

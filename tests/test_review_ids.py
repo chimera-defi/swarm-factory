@@ -327,3 +327,24 @@ def test_a_second_review_in_the_same_repo_on_another_checkout_branch_does_not_co
     git(repo, "checkout", "-q", "-b", "lane/other-swarm")
     (st.root / "done" / f"{tid}.md").write_text(f"cwd: {repo}\nlane: any\nby: supply\nRun the pass.\n")
     assert review_id_collision(st.root, f"rv2-{tid}", str(repo), str(repo)) == ""
+
+
+def test_surge_ids_fit_the_id_pattern_for_an_uppercase_repo_path(tmp_path):
+    import types
+    from swarm import cli as sw
+    from swarm.core import queue as Q
+    repo = tmp_path / "Waterfront"; repo.mkdir()
+    conf = {"repos": {"public": ["Waterfront"], "workspace": str(tmp_path)},
+            "fill": {"surge_max": 1, "surge": ["lint"]}, "limits": {"surge_load_per_core": 9999}}
+    queued = []
+    fm = types.SimpleNamespace(CONF=conf, KIND={"lint": "lint text\n"}, TAIL="\n",
+                               surge_kinds=lambda R: ["lint"], fresh=lambda stem, cwd: True,
+                               work_exists=lambda k, cwd: True, finished=lambda stem: [], repeat_note=lambda cwd, n: "")
+    env = types.SimpleNamespace(
+        sw=types.SimpleNamespace(load=lambda: conf), surge_used=lambda R: 0.1, queued_count=lambda supply=True: 0,
+        fillmod=lambda: fm, active_surge=lambda cwd: False, surge_done=lambda stem: [],
+        loop_due=lambda st, key, outcome=None, now=None: 0, next_surge_id=lambda stem: stem,
+        add_brief=lambda tid, text: queued.append(tid) or True, _sweep_pending=lambda *a: None, ROOT=tmp_path)
+    out = Q._surge({}, env=env)
+    assert queued and all(not sw.id_err(t) for t in queued), (out, queued)
+    assert all("waterfront" in t and "Waterfront" not in t for t in queued), queued

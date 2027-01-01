@@ -2,7 +2,7 @@
 import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
 from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
-from swarm.core.paths import CHAIN, fit_id, git_repo  # noqa: F401 (worker/tests import the helper through either module)
+from swarm.core.paths import CHAIN, fit_id, git_repo, id_name  # noqa: F401 (worker/tests import the helper through either module)
 from swarm.core.landing import proof as _proof, state as _landing_state
 
 _GATED = r"\b(credentials?|api keys?|sign[- ]?in|log ?in)\b"
@@ -782,13 +782,13 @@ def _surge(st, *, env):
         kind = None
         for allow_done in (False, True):
             for k in (k for k in kinds if k in fm.KIND):
-                stem = f"surge-{k}-{name.lower()}"
+                stem = fit_id("surge-", f"{k}-{id_name(name)}")
                 if (allow_done or not env.surge_done(stem)) and fm.fresh(stem, cwd) \
                         and fm.work_exists(k, cwd) and env.loop_due(st, sweep_key(k, name), None, now) <= now:
                     kind = k; break
             if kind: break
         if not kind: continue
-        stem = f"surge-{kind}-{name.lower()}"
+        stem = fit_id("surge-", f"{kind}-{id_name(name)}")
         tid = env.next_surge_id(stem)
         text = fm.KIND.get(kind, "")
         ran = fm.finished(stem)

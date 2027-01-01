@@ -1,6 +1,6 @@
 """List swarm branches with commits ahead of the default branch and their review verdicts (repo, branch, ahead, v1, v2, READY, warning)."""
 import bisect, concurrent.futures, contextvars, functools, os, pathlib, re, time
-from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
+from swarm.core import brief as _brief, config, history, reviews as _rv, state_store as _store, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
 from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, id_name, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
 
@@ -492,6 +492,7 @@ def save_table(root, cfg=None):
         got = [r for r in got if r not in held]
         text = "".join("\t".join(str(x) for x in r[:7]) + "\n" for r in got)
         if held: text += f"# held (nothing may land): {len(held)}\n"
+        _store.record_ready(root, text)
         p = landing_state.ready_path(root)
         tmp = config._tmp_write(p, text)
         try:

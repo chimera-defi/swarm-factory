@@ -978,8 +978,14 @@ def git(cwd, *args):
     rc, out = _landing_state.git_output(cwd, *args, timeout=timeout)
     return out if rc == 0 else None
 def note(*cells):
-    with pools.lock, open(_run.sr.status_file(ROOT), "a") as fh:
-        fh.write("\t".join([time.strftime("%H:%MZ", time.gmtime()), *(pools.scrub(str(c)) for c in cells), _run.sr.ts_stamp()]) + "\n")
+    with pools.lock:
+        clean = [pools.scrub(str(c)) for c in cells]
+        lane = clean[0] if clean else "-"
+        tid = clean[1] if len(clean) > 1 else "-"
+        rest = clean[2:]
+        status = rest[0] if rest else ""
+        detail = rest[1] if len(rest) > 1 else ""
+        _run.sr.append(_run.sr.status_file(ROOT), _run.sr.ts_stamp(), tid, lane, status, detail, *rest[2:])
 def stuck(task, lane, state, log):
     tid = task["id"]; attempts = tried.get(base(tid), ())
     try: err = " ".join(_tp.oc2_plain((OUT / log).read_text(errors="replace"))[-300:].split())

@@ -24,7 +24,7 @@ from .landing.state import (
     REJECT_REASONS, WHY_RE, default_branch, parse_why, repo_of, verify_landed_sha, lacks, validate_why,
     ahead_counts, ahead_note, successor_id, rejected_branches, dropped_branches,
 )
-from .state_store import append_dropped
+from .state_store import append_dropped, append_status
 from .status_line import (
     OLD_TS, ISO_TS, PREFIX_TS, EPOCH_TS, Row, _is_clock, _is_stamp, epoch, parse_line, status_file,
 )
@@ -113,15 +113,9 @@ def _cell(value):
 
 
 def append(path, ts, job_id, lane, status, detail, *more) -> str:
-    """Append one sanitized row (more: extra columns) under an exclusive lock; returns the line."""
+    """Record one sanitized row in the state store, then append it to STATUS.tsv under an exclusive lock."""
     line = "\t".join(_cell(x) for x in (ts, lane, job_id, status, detail, *more))
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent: os.makedirs(parent, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try: fh.write(line + "\n"); fh.flush()
-        finally: fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    return line
+    return append_status(pathlib.Path(path).parent, line)
 
 
 def outcome(row: Row) -> str:

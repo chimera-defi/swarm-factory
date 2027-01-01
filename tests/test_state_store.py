@@ -354,3 +354,153 @@ def test_concurrent_dropped_writers_keep_file_and_store_complete(tmp_path):
         assert ss.migrate_dropped(con, tmp_path) == 0
     finally:
         con.close()
+
+
+def test_open_root_migrates_status_rows_idempotently_and_append_mirrors_file(tmp_path):
+    from swarm.core import history
+    existing = (
+        "2026-12-27T10:00Z\tfree\tj1\tstart\tbegin\n"
+        "2026-12-27T10:05Z\tfree\tj1\tok\tall good\n"
+        "2026-12-27T10:01Z\tdeep\tj2\tstart\tbegin\n"
+    )
+    (tmp_path / "STATUS.tsv").write_text(existing)
+
+    con = ss.open_root(tmp_path)
+    try:
+        states = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT job_id, lane, status FROM job_state")}
+        assert states == {"j1": ("free", "ok"), "j2": ("deep", "start")}
+        assert con.execute("SELECT count(*) FROM job_events WHERE kind='baseline.status'").fetchone()[0] == 3
+        assert ss.migrate_status(con, tmp_path) == 0
+    finally:
+        con.close()
+
+    history.append(history.status_file(tmp_path), "2026-12-27T10:06Z", "j1", "free", "ok", "again")
+    lines = (tmp_path / "STATUS.tsv").read_text().splitlines()
+    assert len(lines) == 4
+    assert lines[-1] == "2026-12-27T10:06Z\tfree\tj1\tok\tagain"
+
+    con = ss.open_root(tmp_path)
+    try:
+        assert con.execute("SELECT count(*) FROM job_events WHERE kind IN ('status','baseline.status')").fetchone()[0] == 4
+        assert con.execute("SELECT status FROM job_state WHERE job_id='j1'").fetchone()[0] == "ok"
+        assert ss.migrate_status(con, tmp_path) == 0
+    finally:
+        con.close()
+
+
+def test_append_status_retry_after_store_commit_writes_mirror_once(tmp_path):
+    from swarm.core import history
+    first = "2026-12-27T10:00Z\tfree\tj1\tstart\tbegin"
+    (tmp_path / "STATUS.tsv").write_text(first + "\n")
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        ss.emit_event(con, "j1", "baseline.status", lane="free",
+                      payload={"legacy": "status", "ts": "2026-12-27T10:00Z",
+                               "status": "start", "detail": "begin", "raw": first},
+                      idempotency_key=ss._status_key(0, first))
+    finally:
+        con.close()
+
+    line = history.append(history.status_file(tmp_path), "2026-12-27T10:01Z", "j2", "free", "start", "begin")
+    history.append(history.status_file(tmp_path), "2026-12-27T10:01Z", "j2", "free", "start", "begin")
+    assert len((tmp_path / "STATUS.tsv").read_text().splitlines()) == 3
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        assert con.execute("SELECT count(*) FROM job_events WHERE kind IN ('status','baseline.status')").fetchone()[0] == 3
+    finally:
+        con.close()
+
+
+def test_concurrent_status_writers_keep_file_and_store_complete(tmp_path):
+    import pathlib
+    import subprocess
+    import sys
+    src = pathlib.Path(__file__).resolve().parents[1] / "src"
+    (tmp_path / "STATUS.tsv").write_text("2026-12-27T09:00Z\tfree\tpre\tok\told\n")
+    code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "from swarm.core import history\n"
+        "root, n = sys.argv[2], int(sys.argv[3])\n"
+        "for i in range(20):\n"
+        "    history.append(history.status_file(root), '2026-12-27T10:00Z',"
+        " f'w{n}-{i}', 'free', 'ok', 'done\\tgood\\nline')\n"
+    )
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(src), str(tmp_path), str(n)])
+             for n in range(4)]
+    for proc in procs:
+        assert proc.wait(timeout=60) == 0
+
+    lines = (tmp_path / "STATUS.tsv").read_text().splitlines()
+    assert len(lines) == 81
+    for line in lines:
+        assert len(line.split("\t")) == 5, line
+        assert "\n" not in line and "\r" not in line
+
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        rows = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT job_id, lane, status FROM job_state")}
+        assert len(rows) == 81
+        assert rows["pre"] == ("free", "ok")
+        for n in range(4):
+            for i in range(20):
+                assert rows[f"w{n}-{i}"] == ("free", "ok")
+        assert con.execute("SELECT count(*) FROM job_events").fetchone()[0] == 81
+        assert ss.migrate_status(con, tmp_path) == 0
+    finally:
+        con.close()
+
+
+def test_open_root_migrates_ready_rows_and_record_ready_updates_projection(tmp_path):
+    (tmp_path / "LAND_READY.tsv").write_text(
+        "repo-a\tlane/j1-swarm\t2\tland\tnone\tREADY\t\t/repos/repo-a\tj1\n"
+        "repo-b\tlane/j2-swarm\t1\tnone\tnone\t\twarning: drop verdict also present\t/repos/repo-b\tj2\n"
+        "# held (nothing may land): 1\n"
+    )
+    con = ss.open_root(tmp_path)
+    try:
+        rows = {r[0]: (r[1], r[2]) for r in con.execute(
+            "SELECT branch, repo, state FROM landing_state")}
+        assert rows == {"lane/j1-swarm": ("repo-a", "READY"),
+                        "lane/j2-swarm": ("repo-b", "")}
+        assert ss.migrate_ready(con, tmp_path) == 0
+    finally:
+        con.close()
+
+    new_text = "repo-a\tlane/j1-swarm\t2\tland\tnone\tREADY\t\t/repos/repo-a\tj1\n"
+    assert ss.record_ready(tmp_path, new_text) == 0   # same row already imported: no duplicate event
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        assert con.execute("SELECT count(*) FROM job_events WHERE kind='landing.ready'").fetchone()[0] == 2
+    finally:
+        con.close()
+
+
+def test_open_root_migrates_train_rows_and_record_train_dedups_unchanged(tmp_path):
+    import json
+    data = {"branches": {
+        "lane/j1-swarm": {"state": "merged", "repo": "/repos/repo-a", "sha": "abc123", "note": "merged"},
+        "lane/j2-swarm": {"state": "tested", "repo": "/repos/repo-b"},
+    }}
+    (tmp_path / "train.json").write_text(json.dumps(data))
+    con = ss.open_root(tmp_path)
+    try:
+        rows = {r[0]: (r[1], r[2], r[3]) for r in con.execute(
+            "SELECT branch, repo, state, sha FROM landing_state")}
+        assert rows == {"lane/j1-swarm": ("/repos/repo-a", "merged", "abc123"),
+                        "lane/j2-swarm": ("/repos/repo-b", "tested", "")}
+        assert ss.migrate_train(con, tmp_path) == 0
+    finally:
+        con.close()
+
+    assert ss.record_train(tmp_path, data) == 0
+    changed = {"branches": {"lane/j1-swarm": {"state": "merged", "repo": "/repos/repo-a",
+                                              "sha": "abc123", "note": "merged +1"}}}
+    assert ss.record_train(tmp_path, changed) == 1
+    con = ss.open_store(ss.store_path(tmp_path))
+    try:
+        assert con.execute("SELECT count(*) FROM job_events WHERE kind='landing.train'").fetchone()[0] == 3
+    finally:
+        con.close()

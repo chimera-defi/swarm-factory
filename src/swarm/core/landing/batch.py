@@ -1,7 +1,7 @@
 """One chunking, overlap and bundle path for reviews, rebases and conflict fixes: group queued briefs, fold or publish the batch, undo it."""
 import os, pathlib, re, subprocess, tempfile, time
 from swarm.core import brief as _cbrief
-from swarm.core import history, settings
+from swarm.core import history, settings, state_store as _store
 from swarm.core.landing import state as lstate
 from swarm.core.paths import tool
 
@@ -58,6 +58,7 @@ def record_dropped_rb(root, repo_id, tips):
         state = lstate.json_read(root / "train.json", {})
         receipts = state.setdefault("dropped_rb", {})
         receipts.update({repo_id + "\0" + br: tip for br, tip in tips.items() if tip})
+        _store.record_train(root, state)
         lstate.json_write(root / "train.json", state)
 
 

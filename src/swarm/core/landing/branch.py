@@ -1,7 +1,7 @@
 """The landing pass's view of one repo: git and ledger helpers, holds, the undo list, the merge gates, the train worktree and the status line. swarm.app injects the names this one may not import."""
 import os, pathlib, re, shlex, subprocess, time
 
-from swarm.core import brief as _brief, config, history, settings
+from swarm.core import brief as _brief, config, history, settings, state_store as _store
 from swarm.core.landing import proof, ready as _rd, restack, state as landing_state
 from swarm.core.landing.restack import _active_holds, _branch_aliases, _hold_for, _until_ts
 from swarm.core.landing.resolve import _conflict_hash, _merge_tree, _mergiraf_exe
@@ -29,6 +29,7 @@ def _state(root):
     return d
 
 def _save(root, st):
+    _store.record_train(root, st)
     landing_state.json_write(root / "train.json", st)
 
 def _set(st, branch, **kw):

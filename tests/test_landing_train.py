@@ -1317,3 +1317,22 @@ def test_run_tests_runner_none_tail_keeps_today_behavior(tmp_path, monkeypatch):
     monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt_: (None, "box test no progress for 1200 s (not tested)"))
     assert testrun._run_tests("cmd", wt) == (None, "box test no progress for 1200 s (not tested)")
     assert not host
+
+
+def test_a_stale_base_resolver_id_fits_the_id_pattern_for_a_repo_name_with_uppercase(swarm_stack, tmp_path):
+    from swarm import cli as sw
+    from swarm.core.landing import train as M
+    st = swarm_stack({"plain": lane()})
+    point_root(st.root, M)
+    repo = mkrepo(tmp_path / "Waterfront")
+    (repo / "big.txt").write_text(LINES)
+    git(repo, "add", "big.txt")
+    git(repo, "commit", "-qm", "big")
+    branch = make_branch(repo, "dd", [("big.txt", "keep\n")])
+    add_worktree(st.root, repo, "dd")
+    ready(st.root, "dd")
+    M.run_tick(root=st.root, cfg=land_cfg(repo), now=time.time())
+    assert train_state(st.root, branch)["state"] == "stale-base"
+    briefs = sorted(p.stem for p in (st.root / "queue").glob("rb-*.md"))
+    assert briefs and all(not sw.id_err(b) for b in briefs), briefs
+    assert all("waterfront" in b and "Waterfront" not in b for b in briefs), briefs

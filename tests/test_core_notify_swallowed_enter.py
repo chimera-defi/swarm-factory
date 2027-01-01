@@ -62,14 +62,14 @@ def test_unverified_is_sent_again_only_while_the_box_still_holds_it(tmp_path, mo
     assert bool(done["alice"].get("wake")) is delivered
 
 
-def test_unverified_leaves_the_bus_row_unread(tmp_path, monkeypatch):
+def test_unverified_acks_the_bus_row_so_the_watcher_does_not_wake_again(tmp_path, monkeypatch):
     exe, _ = pane_messenger(tmp_path, "❯\n────")
     acked, done = [], {}
     monkeypatch.setattr(notify, "CRSS", exe)
     monkeypatch.setattr(notify, "POST", lambda *a, **k: {"message_id": "m1"})
     monkeypatch.setattr(notify, "ack_bus", lambda *a: acked.append(a))
     assert notify._deliver("swarm job x ok", "x", [{"who": "a", "bus_to": "a", "live_s": "a"}], done, 1)
-    assert done["a"]["wake"] and acked == []
+    assert done["a"]["wake"] and acked == [("m1", "a")]
 
 
 def test_send_timeout_outlasts_the_paste_lock_wait():

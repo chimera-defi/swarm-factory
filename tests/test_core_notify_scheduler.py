@@ -49,9 +49,9 @@ def test_notify_helpers_load_save_git_crss_and_delivery(tmp_path):
     wake = lambda session, summary, **kw: calls.append(("wake", session)) or False
     targets = [{"who": "alice", "bus_to": "alice", "live_s": None}, {"who": "bob", "bus_to": "bob", "live_s": "bob-1221"}]
     done = {}; assert notify.deliver("s", "k", targets, done, 10.0, post=post, wake=wake) is False
-    assert done["alice"] == {"bus": True, "at": 10.0} and not done.get("bob")
+    assert done["alice"] == {"bus": True, "at": 10.0} and done.get("bob") == {"tries": 1}
     assert notify.sent(targets[0], done["alice"]) and not notify.sent(targets[1], done.get("bob", {}))
-    assert notify.deliver("s", "k", targets, done, 20.0, post=post, wake=wake) is False and calls == [("post", "alice"), ("post", "bob"), ("post", "bob")]
+    assert notify.deliver("s", "k", targets, done, 20.0, post=post, wake=wake) is False and calls == [("post", "alice"), ("wake", "bob-1221"), ("wake", "bob-1221")]
     seen = {"j1": {"to": {"desk-a-1221": {"wake": True}, "alice": {"bus": True}}}}
     assert not notify.seen_told(seen, "j1", "desk-a", {"desk-a-1221"}, lambda who, live: None)
     assert notify.seen_told(seen, "j1", "desk-a-1221", {"desk-a-1221"}, lambda who, live: who)

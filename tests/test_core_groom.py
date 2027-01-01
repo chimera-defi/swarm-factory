@@ -238,3 +238,12 @@ def test_mixed_batch_uses_each_commit_and_ignores_prompt_examples(swarm_stack, t
     (st.root / "out" / log).write_text("VERDICT rv-doc: land\nVERDICT rv-code: land\nVERDICT rv-skip: land | fix | drop\n")
     run.report_review({"id": "rvb-x", "brief": brief, "cwd": str(tmp_path)}, log)
     assert [ready.verdict("rv", t, root=st.root) for t in ("doc", "code", "skip")] == ["land", "none", "none"]
+
+
+def test_rbb_batch_id_fits_the_id_pattern_for_a_repo_name_with_uppercase(tmp_path):
+    from swarm import cli as sw
+    from swarm.core import groom
+    brs = [("lane/a-swarm", "main"), ("lane/b-swarm", "main")]
+    up = groom._rbb_batch_id(tmp_path / "Waterfront", brs)
+    low = groom._rbb_batch_id(tmp_path / "waterfront", brs)
+    assert up == low and not sw.id_err(up) and up.startswith("rbb-waterfront-"), up

@@ -618,7 +618,7 @@ class Pass:
             self.stats["folded"] += 1
             self.say(b.name, branch, f"refused stale-base ({s}) folded into {live[0][0]}", stale_bid=live[0][0])
             return True
-        bid = fit_parts_id("rb-", b.name, restack.tid(candidate))
+        bid = fit_parts_id("rb-", id_name(b.name), restack.tid(candidate))
         if (root / "queue-merged" / f"{bid}.md").exists():
             bid = fit_id("", bid, f"-{(b.cand_sha or b.sha_main)[:6]}")
         if _dropped_landed(root, bid):

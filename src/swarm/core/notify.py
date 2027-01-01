@@ -141,24 +141,29 @@ def _call_send(fn, to, msg, key=None, send_now=None, no_bus_mirror=False):
         except TypeError: return fn(to, msg)
 
 def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm", loud=False):
-    """Send to each target, marking each channel so retries never repeat; wake attempts are capped, then mailed."""
+    """Send to each target, marking each channel so retries never repeat; wake attempts are capped, then mailed.
+    A pane wake settles before the bus row is written, so the mailbox watcher never wakes the owner for a notice already on the pane;
+    a wake that never reaches the owner leaves the row unread for the watcher."""
     ok = True
     for t in targets:
         before = ok
         rec = done.setdefault(t["who"], {})
-        if t.get("bus_to") and not rec.get("bus"):
-            res = post(summary, key, to=t["bus_to"], sender=sender)
-            if not _post_ok(res):
-                ok = False; continue
-            rec["bus"] = True; rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
+        bus_to = t.get("bus_to")
         if t.get("live_s") and not rec.get("wake") and not rec.get("gave_up"):
             tries = int(rec.get("tries") or 0)
             if tries < MAX_WAKE_TRIES:
-                no_mirror = bool(t.get("bus_to") and rec.get("bus"))
+                no_mirror = bool(bus_to)   # deliver writes the bus row itself once the wake is settled
                 res = _call_wake(wake, t["live_s"], summary, key=key, no_bus_mirror=no_mirror, send_now=True if loud else None)
                 if _wake_ok(res):
                     rec["wake"] = True; rec.pop("tries", None)
-                    if res != UNVERIFIED: ack_bus(rec.get("message_id", ""), t.get("bus_to") or "")   # a failed wake is retried; the bus line is never repeated; an unseen turn leaves the row for the mailbox watcher
+                    if bus_to and not rec.get("bus"):
+                        pres = post(summary, key, to=bus_to, sender=sender)
+                        if not _post_ok(pres):
+                            ok = False
+                        else:
+                            rec["bus"] = True; rec.update({"message_id": mid} if (mid := post_message_id(pres)) else {})
+                    if rec.get("bus"):
+                        ack_bus(rec.get("message_id", ""), bus_to or "")   # pasted or sent on the pane (UNVERIFIED included): the message is delivered once, not again by the mailbox watcher
                 else:
                     rec["tries"] = tries + 1; ok = False
                     if rec["tries"] < MAX_WAKE_TRIES: continue
@@ -166,12 +171,18 @@ def deliver(summary, key, targets, done, now, *, post, wake, sender="swarm", lou
                 if rec.get("bus"):
                     rec["gave_up"] = True; rec.pop("tries", None); ok = before   # bus already has the notice: no second post
                 else:
-                    res = post(summary, key, to=t.get("bus_to") or t["who"], sender=sender)
+                    res = post(summary, key, to=bus_to or t["who"], sender=sender)
                     if _post_ok(res):
                         rec["gave_up"] = True; rec.pop("tries", None); ok = before
-                        if t.get("bus_to"): rec["bus"] = True
+                        if bus_to: rec["bus"] = True
                         rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
                     else: ok = False; continue
+        if bus_to and not rec.get("bus") and not rec.get("gave_up"):
+            res = post(summary, key, to=bus_to, sender=sender)
+            if not _post_ok(res):
+                ok = False; continue
+            rec["bus"] = True; rec.update({"message_id": mid} if (mid := post_message_id(res)) else {})
+            if rec.get("wake"): ack_bus(rec.get("message_id", ""), bus_to)   # bus-only rows stay unread for the mailbox watcher
         if rec.get("bus") or rec.get("wake") or rec.get("gave_up"): rec["at"] = now
     return ok
 

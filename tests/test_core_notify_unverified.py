@@ -72,3 +72,24 @@ def test_a_refused_wake_is_still_retried(tmp_path, monkeypatch):
     wakes = _push(tmp_path, monkeypatch, runner)
     notify.completion_push(now=time.time())
     assert len(wakes) == 2 and wakes[0] == wakes[1], wakes
+
+
+def test_an_unverified_wake_acks_the_bus_row_so_the_watcher_does_not_wake_again(monkeypatch):
+    acked, posts = [], []
+    monkeypatch.setattr(notify, "ack_bus", lambda *a: acked.append(a))
+    post = lambda summary, key, **kw: posts.append(kw["to"]) or {"message_id": "m1"}
+    target = [{"who": "alice", "bus_to": "alice", "live_s": "alice"}]
+    done = {}
+    assert notify.deliver("s", "k", target, done, 1.0, post=post, wake=lambda *a, **k: notify.UNVERIFIED) is True
+    assert posts == ["alice"] and acked == [("m1", "alice")] and done["alice"]["wake"] is True
+
+
+def test_a_failed_wake_leaves_the_bus_row_for_the_watcher_only_after_retries(monkeypatch):
+    acked, posts = [], []
+    monkeypatch.setattr(notify, "ack_bus", lambda *a: acked.append(a))
+    target = [{"who": "bob", "bus_to": "bob", "live_s": "bob"}]
+    done = {}
+    for now, expected in ((1, False), (2, False), (3, True)):
+        assert notify.deliver("s", "k", target, done, now, post=lambda s, k, **kw: posts.append(kw["to"]) or {"message_id": "m2"},
+                              wake=lambda *a, **k: False) is expected
+    assert posts == ["bob"] and acked == [] and done["bob"]["gave_up"] is True

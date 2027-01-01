@@ -169,3 +169,17 @@ def test_model_loop_does_not_queue_a_second_speed_trial_while_the_first_is_pendi
     assert Q.model_loop(st, "speed_trial", body, now=1_700_000_000.0, env=env, start_step=start, outcome_fn=outcome) == "queued speed-alpha-01010100"
     assert Q.model_loop(st, "speed_trial", body, now=1_700_000_060.0, env=env, start_step=start, outcome_fn=outcome) is None
     assert len(calls) == 1
+
+
+def test_speed_trial_id_fits_the_id_pattern_for_a_long_repo_name(tmp_path):
+    from swarm import cli as sw
+    ws = tmp_path / "workspace"
+    name = "Long-Repo-" + "x" * 80
+    (ws / name).mkdir(parents=True)
+    conf = {"site": {"owners": {"owner-a": [name]}}, "repos": {"workspace": str(ws)}}
+    queued = {}
+    env = types.SimpleNamespace(ROOT=tmp_path, WS=ws, sw=types.SimpleNamespace(load=lambda: conf), QUALITY="",
+                                add_brief=lambda n, t: queued.setdefault(n, t) and True)
+    op._speed_trial({}, env=env)
+    bid, = queued
+    assert not sw.id_err(bid) and bid.startswith("speed-long-repo-"), bid
