@@ -94,14 +94,26 @@ def reports(env):
     return pathlib.Path(env.LEDGER).expanduser() / "refill"
 
 
+def _report_lines(env, rid):
+    try: return env.read(reports(env) / f"{rid}.md").splitlines()
+    except OSError: return []
+
+
 def proof_receipt(env, rid):
     """The CLOSE receipt token of this row's refill report, or "" when none proves the row done."""
-    try: text = env.read(reports(env) / f"{rid}.md")
-    except OSError: text = ""
-    for line in text.splitlines():
+    for line in _report_lines(env, rid):
         if line.startswith("CLOSE:") and PROOF.search(line):
             m = re.search(r"(?:(?:sha|merge):[0-9a-f]{7,40}\b|bus:\d+|hash:[0-9a-f]{8,64}\b|keys:\d+)", line, re.I)
             return m[0] if m else "receipt"
+    return ""
+
+
+def verdict(env, rid):
+    """The row's last refill verdict: receipt (CLOSE proof), operator (line 1 OPERATOR), next (a NEXT step), or ""."""
+    lines = _report_lines(env, rid)
+    if any(line.startswith("CLOSE:") and PROOF.search(line) for line in lines): return "receipt"
+    if lines and lines[0].startswith("OPERATOR:"): return "operator"
+    if any(line.startswith("NEXT:") for line in lines): return "next"
     return ""
 
 
@@ -121,10 +133,12 @@ def brief(env, rid, words, by, stamp):
             "Reply with line 1 only.\n")
 
 
-def spent(rec, now, tries, text=None, due=None):
+def spent(rec, now, tries, text=None, due=None, rearm=False):
     if not rec: return False
-    if text is not None and rec.get("text") == text and (due is None or due > now): return True   # checked, row text unchanged, next check not due
-    return rec["n"] >= tries or now - rec["ts"] < RETRY_S
+    if now - rec["ts"] < RETRY_S: return True
+    if rearm: return False   # its verdict has a NEXT step or its job finished: come back after the cool-off
+    if text is not None and rec.get("text") in (None, text) and (due is None or due > now): return True   # checked, row text unchanged, next check not due
+    return rec["n"] >= tries
 
 
 def mark(book, key, now, **extra):
@@ -178,7 +192,7 @@ def probe_stamps(env, rids):
 
 def rows(env, st, now, busy, stamp):
     """Queue a read-only check for up to row_cap (burn tier, else ROW_CAP) open ask rows that have no job; -> (ids, skips)."""
-    live, live_rids, passed, done_rids, _ = busy
+    live, live_rids, passed, done_rids, full = busy
     sessions, boss, unowned = env.live_sessions(), fallback(env), env.unowned_names()
     book, ids, skips = st.setdefault("rows", {}), [], {}
     cap = int(_config.burn("row_cap", ROW_CAP))
@@ -190,10 +204,13 @@ def rows(env, st, now, busy, stamp):
         res = stamps.get(rid)
         probe = res is True or (isinstance(res, (int, float)) and ledger_changed <= res + 5)
         due = _due(cells, now)
-        done_proof = names(rid, passed, done_rids) and bool(proof_receipt(env, rid))
-        why = (parked(cells, now) or (names(rid, live, live_rids) and "live job") or (done_proof and "receipt")
+        rec, seen = book.get(rid), verdict(env, rid)
+        done_proof = seen == "receipt" and (names(rid, passed, done_rids) or bool(rec and rec.get("text") == words))
+        rearm = seen == "next" or bool(rec and rec.get("id") in full)
+        why = (parked(cells, now) or (seen == "operator" and "operator")
+               or (names(rid, live, live_rids) and "live job") or (done_proof and "receipt")
                or (probe and "probe no-change")
-               or (spent(book.get(rid), now, MAX_TRIES, text=words, due=due) and "tried") or "")
+               or (spent(rec, now, MAX_TRIES, text=words, due=due, rearm=rearm) and "tried") or "")
         if not why and len(ids) >= cap: why = "over cap"
         if not why and unowned and (unowned_text(line, unowned) or ((repo := env.repo_of(f"{check} {words}")) and env.repo_name(repo) in unowned)): why = "unowned repo"
         if why:
@@ -257,7 +274,7 @@ def reviews(env, st, now):
     return int(m[1]) if m else 0
 
 
-def run(*, env, now=None):
+def run(*, env, now=None, with_reviews=True):
     """One pass; returns the log line."""
     now = time.time() if now is None else now
     R = env.sw.load()
@@ -272,7 +289,7 @@ def run(*, env, now=None):
     ids, skips = rows(env, st, now, busy, stamp)
     left = leftovers(env, st, now, busy)
     extra = unlanded(env, st, now, stamp)
-    rev = reviews(env, st, now)
+    rev = reviews(env, st, now) if with_reviews else 0
     st.pop("wake", None)   # nobody is woken at queue time: the done notice names the report (core/notify._line)
     env.put("refill.json", json.dumps(st))
     return (f"{why}; rows {len(ids)}: {' '.join(ids) or '-'}; leftovers {len(left)}: {' '.join(left) or '-'}; "

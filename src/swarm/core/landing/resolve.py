@@ -263,7 +263,7 @@ def _brief_done(root, rid):
     last = None
     for r in history.rows(history.status_file(root)):
         if _BASE_TID(r.job_id) == stem: last = r
-    return bool(last and (last.status in ("ok", "no-change", "stopped") or last.status.startswith("fail")))
+    return bool(last and (last.status in ("ok", "reviewed", "no-change", "stopped") or last.status.startswith("fail")))
 
 def _touched(note):
     marker = "touches files the build did not:"

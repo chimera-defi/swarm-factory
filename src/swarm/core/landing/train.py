@@ -37,6 +37,7 @@ def _fan_thread():
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
 DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
+PAGE_FILE = re.compile(r"(?i)(?:^|/)(?:[^/]+\.(?:html?|xhtml|css|scss|sass|less|vue|svelte|astro|jsx|tsx|ejs|hbs|pug|twig|njk|liquid)|(?:pages|app|components?|views|layouts|templates?|routes|screens)/.*\.(?:[cm]?js|jsx|tsx?|vue|svelte|astro|html?))$")
 
 
 _read_cache = landing_state.read_cache
@@ -77,6 +78,7 @@ class Pass:
         self.st["auto_repos"] = sorted(self.auto)
         self.local = tuple(os.path.realpath(os.path.expanduser(str(x))) + os.sep for x in cfg.get("local_auto", []))
         self.pr_only = {os.path.realpath(os.path.expanduser(str(x))) for x in cfg.get("pr_only", [])}
+        self.page_holds = _active_holds(cfg.get("page_hold", []) or [], now)
         self.tests = cfg.get("tests", {}) or {}
         self.per_tick = self.opt("landing.per_tick")
         self.tested_any = False
@@ -96,6 +98,16 @@ class Pass:
     def is_landing(self, repo):   # a repo the train lands (merges) or prepares an owner PR for; not a repo merely listed in train.json
         p = os.path.realpath(repo)
         return p in self.auto or p in self.pr_only or p.startswith(self.local)
+
+    def _page_hold(self, repo, branch, main=None):
+        """A branch of a repo listed in landing.page_hold that changes a visible page waits for its owner, like a branch hold."""
+        h = _hold_for(self.page_holds, repo, branch)
+        if not h: return None
+        upstream = _upstream(repo)
+        base = _fork(repo, branch, upstream) if upstream else (main or _main_ref(repo))
+        pages = [f for f in git(repo, "diff", "--no-renames", "--name-only", f"{base}...{branch}").splitlines() if PAGE_FILE.search(f)]
+        if not pages: return None
+        return {"owner": h["owner"], "why": (h.get("why") or "visible page change") + ": page files " + ", ".join(pages[:5])}
 
     def _stackable(self, repo):   # PR-only repos stack their READY branches too: one suite run per stack instead of one per branch
         return self.is_auto(repo) or os.path.realpath(repo) in self.pr_only
@@ -220,7 +232,7 @@ class Pass:
                 continue
             keep, hooks = [], _hook_files(repo)
             for it in items:
-                bh = _hold_for(holds, repo, it[0]) or _live_hook_hold(self.root, repo, it[0], files=hooks, landing=self.cfg)
+                bh = _hold_for(holds, repo, it[0]) or _live_hook_hold(self.root, repo, it[0], files=hooks, landing=self.cfg) or self._page_hold(repo, it[0])
                 if bh:
                     self.say(it[2], it[0], f"held branch {bh.get('branch') or it[0]} by {bh['owner']}: {bh['why']}; candidate waits")
                 else:
@@ -321,6 +333,7 @@ class Pass:
     def run(self):
         repos = self.order()
         self.mark("order")
+        self.pr_flow(reconcile_only=True)   # clear or record finished batch PRs before the test phases
         deadline = self.deadline = time.monotonic() + float(self.cfg.get("pass_budget_s", 600))
         for repo in repos:   # proven work first, in every repo the pass has time for
             if self.runs and time.monotonic() >= deadline: break
@@ -862,7 +875,8 @@ class Pass:
         bad, why = _rej.rejected(self.root, repo, branch, ask=True)   # ask GitHub now, for the merge itself, not for every waiting branch
         if bad: return f"refused (rejected: {why})", dict(state="refused-reject", note="rejected work")
         holds = _active_holds((_ROUTING_LOAD().get("landing") or {}).get("hold", []), time.time())
-        h = _hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate)) or _live_hook_hold(self.root, repo, branch, b.main, b.train, landing=self.cfg)
+        h = (_hold_for(holds, repo, branch) or (b.candidate != branch and _hold_for(holds, repo, b.candidate))
+             or _live_hook_hold(self.root, repo, branch, b.main, b.train, landing=self.cfg) or self._page_hold(repo, branch, b.main))
         if h: return f"held branch {h.get('branch') or branch} by {h['owner']} during the pass: {h['why']}, not merged", {}
 
     def merge(self, b):
@@ -974,6 +988,7 @@ class Pass:
         v = self.st["branches"].get(branch) or {}
         if v.get("state") != "tested" or not item[3]: return False
         if _review_owner(self.root, job_tid) or _review_owner(self.root, _base_tid(job_tid, self.root)): return False
+        if self._page_hold(repo, branch, upstream): return False
         if v.get("base") != git(repo, "rev-parse", upstream): return False
         if _g(repo, "merge-base", "--is-ancestor", branch, upstream)[0] == 0: return False
         if _landed_skip(self.root, repo, upstream, branch, job_tid): return False
@@ -983,8 +998,9 @@ class Pass:
             if branch in bb.get("branches", []): return False
         return True
 
-    def _pr_repo(self, repo):
-        """One repo's batch PR: open it, review the exact head, wait for checks, merge it, update the local checkout."""
+    def _pr_repo(self, repo, reconcile_only=False):
+        """One repo's batch PR: open it, review the exact head, wait for checks, merge it, update the local checkout.
+        reconcile_only only records or clears an existing batch (merged/closed PR, finished review) and never opens or merges."""
         root, st = self.root, self.st
         batches = st.setdefault("pr_batches", {})
         rp = os.path.realpath(repo)
@@ -992,12 +1008,13 @@ class Pass:
         name = pathlib.Path(repo).name
         dflt = upstream.split("/", 1)[1] if "/" in upstream else upstream
         b = batches.get(rp)
-        elig = [it for it in self.by_repo.get(repo, []) if self._pr_eligible(repo, it, upstream)]
         if b is None:
+            if reconcile_only: return
+            elig = [it for it in self.by_repo.get(repo, []) if self._pr_eligible(repo, it, upstream)]
             if not elig: return
             b = self._pr_open(repo, name, dflt, upstream, elig, batches)
             if b is None: return
-        self._pr_step(repo, name, dflt, upstream, b)
+        self._pr_step(repo, name, dflt, upstream, b, reconcile_only=reconcile_only)
 
     def _pr_open(self, repo, name, dflt, upstream, elig, batches):
         name = id_name(name)
@@ -1085,10 +1102,19 @@ class Pass:
             self.results.append(f"{name} trainpr {head}: merged, local checkout at {merged_sha[:12]}")
         self._pr_clear(repo, b)
 
-    def _pr_step(self, repo, name, dflt, upstream, b):
+    def _pr_step(self, repo, name, dflt, upstream, b, reconcile_only=False):
         root, st = self.root, self.st
         head, sel = b["head"], b["pr"]
         step = b.get("step", "review")
+        view = self._pr_view(repo, sel)   # GitHub state is read at every step, not only at checks
+        state = (view.get("state") or "").upper()
+        if state == "MERGED":
+            self._pr_merged(repo, name, dflt, upstream, b, sel)
+            return
+        if state == "CLOSED":
+            self.results.append(f"{name} trainpr {head}: PR {sel} closed unmerged, batch cleared")
+            self._pr_clear(repo, b)
+            return
         if step == "review":
             verdict = _rd.verdict("rv", b["fam"], root)
             if verdict in ("", "none"):
@@ -1105,7 +1131,9 @@ class Pass:
                     _set(st, branch, state="parked", note=f"batch PR review {verdict}")
                     self.say(name, branch, f"parked (batch PR review {verdict})")
                 return
+            if reconcile_only: return
             b["step"] = "checks"
+        if reconcile_only: return
         if b.get("step") == "checks":
             rc, out = self._gh(repo, "pr", "checks", sel)
             view = self._pr_view(repo, sel)
@@ -1141,14 +1169,19 @@ class Pass:
             return
         self._pr_merged(repo, name, dflt, upstream, b, sel)
 
-    def pr_flow(self):
+    def pr_flow(self, reconcile_only=False):
         holds = _active_holds(self.cfg.get("hold", []), self.now)
-        for repo in list(self.by_repo):
+        batches = self.st.get("pr_batches", {}) or {}
+        repos = list(dict.fromkeys([*self.by_repo, *(p for p in batches if os.path.isdir(p))]))
+        for repo in repos:
             rp = os.path.realpath(repo)
-            if rp not in self.pr_only or holds.get(rp) or self._pr_barred(repo): continue
-            if not _upstream(repo): continue
+            if rp not in self.pr_only: continue
+            has_batch = rp in batches
+            blocked = bool(holds.get(rp) or self._pr_barred(repo) or not _upstream(repo))
+            if blocked and not has_batch: continue   # held/barred repos open no new PR or merge, but an existing batch is still reconciled
+            if reconcile_only and not has_batch: continue
             try:
-                self._pr_repo(repo)
+                self._pr_repo(repo, reconcile_only=reconcile_only or blocked)
             except Exception as e:   # a failed batch PR never blocks the rest of the pass
                 self.results.append(f"trainpr {pathlib.Path(repo).name}: {type(e).__name__} {e}")
 

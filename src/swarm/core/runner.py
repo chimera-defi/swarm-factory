@@ -145,6 +145,11 @@ from swarm.core.worker import (
     dump_idle_lanes, _refusal_throttle, _refusal_lock, _refusal_log_path, _rotate_refusal_log, record_slot_refusal,
     dump_skip_counts,
 )
+# Worker helpers callers reach through `run` once worker.py defines them (a branch may add one before this module lists it).
+for _name in ("job_strays", "reap_job"):
+    if hasattr(_worker, _name):
+        globals()[_name] = getattr(_worker, _name)
+
 from swarm.core.jobproc import (
     scope_name, scope_oom, scope_rc, job_popen, _proc_stat, cgroup_dir, cgroup_stats, cgroup_oom_kills, tree_stats,
     PAGE_KB, CLK_TCK, ResSampler,

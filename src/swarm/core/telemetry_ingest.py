@@ -5,6 +5,7 @@ import collections, contextlib, datetime as dt, fcntl, json, math, os, pathlib, 
 import time as _time
 
 from swarm.core import brief as _brief
+from swarm.core import causes
 from swarm.core import config as _config
 from swarm.core import history as _history
 from swarm.core import settings as _settings
@@ -82,8 +83,8 @@ _SETTINGS_COLS = ("base_sha", "head_sha", "git_repo", "mem_peak_kb", "cpu_s", "g
 _CAUSE_RULES = (
     (r"^fail.priv-report-in-diff", "priv_report_in_diff"),
     (r"key.{0,12}(in|found).{0,8}diff|secret.{0,12}diff|leaked key", "key_in_diff"),
+    (causes.RATE_LIMIT.pattern, "rate_limit"),
     (r"quota|insufficient|(?s:credit.*exhaust|exhaust.*credit)|credit balance is too low|out of credits|credit[_ ]depleted|balance is empty", "quota"),
-    (r"rate limit|429", "rate_limit"),
     (r"timed out|(?:gateway|request|connection|connect|read|idle|stream|upstream)[ _-]?timeout|timeout(?:error| exceeded| after)", "timeout"),   # a bare word may be the command's own `timeout 3600`
     (r"\b5\d\d\b|overload|provider|model_call|econn|unavailable|api error", "provider_error"),
     (r"no such file|errno 2|not a git|no-repo", "tool_error"),

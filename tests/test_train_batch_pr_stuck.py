@@ -139,3 +139,79 @@ def test_batch_review_brief_runs_in_the_batch_worktree(tmp_path, monkeypatch):
     assert rid.startswith("rv-")
     assert text.startswith(f"cwd: {wt}\n"), text.splitlines()[0]
     assert f"repo: {repo}\n" in text and f"commit: {headsha}\n" in text
+
+
+def test_merged_pr_at_review_step_is_recorded(tmp_path):
+    b = _batch(step="review")
+    def gh(repo, *args):
+        if args[:2] == ("pr", "view"): return 0, '{"state":"MERGED","mergeable":"UNKNOWN"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.merged == [b] and not p.cleared
+
+
+def test_closed_pr_at_review_step_is_cleared(tmp_path):
+    b = _batch(step="review")
+    def gh(repo, *args):
+        if args[:2] == ("pr", "view"): return 0, '{"state":"CLOSED","mergeable":"UNKNOWN"}'
+        raise AssertionError(args)
+    p = _pass(tmp_path, gh, b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+    assert any("closed unmerged" in r for r in p.results)
+
+
+def test_finished_review_with_no_log_clears_batch_via_reviewed_status(tmp_path):
+    from swarm.core.landing import resolve
+    b = _batch(step="review")
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "rv-trainpr-repo-abc.lane.reviewed").write_text("a" * 40)
+    (tmp_path / "STATUS.tsv").write_text("2026-12-31T12:00:00Z\tlane\trv-trainpr-repo-abc\treviewed\tdone\n")
+    assert resolve._brief_done(tmp_path, "rv-" + b["fam"])
+    p = _pass(tmp_path, lambda *a: (1, ""), b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+    assert any("review ended without a verdict" in r for r in p.results)
+
+
+def test_held_repo_existing_batch_is_reconciled_without_new_pr_or_merge(tmp_path):
+    import os, time
+    from swarm.core.landing import train as M
+    repo = tmp_path / "widget"
+    repo.mkdir()
+    b = _batch()
+    p = object.__new__(M.Pass)
+    p.root = tmp_path
+    p.now = time.time()
+    p.cfg = {"hold": [{"repo": str(repo), "owner": "widget-owner", "why": "owner review", "until": time.time() + 3600}]}
+    p.st = {"branches": {"lane/aa-swarm": {"state": "tested"}}, "pr_batches": {os.path.realpath(str(repo)): b}}
+    p.results, p.by_repo = [], {}
+    p.pr_only = {os.path.realpath(str(repo))}
+    p._pr_barred = lambda r: False
+    p.cleared, p.merged = [], []
+    p._pr_clear = lambda r, batch: (p.cleared.append(batch), p.st["pr_batches"].pop(os.path.realpath(str(r)), None))
+    p._pr_merged = lambda r, name, dflt, upstream, batch, sel: p.merged.append(batch)
+    def gh(r, *args):
+        if args[:2] == ("pr", "view"): return 0, '{"state":"MERGED","mergeable":"UNKNOWN"}'
+        raise AssertionError(args)
+    p._gh = gh
+    p.pr_flow()
+    assert p.merged == [b] and not p.cleared
+
+
+def test_pr_flow_reconciles_before_the_test_phases(tmp_path):
+    from swarm.core.landing import train as M
+    p = object.__new__(M.Pass)
+    calls = []
+    p.cfg, p.by_repo, p.runs, p.per_tick = {}, {}, {}, 1
+    p.order = lambda: []
+    p.mark = lambda phase: None
+    p._fan = lambda repos, serve: calls.append("fan")
+    p._untested = lambda repos, deadline: calls.append("untested")
+    p._drain = lambda repos: calls.append("drain")
+    p.pr_flow = lambda reconcile_only=False: calls.append(("pr_flow", reconcile_only))
+    p.account = lambda: calls.append("account")
+    p.run()
+    assert calls[0] == ("pr_flow", True)
+    assert calls.index(("pr_flow", True)) < calls.index("fan")

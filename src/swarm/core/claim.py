@@ -221,6 +221,34 @@ def _model_family_ok(lane, model):
     low = m.lower()
     return low == str(lane).lower() or any(low in x.lower() for x in pms)
 
+def lane_serves_kind(L, kind):
+    """True when the lane's `only` accepts this brief kind: rv/build by id prefix, a comma list by its brief type (as wrong_type reads it)."""
+    only = settings.lane(L, "only")
+    if not only: return True
+    if only in ("rv", "build"): return not wrong_type(L, kind)
+    from swarm.core import telemetry
+    k = str(kind)
+    bt = k if k in ("build", "review", "scan", "plan") else telemetry.brief_type(k + "-x", "")
+    return bt in settings.only_types(only)
+
+def model_served(lanes, kind, model):
+    """True when some lane whose models sit in the pin's family serves kind, so a `model:` line pins nothing no lane can claim."""
+    if not model: return True
+    m = str(model).strip()
+    for n, L in (lanes or {}).items():
+        if not isinstance(L, dict): continue
+        try: pms = [str(x) for x in pools.pool_models(L) if x]
+        except Exception:
+            pms = [str(x) for x in [L.get("model"), *((L.get("models") or []) if isinstance(L.get("models"), list) else []),
+                                    *(v for k, v in L.items() if k.endswith("_model"))] if x]
+            b = L.get("boost")
+            if isinstance(b, dict) and b.get("model"): pms.append(str(b["model"]))
+        if m not in pms and m.lower() != str(n).lower() and not any(m.lower() in x.lower() for x in pms): continue
+        if not lane_serves_kind(L, kind): continue
+        return True
+    return False
+
+
 def _pin_family_may_take(model, tid, cwd, body, opts):
     """True when some lane of the brief pin's model family may take this brief's repo under the public-only rule claim uses (lane_refuses_brief's privacy gate); busy or capped lanes still may, so only a family whose every lane is refused forever counts."""
     for k in pools.LANES:

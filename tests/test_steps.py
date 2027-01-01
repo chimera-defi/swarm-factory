@@ -83,3 +83,10 @@ def test_status_reads_the_size_the_tidy_step_saved(tmp_path):
     assert "not measured" in history.saved_work_disk(tmp_path)
     history.save_work_disk(tmp_path)
     assert history.saved_work_disk(tmp_path).startswith("work 0 B (cap 150 GB")
+
+
+def test_a_quota_event_with_a_rate_limit_line_keeps_the_rate_limit_cause():
+    assert T.cause("quota", "", [], "Too many concurrent requests for this model (limit: 4)") == "rate_limit"
+    assert T.cause("quota", "", [], "Free usage limit reached") == "rate_limit"
+    assert T.cause("quota", "", [], "HTTP 429 Too Many Requests") == "rate_limit"
+    assert T.cause("quota", "", [], "HTTP 402 insufficient credit") == "quota"

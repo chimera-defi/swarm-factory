@@ -3,7 +3,7 @@ import logging
 import bisect, concurrent.futures, contextvars, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, state_store as _store, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, id_name, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
+from swarm.core.paths import CODE, ROOT, MAX_ID, _fit_core, _review_core, fit_id, fit_parts_id, id_name, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 _CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) -> queues the one rebase brief; set by swarm.app, ready may not import the train modules
@@ -156,6 +156,58 @@ def _lockfile_only(repo, base, br):
 def _reviews_in(d, stamp):
     """Names of the review briefs in a brief directory; done/ holds thousands of files, so it is read once per change."""
     return tuple(n for n in os.listdir(d) if n.startswith("rv") and n.endswith(".md"))
+
+
+_ONE_SUFFIX = re.compile(r"-(?:cont|retry|rq\d*|again\d*|r\d+|nodiff)$")
+
+
+@functools.lru_cache(maxsize=8)
+def _reviews_index(d, stamp):
+    """(family candidate, core) -> review stems in a brief directory, built once per directory change so a job family
+    looks up its own reviews instead of regex-matching every review file of done/ for every branch."""
+    by_rest, by_core = {}, {}
+    for n in _reviews_in(d, stamp):
+        stem = n[:-3]
+        for prefix in ("rv-", "rv2-"):
+            if not stem.startswith(prefix): continue
+            rest = stem[len(prefix):]
+            cur = rest
+            while cur:
+                by_rest.setdefault((prefix, cur), []).append(stem)
+                m = _ONE_SUFFIX.search(cur)
+                if not m or m.start() == 0: break
+                cur = cur[:m.start()]
+            core, _tail = _review_core(stem, prefix)
+            if core is not None: by_core.setdefault((prefix, core), []).append(stem)
+    return by_rest, by_core
+
+
+def _retry_tail_lens():
+    """Possible lengths of a _RV_RETRY tail: '-rq' then any run of '-rq', '-retry' or '-cont' inside the id limit."""
+    seen, cur = {3}, {3}
+    while cur:
+        nxt = {n + d for n in cur for d in (3, 6, 5) if n + d <= MAX_ID} - seen
+        seen |= nxt; cur = nxt
+    return sorted(seen)
+
+
+_RETRY_TAIL_LENS = _retry_tail_lens()
+
+
+def _reviews_for(d, stamp, tid):
+    """Review stems in d that review_stem_matches(stem, tid, prefix) accepts, found by indexed lookup."""
+    by_rest, by_core = _reviews_index(str(d), stamp)
+    out = set()
+    for prefix in ("rv-", "rv2-"):
+        out.update(by_rest.get((prefix, tid), ()))
+        base = tid.strip("-") or "x"
+        cores = {tid, _fit_core(base, MAX_ID - len(prefix))}
+        for L in _RETRY_TAIL_LENS:
+            budget = MAX_ID - len(prefix) - L
+            if budget >= 1: cores.add(_fit_core(base, budget))
+        for core in cores:
+            out.update(by_core.get((prefix, core), ()))
+    return sorted(s for s in out if any(review_stem_matches(s, tid, p) for p in ("rv-", "rv2-")))
 def recorded_file(root, stem):
     """Where the runner writes the commit a review started on."""
     return pathlib.Path(root) / "out" / f"{stem}.reviewed"
@@ -183,7 +235,7 @@ def reviewed_as_is(repo, main, br, tid, root=None):
     after, old = [], []   # reviews with no commit: verdict written since br's tip, or before it
     if not (tree := git(repo, "rev-parse", "-q", "--verify", br + "^{tree}")): return now, other   # unreadable is unknown, not changed
     tip, forks = git(repo, "rev-parse", br), ()
-    for f in sorted(d / n for d in (root / "done", root / "queue-merged") if d.is_dir() for n in _reviews_in(str(d), d.stat().st_mtime_ns) if review_stem_matches(n[:-3], tid, "rv-") or review_stem_matches(n[:-3], tid, "rv2-")):
+    for f in (d / (stem + ".md") for d in (root / "done", root / "queue-merged") if d.is_dir() for stem in _reviews_for(d, d.stat().st_mtime_ns, tid)):
         if not (sha := _reads(root, f.stem)):
             if end := _review_end(root, f.stem): (old if int(git(repo, "log", "-1", "--format=%ct", br) or 0) > end else after).append(f.stem)
             continue

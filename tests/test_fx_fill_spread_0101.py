@@ -137,3 +137,22 @@ def test_a_capped_repo_does_not_hold_the_head_of_the_fill_queue(swarm_stack, tmp
     run_new.running.clear(); run_new.running.append(str(repos[0]))
     after = _oldest_refusals(run_new, tmp_path)
     assert after.get("repo cap", 0) == 0 and after.get("take", 0) >= 1, after
+
+
+def test_fill_never_pins_a_build_to_an_rv_only_lane(swarm_stack, tmp_path):
+    """A model-pinned brief no lane can claim sits in the queue forever: a build sweep must not pin to a lane whose `only` is rv."""
+    from swarm.core import brief as _b
+    repos = _repos(tmp_path)
+    lanes = {"rvonly": lane(tool="hamster", model="particle-ai/particle-1", gateway="hamster", cap=8, only="rv", keep_pins="wait"),
+             "commandcode": lane(cap=1)}
+    st = swarm_stack(lanes, repos={"public": [r.name for r in repos], "workspace": str(tmp_path) + "/"},
+                     fill={"skip": []}, landing={"auto": [str(r) for r in repos]}, kinds={"build": list(lanes), "review": list(lanes)})
+    q = _new_fill(st)
+    run = st.load("run")
+    assert q, "fill queued nothing"
+    for f in q:
+        h, body = _b.parse_headers(f.read_text()); o = _b.options(h)
+        assert h["lane"] != "rvonly", f.name
+        if o.get("model"):
+            why = run.lane_refuses_brief(h["lane"], f.stem, h["lane"], h["cwd"], body, o, f.stem.startswith("rv"), 1, 100)
+            assert not why, (f.name, why)

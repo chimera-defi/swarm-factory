@@ -243,11 +243,12 @@ class _Hooks:
     def review_id_collision(self, root, rid, cwd, repo=""): return _queue.review_id_collision(root, rid, cwd, repo)
     def drop_rows(self): return _requeue.scan(root=ROOT, days=2)
     def requeue_rows(self, rows):
-        def add(root, file, tid):   # lane: any, never a pin on a lane that is off
+        def add(root, file, tid):   # lane: any, never a pin on a lane that is off; a model no eligible lane serves is dropped, not stamped onto the requeue
             text, names = file.read_text(), self.unowned_names()
             cwd = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", text)
             if cwd and names and (names & set(pathlib.Path(cwd[1]).parts) or self.repo_name(cwd[1]) in names): return 1, "unowned repo"   # as queue.add_brief
-            file.write_text(re.sub(r"(?m)^lane:.*$", "lane: any", text, count=1))
+            out = re.sub(r"(?m)^lane:.*$", "lane: any", text, count=1)
+            file.write_text(drop_unserved_model(out, tid, self.load_routing()))
             return _requeue.default_add(root, file, tid)
         return _requeue.requeue_needs(rows, root=ROOT, conf=sw.load(), dry=DRY, add=add)
     def landed_proof(self, repo, branch, base, status_file=None): return lp.landed_proof(repo, branch, base, status_file=status_file)
@@ -267,6 +268,19 @@ class _Hooks:
     def _tidy_run(self, st, dry=None, conf=None, now=None): return _tidy_run(st, dry, conf, now)
 
 _ENV = _Hooks()
+
+def drop_unserved_model(text, tid, conf=None):
+    """A brief's `model:` line no eligible lane serves is dropped instead of stamped onto a requeue: the pin would sit unclaimed."""
+    m = re.search(r"(?m)^model:[ \t]*(\S+)", text or "")
+    if not m: return text
+    from swarm.core.claim import model_served
+    if conf is None:
+        try: conf = sw.load() or {}
+        except Exception: conf = {}
+    lanes = (conf or {}).get("lanes") or {}
+    if model_served(lanes, tid.split("-")[0], m[1]): return text
+    return re.sub(r"(?m)^model:.*$\n?", "", text, count=1)
+
 
 # The drop audit and the queue groom take the old modules they may not import from here.
 def _fill():   # fill loads the config at import time, so it must stay lazy
@@ -456,16 +470,22 @@ def main():
         keep_recent(st, jload(ROOT / "tune_state.json", {}).get("exceptions", []))
         put("OPS_EXCEPTIONS.md", "".join(f"- {x}\n" for x in st["recent"])); put("ops_state.json", json.dumps(st))
 
+_TUNE_REFILL = False
+
 def refill(st):
     """Queue work from open ASKS rows and dropped jobs when the queue runs low (core/refill)."""
-    return _refill.run(env=refill_env())
+    return _refill.run(env=refill_env(), with_reviews=not _TUNE_REFILL)
 
 def refill_tune(st):
     """Refill from the 5-min tune pass, so a queue under its floor refills in minutes, not at the next 30-min tick.
 
     Same duty and gates as refill; only the receipt is quieter: a pass that queued nothing logs
-    nothing here (the long pass still logs every line), so six passes an hour add no full-queue noise."""
-    line = refill(st)
+    nothing here (the long pass still logs every line), so six passes an hour add no full-queue noise.
+    The review scan is groom_unreviewed's own duty (the long tick); the 5-min pass skips it."""
+    global _TUNE_REFILL
+    _TUNE_REFILL = True
+    try: line = refill(st)
+    finally: _TUNE_REFILL = False
     if "; rows " not in line: return ""
     m = re.search(r"; rows (\d+): .*?; leftovers (\d+): .*?; unlanded (.*?); skipped ", line)
     if not m: return line   # receipt shape drifted from core/refill.run: log it rather than hide it

@@ -15,6 +15,7 @@ _HEADER_KEYS = ()            # routing.HEADER_KEYS
 # the files mergiraf (landing.mergiraf_sha256) merges by syntax
 MERGIRAF_GLOBS = ("*.java","*.properties","*.kt","*.kts","*.rs","*.go","go.mod","go.sum","go.work.sum","*.ini","*.js","*.jsx","*.mjs","*.cjs","*.json","*.yml","*.yaml","pyproject.toml","*.toml","*.html","*.htm","*.xhtml","*.xml","*.c","*.h","*.cc","*.hh","*.cpp","*.hpp","*.cxx","*.hxx","*.c++","*.h++","*.mpp","*.cppm","*.ixx","*.tcc","*.cs","*.dart","*.dts","*.scala","*.sbt","*.scm","*.ts","*.mts","*.cts","*.tsx","*.py","*.php","*.phtml","*.php3","*.php4","*.php5","*.phps","*.phpt","*.sol","*.lua","*.rb","*.ex","*.exs","*.nix","*.sv","*.svh","*.md","*.hcl","*.tf","*.tfvars","*.ml","*.mli","*.hs","*.mk","Makefile","GNUmakefile","*.bzl","*.bxl","*.bazel","*.star","*.sky","BUILD","WORKSPACE","BUCK","PACKAGE","*.cmake","CMakeLists.txt","*.f","*.for","*.f90","*.R","*.r",".Rprofile","requirements.txt","requirements-dev.txt","requirements-docs.txt","requirements-test.txt","*.sh","*.bash","PKGBUILD","*.gleam","*.erl","*.hrl","*.escript","*.m","*.qml")
 MARK = "<!-- merge-train -->"
+SHARE_STALE_S = 2 * 3600   # an older LAND_SHARE.md count is stale and is not subtracted from owner-PR rows
 
 def _g(d, *a, timeout=900):
     return landing_state.run_rc(d, *a, timeout=timeout, config=("user.name=swarm-train", "user.email=swarm@localhost"))
@@ -423,9 +424,13 @@ def status_line(root=None, ready=None, cfg=None):
             turn += 1
         else:
             owner_pr += 1
-    try: share = re.search(r"^Tested owner-PR rows: (.*)", (root / "LAND_SHARE.md").read_text(errors="replace"), re.M)
-    except OSError: share = None
-    # land_share.tested() reads git for each row (18 s), so its last count is used: rows it found merged, dropped, skipped or report-only wait for nobody
+    share = None
+    try:
+        p = root / "LAND_SHARE.md"
+        if time.time() - p.stat().st_mtime <= SHARE_STALE_S:
+            share = re.search(r"^Tested owner-PR rows: (.*)", p.read_text(errors="replace"), re.M)
+    except OSError: pass
+    # land_share.tested() reads git for each row (18 s), so its last count is used while fresh: rows it found merged, dropped, skipped or report-only wait for nobody
     closed = max(0, owner_pr - sum(int(n) for n in re.findall(r"\bowner (?:needed|active) (\d+)", share[1]))) if share else 0
     owner_pr -= closed; tested = review + turn + owner_pr + owners
     mt = st.get("merged_today", {}); merged = len(mt.get("branches", [])) if mt.get("date") == today else 0

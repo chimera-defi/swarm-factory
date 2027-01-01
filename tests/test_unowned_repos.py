@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import os
 import sys
 import time
 
@@ -45,6 +46,9 @@ def test_the_status_line_counts_owner_prs_as_the_landing_pass_does(swarm_stack, 
     assert "awaiting owner PR 3)" in line()
     (st.root / "LAND_SHARE.md").write_text("# Landing\n\nTested owner-PR rows: owner needed 1, already merged 1, land_skip 1\n")
     assert "tested 1 " in line() and "awaiting owner PR 1), nothing to land 2" in line()
+    old = time.time() - 3 * 3600
+    os.utime(st.root / "LAND_SHARE.md", (old, old))
+    assert "tested 3 " in line() and "awaiting owner PR 3), nothing to land 0" in line()
 
 
 def test_done_but_not_landed_counts_only_open_builds_in_owned_repos(swarm_stack, tmp_path, monkeypatch):
