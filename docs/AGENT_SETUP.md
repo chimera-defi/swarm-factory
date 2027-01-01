@@ -78,9 +78,9 @@ Check: `status` prints an empty queue and your lanes.
 
 `swarm sync-public` publishes a snapshot only after the export scan and the configured tests pass. From the public checkout, use `./swarm` for the commands below if `swarm` is not on your path.
 
-- To pin a version, save its commit ID with `git rev-parse HEAD`. Run `swarm deploy SHA` with that ID, then `swarm restart`. The release stays on that commit until another deploy.
-- To update from local `main`, run `git pull --ff-only`, `swarm deploy`, then `swarm restart`. Deploy defaults to `main`.
-- To return to the previous release, run `swarm deploy --back`, then `swarm restart`. Check the active release with `swarm deploy --list`.
+- To pin a version, save its commit ID with `git rev-parse HEAD`. Run `swarm deploy SHA` with that ID, then plain `swarm restart` (never `--now`: it kills running jobs). The release stays on that commit until another deploy.
+- To update from local `main`, run `git pull --ff-only`, `swarm deploy`, then plain `swarm restart` once after the batch of merges; several releases close together share one restart, and the plain restart waits for running jobs to finish (up to `schedule.drain_limit_s`) before restarting. Deploy defaults to `main`.
+- To return to the previous release, run `swarm deploy --back`, then plain `swarm restart`. Check the active release with `swarm deploy --list`.
 
 See [config keys](REFERENCE.md#config) and [brief headers](REFERENCE.md#brief-format) in the reference.
 

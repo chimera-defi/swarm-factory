@@ -300,7 +300,7 @@ SETTINGS = {
     "telemetry.lineage_rules": ([["deepseek-v4.1-flash-astra", "unconfirmed"], ["deepseek-v4.1-flash", "family=deepseek-v4.1-flash"], ["particle-1", "post-trained on DeepSeek V4.1 Flash (Vercel listing)"], ["intellect-4", "likely DeepSeek V4 architecture, unconfirmed"], ["subq-savant", "unconfirmed"], ["swe-2-1-max", "unconfirmed"], ["swe-2-1", "unconfirmed"], ["alias:auto", "unconfirmed"]], "What is known of a model's lineage: list of [part of the model key, lineage]. The first match counts; otherwise unconfirmed."),
     "telemetry.model_key_rules": ([["deepseek.*v4(?:\\.|-|p)1.*flash.*astra", "deepseek-v4.1-flash-astra"], ["deepseek.*v4(?:\\.|-|p)1.*flash", "deepseek-v4.1-flash"], ["subq-savant", "subq-savant-1.4"]], "Canonical model key rules: list of [regular expression, model key]. The first match counts."),
     "telemetry.study_from": ("", "First day (YYYY-MM-DD) of the daily token study of site.token_usage. Empty: the first recorded job."),
-    "schedule.restart_min_gap_s": (0, "Seconds between two restarts of the service for new code; `swarm restart --now` ignores it."),
+    "schedule.restart_min_gap_s": (0, "Seconds between two restarts of the service for new code; `swarm restart --now` ignores it (do not use it for releases)."),
     "search.url": ("", "Address of a web search API for jobs. Empty: off."),
     "search.key": ("", "Its key, as env:NAME or file:PATH."),
     # boxes: other machines that run jobs

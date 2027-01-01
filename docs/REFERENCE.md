@@ -69,7 +69,7 @@ Things people used to do by hand. Each row names a command that already exists.
 | make main live after a merge | `swarm deploy` (undo with `swarm deploy --back`) |
 | test a clean install on another machine, from clone to a merged job | `ssh HOST bash -s < scripts/clean-install.sh` (a script plays the model; it removes what it made) |
 | check the public copy has no private values | `scripts/export.sh OUTDIR` (needs gitleaks; `SWARM_EXPORT_STRICT=1` requires the private config) |
-| apply batched config edits | `swarm restart` (waits quietly, starts keep going; `--now` kills running jobs) |
+| apply batched config edits | `swarm restart` (coalesces and drains: running jobs finish, new host starts wait up to `schedule.drain_limit_s`; never `--now`, which kills running jobs) |
 | find which outside programs are missing | `swarm doctor` (`--install` installs them) |
 | tell owners their READY branches are waiting | `swarm nudge` |
 | find out why jobs failed | `swarm fails --submitter YOU` |
@@ -491,7 +491,7 @@ The prompt texts themselves are in `src/swarm/core/frames.json`. Your own go in 
 | `telemetry.lineage_rules` | `[["deepseek-v4.1-flash-astra", "unconfirmed"], ["deepseek-v4.1-flash", "family=deepseek-v4.1-flash"], ["particle-1", "post-trained on DeepSeek V4.1 Flash (Vercel listing)"], ["intellect-4", "likely DeepSeek V4 architecture, unconfirmed"], ["subq-savant", "unconfirmed"], ["swe-2-1-max", "unconfirmed"], ["swe-2-1", "unconfirmed"], ["alias:auto", "unconfirmed"]]` | What is known of a model's lineage: list of [part of the model key, lineage]. The first match counts; otherwise unconfirmed. |
 | `telemetry.model_key_rules` | `[["deepseek.*v4(?:\\.\|-\|p)1.*flash.*astra", "deepseek-v4.1-flash-astra"], ["deepseek.*v4(?:\\.\|-\|p)1.*flash", "deepseek-v4.1-flash"], ["subq-savant", "subq-savant-1.4"]]` | Canonical model key rules: list of [regular expression, model key]. The first match counts. |
 | `telemetry.study_from` | `""` | First day (YYYY-MM-DD) of the daily token study of site.token_usage. Empty: the first recorded job. |
-| `schedule.restart_min_gap_s` | `0` | Seconds between two restarts of the service for new code; `swarm restart --now` ignores it. |
+| `schedule.restart_min_gap_s` | `0` | Seconds between two restarts of the service for new code; `swarm restart --now` ignores it (do not use it for releases). |
 | `search.url` | `""` | Address of a web search API for jobs. Empty: off. |
 | `search.key` | `""` | Its key, as env:NAME or file:PATH. |
 | `sandbox.provider` | `["ssh", "agent37"]` | Box providers to try, in order: a file name in src/swarm/boxes/providers or in sandbox.provider_dir. |

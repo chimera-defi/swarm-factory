@@ -347,7 +347,7 @@ def held_why(tid=None):
     """'held: ...' when queued jobs wait on a drain, or this one cannot start (every lane that could take it already tried); else ''."""
     if tid and (hold := _history.disk_hold(ROOT, _config._block("tidy"))): return f"held: {hold}; no job starts until space is freed"
     from swarm.core import claim as _claim
-    drain = _claim.draining(ROOT)   # a waiting restart writes no DRAIN: starts keep going until it fires; only a manual drain holds
+    drain = _claim.draining(ROOT)   # a restart drain holds new host starts while running jobs finish; a manual drain stops every start
     if drain: return "held: drain on (swarm resume)"
     if not tid: return ""
     try:

@@ -116,7 +116,7 @@ def restart_timers_stop():
 
 
 def restart(a):
-    """One graceful restart, coalesced. Plain call returns at once: a detached waiter prints/writes the pending flag, waits quietly for running jobs (drain_limit, default 10 min) and restarts with WIP saved; --now keeps the old synchronous kill-and-requeue restart."""
+    """One graceful restart, coalesced. Plain call returns at once: a detached waiter writes the pending flag, waits for running jobs (drain_limit, default 10 min) while an existing DRAIN holds new host starts, and restarts with WIP saved; --now keeps the old synchronous kill-and-requeue restart."""
     if a.no_restart: print(f"{_config.ROUTING_NAME} saved; takes effect at the next graceful restart (batch edits, then `swarm restart`)"); return
     pend = ROOT / ".restart_pending"   # coalesce: every request touches this; the first caller waits for 30 s of quiet, then ONE restart serves all edits saved before it
     now = getattr(a, "now", False)
@@ -145,14 +145,19 @@ def restart(a):
         else: print(f"restart scheduled in {wait // 60} min" if not err else "a restart is already scheduled; your edits go live with it", "(--now to force)")
         return
     manual_drain = (ROOT / "DRAIN").exists() and (ROOT / "DRAIN").read_text(errors="replace").strip() != "restart"
+    wrote_drain = False
     if getattr(a, "now", False):
         drained = True   # --now keeps the current behaviour: restart at once, jobs are saved and requeued
     else:
-        (ROOT / ".restart_since").write_text(f"{time.time()}\n")   # the quiet wait starts now: no DRAIN, starts keep going, jobs started after it are not waited for
+        (ROOT / ".restart_since").write_text(f"{time.time()}\n")
+        if not manual_drain and not (ROOT / "DRAIN").exists():
+            (ROOT / "DRAIN").write_text("restart\n"); wrote_drain = True   # hold new host starts while running jobs finish, so the restart cuts nothing young
+            _release.sync_hold(ROOT)
         drained = drain_wait()
         if overtaken():
             if pend.exists() and pend_parse(pend)[0] != "now": pend.unlink(missing_ok=True)
             (ROOT / ".restart_since").unlink(missing_ok=True)
+            if wrote_drain: (ROOT / "DRAIN").unlink(missing_ok=True); _release.sync_hold(ROOT)
             print("another restart served this one, or `swarm resume` called it off; standing down"); return
         if not drained:
             left = len(restart_waits(drain_since()))

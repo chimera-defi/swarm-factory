@@ -92,7 +92,7 @@ from swarm.boxes.pins import (
     host_file_brief, same_path_brief, _paths, _folder_pin, ref_reads_pin, _paths_uncached,
 )
 from swarm.boxes.offload import (
-    HOST, BOX_LEFT, BOXED, BOX_FAILS, BOX_DELETE, BOX_WAIT, SSH_DIDS, OWN, ssh_did, stop_box, _scrub_box_error,
+    HOST, BOX_LEFT, BOXED, BOX_FAILS, BOX_DELETE, BOX_WAIT, BOX_FULL, SSH_DIDS, OWN, ssh_did, stop_box, _scrub_box_error,
     _sched, host_reserved, host_slot, _HOST_ONLY_CACHE, HOST_ONLY_TTL, _host_only_key, host_only_reason,
     _host_only_reason, host_only, host_why_line, host_wait, job_slice, _TEST_FILE, _TEST_GLOB, _BIG_SUITE,
     _RUN_TESTS, _BARE_PYTEST, _HOST_TESTS, _HEAVY_RENDER, _HEAVY_COMPUTE, _PYTEST_WITH_FILE, _FULL_PYTEST,

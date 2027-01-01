@@ -202,7 +202,13 @@ def repo_block_reason(cwd, rv, par, key, opts, body, fname):
 
 def _cooling_reason(tid, base_too=False):
     now = time.time()
-    return "cooling" if now < _run.cooling.get(tid, 0) or (base_too and now < _run.cooling.get(_run.base(tid), 0)) else ""
+    if now < _run.cooling.get(tid, 0):
+        full = getattr(_run, "BOX_FULL", None)
+        if full and tid in full and _run.box_slot_free():
+            full.pop(tid, None); _run.cooling.pop(tid, None)
+            return ""
+        return "cooling"
+    return "cooling" if base_too and now < _run.cooling.get(_run.base(tid), 0) else ""
 
 def _model_family_ok(lane, model):
     """True when the lane's models sit in the brief pin's model family: the exact id, or the family name inside one of its ids."""
@@ -316,7 +322,7 @@ def drain_limit():
     except (OSError, ValueError, TypeError, SystemExit): return DRAIN_LIMIT
 
 def draining(root=None):
-    """"" for no DRAIN (a waiting plain restart writes none: starts keep going until it fires); "restart" for a leftover restart drain; "manual" stops every start."""
+    """"" for no DRAIN; "restart" for a restart drain (a plain restart writes it while it waits for running jobs, so new host starts wait); "manual" stops every start."""
     r = pathlib.Path(root) if root else _run.ROOT
     try: txt = (r / "DRAIN").read_text(errors="replace").strip()
     except FileNotFoundError: return ""

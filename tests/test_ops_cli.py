@@ -211,6 +211,31 @@ def test_restart_defers_within_min_gap_and_drains_on_plain_restart(tmp_path, mon
     assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
 
 
+def test_plain_restart_drain_holds_new_host_starts_and_clears_its_drain(tmp_path, monkeypatch, capsys):
+    """A plain restart drains with DRAIN restart so no new host job starts and is cut young; a deferred one writes no DRAIN yet."""
+    import argparse, subprocess, time as _time
+    sw = _load_swarm_cli(tmp_path, monkeypatch)
+    calls, seen = [], []
+    real_time = _time.time
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(sw.time, "time", lambda: real_time() + 60)
+    monkeypatch.setattr(sw.subprocess, "run", lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(sw, "service_age", lambda: 60)
+    (tmp_path / "DRAIN").unlink(missing_ok=True)
+    sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
+    assert not (tmp_path / "DRAIN").exists(), "a restart deferred by the gap does not hold starts yet"
+
+    monkeypatch.setattr(sw, "service_age", lambda: GAP + 60)
+    def drain():
+        seen.append((tmp_path / "DRAIN").read_text() if (tmp_path / "DRAIN").exists() else "")
+        return True
+    monkeypatch.setattr(sw, "drain_wait", drain)
+    sw.cmd_restart(argparse.Namespace(now=False, no_restart=False))
+    assert seen == ["restart\n"], seen
+    assert not (tmp_path / "DRAIN").exists(), "the restart's own drain is cleared once it lands"
+    assert any(c[:4] == ["systemctl", "--user", "restart", "swarm.service"] for c in calls)
+
+
 def test_plain_restart_returns_and_waits_in_the_background(tmp_path, monkeypatch, capsys):
     import argparse
     sw = _load_swarm_cli(tmp_path, monkeypatch)

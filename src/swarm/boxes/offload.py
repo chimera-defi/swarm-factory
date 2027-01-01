@@ -13,13 +13,14 @@ _run = None
 HOST, BOX_LEFT, BOXED, BOX_FAILS = set(), {}, {}, {}
 BOX_DELETE = {}   # open box id -> its provider's delete(did), for a cancel
 BOX_WAIT = {}   # job id -> when its hold for a box began; after sandbox.box_wait_s it runs on the host
+BOX_FULL = {}   # job id -> (wait start, wait until) for a full-server hold: one note and one backoff per window
 SSH_DIDS = set()
 OWN = ("snapshot", "upload size", "bad paths", "uv bootstrap", "Expecting value", "pathspec", "JSONDecode")
 def configure(run_module=None):
     global _run
     if run_module is None: return
     _run = run_module
-    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); SSH_DIDS.clear(); BOX_DELETE.clear()
+    HOST.clear(); BOX_LEFT.clear(); BOXED.clear(); BOX_FAILS.clear(); BOX_WAIT.clear(); BOX_FULL.clear(); SSH_DIDS.clear(); BOX_DELETE.clear()
     A37_SLOTS.__init__()
 def ssh_did(did): return did in SSH_DIDS
 def stop_box(did):
@@ -917,6 +918,19 @@ def _offload_host_reason(task, reason):
     task["host_reason"] = ("pinned where:host" if task.get("opts", {}).get("where") == "host"
                            else "box fallback" if BOX_FAILS.get(task["id"]) or task.get("host_reason") == "box fallback" else reason)
 
+def _full_box_note(lane, task, detail):
+    """Record a full-server hold once per sandbox.box_wait_s window, with the load numbers, and tell the runner how long to back off."""
+    tid, now = task["id"], time.time()
+    wait_s = settings.get("sandbox.box_wait_s", pools.R)
+    rec = BOX_FULL.get(tid)
+    fresh = rec is None or now >= rec[1]
+    if fresh: rec = BOX_FULL[tid] = (now, now + wait_s)
+    task["_box_hold_until"] = rec[1]
+    if not fresh: return
+    why = ssh_admit_why()
+    if "full by load" in why and why not in detail: detail = f"{detail}; {why}" if detail else why
+    _run.note(lane, tid, "box full", detail)
+
 def _offload_admit(lane, task, tree):
     att = task.pop("_attach", None); why = "reattached after a restart"
     scan_tree = False
@@ -945,7 +959,7 @@ def _offload_admit(lane, task, tree):
         why = "box only" if task.get("box_only") else offload_why(lane, task, tree)
         if not why: return _offload_host_reason(task, host_path_reason(task, tree, lane) if host_file_brief(task, tree, None, lane) else "offload not triggered"), tree, scan_tree, att, why
         if not box_slot_free(lane):
-            _run.note(lane, task["id"], "box full", "waits for a slot")
+            _full_box_note(lane, task, "waits for a slot")
             return ("held", "-", "-"), tree, scan_tree, att, why
     return _NOT_EARLY, tree, scan_tree, att, why
 
@@ -1114,7 +1128,7 @@ def _offload_ssh_busy(lane, task, log, e, release_group):
     if pools.STOPPING[0]: return "stopped", "-", log.name
     release_group()
     if _run.draining() == "restart": _run.note(lane, task["id"], "restart drain", _scrub_box_error(task, e)[:110]); return "held", "-", log.name
-    task.pop("host_reason", None); _run.note(lane, task["id"], "box full", "waits for a slot: " + _scrub_box_error(task, e)[:110])
+    task.pop("host_reason", None); _full_box_note(lane, task, "waits for a slot: " + _scrub_box_error(task, e)[:110])
     return "held", "-", log.name
 
 def _offload_error(lane, task, tree, log, t2, box_text, e, release_group, failed, box_quota_line, tier_fallback, quota_return, no_fb):

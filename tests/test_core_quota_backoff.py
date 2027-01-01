@@ -87,3 +87,43 @@ def test_an_outage_pauses_and_requeues_unchanged_and_neither_it_nor_a_rate_wait_
     monkeypatch.setattr(cli, "_telemetry", SimpleNamespace(status_success=lambda r: True))
     assert cli.lane_rate(rows, "opencode") == (0, 0), rows
     assert cli.lane_rate(rows + [["00:00Z", "opencode", "t-last", "requeued", "rate limit", ""]], "opencode") == (0, 0)
+
+
+def test_a_live_answer_does_not_lift_a_429_hold_before_it_ends(swarm_stack, monkeypatch):
+    """A probe that answers (touches live/<lane>) lifts an unexpired 429/402 hold in the old code; the hold holds until it ends."""
+    st = swarm_stack({"g": lane(gateway="g", billing="free")})
+    r = st.load("run")
+    for d in ("paused", "backoff", "hold_causes", "conc_backoff"):
+        monkeypatch.setattr(r.pools, d, {})
+    monkeypatch.setattr(r, "live_ok", lambda name: True)
+    for cause in ("quota", "concurrency", "rate", "credit", "free-limit"):
+        r.pools.paused["g"] = time.time() + 600; r.pools.hold_causes["g"] = cause
+        assert r.pools.hold_active("g", time.time()), cause
+        r.pools.paused["g"] = time.time() - 1
+        assert not r.pools.hold_active("g", time.time()), cause
+
+
+def test_a_provider_outage_hold_still_yields_to_a_live_answer(swarm_stack, monkeypatch):
+    st = swarm_stack({"g": lane(gateway="g", billing="free")})
+    r = st.load("run")
+    for d in ("paused", "backoff", "hold_causes", "conc_backoff"):
+        monkeypatch.setattr(r.pools, d, {})
+    monkeypatch.setattr(r, "live_ok", lambda name: True)
+    r.pools.paused["g"] = time.time() + 600; r.pools.hold_causes["g"] = "outage"
+    assert not r.pools.hold_active("g", time.time())
+
+
+def test_a_repeated_429_with_a_short_reset_grows_the_hold_backoff(swarm_stack, monkeypatch):
+    """A 429 whose named reset is about a minute away must not retry in a minute: each 429 again doubles the floor."""
+    st = swarm_stack({"g": lane(gateway="g", reset="daily")})
+    r = st.load("run")
+    for d in ("paused", "backoff", "hold_causes", "held_at"):
+        monkeypatch.setattr(r.pools, d, {})
+    qline = "status 429 rate limit exceeded, resets in 1 minute"
+    r._execute.quota_hold("g", {"id": "q"}, qline)
+    first = r.pools.paused["g"] - time.time()
+    assert first >= 900 - 5, first
+    r.pools.paused["g"] = 0
+    r._execute.quota_hold("g", {"id": "q"}, qline)
+    second = r.pools.paused["g"] - time.time()
+    assert second >= 1800 - 5, second

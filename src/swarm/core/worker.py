@@ -746,8 +746,9 @@ def _observe(lane, task):
     except Exception as e: return f"fail {e}", "-", "-"
     finally: stop.set(); _release_pre_group(task); d = task.pop("_job_tmp", ""); d and shutil.rmtree(d, ignore_errors=True)
 def _hold_backoff(task):
-    n = holds[task["id"]] = holds.get(task["id"], 0) + 1
-    cooling[task["id"]] = time.time() + min(1800, 300 * n)
+    tid = task["id"]; n = holds[tid] = holds.get(tid, 0) + 1
+    until = task.pop("_box_hold_until", None)
+    cooling[tid] = max(cooling.get(tid, 0), until) if until and until > time.time() else time.time() + min(1800, 300 * n)
 def _drop_reviews(tid):
     for p in ("rv", "rv2"): (QUEUE / f"{p}-{tid}.md").unlink(missing_ok=True)
 def _finish(lane, task, state, got, log, start, slot_release=True):

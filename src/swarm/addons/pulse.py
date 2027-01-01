@@ -924,7 +924,7 @@ def render(d):
     T = PULSE["telemetry"]; out = []; o = out.append
     bp = d.get("box_provider")
     o(f"swarm pulse {d['now']}  queue {sum(d['queue'].values())} ({', '.join(f'{k} {v}' for k, v in d['queue'].items()) or '0'})  run/cap {sum(d['run'].values())}/{sum(d['cap'].values())}  load {d['load']:.2f}/{d['cores']} cores" + (f"  {bp.title()} ${num_or_dash(d['agent37_balance'],2)} {d['agent37_boxes']} boxes" if bp and (d['agent37_balance'] is not None or d['agent37_boxes']) else ""))
-    if d.get("undeployed"): o(f"NOT LIVE: main is {d['undeployed']} merges ahead of the running release; run swarm deploy, then swarm restart")
+    if d.get("undeployed"): o(f"NOT LIVE: main is {d['undeployed']} merges ahead of the running release; run swarm deploy, then plain swarm restart (no --now: it drains and coalesces)")
     if d.get("unrecorded"): o(f"NOT RECORDED: {d['unrecorded']} jobs ended over an hour ago and have no row in {T.db_path(T.ROOT).name}; the numbers below are stale")
     if d.get("slots"): o(slot_line(d["slots"], d["now_ts"]))
     if d.get("offload"): o(offload_line(d["offload"]))

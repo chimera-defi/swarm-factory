@@ -467,10 +467,18 @@ def balance_held(lane, now=None):
     gw = (R["lanes"].get(lane) or {}).get("gateway")
     return any(k and hold_causes.get(k) in BALANCE_CAUSES and paused.get(k, 0) > now for k in (lane, gw))
 
-def hold_active(lane, now=None):
-    """True when a hold blocks this lane now: a balance/credit or free-limit hold always holds until it expires, other holds yield to a live answer."""
+LIMIT_CAUSES = ("free-limit", "concurrency", "quota", "rate", "credit", "balance-lane")   # holds a provider's 429/402 answer set: a live answer never lifts them early
+
+def limit_held(lane, now=None):
+    """True while a 429/402 hold on this lane or its gateway stands; a probe that answers does not end it."""
     now = time.time() if now is None else now
-    return balance_held(lane, now) or (lane_hold_until(lane) > now and (hold_causes.get(lane) == "free-limit" or not _run.live_ok(lane)))
+    gw = (R["lanes"].get(lane) or {}).get("gateway")
+    return any(k and paused.get(k, 0) > now and hold_causes.get(k) in LIMIT_CAUSES for k in (lane, gw))
+
+def hold_active(lane, now=None):
+    """True when a hold blocks this lane now: a balance/credit, free-limit or 429 hold always holds until it expires, other holds yield to a live answer."""
+    now = time.time() if now is None else now
+    return balance_held(lane, now) or (lane_hold_until(lane) > now and (limit_held(lane, now) or not _run.live_ok(lane)))
 
 def load_pauses():
     try: d = json.loads((_run.ROOT / _PAUSES).read_text())

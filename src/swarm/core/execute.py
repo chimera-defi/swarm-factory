@@ -103,6 +103,9 @@ def quota_hold(lane, task, qline, label="quota line", box=False):
     cause = "free-limit" if free else "balance-lane" if lane_only else ("concurrency" if conc else "quota")
     if pools.hold_causes.get(key) in pools.BALANCE_CAUSES and time.time() < pools.paused.get(key, 0): cause = pools.hold_causes[key]
     live = ROOT / "live" / lane
+    if hold and not conc and not free:   # a named reset only sets the floor: each 429 again, the backoff doubles (reset by a job that starts after it)
+        b = pools.backoff[key] = min(7200, pools.backoff.get(key, 450) * 2)
+        hold = max(hold, time.time() + b)
     if not hold and time.time() < pools.paused.get(key, 0):
         if box:
             live.unlink(missing_ok=True)
