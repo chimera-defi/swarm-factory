@@ -475,7 +475,7 @@ def _run_attempt(lane, task, tree, cwd, brief, spec, limit):
                     if last_progress is not None and now - last_progress <= _run.PROGRESS_WINDOW and now < hard:
                         deadline = min(hard, now + _run.PROGRESS_WINDOW); note(lane, tid, "extended", f"{int(deadline - start)}s")
                     else: rc = p.poll() if p.poll() is not None else 124
-            kill_job(p, unit); p.wait(); rs.stop(); note_resources(tid, lane, rs.mem_kb, rs.cpu_s, cwd)
+            kill_job(p, unit); p.wait(); reap_job(tid); rs.stop(); note_resources(tid, lane, rs.mem_kb, rs.cpu_s, cwd)
             if rs.oom: note(lane, tid, "oom child", f"{rs.oom} process(es) killed at the {mem} memory cap; the job went on")
             untrack(p); rc = scope_rc(rc, unit)
             if unit: subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.scope"], capture_output=True)
@@ -1204,6 +1204,20 @@ def kill_job(p, unit=None):
     except (OSError, TypeError): pass
     try: p.kill()
     except OSError: pass
+def job_strays(tid):
+    """Processes that carry this job's SWARM_JOB marker in their environment: its children, including ones reparented away from the job (a detached browser), and no other job's."""
+    mark, out = f"SWARM_JOB={tid}".encode(), []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == os.getpid(): continue
+        try:
+            with open(f"/proc/{d}/environ", "rb") as fh: env = fh.read()
+        except OSError: continue
+        if mark in env.split(b"\0"): out.append(int(d))
+    return out
+def reap_job(tid):
+    for pid in job_strays(tid):
+        try: os.kill(pid, signal.SIGKILL)
+        except OSError: pass
 def stuck_s(now=None):
     if now is None:
         t = time.gmtime(); now = t.tm_hour * 60 + t.tm_min

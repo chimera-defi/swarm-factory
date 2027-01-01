@@ -464,6 +464,7 @@ def stop_all(budget=None):
         except ProcessLookupError: pass
         try: p.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired): pass
+        _run.reap_job(task["id"])
         stop_job(lane, task, tree)
     def end_session(lane, task, tree, name):
         if _run.keeps_session(task):

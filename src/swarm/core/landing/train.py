@@ -35,6 +35,9 @@ def _fan_thread():
     pid, ttl = _FAN_GIT.get("pid"), _FAN_GIT.get("ttl")
     if pid is not None and ttl:
         _PASS_GIT_ID.set(pid); _PASS_GIT_TTL.set(ttl)
+    view = _FAN_GIT.get("view")
+    if view is not None:
+        proof._PASS_REFS.set(view)
 RED_TTL = 6 * 3600   # a cached test failure is run again after this
 TIMEOUT_TTL = 1800
 DELETED_TEST = re.compile(r"^-[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)", re.M)
@@ -131,7 +134,7 @@ class Pass:
         ok_jobs, dropped, tstates = _ok_jobs(self.root), _dropped(self.root), _rd.train_states(self.root)
         # the tips as they were before any verdict was read: a merge is refused when one has moved since
         self.tips = {(os.path.realpath(r), br): sha for r in _rd.listed_repos(self.cfg, self.root) if os.path.isdir(r)
-                     for br, sha in (x.split() for x in git(r, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane").splitlines())}
+                     for br, sha in proof.lane_heads(r).items()}
         rows_now = _ready_rows(self.root, self.cfg)
         self.fresh_ready = {r[1] for r in rows_now if r[5] == "READY"}
         for r in rows_now:
@@ -434,6 +437,7 @@ class Pass:
         workers = self.opt("landing.parallel_tests")
         if workers <= 1: return one(repos)
         _FAN_GIT["pid"], _FAN_GIT["ttl"] = _PASS_GIT_ID.get(), _PASS_GIT_TTL.get()
+        _FAN_GIT["view"] = proof.pass_view()
         named = {}   # repos of one folder name share the train worktree, so one thread takes them in turn
         for repo in repos: named.setdefault(self.by_repo[repo][0][2], []).append(repo)
         self.parallel = True
@@ -473,10 +477,16 @@ class Pass:
     def worker_count(self):
         return max(1, int(self.opt("landing.parallel_tests") or 1))
     def _run_test(self, cmd, wt):
-        with self.test_slots: return _run_tests(cmd, wt)   # shared across repos and side-by-side branches of one repo
+        cap = self._budget_cap()   # stack tests are bounded by the pass budget left too
+        with self.test_slots: return _run_tests(cmd, wt, cap)   # shared across repos and side-by-side branches of one repo
     def _test(self, cmd, wt, cap=None):
         with self._unlocked():
             with self.test_slots: return _run_tests(cmd, wt, cap)
+    def _budget_cap(self):
+        """Test wait bound from what is left of the pass budget, when that is under landing.test_timeout_s; None keeps the setting."""
+        if getattr(self, "deadline", None) is None: return None
+        left, limit = int(self.deadline - time.monotonic()), _limit()
+        return left if left < limit and left >= MIN_TEST_S else None
     def _test_cap(self, b):
         """This branch's test wait bound: what is left of the pass budget, when that is under landing.test_timeout_s. None keeps the setting
         (no budget, budget not binding, or under MIN_TEST_S, which the pass output says)."""
@@ -951,7 +961,7 @@ class Pass:
                 _g(run.wt, "checkout", "-q", "--detach", run.base_ref)
             else:
                 try:
-                    ok = self._test(cmd, run.wt)[0] is True
+                    ok = self._test(cmd, run.wt, self._budget_cap())[0] is True
                 finally:
                     _g(run.wt, "checkout", "-q", "--detach", run.base_ref)   # free main so the main worktree can fast-forward
         if ok and not any(self._stopped(p) for p in run.pending) and git(run.repo, "rev-parse", run.main) == run.pending[0].sha_main and not self._move_main(run, run.base_ref):

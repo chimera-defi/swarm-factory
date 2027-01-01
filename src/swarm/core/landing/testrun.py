@@ -316,10 +316,13 @@ def _side_by_side(repo, wt, jobs, run_probe, unlocked, red, workers):
         else: dirs.append(d)
     from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL as ttl_cv
     pid, ttl = _PASS_GIT_ID.get(), ttl_cv.get()
+    view = proof.pass_view()
     def one(i):
         if dirs[i] is None: return None, ""
         if pid is not None and ttl:
             _PASS_GIT_ID.set(pid); ttl_cv.set(ttl)
+        if view is not None:
+            proof._PASS_REFS.set(view)
         head, cmd = jobs[i]
         if _git(dirs[i], "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"):
             return None, ""
@@ -386,9 +389,13 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
     red = []   # the test files the last red run named: a probe reruns those first, and a red one costs no full run
     def run_probe(worktree, cmd, red0):
         narrow = _narrow(cmd, red0)
-        ok, tail = run_tests(narrow, worktree) if narrow else (None, "")
-        if ok is False and not tail.startswith("timeout") and not _red_files(tail): ok, tail = (None, "")   # a narrow that names no test file is not a verdict (a named file is missing here): the full suite decides
-        if ok is not False or tail.startswith("timeout"): ok, tail = run_tests(cmd, worktree)   # a named file still red refuses the probe; else the full suite decides
+        if narrow:
+            ok, tail = run_tests(narrow, worktree)
+            if ok is None: return None, tail   # no answer (pass budget cut): do not start a second wait
+            if ok is False and not tail.startswith("timeout") and not _red_files(tail): ok, tail = (None, "")
+            if ok is not False or tail.startswith("timeout"): ok, tail = run_tests(cmd, worktree)   # a named file still red refuses the probe; else the full suite decides
+        else:
+            ok, tail = run_tests(cmd, worktree)
         return ok, tail
     def test(n):
         if _run(wt, "checkout", "-q", "--detach", stack[n - 1][1])[0] or _git(wt, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=all"): return None

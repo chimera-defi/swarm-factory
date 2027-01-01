@@ -711,3 +711,50 @@ def test_repaired_brief_counts_real_repairs_not_same_ask_followups(tmp_path):
     assert got["bf-507-alpha"] == (None, None, None, "2026-12-22T11:30Z")
     for brief in ("bf-501-nextstep", "bf-502-part2", "bf-503-target-fix", sha_repair, "bf-506-chain-again", "bf-507-beta"):
         assert got[brief] == (None, None, None, None), brief
+
+
+def test_a_ref_pass_write_updates_the_view_without_relisting(tmp_path, monkeypatch):
+    """A pass write (branch delete, commit moving HEAD) updates the cached refs; no second for-each-ref, no slow sorted scan."""
+    from swarm.core.landing import state as LS
+    repo = mkrepo(tmp_path)
+    sha = git(repo, "rev-parse", "main").strip()
+    git(repo, "branch", "lane/x-swarm", "main")
+    calls, real = [], P._run
+    def spy(repo_, *a):
+        if a and a[0] == "for-each-ref": calls.append(a)
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    with P.ref_pass():
+        assert P._rev(repo, "lane/x-swarm") == sha
+        assert P.archived(repo) == {}
+        assert LS.run_git(repo, "branch", "-D", "lane/x-swarm").returncode == 0
+        assert P._rev(repo, "lane/x-swarm") == ""
+        (repo / "b.txt").write_text("b\n")
+        assert LS.run_git(repo, "add", "b.txt").returncode == 0
+        assert LS.run_git(repo, "commit", "-qm", "b").returncode == 0
+        new = git(repo, "rev-parse", "main").strip()
+        assert P._rev(repo, "main") == new
+    assert len(calls) == 1, f"refs listed {len(calls)} times inside one pass"
+
+
+def test_pass_ref_view_reaches_fan_worker_threads(tmp_path, monkeypatch):
+    """A worker thread of the pass reuses the pass ref view instead of re-listing refs on its own."""
+    from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL
+    from swarm.core.landing import train
+    repo = mkrepo(tmp_path)
+    sha = git(repo, "rev-parse", "main").strip()
+    git(repo, "branch", "lane/x-swarm", "main")
+    calls, real = [], P._run
+    def spy(repo_, *a):
+        if a and a[0] == "for-each-ref": calls.append(a)
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    monkeypatch.setitem(train._FAN_GIT, "pid", None)
+    with P.ref_pass():
+        train._FAN_GIT.update(pid=_PASS_GIT_ID.get(), ttl=_PASS_GIT_TTL.get(), view=P.pass_view())
+        got = []
+        t = threading.Thread(target=lambda: (train._fan_thread(), got.append(P._rev(repo, "lane/x-swarm"))))
+        t.start(); t.join()
+        assert got == [sha]
+        assert P._rev(repo, "lane/x-swarm") == sha
+    assert len(calls) == 1, f"refs listed {len(calls)} times across threads"

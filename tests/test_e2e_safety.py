@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -365,6 +366,92 @@ def test_job_not_process_group_leader_and_kill_job_uses_scope_or_pid(swarm_stack
     assert calls == [["systemctl", "--user", "kill", "--signal=SIGKILL", run.scope_name("probe:scope/job") + ".scope"]], calls
     assert fp.killed, "kill_job must also kill the job process itself"
     assert run.job_unit("hamster", {"id": "x"}) is None, "API tools have no scope"
+
+
+def test_job_end_kills_its_reparented_detached_children_only(swarm_stack, tmp_path):
+    import sys
+
+    def alive(pid):
+        try: return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError: return False
+
+    stack = swarm_stack({"hamster": lane(tool="hamster", model="test/h", gateway="test", cap=1)})
+    run = stack.load("run")
+    script = ("import subprocess, sys; "
+              "c = subprocess.Popen(['setsid', 'sleep', '300']); open(sys.argv[1], 'w').write(str(c.pid))")
+    pids = {}
+    for tid in ("fake-job-a", "fake-job-b"):
+        pf = tmp_path / f"{tid}.pid"
+        fake = run.job_popen([sys.executable, "-c", script, str(pf)], env={**os.environ, "SWARM_JOB": tid}, stdout=subprocess.DEVNULL)
+        assert fake.wait(timeout=30) == 0
+        pids[tid] = int(pf.read_text())
+    try:
+        assert alive(pids["fake-job-a"]) and alive(pids["fake-job-b"]), "the setsid children should be running"
+        run.reap_job("fake-job-a")
+        time.sleep(0.2)
+        assert not alive(pids["fake-job-a"]), "job end must kill the job's reparented detached child"
+        assert alive(pids["fake-job-b"]), "job end must not kill another job's process"
+    finally:
+        run.reap_job("fake-job-a"); run.reap_job("fake-job-b")
+
+
+def test_run_attempt_reaps_detached_child_after_kill_job(swarm_stack, tmp_path, monkeypatch):
+    import sys
+    from conftest import point_root
+
+    def alive(pid):
+        try: return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError: return False
+
+    stack = swarm_stack({"hamster": lane(tool="hamster", model="test/h", gateway="test", cap=1)})
+    run = stack.load("run")
+    from swarm.core import execute, worker
+    point_root(stack.root, run, worker, execute)
+    tid, pidfile = "attempt-job", tmp_path / "detached.pid"
+
+    class Proc:
+        pid = None
+        killed = False
+        def wait(self, timeout=None): return 0
+        def poll(self): return 0
+        def kill(self): self.killed = True
+
+    proc = Proc()
+
+    def fake_popen(cmd, **kw):
+        script = ("import subprocess, sys; "
+                  "c = subprocess.Popen(['setsid', 'sleep', '300']); open(sys.argv[1], 'w').write(str(c.pid))")
+        subprocess.run([sys.executable, "-c", script, str(pidfile)], env={**os.environ, "SWARM_JOB": tid}, check=True)
+        return proc
+
+    class Sampler:
+        def __init__(self, pid): self.mem_kb, self.cpu_s, self.oom = 0, 0.0, 0
+        def start(self): pass
+        def stop(self): pass
+
+    monkeypatch.setattr(worker, "job_popen", fake_popen)
+    monkeypatch.setattr(worker, "ResSampler", Sampler)
+    log = stack.root / "out" / f"{tid}.plain.log"
+    conf = lane(tool="hamster", model="test/h", gateway="test", cap=1)
+    spec = {"env": {}, "model": "test/h", "variant": None, "tool": "hamster", "L": conf,
+            "cmd": ["fake"], "unit": None, "mem": None, "tier_plans": [], "base_env": {}, "log": log}
+    task = {"id": tid, "cwd": str(tmp_path), "brief": "Do the thing.\n", "opts": {}}
+    pid = None
+    try:
+        result, early = worker._run_attempt("hamster", task, None, str(tmp_path), task["brief"], spec, 10)
+        pid = int(pidfile.read_text())
+        assert early is None and result[1] == 0
+        assert proc.killed, "_run_attempt must still call kill_job on the job process"
+        for _ in range(50):
+            if not alive(pid): break
+            time.sleep(0.05)
+        assert not alive(pid), "_run_attempt must reap the job's detached SWARM_JOB child after kill_job"
+    finally:
+        if pid is None and pidfile.exists(): pid = int(pidfile.read_text())
+        if pid is not None:
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+        worker.reap_job(tid)
 
 
 def test_public_nongit_inside_listed(swarm_stack, tmp_path, monkeypatch):

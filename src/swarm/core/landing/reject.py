@@ -15,10 +15,12 @@ REJECT_ID_WORKERS = 4
 
 
 def _parallel(jobs):
+    import contextvars
     jobs = list(jobs)
     if len(jobs) < 2: return [job() for job in jobs]
+    ctx = contextvars.copy_context()
     with concurrent.futures.ThreadPoolExecutor(min(REJECT_ID_WORKERS, len(jobs))) as pool:
-        return list(pool.map(lambda job: job(), jobs))
+        return list(pool.map(lambda job: ctx.copy().run(job), jobs))
 
 
 def _run(repo, *a, timeout=60):

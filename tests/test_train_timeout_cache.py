@@ -58,3 +58,24 @@ def test_the_budget_left_bounds_a_test_wait_only_when_it_binds(swarm_stack, monk
     assert obj._test_cap(b) is None, "a budget that is not the binding limit keeps the setting"
     del obj.deadline
     assert obj._test_cap(b) is None, "no budget: the setting applies, as before"
+
+
+def test_a_stack_test_wait_is_bounded_by_the_pass_budget(swarm_stack, tmp_path, monkeypatch, configure):
+    configure({"landing.test_timeout_s": 1500})
+    st = swarm_stack({"plain": lane()})
+    from swarm.core.landing import train as M
+    point_root(st.root, M)
+    root, repo = st.root, mkrepo(tmp_path / "repo")
+    for tid in ("aa", "ab"):
+        make_branch(repo, tid, [(tid + ".txt", tid + "\n")])
+        add_worktree(root, repo, tid)
+        ready(root, tid)
+    caps = []
+    monkeypatch.setattr(M, "_run_tests", lambda cmd, wt, cap=None: (caps.append(cap), (None, "timeout 300 s"))[1])
+    monkeypatch.setattr(M.time, "monotonic", lambda: 1000.0)   # fake clock: the pass budget is exactly pass_budget_s
+    out = M.run_tick(root=root, cfg={**land_cfg(repo), "pass_budget_s": 300}, now=time.time())
+    assert caps and all(c == 300 for c in caps), f"stack test wait not bounded by the 300 s pass budget left: {caps}"
+    for tid in ("aa", "ab"):
+        row = train_state(root, f"lane/{tid}-swarm")
+        assert row.get("state") not in ("test-failed", "test-timeout"), f"a budget-cut stack wait was cached: {row}"
+    assert "pass budget: test cut at 300 s" in out, out

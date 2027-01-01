@@ -638,7 +638,7 @@ def git_process(repo, *args, config=(), **kwargs):
     ttl = _PASS_GIT_TTL.get()
     if pid is not None and ttl > 0 and git_writes(args):
         GIT_CACHE.clear()   # a mutating call anywhere empties the read cache before it runs
-        _forget_pass_refs(str(repo))
+        _forget_pass_refs(str(repo), args, "before")
     sub, rest = _git_cmd(args)
     memoable = pid is not None and ttl > 0 and kwargs.get("input") is None and kwargs.get("env") is None \
         and not kwargs.get("check") and sub in _READONLY_MEMO \
@@ -651,10 +651,16 @@ def git_process(repo, *args, config=(), **kwargs):
         hit = GIT_CACHE.get(key)
         if hit is not None and time.time() - hit[0] <= ttl:
             return hit[1]
-    done = subprocess.run(cmd, capture_output=True, **kwargs)
+    try:
+        done = subprocess.run(cmd, capture_output=True, **kwargs)
+    except BaseException:
+        if git_writes(args):
+            GIT_CACHE.clear()
+            _forget_pass_refs(str(repo), args, "after", 1)
+        raise
     if git_writes(args):
         GIT_CACHE.clear()   # a write finished: reads a sibling thread cached during it must not outlive it
-        _forget_pass_refs(str(repo))
+        _forget_pass_refs(str(repo), args, "after", done.returncode)
     if memoable and done.returncode != 124:
         GIT_CACHE[key] = (time.time(), done)
     return done
@@ -684,9 +690,9 @@ def git_clear_if_write(args):
 
 
 FORGET_REPO = []   # core/landing/proof registers itself: a git write drops the repo from live pass views
-def _forget_pass_refs(repo):
+def _forget_pass_refs(repo, args=None, phase=None, rc=0):
     for fn in FORGET_REPO:
-        fn(repo)
+        fn(repo, args, phase, rc)
 
 
 def read_cached(p, default=""):
@@ -710,8 +716,14 @@ def git_cached(tag, repo, args, call, ttl=30.0):
     call clears the whole cache before it runs, so later reads never see a pre-mutation result; timeouts and exceptions are not cached."""
     if git_writes(args):
         GIT_CACHE.clear()
-        _forget_pass_refs(str(repo))
-        return call()
+        _forget_pass_refs(str(repo), args, "before")
+        try: got = call()
+        except BaseException:
+            _forget_pass_refs(str(repo), args, "after", 1)
+            raise
+        rc = got[0] if isinstance(got, tuple) and got and isinstance(got[0], int) else 0
+        _forget_pass_refs(str(repo), args, "after", rc)
+        return got
     key = (tag, str(repo), tuple(args))
     if (hit := GIT_CACHE.get(key)) is not None and time.time() - hit[0] <= ttl: return hit[1]
     try: rc, value = call()

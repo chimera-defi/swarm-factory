@@ -495,7 +495,7 @@ def test_settle_skips_the_full_run_when_the_prefix_trees_are_already_green(tmp_p
     p = M.Pass(tmp_path, {"auto": [str(repo)], "tests": {"repo": "true"}}, time.time())
     p.st["branches"] = {}
     calls = []
-    p._test = lambda cmd, w: (calls.append(cmd), (True, ""))[1]
+    p._test = lambda cmd, w, cap=None: (calls.append(cmd), (True, ""))[1]
     p._move_main = lambda run, new: "no"
     pend = _types.SimpleNamespace(branch="lane/x-swarm", candidate="lane/x-swarm", source="lane/x-swarm", tid="x",
                                   merged=merged, sha_main=main_sha, tcmd="true", item=None, repo=str(repo), main="main", train=merged)

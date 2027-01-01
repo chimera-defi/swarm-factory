@@ -140,7 +140,7 @@ from swarm.core.worker import (
     skip_line, reset_s, base, base_all, round_of, git, note, stuck, final_process_error, _model_match,
     provider_error_lines, _retry_error, free_limit_line, tool_errors, model_tool_run, quota_lane_only, quota_check,
     _tree_base, key_in_tree, _changed_names, priv_report_in_tree, drop_report, cancel_requested, cancel_why,
-    end_cancelled, has_scopes, track, untrack, live_jobs, job_unit, kill_job, stuck_s, load_tried, oom_seen,
+    end_cancelled, has_scopes, track, untrack, live_jobs, job_unit, kill_job, job_strays, reap_job, stuck_s, load_tried, oom_seen,
     _sync_provider_retries, _save_provider_retries, provider_retry, provider_requeue, plan_used, stall_s, stall_note,
     dump_idle_lanes, _refusal_throttle, _refusal_lock, _refusal_log_path, _rotate_refusal_log, record_slot_refusal,
     dump_skip_counts,

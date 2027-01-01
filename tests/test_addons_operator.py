@@ -978,6 +978,62 @@ def test_standing_fill_runs_fill_when_queue_is_low_and_records_due_sweeps(tmp_pa
     assert len(calls) == 1
 
 
+def test_standing_fill_settles_a_finished_pending_sweep_before_refilling(tmp_path):
+    """A stale pending sweep in the tune pass state must not leave the floor refill without candidates."""
+    from swarm.core import queue as Q
+    root = tmp_path / "root"
+    (root / "queue").mkdir(parents=True)
+    (root / "taken").mkdir()
+    calls, status_calls = [], []
+    fillmod = types.SimpleNamespace(KIND={"hunt": "x"}, skip_kinds=lambda R: set())
+
+    def run(*argv, env=None):
+        calls.append(argv)
+        (root / "queue" / "hunt-repo-20260101.md").write_text("cwd: /w/repo\nlane: any\nx\n")
+        return 0, "queued 1"
+
+    rows = [["01-01 08:00Z", "omp", "hunt-repo-t010101", "ok", "no-change", "commits=0"],
+            ["01-01 08:00Z", "omp", "sec-repo-t010101", "ok", "no-change", "commits=0"]]
+
+    def status_rows(hours):
+        status_calls.append(hours)
+        return rows
+
+    conf = {"tick": {"refill_below": 120}, "schedule": {"total": 4}, "lanes": {"lane": {"cap": 1}}}
+    sw = types.SimpleNamespace(
+        load=lambda: conf,
+        offpeak_backlog=lambda R, holds, now: False,
+        fill_bucket=lambda now: "r1",
+        status_rows=status_rows,
+    )
+    env = types.SimpleNamespace(
+        ROOT=root, DRY=False, sw=sw,
+        queued_count=lambda supply=True: 3,
+        jload=lambda p, d: d,
+        fillmod=lambda: fillmod,
+        sweep_repos=lambda R: ["repo"],
+        loop_due=Q.loop_due, sweep_parts=Q.sweep_parts,
+        run=run, tool=lambda name, r: name,
+        read=lambda p, default="": default,
+        landed_file=lambda r: r / "landed.txt",
+        routing=types.SimpleNamespace(lane_quota=lambda *a, **k: {"held": False, "windows": []}),
+        pool_held=lambda *a, **k: False,
+        _queued=[],
+    )
+    env.loop_outcome = lambda s, ids, t, scan=None: Q.loop_outcome(s, ids, t, env=env, scan=scan)
+    env._sweep_pending = lambda st, key, tid, now: Q._sweep_pending(st, key, tid, now, env=env)
+    key = Q.sweep_key("hunt", "repo")
+    sec_key = Q.sweep_key("sec", "repo")
+    st = {"loops": {key: {"step": 0, "last": 0, "outcome": "pending", "pending": ["hunt-repo-t010101"]},
+                    sec_key: {"step": 0, "last": 0, "outcome": "pending", "pending": ["sec-repo-t010101"]}}}
+    out = Q.standing_fill(st, env=env)
+    assert out == "queued 1: hunt-repo-20260101", out
+    assert calls, "the finished pending sweep must be settled, not treated as a live source of work"
+    assert st["loops"][key]["pending"] == ["hunt-repo-20260101"]
+    assert st["loops"][sec_key]["outcome"] == "empty"
+    assert status_calls.count(7 * 24) == 1, "one batch of pending sweeps shares one STATUS scan"
+
+
 def test_feedback_closes_a_briefed_row_only_with_git_landing_evidence(tmp_path):
     import time
     drafts = tmp_path / "drafts"

@@ -1,6 +1,6 @@
 """Intake, backfill, surge, requeue and ask reconciliation duties for the ops loop. Every runtime hook arrives in `env`; duties tests monkeypatch (add_brief, backfill, standing_fill, surge, requeue, reconcile, edit_ledger, close_row) run as `env.<name>(...)`."""
 import logging
-import json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
+import inspect, json, os, pathlib, re, sqlite3, subprocess, sys, tempfile, time, types
 
 from swarm.core import config as _config, settings, brief as _brief, history as _history, task as _task
 from swarm.core.paths import CHAIN, fit_id, git_repo, id_name  # noqa: F401 (worker/tests import the helper through either module)
@@ -215,17 +215,24 @@ def loop_due(st, key, outcome=None, now=None, detail=None, start_step=LOOP_START
     return float("inf") if rec.get("outcome") == "pending" else rec["last"] + LOOP_STEPS_H[step] * 3600
 
 
-def loop_outcome(st, ids, now=None, *, env):
+def loop_scan(env):
+    """The landed ids and latest STATUS rows one batch of loop-outcome checks shares."""
+    try: rows = {r[2]: r for r in env.sw.status_rows(7 * 24) if len(r) > 3 and r[2]}
+    except Exception: rows = {}
+    return {"landed": _landed_set(env), "rows": rows}
+
+
+def loop_outcome(st, ids, now=None, *, env, scan=None):
     """(find|empty|pending|error, landed id) for one run's brief ids: landed proof is a find, a live or written-unmerged branch is pending, a no-change/dropped/brief failure empty, provider/requeue failure keeps the step."""
     ids = [i for i in dict.fromkeys(ids or []) if i]
     if not ids: return None, None
-    landed = _landed_set(env)
+    scan = loop_scan(env) if scan is None else scan
+    landed = scan["landed"]
     tried = st.get("tried") or {}
     def hit(i): return tried.get(i) == "landed" or any(x == i or x.startswith(i + "-") for x in landed)
     won = next((i for i in ids if hit(i)), None)
     if won: return "find", won
-    try: rows = {r[2]: r for r in env.sw.status_rows(7 * 24) if len(r) > 3 and r[2]}
-    except Exception: rows = {}
+    rows = scan["rows"]
     live = _stems(env.ROOT)
     err = False
     for i in ids:
@@ -678,17 +685,29 @@ def ensure_dirs(root):
     return rows
 
 
-def sweep_states(st, now=None, *, env):
-    """Resolve the last run of every per-repo sweep loop; no model call, so it keeps running while loops back off."""
+def settle_sweeps(st, now=None, *, env):
+    """Resolve pending sweep loops, sharing one STATUS and landed scan across the batch."""
     now = time.time() if now is None else now
+    recs = [(key, rec) for key, rec in list(st.get("loops", {}).items()) if key.startswith("sweep:") and rec.get("pending")]
+    if not recs: return []
+    scan = loop_scan(env)
+    fn = env.loop_outcome
+    try:
+        params = inspect.signature(fn).parameters.values()
+        kw = {"scan": scan} if any(p.name == "scan" or p.kind == p.VAR_KEYWORD for p in params) else {}
+    except (TypeError, ValueError): kw = {}
     out = []
-    for key, rec in list(st.get("loops", {}).items()):
-        if not key.startswith("sweep:") or not rec.get("pending"): continue
-        outcome, detail = env.loop_outcome(st, rec["pending"], now)
+    for key, rec in recs:
+        outcome, detail = fn(st, rec["pending"], now, **kw)
         env.loop_due(st, key, outcome, now, detail)
         if outcome != "pending": rec["pending"] = []
         out.append(f"{key.split(':', 2)[-1]}={outcome}")
-    return "; ".join(out)
+    return out
+
+
+def sweep_states(st, now=None, *, env):
+    """Resolve the last run of every per-repo sweep loop; no model call, so it keeps running while loops back off."""
+    return "; ".join(settle_sweeps(st, now, env=env))
 
 
 def _sweep_pending(st, key, tid, now, *, env):
@@ -722,13 +741,14 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
             p = (kinds[(i + off) % len(kinds)], r) if kinds and repos else None
             if p and p not in pairs: pairs.append(p)
     cand = len(pairs)
+    if not (q < below or cheap or floor): return f"queue {q} full; gates refused: queue_full={cand}" + _why(pairs, "queue_full")
+    if env.DRY: return "dry: would fill"
+    settle_sweeps(st, now, env=env)
     pending = lambda k, r: bool((st.get("loops", {}).get(sweep_key(k, r), {}) or {}).get("outcome") == "pending")
     if floor:
         due = [f"{k}:{r}" for k, r in pairs if not pending(k, r)]
     else:
         due = [f"{k}:{r}" for k, r in pairs if env.loop_due(st, sweep_key(k, r), None, now) <= now]
-    if not (q < below or cheap or floor): return f"queue {q} full; gates refused: queue_full={cand}" + _why(pairs, "queue_full")
-    if env.DRY: return "dry: would fill"
     if not due:
         line = f"queue {q}; sweeps not due; gates refused: due={cand - len(due)}" + _why([p for p in pairs if f"{p[0]}:{p[1]}" not in due], "due")
         return f"queue {q} below floor {floor}; sweeps all pending; gates refused: due={cand}" if floor else line

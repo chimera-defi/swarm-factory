@@ -171,7 +171,7 @@ def _repo_landing(cwd):
         _REPO_LANDING[key] = got
     return got
 
-routing.FORGET_REPO.append(lambda repo: _REPO_LANDING.clear())
+routing.FORGET_REPO.append(lambda repo, *a: _REPO_LANDING.clear())
 
 def credit_lands(con, root=None, now=None, briefs=None, cwds=None):
     """One lands row per brief lineage on positive landed_proof for a lane/<job>-swarm branch; without briefs, recent unlanded lineages."""

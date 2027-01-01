@@ -799,10 +799,15 @@ def test_a_silent_job_is_stopped_at_its_stall_limit_and_frees_its_slot(swarm_sta
                      tuning={"stall_work_s": 1}, schedule={"poll_s": 0.05})
     root, run = boot(st, fake_bin)
     repo = mkrepo(root.parent / "repo")
-    fake_opencode(fake_bin, '( sleep 3; touch "$SWARM_ROOT/STOP" ) &\n( sleep 30; kill $$ ) &\nwhile :; do :; done\n')
+    fake_opencode(fake_bin, '( sleep 30; kill $$ ) &\nwhile :; do :; done\n')
     put_brief(root / "queue", "t-sil", repo, "Fix the bug in foo.py and commit it.")
+    stop = threading.Timer(3, lambda: (root / "STOP").touch())
+    stop.start()
     started = time.time()
-    worker_once(run, root, "silent")
+    try:
+        worker_once(run, root, "silent")
+    finally:
+        stop.cancel()
     assert time.time() - started < 20, "the silent job must be stopped at the stall limit, not left to its own exit"
     rows = rows_for(run, "t-sil")
     assert any(c[3].startswith("stalled-") for c in rows), rows

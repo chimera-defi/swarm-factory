@@ -286,7 +286,12 @@ def _review_refs(repo, root, job_tid):
     alts = "|".join(re.escape(x) for x in sorted(ids, key=len, reverse=True))
     mine = re.compile(rf"lane/((rv2?)-(?:{alts})(?:-(?:cont|retry\d*|rq|r\d+|t\d+|nodiff))*)-swarm")
     dropped, out = ready.dropped_branches(root), []
-    for line in _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/rv*").splitlines():
+    view = proof.pass_view()
+    if view is not None and (refs := view.repo_refs(str(repo))) is not None:
+        lines = [f"{r.removeprefix('refs/heads/')} {sha}" for r, (sha, _typ) in refs.items() if r.startswith("refs/heads/lane/rv")]
+    else:
+        lines = _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/lane/rv*").splitlines()
+    for line in lines:
         br, sha = line.split()
         if not (m := mine.fullmatch(br)) or br in dropped: continue
         out.append((br, sha, m.group(1), m.group(2)))

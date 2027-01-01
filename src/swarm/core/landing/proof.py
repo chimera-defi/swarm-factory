@@ -557,18 +557,110 @@ class RefPass:
         self._refs, self._arch, self._arch_rows = {}, {}, {}
         self._arch_map, self._arch_sorted, self._arch_pos = {}, {}, {}
         self._arch_cache = {}
+        self._stale = set()
+        self._lock = threading.RLock()
         self.neg_pending, self.repo_keys = {}, {}
 
     def _key(self, repo):
         """The one object-store key for a checkout, worktree or subdirectory: all of them share this pass's refs read."""
         return repo_key(repo)
 
-    def forget(self, repo):
-        names = {str(repo), os.path.realpath(str(repo)), self._key(repo)}
-        for m in (self._refs, self._arch, self._arch_rows, self._arch_map, self._arch_sorted, self._arch_pos):
-            for name in names: m.pop(name, None)
-        self._arch_cache = {k: v for k, v in self._arch_cache.items() if k[0] not in names}
-        self.repo_keys = {k: v for k, v in self.repo_keys.items() if k not in names and v not in names}
+    def forget(self, repo, args=None, phase=None, rc=0):
+        key = self._key(repo)
+        with self._lock:
+            if key not in self._refs:
+                return
+            if phase == "before":
+                return
+            if args is not None and phase == "after" and rc == 0 and self._apply_write(repo, key, args):
+                return
+            self._stale.add(key)
+
+    def _apply_write(self, repo, key, args):
+        """Apply a write's effect to the loaded refs so a per-branch write never re-lists every ref.
+        True when the change is known; False asks for a cheap refresh."""
+        toks = [str(x) for x in args]
+        if toks and toks[0] == "git": toks = toks[1:]
+        i = 0
+        while i < len(toks):
+            x = toks[i]
+            if x in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"): i += 2; continue
+            if x.startswith("-"): i += 1; continue
+            break
+        cmd = toks[i] if i < len(toks) else ""
+        rest = toks[i + 1:]
+        refs = self._refs.get(key)
+        if refs is None: return True
+        def set_ref(ref, sha):
+            if not ref.startswith("refs/") or ref.startswith(ARCHIVE_REF): return False
+            if not re.fullmatch(r"[0-9a-f]{40,64}", sha or ""): return False
+            new = dict(refs); new[ref] = (sha, "commit"); self._refs[key] = new
+            return True
+        def del_ref(ref):
+            if ref.startswith(ARCHIVE_REF): return False
+            new = dict(refs); new.pop(ref, None); self._refs[key] = new
+            return True
+        def branch_from(flag_names):
+            for j, x in enumerate(rest):
+                if x in flag_names:
+                    name = rest[j + 1] if j + 1 < len(rest) else ""
+                    if not name or name.startswith("-"): return None
+                    tail = [t for t in rest[j + 2:] if not t.startswith("-")]
+                    return name, (tail[0] if tail else "")
+                if x.startswith("--create=") or x.startswith("--force-create="):
+                    name = x.split("=", 1)[1]
+                    tail = [t for t in rest if not t.startswith("-")]
+                    return name, (tail[0] if tail else "")
+            return None
+        if cmd in ("checkout", "switch"):
+            if "--orphan" in rest: return False
+            got = branch_from(("-b", "-B", "-c", "-C", "--create", "--force-create"))
+            if got is None: return True
+            name, start = got
+            ref = name if name.startswith("refs/") else "refs/heads/" + name
+            if not start: return False
+            sha = self.rev(repo, start)
+            return bool(sha) and set_ref(ref, sha)
+        if cmd == "worktree":
+            sub = next((x for x in rest if not x.startswith("-")), "")
+            if sub != "add": return True
+            got = branch_from(("-b", "-B"))
+            if got is None: return True
+            name, start = got
+            ref = name if name.startswith("refs/") else "refs/heads/" + name
+            if not start: return False
+            sha = self.rev(repo, start)
+            return bool(sha) and set_ref(ref, sha)
+        if cmd == "branch":
+            if any(x in rest for x in ("-m", "-M", "-c", "-C", "--move", "--copy")): return False
+            if any(x in rest for x in ("-d", "-D", "--delete")):
+                names = [t for t in rest if not t.startswith("-")]
+                if not names: return False
+                for n in names:
+                    ref = n if n.startswith("refs/") else "refs/heads/" + n
+                    if not del_ref(ref): return False
+                return True
+            return not any(not t.startswith("-") for t in rest)   # bare `git branch` only lists
+        if cmd == "update-ref":
+            if "--stdin" in rest: return False
+            delete = any(x in rest for x in ("-d", "--delete"))
+            pos = []
+            skip = False
+            for x in rest:
+                if skip: skip = False; continue
+                if x in ("-m", "--message"): skip = True; continue
+                if x.startswith("-"): continue
+                pos.append(x)
+            if not pos: return False
+            ref = pos[0]
+            if delete: return del_ref(ref)
+            return len(pos) > 1 and set_ref(ref, pos[1])
+        if cmd in ("merge", "rebase", "cherry-pick", "commit", "reset", "revert", "am", "apply", "rm", "restore", "pull"):
+            got = _head_ref_sha(repo)
+            if not got: return False
+            ref, sha = got
+            return set_ref(ref, sha)
+        return False
 
     def repo_refs(self, repo):
         """{ref name: (sha, type)} for one repo, loaded on first use this pass."""
@@ -576,27 +668,62 @@ class RefPass:
 
     def _load(self, repo):
         repo = self._key(repo)
-        if repo in self._refs:
-            return self._refs[repo]
-        rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)%09%(objecttype)", *REF_SCAN_PATTERNS)
+        with self._lock:
+            if repo in self._refs:
+                if repo not in self._stale:
+                    return self._refs[repo]
+                return self._refresh(repo)
+            rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)%09%(objecttype)", *REF_SCAN_PATTERNS)
+            if rc != 0:
+                self._refs[repo] = None
+                return None
+            refs, arch = {}, []
+            for line in out.splitlines():
+                parts = line.split("\t")
+                if len(parts) < 3:
+                    continue
+                name, sha, typ = parts[0], parts[1], parts[2]
+                refs[name] = (sha, typ)
+                if name.startswith(ARCHIVE_REF + "lane/"):
+                    arch.append((name, sha))
+            self._refs[repo] = refs
+            self._arch_rows[repo] = arch
+            self._arch[repo] = {lane_name(r): (r, s) for r, s in arch}
+            self._arch_map[repo] = dict(arch)
+            self._arch_sorted[repo] = sorted(self._arch_map[repo])
+            self._arch_pos[repo] = {r: i for i, (r, _) in enumerate(arch)}
+            return refs
+
+    def _refresh(self, repo):
+        """Cheap unordered re-read after a write: no committerdate sort or objecttype over every ref; the
+        archive ordering is re-read only when the archive refs themselves changed."""
+        rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", *REF_SCAN_PATTERNS)
+        self._stale.discard(repo)
         if rc != 0:
             self._refs[repo] = None
             return None
-        refs, arch = {}, []
+        old = self._refs.get(repo) or {}
+        refs = {}
         for line in out.splitlines():
             parts = line.split("\t")
-            if len(parts) < 3:
+            if len(parts) < 2:
                 continue
-            name, sha, typ = parts[0], parts[1], parts[2]
+            name, sha = parts[0], parts[1]
+            typ = old[name][1] if name in old else ("commit" if name.startswith(("refs/heads/", "refs/archive/", "refs/swarm-pruned/", "refs/remotes/")) else "?")
             refs[name] = (sha, typ)
-            if name.startswith(ARCHIVE_REF + "lane/"):
-                arch.append((name, sha))
+        arch = [(n, s) for n, (s, _t) in refs.items() if n.startswith(ARCHIVE_REF + "lane/")]
+        old_arch = self._arch_rows.get(repo, [])
+        if sorted(arch) != sorted(old_arch):
+            rc2, out2 = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)", ARCHIVE_REF + "lane/")
+            if rc2 == 0:
+                arch = [tuple(l.split("\t")[:2]) for l in out2.splitlines() if "\t" in l]
+            self._arch_cache = {k: v for k, v in self._arch_cache.items() if k[0] != repo}
+            self._arch_rows[repo] = arch
+            self._arch[repo] = {lane_name(r): (r, s) for r, s in arch}
+            self._arch_map[repo] = dict(arch)
+            self._arch_sorted[repo] = sorted(self._arch_map[repo])
+            self._arch_pos[repo] = {r: i for i, (r, _) in enumerate(arch)}
         self._refs[repo] = refs
-        self._arch_rows[repo] = arch
-        self._arch[repo] = {lane_name(r): (r, s) for r, s in arch}
-        self._arch_map[repo] = dict(arch)
-        self._arch_sorted[repo] = sorted(self._arch_map[repo])
-        self._arch_pos[repo] = {r: i for i, (r, _) in enumerate(arch)}
         return refs
 
     def rev(self, repo, ref):
@@ -614,11 +741,10 @@ class RefPass:
             return None
         cands = [name] if name.startswith("refs/") else (
             name, "refs/" + name, "refs/tags/" + name, "refs/heads/" + name, "refs/remotes/" + name, "refs/remotes/" + name + "/HEAD")
-        custom = []
+        custom = [name] if name.startswith("refs/") and not any(name.startswith(p) for p in REF_SCAN_PATTERNS) else []
         for c in cands:
             got = refs.get(c)
             if not got:
-                if c.startswith("refs/") and not any(c.startswith(p) for p in REF_SCAN_PATTERNS): custom.append(c)
                 continue
             sha, typ = got
             return sha if typ == "commit" else None
@@ -627,7 +753,9 @@ class RefPass:
             row = next((l.split("\t") for l in out.splitlines() if l.startswith(c + "\t")), []) if rc == 0 else []
             if len(row) >= 3:
                 sha, typ = row[1], row[2]
-                refs[c] = (sha, typ)
+                with self._lock:
+                    if self._refs.get(self._key(repo)) is refs:
+                        new = dict(refs); new[c] = (sha, typ); self._refs[self._key(repo)] = new
                 return sha if typ == "commit" else None
         return ""
 
@@ -639,29 +767,56 @@ class RefPass:
             return dict(self._arch.get(repo, {}))
         pats = [pattern] if isinstance(pattern, str) else list(pattern)
         key = (repo, tuple(pats))
-        if (cached := self._arch_cache.get(key)) is not None:
-            return dict(cached)
-        rows, amap, refs = self._arch_rows.get(repo, ()), self._arch_map.get(repo, {}), self._arch_sorted.get(repo, ())
-        pos = self._arch_pos.get(repo, {})
-        hits = {}
+        with self._lock:
+            if (cached := self._arch_cache.get(key)) is not None:
+                return dict(cached)
+            rows, amap, refs = self._arch_rows.get(repo, ()), self._arch_map.get(repo, {}), self._arch_sorted.get(repo, ())
+            pos = self._arch_pos.get(repo, {})
+            hits = {}
 
-        def add(ref, sha):
-            hits[pos.get(ref, 0)] = (ref, sha)
-        for p in pats:
-            wild = any(c in p for c in "*?[")
-            if not wild or (p.endswith("*") and not any(c in p[:-1] for c in "*?[")):
-                prefix = p[:-1] if wild else p
-                i = bisect.bisect_left(refs, prefix)
-                while i < len(refs) and refs[i].startswith(prefix):
-                    add(refs[i], amap[refs[i]])
-                    i += 1
-                continue
-            for ref, sha in rows:
-                if fnmatch.fnmatchcase(ref, p):
-                    add(ref, sha)
-        got = {lane_name(r): (r, s) for _, (r, s) in sorted(hits.items())}
-        self._arch_cache[key] = got
-        return dict(got)
+            def add(ref, sha):
+                hits[pos.get(ref, 0)] = (ref, sha)
+            for p in pats:
+                wild = any(c in p for c in "*?[")
+                if not wild or (p.endswith("*") and not any(c in p[:-1] for c in "*?[")):
+                    prefix = p[:-1] if wild else p
+                    i = bisect.bisect_left(refs, prefix)
+                    while i < len(refs) and refs[i].startswith(prefix):
+                        add(refs[i], amap[refs[i]])
+                        i += 1
+                    continue
+                for ref, sha in rows:
+                    if fnmatch.fnmatchcase(ref, p):
+                        add(ref, sha)
+            got = {lane_name(r): (r, s) for _, (r, s) in sorted(hits.items())}
+            self._arch_cache[key] = got
+            return dict(got)
+
+
+def _head_ref_sha(path):
+    """(full ref name, sha) of the branch checked out at path, read from its git files with no git process; None when packed/detached."""
+    p = pathlib.Path(str(path))
+    dot = p / ".git"
+    if dot.is_dir(): gd = dot
+    elif dot.is_file():
+        try: line = dot.read_text(errors="replace").splitlines()[0]
+        except (OSError, IndexError): return None
+        if not line.startswith("gitdir:"): return None
+        gd = pathlib.Path(line.split(":", 1)[1].strip())
+        if not gd.is_absolute(): gd = p / gd
+    else: return None
+    try: head = (gd / "HEAD").read_text(errors="replace").strip()
+    except OSError: return None
+    if not head.startswith("ref: "): return None
+    ref = head[5:].strip()
+    common = gd
+    try:
+        c = (gd / "commondir").read_text(errors="replace").strip()
+        if c: common = gd / c
+    except OSError: pass
+    try: sha = (common / ref).read_text(errors="replace").strip()
+    except OSError: return None
+    return (ref, sha) if re.fullmatch(r"[0-9a-f]{40,64}", sha) else None
 
 
 def _pass_rev(repo, ref):
@@ -712,9 +867,9 @@ def ref_pass():
                 GIT_CACHE.pop(key, None)
 
 
-def forget_repo(repo):
+def forget_repo(repo, args=None, phase=None, rc=0):
     for view in list(_VIEWS):
-        view.forget(repo)
+        view.forget(repo, args, phase, rc)
 
 
 FORGET_REPO.append(forget_repo)
@@ -729,6 +884,15 @@ def lane_tips(repo):
         rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/lane/")
         heads = dict(l.split("\t") for l in out.splitlines() if "\t" in l) if rc == 0 else {}
     return {**archived(repo), **{r.removeprefix("refs/heads/"): (r, s) for r, s in heads.items()}}
+
+
+def lane_heads(repo):
+    """{branch name: sha} for every lane head, from the pass ref view when active."""
+    view = _PASS_REFS.get()
+    if view is not None and (refs := view.repo_refs(str(repo))) is not None:
+        return {r.removeprefix("refs/heads/"): sha for r, (sha, _typ) in refs.items() if r.startswith("refs/heads/lane")}
+    rc, out = _run(repo, "for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/heads/lane")
+    return dict(l.split("\t", 1) for l in out.splitlines() if "\t" in l) if rc == 0 else {}
 
 
 def lane_ref(repo, branch):

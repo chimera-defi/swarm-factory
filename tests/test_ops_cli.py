@@ -721,6 +721,37 @@ def test_doctor_unprefixed_model_lane_runs_and_bad_lane_does_not_stop_the_next(t
     assert len(ran) == 2
 
 
+def test_doctor_reports_a_held_lane_at_once_with_the_reset_time(swarm_stack, capsys, monkeypatch):
+    import argparse, json, time
+    st = swarm_stack({"free": lane(tool="opencode", model="x/y", gateway="zen-free", cap=1, cost="free")})
+    sw = st.load("swarm.cli"); sw.ROOT = st.root
+    until = time.time() + 3600
+    (st.root / "pauses.json").write_text(json.dumps({"holds": {"free": until}, "causes": {"free": "free-limit"}}))
+    called = []
+    monkeypatch.setattr(sw.subprocess, "run", lambda *a, **k: called.append(a) or (_ for _ in ()).throw(AssertionError("ran a held lane")))
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit) as e: sw.cmd_doctor(argparse.Namespace(lanes=["free"], json=False))
+    assert e.value.code == 1 and called == []
+    out = capsys.readouterr().out
+    when = time.strftime("%m-%d %H:%MZ", time.gmtime(until))
+    assert f"held free-limit until {when}" in out, out
+    with pytest.raises(SystemExit): sw.cmd_doctor(argparse.Namespace(lanes=["free"], json=True))
+    got = json.loads(capsys.readouterr().out)["lanes"][0]
+    assert not got["ok"] and got["output"] == f"held free-limit until {when}" and called == []
+
+
+def test_doctor_keeps_partial_output_when_the_lane_call_times_out(swarm_stack, capsys, monkeypatch):
+    import argparse, subprocess
+    st = swarm_stack({"free": lane(tool="opencode", model="x/y", gateway="zen-free", cap=1, cost="free")})
+    sw = st.load("swarm.cli"); sw.ROOT = st.root
+    def boom(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 120, output="HTTP 429 Too Many Requests\n", stderr="Free usage limit reached. Reset at 02:00 UTC.\n")
+    monkeypatch.setattr(sw.subprocess, "run", boom)
+    monkeypatch.setattr(sw.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit): sw.cmd_doctor(argparse.Namespace(lanes=["free"], json=False))
+    out = capsys.readouterr().out
+    assert "timeout 120 s" in out and "429" in out and "Reset at 02:00 UTC" in out, out
+
 def _held_stack(swarm_stack, lanes):
     st = swarm_stack(lanes)
     sw = st.load("swarm.cli")

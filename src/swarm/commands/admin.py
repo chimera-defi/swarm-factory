@@ -368,9 +368,23 @@ def cmd_doctor(a):
     if unknown: _fail(f"doctor: unknown lane {unknown[0]}", 2)
     results, bad = [], False
     os.makedirs(d, exist_ok=True)
+    pz = _landing_state.json_read(ROOT / "pauses.json", {})
+    holds = pz.get("holds", {}) if isinstance(pz, dict) and isinstance(pz.get("holds", {}), dict) else {}
+    causes = pz.get("causes", {}) if isinstance(pz, dict) and isinstance(pz.get("causes", {}), dict) else {}
     for lane in lanes:
         v = L[lane]
         t = time.time()
+        hold = _config.hold_until(holds, lane, v, t)
+        if hold > t:
+            keys = [k for k in (lane, v.get("gateway")) if k]
+            hk = max(keys, key=lambda k: holds.get(k, 0) or 0) if keys else lane
+            cause = causes.get(hk, "provider")
+            when = time.strftime("%m-%d %H:%MZ", time.gmtime(hold))
+            out = f"held {cause} until {when}"
+            bad = True
+            results.append({"lane": lane, "ok": False, "rc": 1, "seconds": 0, "output": out})
+            if not as_json: print(f"{lane:9} held {cause} until {when}")
+            continue
         try:
             if mis := needs.lane_missing(v): raise LookupError(f"missing {mis[0]}: {mis[1]}")
             kind = tools.of(v); env = dict(os.environ)
@@ -382,7 +396,10 @@ def cmd_doctor(a):
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env, cwd=d)
                 out, rc = (r.stdout + r.stderr).strip(), r.returncode
                 answered = re.search(r"\bok\b", r.stdout.replace(q, ""), re.I)
-            except subprocess.TimeoutExpired: out, rc = "timeout 120 s", 124
+            except subprocess.TimeoutExpired as e:
+                part = (e.stdout or "") + (e.stderr or "")
+                if isinstance(part, bytes): part = part.decode(errors="replace")
+                out, rc = "timeout 120 s" + (("  " + part.strip()) if part.strip() else ""), 124
             except OSError: out, rc = f"cannot run {cmd[0]}; install it or set lanes.{lane}.bin", 127
         except Exception as e:
             out, rc, answered = str(e) if isinstance(e, LookupError) else f"{type(e).__name__}: {e}", 2, None
