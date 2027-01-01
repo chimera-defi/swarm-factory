@@ -758,3 +758,27 @@ def test_pass_ref_view_reaches_fan_worker_threads(tmp_path, monkeypatch):
         assert got == [sha]
         assert P._rev(repo, "lane/x-swarm") == sha
     assert len(calls) == 1, f"refs listed {len(calls)} times across threads"
+
+
+def test_ancestor_memo_asks_git_once_per_pair(tmp_path, monkeypatch):
+    """merge-base --is-ancestor over immutable shas is memoized per process: repeats spawn no second git call."""
+    repo = mkrepo(tmp_path)
+    base = git(repo, "rev-parse", "main").strip()
+    (repo / "b.txt").write_text("b\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "b")
+    tip = git(repo, "rev-parse", "main").strip()
+    calls, real = [], P._run
+    def spy(repo_, *a):
+        if a and a[0] == "merge-base": calls.append(a)
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    P._ANCESTOR.clear()
+    try:
+        assert P._ancestor(repo, base, tip) == 0
+        assert P._ancestor(repo, base, tip) == 0
+        assert P._ancestor(repo, tip, base) == 1
+        assert P._ancestor(repo, tip, base) == 1
+        assert len(calls) == 2, f"merge-base called {len(calls)} times for two pairs"
+    finally:
+        P._ANCESTOR.clear()

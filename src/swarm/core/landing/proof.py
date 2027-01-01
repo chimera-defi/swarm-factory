@@ -17,12 +17,29 @@ def _run(repo, *a):
     return landing_state.git_output(repo, *a, timeout=60, errors="replace")
 
 
-@functools.lru_cache(maxsize=1024)
+@functools.lru_cache(maxsize=65536)
 def _commit(repo, sha):
     """A full sha that names a commit here; one that does not raises, so it is not cached (it may arrive later)."""
     rc, out = _run(repo, "rev-parse", "--verify", "-q", sha + "^{commit}")
     if rc or out != sha: raise LookupError(sha)
     return out
+
+
+_ANCESTOR = {}   # (repo, old, tip) -> rc, only definitive answers (0 ancestor, 1 not): an error is retried
+
+def _ancestor(repo, old, tip):
+    """merge-base --is-ancestor over two immutable shas: one git call per pair per process instead of per lookup.
+    Only full shas are memoized: a ref (or a short sha) may move or grow ambiguous, and git must re-ask it."""
+    key = (str(repo), str(old), str(tip))
+    if re.fullmatch(r"[0-9a-f]{40,64}", str(old)) and re.fullmatch(r"[0-9a-f]{40,64}", str(tip)):
+        got = _ANCESTOR.get(key)
+        if got is not None:
+            return got
+    rc = _run(repo, "merge-base", "--is-ancestor", old, tip)[0]
+    if rc in (0, 1) and re.fullmatch(r"[0-9a-f]{40,64}", str(old)) and re.fullmatch(r"[0-9a-f]{40,64}", str(tip)):
+        if len(_ANCESTOR) > 32768: _ANCESTOR.clear()
+        _ANCESTOR[key] = rc
+    return rc
 
 
 def _rev(repo, ref):
@@ -216,7 +233,7 @@ def _read_main_numstats(repo, main_sha):
     saved = landing_state.json_read(path, {})
     old, seen = (saved.get("main"), saved.get("digests")) if isinstance(saved, dict) else (None, None)
     if (isinstance(old, str) and re.fullmatch(r"[0-9a-f]{40,64}", old) and isinstance(seen, list)
-            and all(isinstance(x, str) for x in seen) and _run(repo, "merge-base", "--is-ancestor", old, main_sha)[0] == 0):
+            and all(isinstance(x, str) for x in seen) and _ancestor(repo, old, main_sha) == 0):
         got = _numstat_digests(repo, f"{old}..{main_sha}")
         if got is not None:
             got = set(seen) | got
@@ -420,7 +437,7 @@ def _holds(repo, tip, old, main_sha):
     _path, cached = _holds_cache(root)
     got = int(cached.get(key, 0) or 0)
     if not got & _HA_K:
-        rc = _run(repo, "merge-base", "--is-ancestor", old, tip)[0]
+        rc = _ancestor(repo, old, tip)
         if rc in (0, 1):
             bits = _HA_K | (_HA if rc == 0 else 0)
             _holds_note(root, key, bits)
@@ -1019,7 +1036,7 @@ def _on(repo, sha, main):
     if re.fullmatch(r"[0-9a-f]{40}", main) and (have := _commits_on(str(repo), main)):
         if re.fullmatch(r"[0-9a-f]{40}", sha): return sha in have
         if re.fullmatch(r"[0-9a-f]{7,39}", sha) and sha[:7] not in _short_on(str(repo), main): return False
-    return bool(sha) and _run(repo, "merge-base", "--is-ancestor", sha, main)[0] == 0
+    return bool(sha) and _ancestor(repo, sha, main) == 0
 
 
 _NEG_FILE = "not_landed_proofs.json"
@@ -1123,11 +1140,11 @@ def landed_trio(root, repo, branch, tip, main):
     repo = repo_key(repo)   # one object store answers for every worktree, so the immutable-main caches below are shared
     msha = _rev(repo, main) if tip else ""
     key = _neg_key(repo, branch, tip, msha) if msha and tip else ""
+    if key and key in _neg_read(root): return branch, tip, "", ""   # a stored not-landed answer: no git proof this pass either
     got, how = landing(root, repo, branch, tip, main)
-    if key and not got and key in _neg_read(root): return branch, tip, "", ""
     complete = True
     if not got and tip and msha:
-        arc = _run(repo, "merge-base", "--is-ancestor", tip, msha)[0]   # most open lanes are not ancestors: one cheap probe replaces two whole-history scans
+        arc = _ancestor(repo, tip, msha)   # most open lanes are not ancestors: one cheap probe replaces two whole-history scans
         if arc not in (0, 1): complete = False
         elif arc == 0:
             merges = _merge_parent_map(str(repo), msha)
