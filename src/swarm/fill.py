@@ -367,6 +367,7 @@ def main(round=None, kinds=None):
         else: lane = _pick_lane(k, cwd, cursor, active)
         if lane is None: continue
         cursor += 1
+        if lane != "any" and settings.effective_lane(lane, CONF) != lane: lane = "any"   # an ignored pin runs as lane:any: never stamp its fixed model on lane:any work
         model = ""
         if lane != "any":
             L = (CONF.get("lanes") or {}).get(lane) or {}
