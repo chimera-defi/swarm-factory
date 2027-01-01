@@ -917,6 +917,86 @@ def test_no_bus_configured_is_reported_not_guessed(tmp_path, monkeypatch):
     rows, latest, reason = _tracemsgs1228_views.bus_messages("1084")
     assert rows is None and latest is None and "no bus configured" in reason
 
+def _board_bus_db(path, rows):
+    con = _tracemsgs1228_sqlite3.connect(path)
+    con.execute("CREATE TABLE coordination_messages (sequence INTEGER PRIMARY KEY, message_id TEXT, sender TEXT, recipient TEXT, task_id TEXT, kind TEXT, summary TEXT, created_at TEXT, class TEXT NOT NULL DEFAULT 'mail')")
+    con.executemany("INSERT INTO coordination_messages (sequence,message_id,sender,recipient,task_id,kind,summary,created_at,class) VALUES (?,?,?,?,?,?,?,?,?)", rows)
+    con.commit(); con.close()
+
+
+def _clean_bus_env(monkeypatch, tmp_path):
+    for k in ("AGENT_HOST_STATE_DB", "AGENT_HOST_BUS_BACKEND", "AGENT_HOST_BOARD_DB",
+              "AGENT_HOST_BOARD_DATA_DIR", "AGENT_HOST_BUS_CONFIG"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("AGENT_HOST_BUS_CONFIG", str(tmp_path / "no-bus.json"))
+
+
+def test_bus_board_env_reads_board_db_and_skips_copy_rows(tmp_path, monkeypatch):
+    _clean_bus_env(monkeypatch, tmp_path)
+    db = tmp_path / "board.db"
+    _board_bus_db(db, [
+        (1, "m1", "orch", "job", "asks-1084", "ask", "mail row", "2026-12-28T10:00:00Z", "mail"),
+        (2, "m2", "hook", "job", "asks-1084", "note", "copy row", "2026-12-28T10:01:00Z", "copy"),
+    ])
+    monkeypatch.setenv("AGENT_HOST_BUS_BACKEND", "board")
+    monkeypatch.setenv("AGENT_HOST_BOARD_DB", str(db))
+    rows, latest, reason = _tracemsgs1228_views.bus_messages("1084")
+    assert reason is None
+    assert [r["summary"] for r in rows] == ["mail row"]
+    assert [r["summary"] for r in latest] == ["mail row"]
+
+
+def test_bus_board_config_file_reads_data_dir_board_db(tmp_path, monkeypatch):
+    _clean_bus_env(monkeypatch, tmp_path)
+    data = tmp_path / "board-data"
+    data.mkdir()
+    _board_bus_db(data / "board.db", [
+        (1, "m1", "orch", "job", "asks-1084", "ask", "from board config", "2026-12-28T10:00:00Z", "mail"),
+    ])
+    cfg = tmp_path / "bus.json"
+    cfg.write_text(_tracemsgs1228_json.dumps({"backend": "board", "board_data_dir": str(data)}))
+    monkeypatch.setenv("AGENT_HOST_BUS_CONFIG", str(cfg))
+    rows, latest, reason = _tracemsgs1228_views.bus_messages("1084")
+    assert reason is None
+    assert [r["summary"] for r in rows] == ["from board config"]
+
+
+def test_bus_old_backend_keeps_legacy_site_bus_db(tmp_path, monkeypatch):
+    _clean_bus_env(monkeypatch, tmp_path)
+    bus = tmp_path / "install" / "bin" / "bus_tool.py"
+    bus.parent.mkdir(parents=True)
+    db = tmp_path / "install" / "state" / "state.sqlite"
+    db.parent.mkdir(parents=True)
+    b = _tracemsgs1228_sqlite3.connect(db)
+    b.execute("CREATE TABLE coordination_messages (sequence INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, task_id TEXT, kind TEXT, summary TEXT, created_at TEXT)")
+    b.execute("INSERT INTO coordination_messages VALUES (1,'orch','job','asks-1084','ask','legacy row','2026-12-28T10:00:00Z')")
+    b.commit(); b.close()
+    board_db = tmp_path / "board.db"
+    _board_bus_db(board_db, [(1, "m1", "orch", "job", "asks-1084", "ask", "wrong db", "2026-12-28T10:00:00Z", "mail")])
+    monkeypatch.setenv("AGENT_HOST_BOARD_DB", str(board_db))
+    routing = tmp_path / "routing.json"
+    routing.write_text(_tracemsgs1228_json.dumps({"lanes": {}, "site": {"bus": str(bus)}}))
+    monkeypatch.setattr(_tracemsgs1228_T.routing, "PATH", routing)
+    rows, latest, reason = _tracemsgs1228_views.bus_messages("1084")
+    assert reason is None and [r["summary"] for r in rows] == ["legacy row"]
+
+
+def test_bus_state_db_env_override_wins_in_board_mode(tmp_path, monkeypatch):
+    _clean_bus_env(monkeypatch, tmp_path)
+    board_db = tmp_path / "board.db"
+    _board_bus_db(board_db, [(1, "m1", "orch", "job", "asks-1084", "ask", "board row", "2026-12-28T10:00:00Z", "mail")])
+    explicit = tmp_path / "explicit.sqlite"
+    b = _tracemsgs1228_sqlite3.connect(explicit)
+    b.execute("CREATE TABLE coordination_messages (sequence INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, task_id TEXT, kind TEXT, summary TEXT, created_at TEXT)")
+    b.execute("INSERT INTO coordination_messages VALUES (1,'orch','job','asks-1084','ask','explicit row','2026-12-28T10:00:00Z')")
+    b.commit(); b.close()
+    monkeypatch.setenv("AGENT_HOST_BUS_BACKEND", "board")
+    monkeypatch.setenv("AGENT_HOST_BOARD_DB", str(board_db))
+    monkeypatch.setenv("AGENT_HOST_STATE_DB", str(explicit))
+    rows, latest, reason = _tracemsgs1228_views.bus_messages("1084")
+    assert reason is None and [r["summary"] for r in rows] == ["explicit row"]
+
+
 # merged from test_trace_stages_1228.py
 """ASKS stage slices: stage stamps per job and per ask are hand-countable in swarm trace."""
 import datetime as _tracestages1228_dt

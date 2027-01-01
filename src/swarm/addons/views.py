@@ -276,10 +276,36 @@ def _rv_target(job):
     return _RV_NODIFF.sub("", m[1], count=1) if m else None
 
 
+def _bus_file_cfg():
+    try:
+        with open(os.path.expanduser(os.environ.get("AGENT_HOST_BUS_CONFIG") or "~/.config/agent-host/bus.json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _bus_board():
+    cfg = _bus_file_cfg()
+    value = os.environ.get("AGENT_HOST_BUS_BACKEND") or cfg.get("backend") or "old"
+    return str(value).strip().lower() == "board"
+
+
+def _board_db_path():
+    cfg = _bus_file_cfg()
+    value = os.environ.get("AGENT_HOST_BOARD_DB") or cfg.get("board_db")
+    if value:
+        return pathlib.Path(str(value)).expanduser()
+    base = (os.environ.get("AGENT_HOST_BOARD_DATA_DIR") or cfg.get("board_data_dir")
+            or "~/agent-host-chat-control/state/board")
+    return pathlib.Path(str(base)).expanduser() / "board.db"
+
+
 def _bus_db_path():
-    """The coordination bus state db: AGENT_HOST_STATE_DB when set, else state/state.sqlite beside the configured site.bus tool; None when no bus is configured."""
+    """The coordination bus state db: AGENT_HOST_STATE_DB when set, else board.db in board mode, else state/state.sqlite beside the configured site.bus tool; None when no bus is configured."""
     env = os.environ.get("AGENT_HOST_STATE_DB")
     if env: return pathlib.Path(env).expanduser()
+    if _bus_board(): return _board_db_path()
     bus = _config.site_path("bus")
     return bus.parent.parent / "state" / "state.sqlite" if bus else None
 
@@ -292,7 +318,9 @@ def bus_messages(ask_id):
     if not path.exists():
         return None, None, f"no bus db at {path}"
     cols = ("sequence", "sender", "recipient", "task_id", "kind", "summary", "created_at")
-    sql = "SELECT sequence,sender,recipient,task_id,kind,summary,created_at FROM coordination_messages WHERE task_id=? ORDER BY sequence"
+    board = _bus_board() and not os.environ.get("AGENT_HOST_STATE_DB")
+    where = "task_id=? AND class='mail'" if board else "task_id=?"
+    sql = "SELECT sequence,sender,recipient,task_id,kind,summary,created_at FROM coordination_messages WHERE " + where + " ORDER BY sequence"
     try:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     except sqlite3.Error as e:
