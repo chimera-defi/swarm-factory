@@ -45,6 +45,21 @@ def test_only_proven_or_deliberate_drops_are_closed(swarm_stack, tmp_path):
     assert got == {"old": "replaced-landed", "fail": "LOST", "op": "operator", "notyet": "LOST", "rvb-b": "closed"}
 
 
+@pytest.mark.parametrize("why,expect", [
+    ("rejected: README on main already links that article by=ah_land-repos-1223", "replaced-landed"),
+    ("rejected:judge trial branch adds report files and a REQUIREMENTS row only (git diff main...branch), no code or tests by=ah_land-repos-1223", "closed"),
+    ("rejected: no code yet, still needs the fix", "LOST"),
+])
+def test_terminal_rejected_reasons_do_not_spawn_redo(swarm_stack, tmp_path, why, expect):
+    root, repo = _root(swarm_stack, tmp_path)
+    _brief(root, "done", "t1", repo)
+    (root / "dropped.tsv").write_text(f"lane/t1-swarm\t{why}\t\n")
+    from swarm import ops_loop  # noqa: F401 (wires the drop audit)
+    from swarm.core.dropped import classify_dropped
+    got = {r["brief"]: r["class"] for r in classify_dropped(root, cache={})}
+    assert got == {"t1": expect}
+
+
 def test_lost_work_is_requeued_once_and_a_vetoed_drop_never(swarm_stack, tmp_path, monkeypatch):
     root, repo = _root(swarm_stack, tmp_path)
     from swarm import ops_loop as o

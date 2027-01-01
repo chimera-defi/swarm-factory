@@ -32,6 +32,7 @@ _ON_MAIN = re.compile(
     r"|\b(?:is|are|was|were|already)\s+(?:already\s+)?(?:on|in)\s+(?:main|master)\b"
     r"|\b(?:main|master)\s+(?:already\s+)?(?:has|keeps|carries|contains|holds|lends)\b"
     r"|\b(?:main|master)\s+(?:already\s+)?(?:got|received|took|merged|landed|fixed|ported)\s+(?:it|this|the|that|these|those|them|its|her|his|our|their|all|every)\b"
+    r"|\bon\s+(?:main|master)\s+(?:already\s+)?(?:links?|includes?|records?|mentions?|covers?|shows?|lists?)\b"
     r"|\bon\s+(?:main|master)\s*:"
     r"|:\s*on\s+(?:main|master)\s*$"
 )
@@ -45,6 +46,7 @@ _LANDED_VIA_SHA = re.compile(r"(?i)\b(?:landed|merged)\s+via\s+commits?\s+(" + _
 _CLOSED_RESULT = re.compile(
     r"(?i)\breport[- ]only\b|\bnot landable\b|\bnothing to land\b|\bdo not use\b"
     r"|\breviews?\s+(?:already\s+)?(?:ruled|said)\s+drop\b|\b(?:hamster-)?rv2?(?:-[\w.-]+)?\s+verdict\s+drop\b"
+    r"|\breport files?\b[^.;\n]{0,80}\bonly\b|\bno code(?: or tests?)?\b(?!\s+(?:yet|needed|required))"
 )
 
 

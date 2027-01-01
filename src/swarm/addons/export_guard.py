@@ -36,7 +36,7 @@ INTERNAL_HOST = re.compile(r"(?<![\w.-])(?:[a-z0-9][\w-]*\.)+(?:internal|intrane
 KEY_FILE = re.compile(r"(?<!\w)\.ssh/+([\w.-]*\w)")
 KEY_PATH = re.compile(r"(?<![\w.-])((?:~|\$HOME|\.{1,2}|(?:keys?|ssh)(?=/))?(?:/[\w.@+-]+)*/id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?)(?![\w.-])")
 KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:\\n|[\s\"'+,])*[A-Za-z0-9+/=]{16,}")
-HOME_PATH = re.compile(r"/(?:home|Users)/(?!(?:\w+/)?[<{$*]|\.)[\w.-]+|/jobs/[\w.-]+/home\b|~/\.sessions/[\w.-]+|(?:HOME|home\(\))\s*[/+]\s*[\"']/?\.sessions/[\w.-]+")
+HOME_PATH = re.compile(r"/(?:home|Users)/(?!(?:\w+/)?[<{$*]|\.)[\w.-]+|/jobs/[\w.-]+/home(?:\.[\w.-]+)?\b|~/\.sessions/[\w.-]+|(?:HOME|home\(\))\s*[/+]\s*[\"']/?\.sessions/[\w.-]+|\.sessions/launcher[-]ledger")
 PLAIN_HOMES = {"/home/you", "/home/user", "/home/dev", "/home/me", "/Users/you"}
 EMAIL = re.compile(r"[\w.%+-]{2,}@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,}\b")
 PLAIN_EMAIL_HOSTS = {"example.com", "example.org", "example.net", "example.test"}   # reserved: nobody can own an address there

@@ -328,13 +328,17 @@ def link_check_deps(src, dst):
     return made
 
 
+BOX_GAP = re.compile(r"No module named|No such file or directory|command not found|git <command>|unknown revision|bad revision|Unable to find lockfile")
+
 def check_on_box(cmd, wt, env):
     """The check on a box through boxrun when it is installed; (None, None) when the box cannot run it, so the host runs it."""
     if not shutil.which("boxrun"): return None, None
     try: r = subprocess.run(["boxrun", str(wt), box_cmd(cmd, wt)], capture_output=True, text=True, timeout=900, env=env)
     except (OSError, subprocess.TimeoutExpired): return None, None
     if r.returncode in (2, 3, 75, 124, 126, 127) or r.returncode >= 128: return None, None   # no box slot, transport or box timeout: the host re-runs it, never a block
-    return r.returncode, r.stdout + r.stderr
+    out = r.stdout + r.stderr
+    if r.returncode and BOX_GAP.search(out): return None, None   # box lacks a module, tool or lockfile the host has: the host re-runs it, never a false check_failed
+    return r.returncode, out
 
 def run_check_box(cmd, where, env):
     """(exit code, output) for one check: on a box when boxrun can run it, else on the host."""
