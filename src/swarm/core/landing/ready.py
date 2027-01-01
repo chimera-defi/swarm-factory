@@ -83,9 +83,23 @@ def _ordered(names):
     return sorted(names)
 
 
+_ORDERED_IDS = {}   # id -> (exact names object, sorted tuple): listing() reuses one large frozenset, and hashing it for an lru key costs more than the bisect
+
+
+def _ordered_for(names):
+    if type(names) is not frozenset: names = frozenset(names)
+    key = id(names)
+    got = _ORDERED_IDS.get(key)
+    if got and got[0] is names: return got[1]
+    ordered = tuple(sorted(names))
+    if len(_ORDERED_IDS) >= 16: _ORDERED_IDS.pop(next(iter(_ORDERED_IDS)))
+    _ORDERED_IDS[key] = (names, ordered)
+    return ordered
+
+
 def starting(names, stem):
     """The names that begin with stem, found by bisection instead of a regex over every file."""
-    ordered = _ordered(frozenset(names))
+    ordered = _ordered_for(names)
     for i in range(bisect.bisect_left(ordered, stem), len(ordered)):
         if not ordered[i].startswith(stem): return
         yield ordered[i]
@@ -94,8 +108,8 @@ def starting(names, stem):
 NOTE_ONLY = ".nocheckout"   # out/<job>.<lane>.nocheckout: that log's verdict is a note, not a review
 
 
-def _verdict_logs(prefix, tid, root, names=None, only=None):
-    """(log name, job, lane) of this job's review logs that ended ok, in name order."""
+def _verdict_logs(prefix, tid, root, names=None, only=None, states=None):
+    """(log name, job, lane) of this job's review logs that ended ok, in name order. A batch caller may pass one states snapshot."""
     cand, root = [], pathlib.Path(root or ROOT)
     if names is None: names = listing(root / "out")
     seen = set()
@@ -109,7 +123,8 @@ def _verdict_logs(prefix, tid, root, names=None, only=None):
             if only is not None and job not in only: continue
             if n[:-4] + NOTE_ONLY in names: continue   # a land from a lane that could not run the code (gates.report_review)
             cand.append((n, job, lane))
-    states = _log_states(root)
+    if not cand: return []
+    states = _log_states(root) if states is None else states
     return [(n, job, lane) for n, job, lane in sorted(cand) if (states.get((job, lane)) is None or states[(job, lane)] in OK_END)]   # an oom/fail/stopped attempt's log is not a verdict
 
 

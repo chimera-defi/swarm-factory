@@ -132,8 +132,8 @@ def test_box_gap_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, monk
     from swarm.core.landing import testrun
 
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt: (False, "No module named boxdep"))
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (False, "timeout 900 s"))
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt, cap=None: (False, "No module named boxdep"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (False, "timeout 900 s"))
     ok, tail = testrun._run_tests("pytest", repo)
     assert ok is False
     assert tail.startswith("timeout 900 s (host)")
@@ -152,7 +152,7 @@ def test_box_gap_then_host_timeout_is_timeout_not_red_stack(tmp_path, repo, monk
     wt = tmp_path / "batch-wt"
     calls = []
 
-    def fake_run_tests(cmd, worktree):
+    def fake_run_tests(cmd, worktree, cap=None):
         calls.append(cmd)
         return ok, tail
 
@@ -182,7 +182,7 @@ def test_red_member_of_a_stack_costs_one_full_run_per_probe_not_per_file(tmp_pat
         git(repo, "checkout", "-q", "main")
     calls = []
 
-    def fake_run_tests(cmd, worktree):
+    def fake_run_tests(cmd, worktree, cap=None):
         calls.append("full" if "tests -q" in cmd else "narrow")
         if (pathlib.Path(worktree) / "bad.txt").exists():
             return False, "1 failed, 3 passed (host); FAILED tests/test_bad.py::test_bad"
@@ -208,7 +208,7 @@ def test_one_green_member_of_a_red_stack_is_not_tested_twice(tmp_path, repo):
     git(repo, "checkout", "-q", "main")
     calls = []
 
-    def fake_run_tests(cmd, worktree):
+    def fake_run_tests(cmd, worktree, cap=None):
         calls.append(cmd)
         return (not (pathlib.Path(worktree) / "bad.txt").exists()), ""
 
@@ -232,7 +232,7 @@ def test_a_red_interaction_bisect_starts_from_the_solo_green_prefix(tmp_path, re
     git(repo, "checkout", "-q", "main")
     calls = []
 
-    def fake_run_tests(cmd, worktree):
+    def fake_run_tests(cmd, worktree, cap=None):
         calls.append(cmd)
         files = {p.name for p in pathlib.Path(worktree).glob("*.txt")}
         return (not {"two.txt", "three.txt"} <= files), ""
@@ -266,29 +266,29 @@ def test_box_test_failure_confirms_only_failed_files_on_host(tmp_path, repo, mon
     narrow = "python3 -m pytest tests/test_bad.py -q"
     box_fail = "1 failed in box; FAILED tests/test_bad.py::test_bad"
     host = []
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, box_fail))
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt, cap=None: (False, box_fail))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt, cap=None: (host.append(cmd_), (True, "host pass"))[1])
     ok, tail = testrun._run_tests(cmd, repo)
     assert ok is True and "host pass (host files)" in tail and "box: " + box_fail in tail and host == [narrow]
 
     host.clear()
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (False, "host fail"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt, cap=None: (host.append(cmd_), (False, "host fail"))[1])
     ok, tail = testrun._run_tests(cmd, repo)
     assert ok is False and "host fail (host)" in tail and "box: " + box_fail in tail and host == [narrow]
 
     host.clear()
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "1 failed in box"))
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt, cap=None: (False, "1 failed in box"))
     ok, tail = testrun._run_tests(cmd, repo)
     assert ok is False and tail == "1 failed in box" and not host, "a box failure with no named file is not rechecked by a full host suite"
 
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "No module named x"))
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt: (host.append(cmd_), (False, "host fail"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt, cap=None: (False, "No module named x"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd_, wt, cap=None: (host.append(cmd_), (False, "host fail"))[1])
     ok, tail = testrun._run_tests(cmd, repo)
     assert ok is False and tail == "host fail (host)" and host == [cmd]
 
     host.clear()
     check = "python3 -m py_compile x.py && git diff --check main..HEAD"
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt: (False, "compile failed in box"))
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd_, wt, cap=None: (False, "compile failed in box"))
     ok, tail = testrun._run_tests(check, repo)
     assert ok is False and "host fail (host)" in tail and host == [check], "a non-test syntax check keeps the cheap host fallback"
 
@@ -305,7 +305,7 @@ def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
     monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
     monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
     host, box = [], []
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "host pass"))[1])
 
     real_run = testrun.subprocess.run
 
@@ -330,7 +330,7 @@ def test_remote_swarm_suite_pass_fallback_and_confirm(tmp_path, repo, monkeypatc
     assert testrun._run_tests(cmd, repo) == (True, "host pass") and host == [cmd]
 
     host.clear()
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (False, "host fail"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (False, "host fail"))[1])
     fake_run.reply = SimpleNamespace(returncode=1, stdout="FAILED tests/test_x.py::test_x\n1 failed in 0.2s\n", stderr="")
     ok, tail = testrun._run_tests(cmd, repo)
     assert ok is False and "host fail (host); box: 1 failed in 0.2s; FAILED tests/test_x.py::test_x" == tail
@@ -351,7 +351,7 @@ def test_a_busy_box_is_retried_once_before_the_host_fallback(tmp_path, repo, mon
     monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
     monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
     host, box = [], []
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "host pass"))[1])
     replies = [SimpleNamespace(returncode=75, stdout="", stderr="could not get a job user on the box (exit 255), run here or retry\n"),
                SimpleNamespace(returncode=0, stdout="1 passed in 0.1s\n", stderr="")]
 
@@ -452,13 +452,13 @@ def test_ssh_test_box_used_only_for_allowed_repo(tmp_path, repo, monkeypatch):
 
     denied, host = Ssh(False), []
     monkeypatch.setattr(testrun, "_SSH", denied)
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "host pass"))[1])
     assert testrun._run_tests("pytest -q", repo) == (True, "host pass")
     assert denied.calls and all(c[0] == "allowed" for c in denied.calls) and host == ["pytest -q"]
 
     full, host = Ssh(True, slot=False), []
     monkeypatch.setattr(testrun, "_SSH", full)
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt: (host.append(cmd), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "host pass"))[1])
     assert testrun._run_tests("pytest -q", repo) == (True, "host pass")
     assert "take" in full.calls and not any(c[0] == "create" for c in full.calls if isinstance(c, tuple)) and host == ["pytest -q"]
 

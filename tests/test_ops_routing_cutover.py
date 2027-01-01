@@ -79,6 +79,11 @@ def test_routing_read_and_git_cache(tmp_path):
     routing.git_clear_if_write(["git", "-C", str(tmp_path), "commit", "-m", "x"])
     assert routing.git_cached("t", tmp_path, ("status", "--short"), call) == (0, "x") and len(calls) == 2, calls
     assert routing.git_writes(["git", "branch", "-D", "gone"]) and not routing.git_writes(["git", "status"])
+    assert not routing.git_writes(["git", "worktree", "list", "--porcelain"])
+    assert routing.git_writes(["git", "worktree", "add", "-q", "--detach", "wt", "main"])
+    assert not routing.git_writes(["git", "symbolic-ref", "-q", "--short", "HEAD"])
+    assert routing.git_writes(["git", "symbolic-ref", "HEAD", "refs/heads/x"])
+    assert routing.git_writes(["git", "symbolic-ref", "--delete", "refs/heads/x"])
 
 
 @pytest.mark.parametrize("owner, name", [(telemetry_parse, "ROOT"), (telemetry_parse, "time")])

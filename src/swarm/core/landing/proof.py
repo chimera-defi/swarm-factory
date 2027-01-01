@@ -548,30 +548,37 @@ _PASS_REFS = contextvars.ContextVar("swarm_landing_pass_refs", default=None)
 _VIEWS = set()
 
 
+REF_SCAN_PATTERNS = ("refs/heads/", "refs/remotes/", "refs/tags/", "refs/archive/", "refs/swarm-pruned/")
+
+
 class RefPass:
-    """Refs read once per repo (one for-each-ref each) for the life of one landing pass only."""
+    """Refs read once per repo (one namespaced for-each-ref each) for the life of one landing pass only."""
     def __init__(self):
         self._refs, self._arch, self._arch_rows = {}, {}, {}
         self._arch_map, self._arch_sorted, self._arch_pos = {}, {}, {}
         self._arch_cache = {}
         self.neg_pending, self.repo_keys = {}, {}
 
+    def _key(self, repo):
+        """The one object-store key for a checkout, worktree or subdirectory: all of them share this pass's refs read."""
+        return repo_key(repo)
+
     def forget(self, repo):
-        repo, rp = str(repo), os.path.realpath(str(repo))
-        self._refs.pop(repo, None)
-        self._arch.pop(repo, None)
-        self._arch_rows.pop(repo, None)
-        self._arch_map.pop(repo, None)
-        self._arch_sorted.pop(repo, None)
-        self._arch_pos.pop(repo, None)
-        self._arch_cache = {k: v for k, v in self._arch_cache.items() if k[0] not in (repo, rp)}
-        self.repo_keys = {k: v for k, v in self.repo_keys.items() if k not in (repo, rp) and v not in (repo, rp)}
+        names = {str(repo), os.path.realpath(str(repo)), self._key(repo)}
+        for m in (self._refs, self._arch, self._arch_rows, self._arch_map, self._arch_sorted, self._arch_pos):
+            for name in names: m.pop(name, None)
+        self._arch_cache = {k: v for k, v in self._arch_cache.items() if k[0] not in names}
+        self.repo_keys = {k: v for k, v in self.repo_keys.items() if k not in names and v not in names}
+
+    def repo_refs(self, repo):
+        """{ref name: (sha, type)} for one repo, loaded on first use this pass."""
+        return self._load(str(repo))
 
     def _load(self, repo):
-        repo = str(repo)
+        repo = self._key(repo)
         if repo in self._refs:
             return self._refs[repo]
-        rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)%09%(objecttype)")
+        rc, out = _run(repo, "for-each-ref", "--sort=committerdate", "--format=%(refname)%09%(objectname)%09%(objecttype)", *REF_SCAN_PATTERNS)
         if rc != 0:
             self._refs[repo] = None
             return None
@@ -607,18 +614,27 @@ class RefPass:
             return None
         cands = [name] if name.startswith("refs/") else (
             name, "refs/" + name, "refs/tags/" + name, "refs/heads/" + name, "refs/remotes/" + name, "refs/remotes/" + name + "/HEAD")
+        custom = []
         for c in cands:
             got = refs.get(c)
             if not got:
+                if c.startswith("refs/") and not any(c.startswith(p) for p in REF_SCAN_PATTERNS): custom.append(c)
                 continue
             sha, typ = got
             return sha if typ == "commit" else None
+        for c in custom:   # an explicit ref outside the landing namespaces keeps its old meaning
+            rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(objecttype)", c)
+            row = next((l.split("\t") for l in out.splitlines() if l.startswith(c + "\t")), []) if rc == 0 else []
+            if len(row) >= 3:
+                sha, typ = row[1], row[2]
+                refs[c] = (sha, typ)
+                return sha if typ == "commit" else None
         return ""
 
     def archived(self, repo, pattern):
+        repo = self._key(repo)
         if self._load(repo) is None:
             return None
-        repo = str(repo)
         if pattern == "refs/archive/lane/":
             return dict(self._arch.get(repo, {}))
         pats = [pattern] if isinstance(pattern, str) else list(pattern)
@@ -656,6 +672,11 @@ def _pass_rev(repo, ref):
 def _pass_archived(repo, pattern):
     view = _PASS_REFS.get()
     return None if view is None else view.archived(repo, pattern)
+
+
+def pass_view():
+    """The live landing-pass ref view, or None outside one."""
+    return _PASS_REFS.get()
 
 
 def pass_active():
@@ -701,8 +722,12 @@ FORGET_REPO.append(forget_repo)
 
 def lane_tips(repo):
     """{branch name: (full ref, sha)} for every lane, a head first, else its archive ref."""
-    rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/lane/")
-    heads = dict(l.split("\t") for l in out.splitlines() if "\t" in l) if rc == 0 else {}
+    view = _PASS_REFS.get()
+    if view is not None and (refs := view._load(repo)) is not None:
+        heads = {r: s for r, (s, _typ) in refs.items() if r.startswith("refs/heads/lane/")}
+    else:
+        rc, out = _run(repo, "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/lane/")
+        heads = dict(l.split("\t") for l in out.splitlines() if "\t" in l) if rc == 0 else {}
     return {**archived(repo), **{r.removeprefix("refs/heads/"): (r, s) for r, s in heads.items()}}
 
 
@@ -728,8 +753,23 @@ def repo_key(repo):
 def _repo_key_cached(name):
     view = _PASS_REFS.get()
     if view is not None and name in view.repo_keys: return view.repo_keys[name]
-    rc, out = _run(name, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    got = os.path.realpath(out) if rc == 0 and out else os.path.realpath(name)
+    got = ""
+    git_path = pathlib.Path(name) / ".git"
+    if git_path.is_dir():   # a plain checkout: its .git directory is the object store, no git process needed
+        got = os.path.realpath(git_path)
+    else:
+        try:   # a worktree root names its gitdir in .git; commondir there is the shared object store, no git process needed
+            text = git_path.read_text(errors="replace").splitlines()[0]
+            if text.startswith("gitdir:"):
+                gd = pathlib.Path(text.split(":", 1)[1].strip())
+                if not gd.is_absolute(): gd = pathlib.Path(name) / gd
+                common = (gd / "commondir").read_text(errors="replace").strip()
+                got = os.path.realpath(gd / common if common else gd)
+        except (OSError, IndexError):
+            pass
+    if not got:
+        rc, out = _run(name, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        got = os.path.realpath(out) if rc == 0 and out else os.path.realpath(name)
     if view is not None:
         view.repo_keys[name] = got
         view.repo_keys.setdefault(got, got)
@@ -923,13 +963,13 @@ def landed_trio(root, repo, branch, tip, main):
     if key and not got and key in _neg_read(root): return branch, tip, "", ""
     complete = True
     if not got and tip and msha:
-        merges = _merge_parent_map(str(repo), msha)
-        if merges is None: complete = False
-        elif tip in merges: got, how = merges[tip], "merge-parent"
-        if complete and not got:
-            have = _commits_on_result(str(repo), msha)
-            if have is None: complete = False
-            elif tip in have: got, how = tip, "on-main"
+        arc = _run(repo, "merge-base", "--is-ancestor", tip, msha)[0]   # most open lanes are not ancestors: one cheap probe replaces two whole-history scans
+        if arc not in (0, 1): complete = False
+        elif arc == 0:
+            merges = _merge_parent_map(str(repo), msha)
+            if merges is None: complete = False
+            elif tip in merges: got, how = merges[tip], "merge-parent"
+            else: got, how = tip, "on-main"
         if complete and not got:
             c, ok = _copied_result(str(repo), tip, msha)
             if not ok: complete = False

@@ -43,3 +43,38 @@ def test_repo_of_reads_once_across_two_credit_passes(tmp_path, monkeypatch):
     assert T.credit_lands(con, root=root, now=now, briefs=["bar"], cwds={"foo": str(repo)}) == 1
     con.close()
     assert len(calls) == 1, f"lane_tips read {len(calls)} times across two passes"
+
+
+def test_default_branch_in_pass_uses_refs_without_revparse_probes(tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo2")
+    sha = git(repo, "rev-parse", "main").strip()
+    git(repo, "update-ref", "refs/remotes/origin/main", sha)
+    calls = []
+    real = T.rebase.git
+    def spy(cwd, *a):
+        calls.append(a)
+        return real(cwd, *a)
+    monkeypatch.setattr(T.rebase, "git", spy)
+    with lp.ref_pass():
+        assert T._default_branch_in_pass(str(repo)) == T.rebase.default_branch(str(repo)) == "main"
+    assert calls == [("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")], calls
+
+
+def test_repo_landing_reads_merged_lane_refs_only_when_membership_is_asked(tmp_path, monkeypatch):
+    repo = mkrepo(tmp_path / "repo3")
+    git(repo, "branch", "lane/x-swarm", "main")
+    calls = []
+    real = T.rebase.git
+    def spy(cwd, *a):
+        calls.append(a)
+        return real(cwd, *a)
+    monkeypatch.setattr(T.rebase, "git", spy)
+    T._REPO_LANDING.clear()
+    with lp.ref_pass():
+        main, merged, _tips = T._repo_landing(str(repo))
+        assert main == "main"
+        assert not any(a and a[0] == "for-each-ref" for a in calls), calls
+        assert "lane/x-swarm" in merged
+        assert sum(a and a[0] == "for-each-ref" for a in calls) == 1, calls
+        assert "lane/x-swarm" in merged
+        assert sum(a and a[0] == "for-each-ref" for a in calls) == 1, calls

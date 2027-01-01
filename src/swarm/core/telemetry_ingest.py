@@ -881,6 +881,16 @@ def fill_after_lands(con, root=None):
 
 
 def _ingest_recorder(con, sess, tps, lanes, root, db, since, claimed, used, near_rows, remember_near, job_cwd, cx_homes, cx_files, claude_recs, now):
+    tps_seen = set()
+    def ensure_tps(mm):
+        """Read message totals only for sessions a new row claims; the unmatched 72-hour message scan is not input to any row."""
+        missing = [s[0] for s in mm if s[0] not in tps_seen]
+        if not missing: return
+        try:
+            for _p, _m, m in _tp.messages(db, since, sessions=missing, net=False):
+                if m["dur"] and m["out"]: o = tps.setdefault(m["sid"], [0, 0]); o[0] += m["out"]; o[1] += m["dur"]
+        except (sqlite3.Error, OSError): pass
+        tps_seen.update(missing)
     def record(own, st, t, lane, job, e, det, dur, sn, nxt):
         mm = _match_sessions(sess, job, lane, st, t, claimed, nxt)
         if e in _TOKEN_ONLY_EVENTS and not mm and not any((root / "out" / f"{job}.{lane}{suf}").exists() for suf in (".log", ".box.log")): return
@@ -916,6 +926,7 @@ def _ingest_recorder(con, sess, tps, lanes, root, db, since, claimed, used, near
         o = outcome(job, lane, e, det, t, st, sn)
         if _replay_brief(job) is not None and (ra := _replay_ask(con, root, job)): o["ask_id"] = ra
         L = L0 or {}; model = _model_of(det, L)
+        ensure_tps(mm)
         text, cwd, tp = o["text"], o["cwd"], [tps[s[0]] for s in mm if s[0] in tps]
         if cwd: job_cwd.setdefault(job, cwd)
         cl = _tp.claude_job_records(cr, job, st, t, cwd) if _tp.claude_lane(L) and (cr := claude_recs()) else []
@@ -980,8 +991,6 @@ def _ingest_unlocked(now=None, lanes=None, db=None, hours=72):
     sess, tps, since = {}, {}, int((now.timestamp() - hours * 3600) * 1000)
     try:
         sess = _T["read_sessions"](db, since)
-        for _p, _m, m in _tp.messages(db, since, net=False):
-            if m["dur"] and m["out"]: o = tps.setdefault(m["sid"], [0, 0]); o[0] += m["out"]; o[1] += m["dur"]
     except (sqlite3.Error, OSError): pass
     has_claude = any(_tp.claude_lane(l) for l in lanes.values())   # no Claude lane (or a test lane set): never read the transcripts
     cx_homes = cx_files = None

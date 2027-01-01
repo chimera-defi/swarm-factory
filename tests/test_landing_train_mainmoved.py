@@ -12,7 +12,7 @@ from test_landing_train import _branch, _move_main, _train
 def _move_during(monkeypatch, repo, calls, every=False):
     from swarm.core.landing import train
 
-    def run_tests(cmd, wt):
+    def run_tests(cmd, wt, cap=None):
         calls.append(cmd)
         if every or len(calls) == 1:
             _move_main(repo, f"moved{len(calls)}.txt", "moved\n")   # main advances while the branch is being tested
@@ -53,7 +53,7 @@ def test_a_main_moved_branch_is_served_before_an_untried_one_at_budget(swarm_sta
     assert train_state(root, "lane/mv-swarm")["state"] == "main-moved"
     calls.clear()
     from swarm.core.landing import train
-    monkeypatch.setattr(train, "_run_tests", lambda cmd, wt: (calls.append(cmd), (True, ""))[1])   # main holds still now
+    monkeypatch.setattr(train, "_run_tests", lambda cmd, wt, cap=None: (calls.append(cmd), (True, ""))[1])   # main holds still now
     _branch(root, repo, "un", [("un.txt", "y\n")])
     out = M.run_tick(root=root, cfg={**land_cfg(repo), "per_tick": 1}, now=time.time() + 1)
     assert train_state(root, "lane/mv-swarm")["state"] == "merged", out

@@ -129,14 +129,44 @@ def lands_backfill_ts(con, root=None):
 
 _REPO_LANDING = {}   # repo key -> (default branch, lane heads merged into it, lane tips): read once per process, dropped on a git write
 
+def _default_branch_in_pass(cwd):
+    """config.default_branch, using the pass's refs read and running only the symbolic-ref/ancestry git reads the answer really needs."""
+    if not lp.pass_active(): return rebase.default_branch(cwd)
+    ref = rebase.git(cwd, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD") or ""
+    if not ref:
+        ref = next((f"origin/{b}" for b in ("main", "master") if lp._rev(cwd, f"origin/{b}")), "")
+    name = ref.removeprefix("origin/") if ref else ""
+    local = next((b for b in (name, "main", "master") if b and lp._rev(cwd, "refs/heads/" + b)), "")
+    if ref:
+        if local:
+            lsha, rsha = lp._rev(cwd, "refs/heads/" + local), lp._rev(cwd, ref)
+            if lsha != rsha and rebase._g(cwd, "merge-base", "--is-ancestor", local, ref)[0] == 0:
+                return ref
+        else:
+            return ref
+    if local or ref: return local or ref
+    return rebase.git(cwd, "symbolic-ref", "--short", "-q", "HEAD") or "HEAD"
+
+
+class _MergedLanes:
+    """Lazy merged-lane membership for one repo: most unlanded lineages have no branch tip at all, so they never need this scan."""
+    def __init__(self, cwd, main):
+        self.cwd, self.main, self._refs = cwd, main, None
+    def __contains__(self, ref):
+        if self._refs is None:
+            try: self._refs = frozenset((rebase.git(self.cwd, "for-each-ref", f"--merged={self.main}", "--format=%(refname:short)", "refs/heads/lane/") or "").split())
+            except Exception: self._refs = frozenset()
+        return ref in self._refs
+
+
 def _repo_landing(cwd):
     key = lp.repo_key(cwd) if pathlib.Path(cwd).is_dir() else ""
     if not key: return None, frozenset(), {}
     got = _REPO_LANDING.get(key)
     if got is None:
         try:
-            main = rebase.default_branch(cwd)
-            got = (main, frozenset((rebase.git(cwd, "for-each-ref", f"--merged={main}", "--format=%(refname:short)", "refs/heads/lane/") or "").split()), lp.lane_tips(cwd))
+            main = _default_branch_in_pass(cwd)
+            got = (main, _MergedLanes(cwd, main), lp.lane_tips(cwd))
         except Exception: got = (None, frozenset(), {})
         _REPO_LANDING[key] = got
     return got

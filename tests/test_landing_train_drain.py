@@ -53,7 +53,7 @@ def test_two_repos_test_at_the_same_time(swarm_stack, tmp_path, monkeypatch):
     point_root(root, merge_train)
     repos = [mkrepo(tmp_path / n) for n in ("one", "two")]
     both = threading.Barrier(2, timeout=10)   # breaks unless the other repo's test is running too
-    monkeypatch.setattr(merge_train, "_run_tests", lambda cmd, wt: (both.wait(), (True, "ok"))[1])
+    monkeypatch.setattr(merge_train, "_run_tests", lambda cmd, wt, cap=None: (both.wait(), (True, "ok"))[1])
     cfg = {**land_cfg(repos[0]), "parallel_tests": 2}
     cfg["auto"].append(str(repos[1]))
     for repo in repos: _finished(root, repo, "u-" + repo.name, "u.txt", "u\n")
@@ -67,7 +67,7 @@ def test_approved_work_of_two_repos_tests_at_the_same_time(swarm_stack, tmp_path
     point_root(root, merge_train)
     repos = [mkrepo(tmp_path / n) for n in ("one", "two")]
     both = threading.Barrier(2, timeout=10)
-    monkeypatch.setattr(merge_train, "_run_tests", lambda cmd, wt: (both.wait(), (True, "ok"))[1])
+    monkeypatch.setattr(merge_train, "_run_tests", lambda cmd, wt, cap=None: (both.wait(), (True, "ok"))[1])
     cfg = {**land_cfg(repos[0]), "parallel_tests": 2}
     cfg["auto"].append(str(repos[1]))
     for repo in repos:

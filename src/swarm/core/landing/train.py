@@ -16,7 +16,7 @@ from swarm.core.landing.resolve import (_brief_done, _brief_text, _conflict_coun
 from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
 from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
-                                        _tool_env_key, _train_has_lane_commits)
+                                        _limit, _tool_env_key, _train_has_lane_commits)
 from swarm.core.paths import ROOT, fit_id, fit_parts_id, id_name
 from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL
 
@@ -25,6 +25,7 @@ _ROUTING_LOAD = lambda: {}                                  # routing.load
 _ARCHIVE = lambda root, only: None                          # archive.hook
 _TIDY_REAP = lambda repo, branches, root: None              # ops_loop.tidy_reap
 _DB_PATH = lambda root: None                                # telemetry db_path
+MIN_TEST_S = 60   # a branch's test wait is bounded by the pass budget left only when that is at least this many seconds
 
 OPERATIONAL = ("res-", "resb-", "rb-", "rbb-", "req-", "prep-land", "surge-prep-land", "probe-", "split-")   # maintenance branches are inputs to their parent branch, not separately reviewable work
 _FAN_GIT = {}   # the pass git-read cache id handed to the fan workers, whose threads start without it
@@ -473,9 +474,19 @@ class Pass:
         return max(1, int(self.opt("landing.parallel_tests") or 1))
     def _run_test(self, cmd, wt):
         with self.test_slots: return _run_tests(cmd, wt)   # shared across repos and side-by-side branches of one repo
-    def _test(self, cmd, wt):
+    def _test(self, cmd, wt, cap=None):
         with self._unlocked():
-            with self.test_slots: return _run_tests(cmd, wt)
+            with self.test_slots: return _run_tests(cmd, wt, cap)
+    def _test_cap(self, b):
+        """This branch's test wait bound: what is left of the pass budget, when that is under landing.test_timeout_s. None keeps the setting
+        (no budget, budget not binding, or under MIN_TEST_S, which the pass output says)."""
+        if getattr(self, "deadline", None) is None: return None
+        left, limit = int(self.deadline - time.monotonic()), _limit()
+        if left >= limit: return None
+        if left < MIN_TEST_S:
+            self.say(b.name, b.branch, f"test wait not bounded by the pass budget: {max(left, 0)} s left, under {MIN_TEST_S} s; the test setting {limit} s applies")
+            return None
+        return left
     # ---- one branch
     def branch(self, run, item):
         branch, job_tid, _, approved = item
@@ -834,7 +845,12 @@ class Pass:
                 return True
             if not b.approved: self.tested_any = True   # set by a test that runs, not by a branch that needed none
             b.run.passed = []   # off the stack: the rest need their own tests, inside the pass budget
-            ok, tail = self._test(tcmd, wt)
+            cap = self._test_cap(b)
+            ok, tail = self._test(tcmd, wt, cap)
+            if ok is None and cap:   # the pass budget ended this wait: no verdict on the branch, the next pass tests it
+                self.st["branches"][branch] = b.before
+                self.say(b.name, branch, f"waiting (pass budget: test cut at {cap} s; {tail})")
+                return True
             if ok and (git(repo, "rev-parse", train), git(wt, "rev-parse", "HEAD")) != (b.sha, b.sha): ok, tail = False, "the test command moved the train branch: what passed is not what was built (host)"
         b.tag = (f" ({b.rr} rerere-resolved)" if b.rr else "") + (f" ({b.req_note})" if getattr(b, "req_note", "") else "")
         where = dict(rv=b.rvkey, train=train, sha=b.sha, src=b.src, main=b.loc, base=b.sha_main)

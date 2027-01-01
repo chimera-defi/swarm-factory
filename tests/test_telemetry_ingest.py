@@ -145,6 +145,23 @@ def test_stamp_names_the_ledger_ingest_read_not_its_end(tmp_path, monkeypatch):
     assert status.stat().st_mtime > (root / telemetry_ingest.STAMP).stat().st_mtime
 
 
+def test_ingest_does_not_scan_messages_that_no_new_row_claims(tmp_path, monkeypatch):
+    from swarm.core import telemetry_parse as P
+
+    root = build(tmp_path)
+    calls = []
+    real = P.messages
+    def spy(db, since, sessions=None, net=True):
+        calls.append((sessions, net))
+        return real(db, since, sessions=sessions, net=net)
+    monkeypatch.setattr(P, "messages", spy)
+    monkeypatch.setattr(T, "ROOT", root)
+    monkeypatch.setattr(T.routing, "PATH", root / "routing.json")
+    T.ingest(NOW, LANES, db=root / "oc.db")
+    assert not any(sessions is None for sessions, _net in calls), calls
+    assert any(sessions == ["sess1"] and net is False for sessions, net in calls), calls
+
+
 def test_job_run_in_its_own_folder_gets_its_tokens(tmp_path, monkeypatch):
     root = build(tmp_path); own = str(tmp_path / "state" / "nightly")
     st = dt.datetime(2026, 12, 20, 11, 0, tzinfo=dt.timezone.utc)

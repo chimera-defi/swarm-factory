@@ -6,6 +6,55 @@ from swarm import cli
 from swarm.addons import pulse as P
 
 
+def test_verdict_read_windows_reuses_one_landed_head_lookup(tmp_path, monkeypatch):
+    import sqlite3
+    root = tmp_path / "state"; (root / "out").mkdir(parents=True)
+    now = dt.datetime(2027, 1, 1, 12, 0, tzinfo=dt.timezone.utc)
+    con = sqlite3.connect(tmp_path / "t.db")
+    con.execute("CREATE TABLE lands (brief_id TEXT, repo TEXT, merge_sha TEXT, ts TEXT, outcome TEXT)")
+    sha = "a" * 40
+    for brief in ("b1", "b2"):
+        con.execute("INSERT INTO lands VALUES (?,?,?,?,NULL)", (brief, "repo", sha, "2027-01-01T11:00Z"))
+    calls = []
+    def git_spy(repo, *a):
+        calls.append((repo, a)); return []
+    monkeypatch.setattr(P, "_git", git_spy)
+    got = P.verdict_read_windows(root, con, now)
+    assert got["24h"] == (2, 0, 0.0)
+    assert calls == [("repo", ("rev-parse", "--verify", "-q", sha + "^2"))]
+    con.close()
+
+
+def test_compare_lines_reads_the_jobs_window_once_and_keeps_compare_values(tmp_path):
+    import sqlite3
+    con = sqlite3.connect(tmp_path / "t.db")
+    con.execute("""CREATE TABLE jobs (provider_key TEXT, plan_name TEXT, model_key TEXT, lane TEXT, brief_type TEXT, attempt_no INTEGER,
+        fail_cause TEXT, success INTEGER, ok INTEGER, gen_s REAL, speed_basis TEXT, gen_tokens REAL, brief_id TEXT, landed INTEGER, ended TEXT)""")
+    con.execute("CREATE TABLE lane_hist (lane TEXT, ts TEXT, provider_key TEXT, billing TEXT, plan_usd REAL, plan_period TEXT)")
+    con.execute("CREATE TABLE meter (lane TEXT, window TEXT, used_frac REAL, ts TEXT)")
+    rows = [
+        ("p", "p $10/month", "m", "l", "build", 1, None, 1, 1, 4, "msg_net", 100, "b1", 1, "2999-01-01T00:00Z"),
+        ("p", "p $10/month", "m", "l", "build", 2, None, 0, 0, 2, "msg_net", 51, "b2", 0, "2999-01-01T00:00Z"),
+        ("p", "p $10/month", "m", "l", "build", 1, "restart", 0, 0, 1, "msg_net", 99, "b3", 0, "2999-01-01T00:00Z"),
+    ]
+    con.executemany("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.execute("INSERT INTO lane_hist VALUES ('l','2999-01-01T00:00Z','p','plan',10,'month')")
+    con.executemany("INSERT INTO meter VALUES (?,?,?,?)", [
+        ("l", "monthly", .5, "2999-01-01T00:00Z"), ("l", "weekly7d", .25, "2999-01-01T00:00Z"), ("l", "window5h", .1, "2999-01-01T00:00Z")])
+    queries = []
+    con.set_trace_callback(queries.append)
+    got = P.compare_lines(con)
+    assert got == [
+        "-- PLAN USE (cheapest first: briefs 24h/7d | used month/week/short % | fee per success | success % | tok/s | lands 7d) --",
+        "p $10/month: 3/3 | 50/25/10 | 2.3333 | 50 | 25.5 | 1",
+        "-- PROVIDERS 7d (success % (n) | first try % | tok/s (n)) --",
+        "p/m l build: 50 (2) | 100 | 25.5 (3)",
+    ]
+    scans = [q for q in queries if " FROM JOBS" in q.upper() and "provider_key" in q]
+    assert len(scans) == 1, scans
+    con.close()
+
+
 def test_status_snap_duty_writes_the_snapshot_atomically(tmp_path):
     calls = {}
     def put(name, text):

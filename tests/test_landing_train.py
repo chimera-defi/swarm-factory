@@ -330,7 +330,7 @@ def test_a_drop_or_hold_made_while_the_train_tests_stops_the_merge(swarm_stack, 
     before, hold = git(repo, "rev-parse", "main"), []
 
     def while_testing(act):
-        monkeypatch.setattr(train, "_run_tests", lambda cmd, wt: (act(), (True, ""))[1])
+        monkeypatch.setattr(train, "_run_tests", lambda cmd, wt, cap=None: (act(), (True, ""))[1])
 
     monkeypatch.setattr(train, "_ROUTING_LOAD", lambda: {"landing": {"hold": hold}})
     _branch(root, repo, "dr", [("dr.txt", "x\n")])
@@ -378,18 +378,18 @@ def test_a_hung_box_test_frees_the_train_lock(swarm_stack, tmp_path, monkeypatch
     hang, gone = threading.Event(), []
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
     monkeypatch.setattr(sandbox, "run_job", lambda *a, **k: (hang.wait(10), (0, "late", b"", b""))[1])
-    monkeypatch.setattr(testrun, "GRACE_S", 0.1); monkeypatch.setattr(testrun, "_limit", lambda: 0)
+    monkeypatch.setattr(testrun, "GRACE_S", 0.1); monkeypatch.setattr(testrun, "_limit", lambda cap=None: 0)
     monkeypatch.setattr(agent37, "create", lambda job: "box")
     monkeypatch.setattr(agent37, "release", lambda did: None)
     monkeypatch.setattr(agent37, "delete", gone.append)
     try:
-        M.run_tick(root=root, cfg=land_cfg(repo), now=time.time())
+        M.run_tick(root=root, cfg={**land_cfg(repo), "pass_budget_s": 3600}, now=time.time())
     finally:
         hang.set()
     assert train_state(root, "lane/hz-swarm")["state"] == "test-timeout" and gone == ["box"]
     calls = []
     monkeypatch.setattr(sandbox, "run_job", lambda *a, **k: calls.append(1) or (0, "ran", b"", b""))
-    out = M.run_tick(root=root, cfg=land_cfg(repo), now=time.time() + 1)
+    out = M.run_tick(root=root, cfg={**land_cfg(repo), "pass_budget_s": 3600}, now=time.time() + 1)
     assert not calls and "test-timeout on the same main and branch" in out, out
     with open(root / ".train.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -758,7 +758,7 @@ def test_review_hook_stays_unmerged(swarm_stack, tmp_path, monkeypatch):
     ready(root, "build")
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SWARM_CLAUDE_SETTINGS", "~/settings.json")
-    def install_hook(cmd, wt):
+    def install_hook(cmd, wt, cap=None):
         (tmp_path / "settings.json").write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"command": "python3 -I ~/repo/hook.py"}]}]}}))
         return True, ""
 
@@ -1290,8 +1290,8 @@ def test_run_tests_records_a_runner_raise_beside_the_host_verdict(tmp_path, monk
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
     monkeypatch.setattr(testrun.shutil, "which", lambda name: None)
     host = []
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_: (host.append(cmd), (False, "host fail"))[1])
-    def boom(cmd, wt_):
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_, cap=None: (host.append(cmd), (False, "host fail"))[1])
+    def boom(cmd, wt_, cap=None):
         raise RuntimeError("sandbox pool full\nlease lost")
     monkeypatch.setattr(testrun, "_run_tests_sandbox", boom)
     ok, tail = testrun._run_tests("cmd", wt)
@@ -1300,7 +1300,7 @@ def test_run_tests_records_a_runner_raise_beside_the_host_verdict(tmp_path, monk
     assert "sandbox runner failed: RuntimeError: sandbox pool full" in tail and "lease lost" not in tail
     assert host == ["cmd"]
     host.clear()
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_: (host.append(cmd), (True, "host pass"))[1])
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_, cap=None: (host.append(cmd), (True, "host pass"))[1])
     assert testrun._run_tests("cmd", wt) == (True, "host pass") and host == ["cmd"]   # fall back as now
     assert capsys.readouterr().out.count("sandbox runner failed: RuntimeError: sandbox pool full") == 2   # said on a host pass too
 
@@ -1313,8 +1313,8 @@ def test_run_tests_runner_none_tail_keeps_today_behavior(tmp_path, monkeypatch):
     monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
     monkeypatch.setattr(testrun.shutil, "which", lambda name: None)
     host = []
-    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_: host.append(cmd) or (True, "never"))
-    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt_: (None, "box test no progress for 1200 s (not tested)"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt_, cap=None: host.append(cmd) or (True, "never"))
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt_, cap=None: (None, "box test no progress for 1200 s (not tested)"))
     assert testrun._run_tests("cmd", wt) == (None, "box test no progress for 1200 s (not tested)")
     assert not host
 

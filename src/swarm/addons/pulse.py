@@ -8,6 +8,7 @@ import collections
 import sqlite3
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import re
@@ -18,7 +19,6 @@ import time
 from swarm.boxes import providers
 from swarm.core import history as sr
 from swarm.core import release, settings, tools as _tools, telemetry_views as _tv
-
 from swarm.core.landing.restack import _active_holds, _branch_aliases
 from swarm.core.landing.state import json_read as _json_read, json_write as _json_write, read_cache as _read_cache
 
@@ -246,19 +246,26 @@ def _git(repo, *a):
     return r.stdout.split()
 
 
-def _resolve(repo, sha):
+def _resolve(repo, sha, cache=None):
     """A short review-named sha resolved to its full form when the repo is readable, else as named."""
     if not sha or len(sha) >= 40 or not repo: return sha
+    key = (repo, sha)
+    if cache is not None and key in cache: return cache[key]
     got = _git(repo, "rev-parse", "--verify", "-q", sha + "^{commit}")
-    return got[0] if got else sha
+    out = got[0] if got else sha
+    if cache is not None: cache[key] = out
+    return out
 
 
-def _landed_head(repo, sha):
+def _landed_head(repo, sha, cache=None, resolve_cache=None):
     """The commit(s) a landing put on main: the recorded sha itself and, for a two-parent merge, its branch-side parent."""
-    out = {_resolve(repo, sha)} if sha else set()
+    key = (repo, sha)
+    if cache is not None and key in cache: return set(cache[key])
+    out = {_resolve(repo, sha, resolve_cache)} if sha else set()
     if repo and sha:
         ps = _git(repo, "rev-parse", "--verify", "-q", sha + "^2")
         if ps: out.add(ps[0])
+    if cache is not None: cache[key] = frozenset(out)
     return out
 
 
@@ -272,30 +279,33 @@ def verdict_read_windows(root, con, now):
     from swarm.core.paths import job_of
     root = pathlib.Path(root)
     out = {}
+    out_names = _ready.listing(root / "out")
+    states = _ready._log_states(root)   # one consistent snapshot for the whole read: the live ledger can append many times during it
     for label, lo, hi in (("24h", now - dt.timedelta(hours=24), now), ("prior", now - dt.timedelta(hours=48), now - dt.timedelta(hours=24))):
         try:
             rows = con.execute("SELECT brief_id, repo, merge_sha, ts FROM lands WHERE coalesce(outcome,'')='' AND ts>=? AND ts<?",
                                (iso(lo), iso(hi))).fetchall()
         except Exception: return None
         read = 0
+        head_cache, resolve_cache = {}, {}
         for brief, repo, sha, ts in rows:
             at = _land_ts(ts)
             if at is None: continue
-            heads = _landed_head(repo, sha)
+            heads = _landed_head(repo, sha, head_cache, resolve_cache)
             fam = job_of(root, brief)
             newest = None
             for prefix in ("rv", "rv2"):
-                for n, job, _lane in _ready._verdict_logs(prefix, fam, root):
+                for n, job, _lane in _ready._verdict_logs(prefix, fam, root, names=out_names, states=states):
                     f = root / "out" / n
                     try:
                         if f.stat().st_mtime > at: continue
                         v = _ready.parse_verdict(_ready._log_text(f))
                     except OSError: continue
                     if not v: continue
-                    got = _resolve(repo, _ready._reads(root, job))
-                    cand = (os.stat(f).st_mtime_ns, v == "drop", v, got)
+                    cand = (os.stat(f).st_mtime_ns, v == "drop", v, _ready._reads(root, job))
                     if newest is None or cand[:2] > newest[:2]: newest = cand
-            read += bool(newest and newest[2] == "land" and newest[3] and newest[3] in heads)
+            got = _resolve(repo, newest[3], resolve_cache) if newest and newest[2] == "land" and newest[3] else ""
+            read += bool(got and got in heads)
         out[label] = (len(rows), read, 100.0 * read / len(rows) if rows else None)
     return out
 
@@ -383,71 +393,144 @@ def ready_rows(root):
 def ready_count(root):
     """LAND_READY rows whose state column is READY."""
     return len(ready_rows(root))
-def _provider_top_rows(con, top):
-    """The busiest 7-day v_provider rows, aggregated once over jobs in the window (the view ranks every window and key)."""
-    return con.execute(f"""SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM (
-      SELECT coalesce(j.provider_key,'unknown') provider, coalesce(j.plan_name,'unknown') plan, coalesce(j.model_key,'unknown') model,
-        j.lane, coalesce(j.brief_type,'') brief_type, count(*) attempts,
-        count(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END) n,
-        round(100.0*sum(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END)
-              /nullif(count(CASE WHEN {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END),0),1) success_pct,
-        round(100.0*sum(CASE WHEN j.attempt_no=1 AND {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END)
-              /nullif(count(CASE WHEN j.attempt_no=1 AND {_tv.not_restart_sql('j')} THEN coalesce(j.success,j.ok) END),0),1) first_try_success_pct,
-        count(net_tok_s) n_tok_s, round(avg(CASE WHEN rn_tok_s IN ((cnt_tok+1)/2,(cnt_tok+2)/2) THEN net_tok_s END),2) med_tok_s
-      FROM (
-        SELECT j.provider_key, j.plan_name, j.model_key, j.lane, j.brief_type, j.attempt_no, j.fail_cause, j.success, j.ok, j.gen_s, j.speed_basis, j.gen_tokens,
-          CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END net_tok_s,
-          row_number() OVER (PARTITION BY coalesce(j.provider_key,'unknown'), coalesce(j.plan_name,'unknown'), coalesce(j.model_key,'unknown'), j.lane, coalesce(j.brief_type,'')
-            ORDER BY CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END IS NULL,
-                     CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END) rn_tok_s,
-          count(CASE WHEN j.gen_s>0 AND j.speed_basis='msg_net' THEN j.gen_tokens/j.gen_s END)
-            OVER (PARTITION BY coalesce(j.provider_key,'unknown'), coalesce(j.plan_name,'unknown'), coalesce(j.model_key,'unknown'), j.lane, coalesce(j.brief_type,'')) cnt_tok
-        FROM jobs j WHERE j.ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days')
-      ) j GROUP BY provider, plan, model, lane, brief_type
-    ) ORDER BY attempts DESC LIMIT ?""", (top,)).fetchall()
+_RESTART_CAUSES = {"restart", "restart_stopped", "stopped_requeued"}
 
 
-def _plan_use_rows(con):
-    """The v_plan_use rows, aggregating the 7-day jobs once instead of scanning them per correlated subquery."""
-    return con.execute(f"""WITH p AS (SELECT DISTINCT provider_key, plan_usd, plan_period,
-          provider_key||' $'||printf('%g',plan_usd)||'/'||coalesce(plan_period,'month') plan FROM lane_hist h
-          WHERE billing='plan' AND plan_usd>0 AND ts=(SELECT max(ts) FROM lane_hist x WHERE x.lane=h.lane)),
-        pj AS (SELECT provider_key, plan_name,
-          count(DISTINCT CASE WHEN ended>=strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') THEN brief_id END) briefs_24h,
-          count(DISTINCT brief_id) briefs_7d, count(CASE WHEN coalesce(success,ok)=1 THEN 1 END) ok7, sum(landed) lands7
-          FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days') GROUP BY provider_key, plan_name),
-        a AS (SELECT provider, plan, round(100.0*sum(sx)/nullif(count(sx),0),1) success_pct_7d,
-          round(avg(CASE WHEN rn IN ((n+1)/2,(n+2)/2) THEN net_tok_s END),2) med_tok_s_7d FROM (
-          SELECT coalesce(provider_key,'unknown') provider, coalesce(plan_name,'unknown') plan,
-            CASE WHEN {_tv.not_restart_sql()} THEN coalesce(success,ok) END sx,
-            CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END net_tok_s,
-            row_number() OVER (PARTITION BY coalesce(provider_key,'unknown'), coalesce(plan_name,'unknown')
-              ORDER BY CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END IS NULL,
-                       CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END) rn,
-            count(CASE WHEN gen_s>0 AND speed_basis='msg_net' THEN gen_tokens/gen_s END)
-              OVER (PARTITION BY coalesce(provider_key,'unknown'), coalesce(plan_name,'unknown')) n
-          FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days')) GROUP BY provider, plan),
-        tot AS (SELECT count(DISTINCT brief_id) n FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days'))
-      SELECT p.plan, coalesce(pj.briefs_24h,0), coalesce(pj.briefs_7d,0),
-        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('monthly','pass') ORDER BY m.ts DESC LIMIT 1),
-        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('weekly7d') ORDER BY m.ts DESC LIMIT 1),
-        (SELECT round(100*used_frac,1) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan') AND m.window IN ('window5h','rolling5h','session') ORDER BY m.ts DESC LIMIT 1),
-        round((p.plan_usd*7.0/CASE p.plan_period WHEN 'day' THEN 1 WHEN 'week' THEN 7 WHEN 'year' THEN 365 ELSE 30 END)/nullif(pj.ok7,0),4),
-        a.success_pct_7d, a.med_tok_s_7d, pj.lands7,
-        CASE WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan')) IS NULL THEN 'no meter'
-             WHEN (SELECT max(ts) FROM meter m WHERE m.lane IN (SELECT lane FROM lane_hist h WHERE h.provider_key=p.provider_key AND h.billing='plan'))<strftime('%Y-%m-%dT%H:%MZ','now','-24 hours') THEN 'stale >24h' END
-      FROM p LEFT JOIN pj ON pj.provider_key=p.provider_key AND pj.plan_name=p.plan
-      LEFT JOIN a ON a.provider=p.provider_key AND a.plan=p.plan ORDER BY p.plan_usd""").fetchall()
+def _sql_div(a, b):
+    """SQLite numeric division for the integer/real mixes telemetry stores."""
+    return int(a / b) if isinstance(a, int) and isinstance(b, int) else a / b
 
+
+def _sql_round(v, nd):
+    """SQLite round(): half away from zero, always a float."""
+    if v is None: return None
+    m = 10 ** nd
+    return float(math.floor(v * m + 0.5) / m if v >= 0 else -math.floor(-v * m + 0.5) / m)
+
+
+def _sql_median(vals):
+    """The two-row median rule used by the v_provider/v_plan_use window SQL."""
+    vals = sorted(vals)
+    if not vals: return None
+    n = len(vals)
+    take = {(n + 1) // 2, (n + 2) // 2}
+    got = [v for i, v in enumerate(vals, 1) if i in take]
+    return sum(got) / len(got)
+
+
+def _job_window_rows(con):
+    """One 7-day jobs scan for the two compare tables (the window SQL used to scan it once per table)."""
+    return con.execute("""SELECT provider_key, plan_name, model_key, lane, brief_type, attempt_no, fail_cause, success, ok,
+        gen_s, speed_basis, gen_tokens, brief_id, landed, ended
+        FROM jobs WHERE ended>=strftime('%Y-%m-%dT%H:%MZ','now','-7 days')""").fetchall()
+
+
+def _compare_aggregates(rows):
+    """Grouped provider and plan facts from the one scan, preserving the compare SQL's keys, counts and medians."""
+    providers, plans = {}, {}
+    for provider_key, plan_name, model_key, lane, brief_type, attempt_no, fail_cause, success, ok, gen_s, speed_basis, gen_tokens, brief_id, landed, ended in rows:
+        provider, plan, model = ((x if x is not None else "unknown") for x in (provider_key, plan_name, model_key))
+        bt = brief_type if brief_type is not None else ""
+        key = (provider, plan, model, lane, bt)
+        g = providers.setdefault(key, dict(attempts=0, n=0, succ=0, first_n=0, first_succ=0, toks=[]))
+        g["attempts"] += 1
+        sx = success if success is not None else ok
+        real = (fail_cause or "") not in _RESTART_CAUSES
+        if real and sx is not None:
+            g["n"] += 1; g["succ"] += sx
+            if attempt_no == 1: g["first_n"] += 1; g["first_succ"] += sx
+        net = None
+        if gen_s is not None and gen_s > 0 and speed_basis == "msg_net" and gen_tokens is not None:
+            try: net = _sql_div(gen_tokens, gen_s)
+            except (TypeError, ZeroDivisionError): pass
+        if net is not None: g["toks"].append(net)
+        pg = plans.setdefault((provider, plan), dict(n=0, succ=0, toks=[]))
+        if real and sx is not None: pg["n"] += 1; pg["succ"] += sx
+        if net is not None: pg["toks"].append(net)
+    return providers, plans
+
+
+def _provider_top_rows(con, top, rows=None):
+    """The busiest 7-day v_provider rows, aggregated over one jobs scan (the view ranks every window and key)."""
+    providers, _plans = _compare_aggregates(_job_window_rows(con) if rows is None else rows)
+    rows = []
+    for (provider, _plan, model, lane, bt), g in providers.items():
+        med = _sql_median(g["toks"])
+        rows.append((provider, model, lane, bt, g["n"],
+                     _sql_round(100.0 * g["succ"] / g["n"], 1) if g["n"] else None,
+                     _sql_round(100.0 * g["first_succ"] / g["first_n"], 1) if g["first_n"] else None,
+                     _sql_round(med, 2) if med is not None else None, len(g["toks"]), g["attempts"]))
+    rows.sort(key=lambda r: r[-1], reverse=True)
+    return [r[:-1] for r in rows[:top]]
+
+
+def _plan_use_rows(con, rows=None):
+    """The v_plan_use rows from one jobs scan plus small lane_hist/meter reads; NULL means unknown as in the view."""
+    rows7 = _job_window_rows(con) if rows is None else rows
+    _providers, plan_success = _compare_aggregates(rows7)
+    hist = con.execute("SELECT lane, ts, provider_key, billing, plan_usd, plan_period FROM lane_hist").fetchall()
+    latest = {}
+    for lane, ts, _pk, _billing, _usd, _period in hist:
+        if ts and ts > latest.get(lane, ""): latest[lane] = ts
+    plans, seen = [], set()
+    for lane, ts, pk, billing, usd, period in hist:
+        if ts != latest.get(lane) or billing != "plan" or not usd or usd <= 0: continue
+        plan = f"{pk} ${float(usd):g}/{period or 'month'}"
+        key = (pk, usd, period, plan)
+        if key not in seen: seen.add(key); plans.append(dict(provider_key=pk, plan_usd=usd, plan_period=period, plan=plan))
+    since24 = con.execute("SELECT strftime('%Y-%m-%dT%H:%MZ','now','-24 hours')").fetchone()[0]
+    job_stats = {}
+    for provider_key, plan_name, _model, _lane, _bt, _no, _fc, success, ok, _gs, _basis, _gt, brief_id, landed, ended in rows7:
+        key = (provider_key, plan_name)
+        x = job_stats.setdefault(key, dict(b24=set(), b7=set(), ok7=0, lands=0, has_lands=False))
+        if brief_id is not None:
+            x["b7"].add(brief_id)
+            if ended is not None and ended >= since24: x["b24"].add(brief_id)
+        if (success if success is not None else ok) == 1: x["ok7"] += 1
+        if landed is not None: x["lands"] += landed; x["has_lands"] = True
+    meter_lanes = collections.defaultdict(set)
+    for lane, pk in con.execute("SELECT lane, provider_key FROM lane_hist WHERE billing='plan'"):
+        meter_lanes[pk].add(lane)
+    meter_rows = collections.defaultdict(list)
+    for lane, window, used, ts in con.execute("SELECT lane, window, used_frac, ts FROM meter"):
+        meter_rows[lane].append((window, used, ts or ""))
+    def meter_for(pk, windows):
+        best = None
+        for lane in meter_lanes.get(pk, ()):
+            for window, used, ts in meter_rows.get(lane, ()):
+                if window in windows and (best is None or ts > best[1]): best = (used, ts)
+        return _sql_round(100 * best[0], 1) if best and best[0] is not None else None
+    def meter_note(pk):
+        newest = max((ts for lane in meter_lanes.get(pk, ()) for _w, _u, ts in meter_rows.get(lane, ())), default="")
+        if not newest: return "no meter"
+        if newest < since24: return "stale >24h"
+        return None
+    out = []
+    for p in sorted(plans, key=lambda x: x["plan_usd"]):
+        j = job_stats.get((p["provider_key"], p["plan"]))
+        ok7 = j["ok7"] if j else 0
+        days = {"day": 1, "week": 7, "year": 365}.get(p["plan_period"], 30)
+        fee = _sql_round((float(p["plan_usd"]) * 7.0 / days) / ok7, 4) if ok7 else None
+        a = plan_success.get((p["provider_key"], p["plan"]))
+        med = _sql_median(a["toks"]) if a else None
+        out.append((p["plan"], len(j["b24"]) if j else 0, len(j["b7"]) if j else 0,
+                    meter_for(p["provider_key"], ("monthly", "pass")), meter_for(p["provider_key"], ("weekly7d",)),
+                    meter_for(p["provider_key"], ("window5h", "rolling5h", "session")), fee,
+                    _sql_round(100.0 * a["succ"] / a["n"], 1) if a and a["n"] else None,
+                    _sql_round(med, 2) if med is not None else None,
+                    j["lands"] if j and j["has_lands"] else None, meter_note(p["provider_key"])))
+    return out
 
 def compare_lines(con, top=8):
     """Plans cheapest first (v_plan_use), then the busiest v_provider rows of the last 7 days; '-' is unknown, never zero."""
     f = lambda v: "-" if v is None else f"{v:g}" if isinstance(v, float) else str(v)
-    try: plans = _plan_use_rows(con)
+    try: rows7 = _job_window_rows(con)
+    except Exception: rows7 = None
+    try: plans = _plan_use_rows(con, rows7)
     except Exception:
         plans = con.execute("SELECT plan, briefs_24h, briefs_7d, used_month_pct, used_week_pct, used_short_pct, fee_per_success_usd, success_pct_7d, med_tok_s_7d, lands_7d, meter_note FROM v_plan_use").fetchall()
     try:
-        rows = _provider_top_rows(con, top)
+        rows = _provider_top_rows(con, top, rows7)
     except Exception:
         rows = con.execute("SELECT provider, model, lane, brief_type, n, success_pct, first_try_success_pct, med_tok_s, n_tok_s FROM v_provider WHERE win='7d' ORDER BY attempts DESC LIMIT ?", (top,)).fetchall()
     out = ["-- PLAN USE (cheapest first: briefs 24h/7d | used month/week/short % | fee per success | success % | tok/s | lands 7d) --"] if plans else []

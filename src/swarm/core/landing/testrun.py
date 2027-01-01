@@ -5,6 +5,7 @@ import os, pathlib, re, shutil, subprocess, threading, time
 
 from swarm.core import history
 from swarm.core import pools, settings
+from swarm.core.config import GIT_CACHE
 from swarm.core.landing import proof, ready, restack, state as landing_state
 from swarm.core.landing.resolve import _git, _review_branches, _review_refs, _run, _take_review_commits   # the train's git helpers, one copy in the package
 from swarm.core.boxcmd import _uv_pytest, box_cmd
@@ -47,8 +48,13 @@ def _tool_env_key():
     """Changes when a test run's tool dirs change, so a cached test failure from the old PATH is run once more."""
     return ",".join(_tool_dirs())
 
-def _limit():
-    return settings.get("landing.test_timeout_s")
+def _limit(cap=None):
+    limit = settings.get("landing.test_timeout_s")
+    return min(limit, cap) if cap else limit   # cap: what is left of a merge-train pass budget, never above the setting
+
+def _cut(cap):
+    """True when the pass-budget cap is the binding test wait, so a timeout is the budget's cut, not a test verdict."""
+    return bool(cap) and _limit(cap) == cap
 
 def _train_has_lane_commits(repo, main, train, candidate, fork):
     base = fork or _git(repo, "merge-base", main, candidate) or main
@@ -110,13 +116,14 @@ def _box_verdict(rc, text):
     tail = (gap or lines[-1])[-200:] if lines else f"rc={rc}"
     return rc == 0, (tail if rc == 0 else tail + _failed_lines(text))
 
-def _run_tests_ssh(cmd, wt):
+def _run_tests_ssh(cmd, wt, cap=None):
     if not _SSH.take_slot(): raise RuntimeError("ssh box pool full")   # full pool falls through to the next provider
     did = prepared = None
     try:
         branches, prepared = _box_setup(cmd, wt, _SSH); did = _SSH.create("merge-train")   # no repo mirror grant for test runs
-        rc, text, _, _ = _JOB.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", _limit(), backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
-        return _box_verdict(rc, text)
+        rc, text, _, _ = _JOB.run_job(did, "train", str(wt), _box_cmd(cmd, wt), "", _limit(cap), backend=_SSH, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+        ok, tail = _box_verdict(rc, text)
+        return (None if rc == 124 and _cut(cap) else ok), tail
     finally:
         for clean in (lambda: did and _SSH.cleanup(did), lambda: prepared and prepared["snap"].cleanup()):   # a lease is not recorded in the train process, so always clean it up; one failed cleanup does not skip the other
             try: clean()
@@ -130,9 +137,9 @@ def _remote_cmd(wt):
     root_repo = proof.repo_key(wt) == proof.repo_key(ROOT)
     return ["boxrun", "{dir}", "{cmd}"] if root_repo and shutil.which("boxrun") else []
 
-def _run_tests_remote(cmd, wt):
+def _run_tests_remote(cmd, wt, cap=None):
     """landing.remote_tests_cmd: it exits as the test did, 124 on a timeout; 2, 3, 75, 126, 127 and signals mean it could not run the test."""
-    argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in _remote_cmd(wt)], _limit()
+    argv, limit = [str(a).replace("{dir}", str(wt)).replace("{cmd}", _box_cmd(cmd, wt)) for a in _remote_cmd(wt)], _limit(cap)
     try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())   # a full machine falls back to the host
     except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
     lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
@@ -151,19 +158,19 @@ def _run_tests_remote(cmd, wt):
         raise RuntimeError(f"remote tests unavailable (rc {r.returncode}): {why}")
     return False, tail + _failed_lines(r.stderr + r.stdout)
 
-def _run_tests_sandbox(cmd, wt):
+def _run_tests_sandbox(cmd, wt, cap=None):
     did = prepared = None
     try:
         branches, prepared = _box_setup(cmd, wt, _A37); did = _A37.create("merge-train"); box_cmd = _box_cmd(cmd, wt)
         orig_direct, res = _A37.DIRECT, {}
         def _job():
-            try: res["ok"] = _JOB.run_job(did, "train", str(wt), box_cmd, "", _limit(), backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
+            try: res["ok"] = _JOB.run_job(did, "train", str(wt), box_cmd, "", _limit(cap), backend=_A37, branches=branches, include_setup=False, history=bool(branches), collect_patch=False, snapshot=prepared)
             except BaseException as e: res["err"] = e
         try:
             _A37.DIRECT = min(orig_direct, 200_000)
             active = getattr(_A37, "ACTIVE", None)
             if active is not None: active[did] = time.time()
-            t = threading.Thread(target=_job, daemon=True); t.start(); started, stall = time.time(), _limit() + GRACE_S
+            t = threading.Thread(target=_job, daemon=True); t.start(); started, stall = time.time(), _limit(cap) + GRACE_S
             while t.is_alive():
                 t.join(min(0.05, max(0.005, stall / 10)))
                 if not t.is_alive(): break
@@ -186,7 +193,8 @@ def _run_tests_sandbox(cmd, wt):
     except Exception:
         try: _A37.delete(did)
         except Exception as exc: logging.getLogger(__name__).debug("sandbox delete failed: %s", type(exc).__name__)
-    return _box_verdict(rc, text)
+    ok, tail = _box_verdict(rc, text)
+    return (None if rc == 124 and _cut(cap) else ok), tail
 
 def _host_slots():
     """How many landing tests may run on this host at once; boxes run apart, so the lock only ever serialized the fallback."""
@@ -196,11 +204,11 @@ def _host_slots():
         _HOST_SLOTS = threading.Semaphore(max(1, n))
     return _HOST_SLOTS
 
-def _run_tests_host(cmd, wt):
-    limit = _limit()
+def _run_tests_host(cmd, wt, cap=None):
+    limit = _limit(cap)
     try:
         with _host_slots(): r = subprocess.run(cmd, shell=True, cwd=str(wt), capture_output=True, text=True, timeout=limit, env=_tool_env())
-    except subprocess.TimeoutExpired: return False, f"timeout {limit} s"
+    except subprocess.TimeoutExpired: return (None if _cut(cap) else False), f"timeout {limit} s"
     lines = (r.stdout + r.stderr).strip().splitlines()
     tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
     return r.returncode == 0, (tail if r.returncode == 0 else tail + _failed_lines(r.stdout + r.stderr))
@@ -217,20 +225,21 @@ def _box_gap(note):
     result = re.sub(r"^(FAIL|NOT TESTED) `[^`]*`", r"\1", note or "")
     return bool(re.search(r"No module named|No such file or directory|command not found|git <command>|unknown revision|bad revision|Unable to find lockfile", result)) and "(host)" not in result
 
-def _run_tests(cmd, wt):
+def _run_tests(cmd, wt, cap=None):
     start = time.monotonic()
-    ok, tail = _run_tests_where(cmd, wt)
+    ok, tail = _run_tests_where(cmd, wt, cap)
+    GIT_CACHE.clear()   # a test may move refs behind the pass (a commit, a verdict): reads after it must be live, not the pass's cache
     print(f"testrun: {pathlib.Path(wt).name} {time.monotonic() - start:.0f}s {'pass' if ok else 'no answer' if ok is None else 'fail'}", flush=True)   # where a pass's time goes
     return ok, tail
 
-def _run_tests_where(cmd, wt):
+def _run_tests_where(cmd, wt, cap=None):
     box = ""   # a real box failure is kept beside the host's verdict
     confirm = None   # only the failed files are rechecked on the host, never another full suite
     root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), _remote_cmd(wt)
     for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box
         if not enabled: continue
         try:
-            ok, tail = run(cmd, wt)
+            ok, tail = run(cmd, wt, cap)
             if ok is None: return None, tail
             if ok: return ok, tail   # a box failure is confirmed here: boxes fail tests the host passes
             if not _box_gap(tail):
@@ -250,7 +259,7 @@ def _run_tests_where(cmd, wt):
             failed = f"{name} runner failed: {type(e).__name__}: {first}"
             print(f"testrun: {failed}; falling back", flush=True)   # the journal keeps it even when the host tests then pass
             box = f"{box}; {failed}"
-    ok, tail = _run_tests_host(confirm or cmd, wt)
+    ok, tail = _run_tests_host(confirm or cmd, wt, cap)
     if ok and confirm: return ok, f"{tail} (host files){box}"
     return ok, tail if ok else f"{tail} (host){box}"   # the host's word first: callers read how it starts
 

@@ -200,8 +200,8 @@ def _facts(root, repo, main):
     key = (str(root), str(repo), main)
     root = pathlib.Path(root)
     url = _run(repo, "remote", "get-url", "origin")
-    refs = _run(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/archive/")
     closed = root / "pr_closed" / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".json") if url else root / "pr_closed" / "-"
+    refs = _pass_refs_listing(repo)   # one for-each-ref per repo per pass, else the direct read
     stamp = (_file_sig(root / "dropped.tsv"), _run(repo, "rev-parse", main), hashlib.sha1(refs.encode()).hexdigest(), url,
              _file_sig(closed), int(time.time() // CLOSED_S), _file_sig(root / "queue"), _file_sig(root / "taken"))
     got = _CACHE.get(key)
@@ -209,6 +209,25 @@ def _facts(root, repo, main):
     r = Rejections(root, repo, main)
     _CACHE[key] = (r, time.time(), stamp)
     return r
+
+
+def _pass_refs_listing(repo):
+    """refs/heads and refs/archive as 'refname objectname' lines, from the pass's one read per repo when it is active."""
+    try:
+        from swarm.core.landing.proof import pass_view
+    except Exception:
+        pass_view = None
+    view = pass_view() if pass_view is not None else None
+    if view is None:
+        return _run(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/archive/")
+    refs = view.repo_refs(str(repo))
+    if refs is None:
+        return _run(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/archive/")
+    out = []
+    for name, (sha, _typ) in refs.items():
+        if name.startswith("refs/heads/") or name.startswith("refs/archive/"):
+            out.append(f"{name} {sha}")
+    return "\n".join(sorted(out))
 
 
 def rejected(root, repo, branch, main=None, tip=None, ask=False):

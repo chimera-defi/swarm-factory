@@ -102,8 +102,8 @@ def test_a_ref_pass_flushes_negative_proofs_once(tmp_path, monkeypatch):
         assert P.landed_trio(root, repo, "lane/bar-swarm", tip2, "main")[2] == ""
         assert writes == [], writes
     assert len(writes) == 1, writes
-    assert sum("--git-common-dir" in a for a in calls) == 1, calls
-    assert sum("rev-list" in a and "--merges" in a for a in calls) == 1, calls
+    assert sum("--git-common-dir" in a for a in calls) == 0, calls   # a plain checkout's .git directory is its repo key, no git process per call
+    assert sum("rev-list" in a and "--merges" in a for a in calls) == 0, calls   # two unmerged lane tips are answered by one merge-base probe each; no whole-history scan
     neg = json.loads((root / P._NEG_FILE).read_text())
     assert any("\tlane/foo-swarm\t" + tip + "\t" in k for k in neg)
     assert any("\tlane/bar-swarm\t" + tip2 + "\t" in k for k in neg)

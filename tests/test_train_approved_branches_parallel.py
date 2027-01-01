@@ -18,7 +18,7 @@ def test_red_approved_stack_tests_branches_side_by_side_and_merges_green_in_orde
         ready(root, tid)
     lock, active, peak = threading.Lock(), [0], [0]
     free = threading.Event()
-    def fake(cmd, wt):
+    def fake(cmd, wt, cap=None):
         if "probe-" in str(wt):
             with lock:
                 active[0] += 1; peak[0] = max(peak[0], active[0])

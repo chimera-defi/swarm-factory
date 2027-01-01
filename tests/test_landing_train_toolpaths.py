@@ -1,5 +1,6 @@
 """A repo's check sees the per-user tool dirs (forge, bun), and a failure cached before that is run once more."""
 import json
+import subprocess
 import time
 
 from fixtures_land import land_cfg, train_state
@@ -40,7 +41,7 @@ def test_a_test_failed_row_cached_before_the_tool_path_retries_once(swarm_stack,
     monkeypatch.setattr(testrun, "_TOOL_DIRS", (str(tools),))
     _branch(root, repo, "tt", [("t.txt", "t\n")])
     calls = []
-    monkeypatch.setattr(M, "_run_tests", lambda cmd, wt: (calls.append(cmd), (False, "FAIL one (host)"))[1])
+    monkeypatch.setattr(M, "_run_tests", lambda cmd, wt, cap=None: (calls.append(cmd), (False, "FAIL one (host)"))[1])
     now = time.time()
     M.run_tick(root=root, cfg=land_cfg(repo, tests="false"), now=now)
     row = train_state(root, "lane/tt-swarm")
@@ -56,3 +57,15 @@ def test_a_test_failed_row_cached_before_the_tool_path_retries_once(swarm_stack,
     assert len(calls) == tested + 1, "a failure from the old PATH was not run again"
     M.run_tick(root=root, cfg=land_cfg(repo, tests="false"), now=now + 2)
     assert len(calls) == tested + 1, "the retried failure was not cached again"
+
+
+def test_a_host_test_wait_is_bounded_by_the_budget_cap_and_never_above_the_setting(tmp_path, monkeypatch, configure):
+    configure({"landing.test_timeout_s": 1500})
+    seen = []
+    def fake_run(argv, **kw):
+        seen.append(kw["timeout"]); raise subprocess.TimeoutExpired(argv, kw["timeout"])
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    assert testrun._run_tests_host("mytool", tmp_path, 120) == (None, "timeout 120 s"), "a cap-cut timeout is no answer, deferred not cached as test-failed"
+    assert testrun._run_tests_host("mytool", tmp_path) == (False, "timeout 1500 s"), "no cap: the setting, as before"
+    assert testrun._run_tests_host("mytool", tmp_path, 9000) == (False, "timeout 1500 s"), "a cap never lifts the setting"
+    assert seen == [120, 1500, 1500]

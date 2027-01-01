@@ -117,6 +117,13 @@ def fill_after_lands(con, root=None):
         segs.append("\n".join(names))
         cand_bases.append([(_repair_base(n), n) for n in dict.fromkeys(names) if n])
     git_cache, updates = {}, []
+    base_candidates = collections.defaultdict(list)   # repair base -> landing indexes whose names reduce to it
+    merge_subs = set()   # every 10-character substring of a branch/brief/job name: the usual negative merge-sha probe is O(1)
+    for j, (seg, pairs) in enumerate(zip(segs, cand_bases)):
+        for b in {b for b, _n in pairs}: base_candidates[b].append(j)
+        for token in set(seg.splitlines()):
+            if len(token) >= 10:
+                for k in range(len(token) - 9): merge_subs.add(token[k:k + 10])
     for i, l in enumerate(lands):
         aid, brief, ts, merge = asks[i], l["brief_id"], l.get("ts"), l.get("merge_sha") or ""
         vals = {}
@@ -130,13 +137,31 @@ def fill_after_lands(con, root=None):
             base = _repair_base(brief)
             reverted = bool(l.get("reverted_sha") or vals.get("reverted_sha"))
             hit = None
-            for j in range(lo, hi):
-                if lands[j]["brief_id"] == brief: continue
-                seg = segs[j]
-                if (merge and len(merge) >= 4 and (merge in seg or (len(merge) > 10 and merge[:10] in seg))) \
-                        or any(b == base and n != brief for b, n in cand_bases[j]) \
-                        or (reverted and ((aid and asks[j] == aid) or brief in seg)):
-                    hit = j; break
+            if reverted:   # rare: keep the one row-order scan for the three repair evidence kinds together
+                for j in range(lo, hi):
+                    if lands[j]["brief_id"] == brief: continue
+                    seg = segs[j]
+                    if (merge and len(merge) >= 4 and (merge in seg or (len(merge) > 10 and merge[:10] in seg))) \
+                            or any(b == base and n != brief for b, n in cand_bases[j]) \
+                            or (aid and asks[j] == aid) or brief in seg:
+                        hit = j; break
+            else:
+                base_hit = None
+                cands = base_candidates.get(base, ())
+                for j in cands[bisect.bisect_left(cands, lo):]:
+                    if j >= hi: break
+                    if lands[j]["brief_id"] != brief and any(b == base and n != brief for b, n in cand_bases[j]):
+                        base_hit = j; break
+                end = base_hit if base_hit is not None else hi   # merge evidence only wins when it is earlier than the base hit
+                probe = merge[:10] if len(merge) >= 10 else ""
+                maybe_merge = bool(merge and len(merge) >= 4 and (len(merge) < 10 or probe in merge_subs))
+                if maybe_merge:
+                    for j in range(lo, end):
+                        if lands[j]["brief_id"] == brief: continue
+                        seg = segs[j]
+                        if merge in seg or (len(merge) > 10 and probe in seg):
+                            hit = j; break
+                if hit is None: hit = base_hit
             if hit is not None: vals["repaired_brief"], vals["repaired_ts"] = lands[hit]["brief_id"], lands[hit]["ts"]
         if not l.get("asked_again_ts") and ts:
             later = []

@@ -662,8 +662,19 @@ def git_process(repo, *args, config=(), **kwargs):
 
 def git_writes(args):
     """True when this git argv mutates refs or worktrees: the subcommand after git and its options, branch flags included."""
-    cmd, _ = _git_cmd(args)
-    return cmd in _GIT_WRITE_CMDS or cmd == "branch"   # creating one moves refs too: never answered from before it
+    cmd, rest = _git_cmd(args)
+    if cmd == "branch": return True   # creating one moves refs too: never answered from before it
+    if cmd not in _GIT_WRITE_CMDS: return False
+    if cmd == "worktree":
+        sub = next((x for x in rest if not x.startswith("-")), None)
+        if sub is None: return True   # no subcommand named: never answered from before it, as before
+        return sub != "list"   # worktree list (and --porcelain) reads; add/remove/move/lock/unlock/prune/repair mutate
+    if cmd == "symbolic-ref":
+        pos = [x for x in rest if not x.startswith("-") and x != "--"]
+        if "--delete" in rest or "-d" in rest: return True   # -d deletes a ref too: never answered from before it
+        if not pos: return True   # usage error: never answered from before it, as before
+        return len(pos) >= 2   # a read prints one ref's value; a write sets it
+    return True
 
 
 def git_clear_if_write(args):

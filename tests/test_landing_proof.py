@@ -411,6 +411,49 @@ def test_archived_lane_lookup_does_not_scan_every_ref_per_lane(tmp_path, monkeyp
     assert len(calls) <= n, f"{len(calls)} fnmatch calls for {n} lanes"
 
 
+def test_a_ref_pass_shares_one_refs_read_between_worktrees(tmp_path, monkeypatch):
+    """A checkout and its worktree answer refs from the same object store: one for-each-ref serves both in a pass."""
+    repo = mkrepo(tmp_path)
+    git(repo, "branch", "lane/x-swarm", "main")
+    wt = tmp_path / "wt"
+    git(repo, "worktree", "add", "-q", str(wt), "lane/x-swarm")
+    calls, key_calls, real = [], [], P._run
+    def spy(repo_, *a):
+        if a and a[0] == "for-each-ref": calls.append((str(repo_), a))
+        if a[:2] == ("rev-parse", "--path-format=absolute"): key_calls.append(str(repo_))
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    with P.ref_pass():
+        assert P.lane_ref(repo, "lane/x-swarm") == "refs/heads/lane/x-swarm"
+        assert P.lane_ref(wt, "lane/x-swarm") == "refs/heads/lane/x-swarm"
+        assert P.lane_tips(wt)["lane/x-swarm"][0] == "refs/heads/lane/x-swarm"
+    assert len(calls) == 1, f"refs read {len(calls)} times for one object store"
+    assert str(wt) not in key_calls, "a worktree root should resolve its common git dir from .git/commondir without a git process"
+
+
+def test_ref_pass_scans_landing_namespaces_and_keeps_other_ref_meaning(tmp_path, monkeypatch):
+    """The pass need not enumerate refs/pull noise, but a tag or an explicit ref outside the landing namespaces still resolves."""
+    repo = mkrepo(tmp_path)
+    sha = git(repo, "rev-parse", "main")
+    git(repo, "tag", "v1", "main")
+    git(repo, "update-ref", "refs/pull/1/head", sha)
+    calls, real = [], P._run
+    def spy(repo_, *a):
+        if a and a[0] == "for-each-ref": calls.append(a)
+        return real(repo_, *a)
+    monkeypatch.setattr(P, "_run", spy)
+    with P.ref_pass():
+        assert P._rev(repo, "main") == sha
+        assert P._rev(repo, "v1") == sha
+        view = P._PASS_REFS.get()
+        assert "refs/pull/1/head" not in view._refs[P.repo_key(repo)]
+        assert P._rev(repo, "refs/pull/1/head") == sha
+    scans = [a for a in calls if "--sort=committerdate" in a]
+    assert len(scans) == 1
+    assert all(p in scans[0] for p in P.REF_SCAN_PATTERNS)
+    assert "refs/pull/" not in scans[0]
+
+
 def test_holds_reuses_immutable_pair_facts_and_a_new_tip_reproves(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "ROOT", tmp_path / "state")
     repo = mkrepo(tmp_path)
