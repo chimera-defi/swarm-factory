@@ -238,3 +238,19 @@ def test_cycle_orders_legacy_8_digit_and_new_12_digit_stamps_by_time(tmp_path):
     later8.write_text("newer 8\n")
     os.utime(later8, (new_t + 3600, new_t + 3600))
     assert [pid for _, _, pid in L._cycle(root, "repo")] == ["landprep-repo-12312300", "landhost-repo-202701010030", "landprep-repo-01010130"]
+
+
+def test_land_ids_fit_the_id_pattern_for_a_repo_name_with_uppercase(tmp_path, monkeypatch):
+    from swarm import cli as sw
+    repo, root = mkrepo(tmp_path / "Waterfront"), tmp_path / "swarm"
+    (root / "queue").mkdir(parents=True)
+    git(repo, "remote", "add", "origin", "https://github.com/someone/else.git")
+    monkeypatch.setattr(L.config, "load", lambda *a, **k: {"landing": {"pr_only": [str(repo)]}, "repos": {}})
+    now = time.time()
+    table = [{"repo": str(repo), "name": repo.name, "wait": [{"info": "lane/w-swarm", "at": now - 8 * 3600}],
+              "oldest": now - 8 * 3600, "since_h": None, "discarded": 0}]
+    made = []
+    add = lambda bid, text: ((root / "queue" / f"{bid}.md").write_text(text), made.append(bid), True)[-1]
+    assert L.owners(root, table, {str(repo): "main"}, now, add)
+    assert made and all(not sw.id_err(b) for b in made), made
+    assert all("waterfront" in b and "Waterfront" not in b for b in made), made

@@ -3,7 +3,7 @@ import collections, contextlib, datetime as dt, functools, os, pathlib, re, shut
 from swarm.core import telemetry as T
 from swarm.core.landing import archive, branch as land_branch, proof as lp, ready
 from swarm.core.landing.restack import _covers
-from swarm.core.paths import ROOT
+from swarm.core.paths import ROOT, _fit_core, id_name
 from swarm.addons import reports as RPT
 from swarm.core import brief as brief_core, config, history, settings
 from swarm.core.landing import state as landing_state
@@ -422,7 +422,7 @@ def owners(root, table, mains, now, add):
             if not (need := [u for u in r["wait"] if now - (u["at"] or 0) >= CODE_MERGE_H * 3600 or not _clean_merge(r["repo"], main, u["info"])]): continue
             r = {**r, "wait": need}
         if os.path.realpath(r["repo"]) in active: continue
-        name = re.sub(r"[^\w.-]", "-", r["name"]); old = list((root / "done").glob(f"{HOST}-{name}-[0-9]*.md")) + list((root / "done").glob(f"land-{name}-[0-9]*.md"))
+        name = id_name(r["name"]); name = _fit_core(name, 59) if len(name) > 59 else name; old = list((root / "done").glob(f"{HOST}-{name}-[0-9]*.md")) + list((root / "done").glob(f"land-{name}-[0-9]*.md"))
         if any(now - p.stat().st_mtime < STALL_H * 3600 and (not urgent or all(f"- {u['info']} " in p.read_text(errors="replace") for u in r["wait"])) for p in old): continue   # the same tested list is not handed out twice in STALL_H
         url = git(r["repo"], "remote", "get-url", "origin") or ""
         if "/scratchpad/" in r["repo"] or not urgent and not url and r["since_h"] is None: continue   # a session's throwaway, or a job directory that has no landing at all

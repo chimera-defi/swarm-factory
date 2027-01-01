@@ -91,6 +91,57 @@ def test_renamed_copy_of_dropped_rejected_work_stops(swarm_stack, tmp_path):
     assert ok.returncode != 0 and "is rejected work" in ok.stderr + ok.stdout, ok.stderr + ok.stdout
 
 
+def test_rejection_facts_are_not_reread_when_inputs_stand(tmp_path, monkeypatch):
+    import swarm.core.landing.reject as R
+
+    repo = mkrepo(tmp_path / "repo")
+    root = tmp_path / "root"
+    root.mkdir()
+    make_branch(repo, "x", [("x.txt", "x\n")])
+    real, calls = R.Rejections, []
+
+    def counting(*args):
+        calls.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(R, "Rejections", counting)
+    R._CACHE.clear()
+    R.rejected(root, str(repo), "lane/x-swarm")
+    R.rejected(root, str(repo), "lane/x-swarm")
+    assert len(calls) == 1
+    git(repo, "branch", "lane/new-swarm", "lane/x-swarm")
+    R.rejected(root, str(repo), "lane/x-swarm")
+    assert len(calls) == 2
+
+
+def test_rejected_drop_content_ids_are_read_side_by_side(tmp_path, monkeypatch):
+    import threading
+    import time
+    import swarm.core.landing.reject as R
+
+    repo = mkrepo(tmp_path / "repo")
+    root = tmp_path / "root"
+    root.mkdir()
+    names = []
+    for tid in ("x0", "x1", "x2", "x3"):
+        names.append(make_branch(repo, tid, [(f"{tid}.txt", tid + "\n")]))
+    (root / "dropped.tsv").write_text("".join(f"{b}\trejected:off-brief\t\n" for b in names))
+    lock, active, peak = threading.Lock(), [0], [0]
+
+    def fake_branch_ids(repo_, main, tip):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        with lock:
+            active[0] -= 1
+        return frozenset()
+
+    monkeypatch.setattr(R, "branch_ids", fake_branch_ids)
+    R.Rejections(root, str(repo), "main")
+    assert peak[0] >= 2
+
+
 def test_requeued_rejected_work_may_land(swarm_stack, tmp_path):
     import pathlib
     from conftest import point_root

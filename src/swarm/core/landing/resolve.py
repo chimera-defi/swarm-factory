@@ -20,8 +20,7 @@ def _run(repo, *a, timeout=900):
 
 def _git(repo, *a):
     """Use the train identity and keep combined output on success."""
-    rc, out = _run(repo, *a)
-    return out if rc == 0 else ""
+    return landing_state.git_str(repo, *a, timeout=900, config=_CFG, combine=True)
 
 def _mergiraf_exe():
     """Verified mergiraf command (quoted if off PATH), or "" when missing or its checksum is not one of landing.mergiraf_sha256 (none listed: any)."""

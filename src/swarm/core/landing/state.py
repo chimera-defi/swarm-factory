@@ -17,6 +17,7 @@ __all__ = [
     "archive_branch",
     "branch_family",
     "git_output",
+    "git_str",
     "git_text",
     "is_blocked_undo",
     "json_read",
@@ -183,6 +184,17 @@ def git_text(repo_dir, *args, timeout=None, errors=None, config=(), failure=""):
     if done is None or done.returncode != 0: return failure
     out = done.stdout.decode(errors="replace") if isinstance(done.stdout, bytes) else done.stdout
     return out.strip()
+
+
+def git_str(repo_dir, *args, timeout=None, errors=None, config=(), failure="", combine=False):
+    """The one landing git read helper: stripped stdout on success, else failure (None tells failure from empty).
+
+    combine keeps stderr too (run_rc); failure=None is for callers that distinguish a failed command from no output."""
+    if combine:
+        rc, out = run_rc(repo_dir, *args, timeout=900 if timeout is None else timeout, config=config)
+        return out if rc == 0 else failure
+    rc, out = git_output(repo_dir, *args, timeout=timeout, errors=errors, config=config)
+    return out if rc == 0 else failure
 
 
 def run_rc(repo_dir, *args, timeout=900, config=(), unavailable="git unavailable or timed out"):

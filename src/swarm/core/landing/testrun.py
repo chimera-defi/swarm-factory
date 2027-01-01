@@ -399,9 +399,12 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
         solo = build(meta, cumulative=False)
         if not solo: return [], {}
         results = side_by_side([(h, c) for _, h, c, _ in solo])
-        green = [(b, t, r) for (b, h, c, (t, r)), (ok, _) in zip(solo, results) if ok is True]
+        green = [(b, h, t, r) for (b, h, c, (t, r)), (ok, _) in zip(solo, results) if ok is True]
         if not green: return [], {}
-        combined = build(green)
+        if len(green) == 1:
+            b, h, _, _ = green[0]
+            return [b], {_git(repo, "rev-parse", f"{h}^{{tree}}"): True}
+        combined = build([(b, t, r) for b, h, t, r in green])
         if not combined: return [], {}
         def trees(sl, last):
             lt = _git(repo, "rev-parse", f"{last}^{{tree}}")
@@ -411,7 +414,7 @@ def _batch_green(root, repo, wt, main, st, ready, limit, tests, name, deadline, 
             return [b for b, _, _, _ in combined], trees(combined, combined[-1][1])
         if ok is None: return [], {}
         red[:] = _red_files(tail)
-        good, bad, n = 0, len(combined), len(combined) // 2
+        good, bad, n = 1, len(combined), (1 + len(combined)) // 2
         while bad - good > 1 and time.monotonic() < deadline:
             ok2, tail2 = test_against(combined, n)
             if ok2 is None: break

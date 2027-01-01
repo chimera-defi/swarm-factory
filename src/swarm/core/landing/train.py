@@ -16,7 +16,7 @@ from swarm.core.landing import state as landing_state
 from swarm.core.landing.state import REPORT_FILE, is_blocked_undo, requested_files
 from swarm.core.landing.testrun import (_batch_green, _box_gap, _dedupe_requirements, _dirty_tracked, _main_worktree, _candidate, _refresh_tested, _run_tests, _sandbox_drain, _tests_for,
                                         _tool_env_key, _train_has_lane_commits)
-from swarm.core.paths import ROOT, fit_id, fit_parts_id
+from swarm.core.paths import ROOT, fit_id, fit_parts_id, id_name
 from swarm.core.config import _PASS_GIT_ID, _PASS_GIT_TTL
 
 # Set by swarm.app; each default keeps this module importable and testable on its own.
@@ -913,10 +913,16 @@ class Pass:
         cmd = " && ".join(dict.fromkeys(p.tcmd for p in run.pending))
         ok = False
         if not _worktree(run.repo, run.wt, run.base_ref):
-            try:
-                ok = self._test(cmd, run.wt)[0] is True
-            finally:
-                _g(run.wt, "checkout", "-q", "--detach", run.base_ref)   # free main so the main worktree can fast-forward
+            # the merges main never got are the stack's already-tested prefix: their trees were probed green, so their own tree passes without another full run
+            trees = [git(run.repo, "rev-parse", f"{p.merged}^{{tree}}") for p in run.pending]
+            if trees and all(run.green.get(t) is True for t in trees):
+                ok = True
+                _g(run.wt, "checkout", "-q", "--detach", run.base_ref)
+            else:
+                try:
+                    ok = self._test(cmd, run.wt)[0] is True
+                finally:
+                    _g(run.wt, "checkout", "-q", "--detach", run.base_ref)   # free main so the main worktree can fast-forward
         if ok and not any(self._stopped(p) for p in run.pending) and git(run.repo, "rev-parse", run.main) == run.pending[0].sha_main and not self._move_main(run, run.base_ref):
             self._landed(run)
         else: self.unstack(run)
@@ -995,6 +1001,7 @@ class Pass:
         self._pr_step(repo, name, dflt, upstream, b)
 
     def _pr_open(self, repo, name, dflt, upstream, elig, batches):
+        name = id_name(name)
         root, st = self.root, self.st
         branches = sorted({it[0] for it in elig}, key=lambda br: int(git(repo, "log", "-1", "--format=%ct", br) or 0) or 0)
         seq = st["pr_seq"] = st.get("pr_seq", 0) + 1

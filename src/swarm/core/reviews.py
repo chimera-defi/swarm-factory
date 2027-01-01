@@ -9,7 +9,7 @@ import functools, hashlib, json, os, pathlib, re, subprocess, time
 from swarm.core import brief as _brief, derived as _derived
 from swarm.core import history as _history, config as _config, settings
 from swarm.core.landing import state as _landing_state
-from swarm.core.paths import fit_id, json_save, review_starts, review_stem_matches
+from swarm.core.paths import fit_id, id_name, json_save, review_starts, review_stem_matches
 from swarm.core.privacy import host_literals
 
 _run = None   # the runner module, set by configure: this module may not import it
@@ -520,7 +520,7 @@ def resolver_target(tid, repo, body=""):
     target = _run.requeue_target(tid)
     if not target:
         return ""
-    prefix = f"{pathlib.Path(repo).name}-" if repo else ""
+    prefix = f"{id_name(pathlib.Path(repo).name)}-" if repo else ""
     if tid.startswith(("rb-", "rbb-")) and prefix and target.startswith(prefix):
         alt = target.removeprefix(prefix)
         if alt and not _run.lp.lane_ref(repo, f"lane/{target}-swarm"):

@@ -8,7 +8,7 @@ from swarm.boxes.hamster import git
 from swarm.core import brief as _brief, config, derived as _derived, history, secrets, settings, telemetry_parse as _tp, telemetry_views as _tv
 from swarm.core import paths as _paths
 from swarm.core.landing import proof
-from swarm.core.paths import ROOT as _ROOT   # private: ops_loop forwards this module, and a public ROOT would shadow its own
+from swarm.core.paths import ROOT as _ROOT, id_name   # private: ops_loop forwards this module, and a public ROOT would shadow its own
 
 
 # ---- intake file
@@ -936,7 +936,7 @@ def hamster_reviews(seen, root, lane):
                 if p.exists():
                     try: src = p.read_text(errors="replace"); break
                     except OSError: pass
-            stem = f"hamster-rv-{pathlib.Path(repo).name}-{sha[:8]}"
+            stem = f"hamster-rv-{id_name(pathlib.Path(repo).name)}-{sha[:8]}"
             text = _derived.mark_derived(root, stem, history.with_by(body, f"hamster_feed:{history.brief_owner(tid, src)}"), config.load())
             if "privacy: private" in text[:400]: text = text.replace(f"lane: {lane}\n", "lane: any\n", 1)   # a private review must not pin itself onto a public-only lane
             yield f"rev:{sha}", stem, text

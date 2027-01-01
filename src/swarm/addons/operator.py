@@ -15,7 +15,7 @@ from swarm.core.config import default_branch
 from swarm.core.landing.state import read_cache as _read_cache
 from swarm.core import config, secrets, settings, telemetry, telemetry_parse as _tp
 from swarm.core.brief import parse_headers
-from swarm.core.paths import fit_id
+from swarm.core.paths import fit_id, id_name
 
 def _conf(env):
     """The loaded config; {} when it is unreadable, which leaves every optional duty off."""
@@ -146,7 +146,7 @@ def deps_brief(st, *, env):
         update, tests = ("uv lock --upgrade", "uv run pytest") if lock == "uv.lock" else ("npm update (lock file only, no new majors)", "npm test")
         landing = (conf.get("landing") or {}).get("tests")
         tests = settings.get("ops.deps_tests", conf) or (landing.get(name) if isinstance(landing, dict) else landing) or tests
-        bid = f"deps-{name}-{time.strftime('%m%d')}"
+        bid = f"deps-{id_name(name)}-{time.strftime('%m%d')}"
         if env.add_brief(bid, f"cwd: {repo}\nlane: any\nDependency refresh: {update}, then {tests}. Commit the lock file only, and only if tests pass as on the base commit.\nLast line: REPORT: sha, packages changed, test result.\n"):
             st["deps"][name] = time.time(); return bid
     return "none due"
@@ -161,7 +161,7 @@ def deps_merge(st, *, env):
     out = []
     for name, seen_at in list(st.get("deps", {}).items()):
         if name not in repos: continue
-        repo, branch = env.WS / name, f"lane/deps-{name}-{time.strftime('%m%d', time.localtime(seen_at))}-swarm"
+        repo, branch = env.WS / name, f"lane/deps-{id_name(name)}-{time.strftime('%m%d', time.localtime(seen_at))}-swarm"
         files = set(env.git(repo, "diff", "--name-only", f"origin/HEAD...{branch}").split())
         if not files or not files <= env.LOCKS or env.DRY: continue
         state = run("gh", "pr", "view", branch, "--json", "state", "-q", ".state", cwd=repo)[1]

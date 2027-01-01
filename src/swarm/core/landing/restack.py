@@ -10,7 +10,7 @@ import os, pathlib, re, tempfile, time
 from swarm.core import config
 from swarm.core.config import _origin_default, default_branch
 from swarm.core.landing import proof, state as landing_state
-from swarm.core.paths import CHAIN, ROOT, review_stem_matches
+from swarm.core.paths import CHAIN, ROOT, id_name, review_stem_matches
 
 OPEN = re.compile(r"^lane/(?!rv-|rv2-|rb-|rbb-|res-|resb-|req-|train-|land-).+-swarm$")
 
@@ -20,8 +20,7 @@ def _g(d, *a, timeout=600):
 
 
 def git(d, *a):
-    rc, out = _g(d, *a)
-    return out if rc == 0 else ""
+    return landing_state.git_str(d, *a, timeout=600, config=("user.name=swarm-rebase", "user.email=swarm@localhost"))
 
 
 def _ref_value(repo, ref):
@@ -272,7 +271,7 @@ def _active_holds(entries, now):
 
 def _resolution_branch(repo, branch, main, root, branches):
     """Resolver output for lane/<tid>-swarm: lane/<tid>-rs (new convention), or an existing rb-/res- branch not still running."""
-    name = pathlib.Path(repo).name
+    name = id_name(pathlib.Path(repo).name)
     t = tid(branch); ct = landing_state.norm_tid(t)
     ts = list(dict.fromkeys((t, ct)))
     cands = [f"lane/{t}-rs", f"lane/rb-{name}-{t}-swarm", f"lane/rb-{t}-swarm", f"lane/rb-{name}-{t}-rs", f"lane/res-{t}-swarm"]

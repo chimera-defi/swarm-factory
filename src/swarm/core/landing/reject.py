@@ -1,7 +1,7 @@
 """Rejected work the lander must never pick up again: a branch whose PR was closed unmerged, whose merge was reverted,
 whose job was dropped rejected:<reason>, or whose content matches any of those under a new branch name. A rejection stands
 until someone re-queues the work: a queued or running continuation of the rejected job family clears it."""
-import functools, hashlib, json, os, pathlib, re, subprocess, time
+import concurrent.futures, functools, hashlib, json, os, pathlib, re, subprocess, time
 
 from swarm.core import history as _history
 from swarm.core.paths import json_load, json_save
@@ -11,6 +11,14 @@ _REVERT_MSG = re.compile(r"(?m)^This reverts commit ([0-9a-f]{40})\b")
 _CONT_SUF = re.compile(r"(-cont|-retry|-rq\d*|-again\d*)+$")
 GH = "gh"
 CLOSED_S = 1800   # the merge itself still asks about its one branch
+REJECT_ID_WORKERS = 4
+
+
+def _parallel(jobs):
+    jobs = list(jobs)
+    if len(jobs) < 2: return [job() for job in jobs]
+    with concurrent.futures.ThreadPoolExecutor(min(REJECT_ID_WORKERS, len(jobs))) as pool:
+        return list(pool.map(lambda job: job(), jobs))
 
 
 def _run(repo, *a, timeout=60):
@@ -106,13 +114,15 @@ class Rejections:
             if not c or not c[0].strip() or c[0].strip() == "-": continue
             kind, _t = _history.parse_why(c[1] if len(c) > 1 else "")
             newest[c[0].strip()] = (kind, c[1] if len(c) > 1 else "")   # later rows append: the newest record decides
+        jobs = []
         for name, (kind, why) in newest.items():
             if kind != "rejected": continue
             self.drop[name] = why
             for ref in (name if name.startswith("refs/") else f"refs/heads/{name}", f"refs/archive/{name.removeprefix('refs/heads/')}"):
                 if tip := self.refs.get(ref):
-                    self.drop_ids |= branch_ids(self.repo, self.main, tip)
+                    jobs.append(lambda tip=tip: branch_ids(self.repo, self.main, tip))
                     break
+        for ids in _parallel(jobs): self.drop_ids |= ids
 
     def _reverts(self):
         rc, text = _state.git_output(self.repo, "log", self.main, "--format=%H%x1f%B%x1e", timeout=300)
@@ -134,20 +144,24 @@ class Rejections:
                 if len(parts) >= 3 and parts[0] in self.reverts:
                     tips.update(parts[2:]); forks[parts[0]] = parts[1]
         self.reverts |= tips
+        jobs = []
         for line in (text2 or "").splitlines():
             parts = line.split()
             if len(parts) >= 3 and parts[0] in forks:
                 for tip in parts[2:]:
-                    if tip: self.revert_ids |= log_ids(self.repo, forks[parts[0]], tip) | whole_ids(self.repo, forks[parts[0]], tip)
+                    if tip: jobs.append(lambda fork=forks[parts[0]], tip=tip: log_ids(self.repo, fork, tip) | whole_ids(self.repo, fork, tip))
         for sha in list(self.reverts):
             if _proof._rev(self.repo, sha + "^") and not _proof._rev(self.repo, sha + "^2"):
-                self.revert_ids |= log_ids(self.repo, sha + "^", sha) | _ids(_run(self.repo, "diff", sha + "^", sha, timeout=120))
+                jobs.append(lambda sha=sha: log_ids(self.repo, sha + "^", sha) | _ids(_run(self.repo, "diff", sha + "^", sha, timeout=120)))
+        for ids in _parallel(jobs): self.revert_ids |= ids
 
     def closed_pr_ids(self, but=""):
         """Content of the branches whose PR was closed; not that of `but` itself, whose own PR state already decided."""
         if self.closed_ids is None:
             tips = {n: self.refs.get(f"refs/heads/{n}") for n in self.closed - {self.main.split("/")[-1], "main", "master"}}
-            self.closed_ids = {n: branch_ids(self.repo, self.main, tip) for n, tip in tips.items() if tip}
+            items = sorted((n, tip) for n, tip in tips.items() if tip)
+            jobs = [lambda tip=tip: branch_ids(self.repo, self.main, tip) for _, tip in items]
+            self.closed_ids = dict(zip((n for n, _ in items), _parallel(jobs)))
         return frozenset().union(*(ids for n, ids in self.closed_ids.items() if n != but))
 
     def drop_why(self, branch):
@@ -171,16 +185,27 @@ class Rejections:
         return False
 
 
-_CACHE = {}   # (root, repo, main) -> (Rejections, read time, dropped.tsv time and main's commit)
+_CACHE = {}   # (root, repo, main) -> (Rejections, read time, input fingerprint)
+
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return 0
 
 
 def _facts(root, repo, main):
     key = (str(root), str(repo), main)
-    try: drops = os.stat(pathlib.Path(root) / "dropped.tsv").st_mtime_ns
-    except OSError: drops = 0
-    stamp = (drops, _run(repo, "rev-parse", main))
+    root = pathlib.Path(root)
+    url = _run(repo, "remote", "get-url", "origin")
+    refs = _run(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/archive/")
+    closed = root / "pr_closed" / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".json") if url else root / "pr_closed" / "-"
+    stamp = (_file_sig(root / "dropped.tsv"), _run(repo, "rev-parse", main), hashlib.sha1(refs.encode()).hexdigest(), url,
+             _file_sig(closed), int(time.time() // CLOSED_S), _file_sig(root / "queue"), _file_sig(root / "taken"))
     got = _CACHE.get(key)
-    if got and got[2] == stamp and time.time() - got[1] < 120: return got[0]
+    if got and got[2] == stamp: return got[0]
     r = Rejections(root, repo, main)
     _CACHE[key] = (r, time.time(), stamp)
     return r

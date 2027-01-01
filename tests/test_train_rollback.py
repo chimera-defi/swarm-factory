@@ -1,5 +1,5 @@
 """The merge train never puts main back to an older state (a rewritten branch did, 12-23: 104 files)."""
-import pathlib, subprocess, sys
+import pathlib, subprocess, sys, time
 
 import pytest
 
@@ -194,6 +194,55 @@ def test_red_member_of_a_stack_costs_one_full_run_per_probe_not_per_file(tmp_pat
                                            {"repo": "python -m pytest tests -q"}, "repo", time.monotonic() + 60)
     assert branches == ["lane/b1-swarm", "lane/b2-swarm"]
     assert calls.count("full") == 2 and calls.count("narrow") == 2, calls
+
+
+def test_one_green_member_of_a_red_stack_is_not_tested_twice(tmp_path, repo):
+    """The red-stack scan already ran the only green member's own tree: the one-member combined stack uses that verdict."""
+    import time
+
+    ready_items = []
+    for name in ("good", "bad"):
+        git(repo, "checkout", "-qb", f"lane/{name}-swarm", "main")
+        commit(repo, name, **({"bad.txt": "x"} if name == "bad" else {"good.txt": name}))
+        ready_items.append((f"lane/{name}-swarm", name, "", ""))
+    git(repo, "checkout", "-q", "main")
+    calls = []
+
+    def fake_run_tests(cmd, worktree):
+        calls.append(cmd)
+        return (not (pathlib.Path(worktree) / "bad.txt").exists()), ""
+
+    st = {"branches": {}, "stack_max": {}}
+    branches, trees = testrun._batch_green(tmp_path, str(repo), tmp_path / "batch-wt", "main", st, ready_items, 4,
+                                           {"repo": "python -m pytest tests -q"}, "repo", time.monotonic() + 60,
+                                           run_tests=fake_run_tests, workers=2)
+    assert branches == ["lane/good-swarm"]
+    assert list(trees.values()) == [True]
+    assert len(calls) == 3, calls
+
+
+def test_a_red_interaction_bisect_starts_from_the_solo_green_prefix(tmp_path, repo):
+    import time
+
+    ready_items = []
+    for name in ("one", "two", "three"):
+        git(repo, "checkout", "-qb", f"lane/{name}-swarm", "main")
+        commit(repo, name, **{f"{name}.txt": name})
+        ready_items.append((f"lane/{name}-swarm", name, "", ""))
+    git(repo, "checkout", "-q", "main")
+    calls = []
+
+    def fake_run_tests(cmd, worktree):
+        calls.append(cmd)
+        files = {p.name for p in pathlib.Path(worktree).glob("*.txt")}
+        return (not {"two.txt", "three.txt"} <= files), ""
+
+    st = {"branches": {}, "stack_max": {}}
+    branches, trees = testrun._batch_green(tmp_path, str(repo), tmp_path / "batch-wt", "main", st, ready_items, 4,
+                                           {"repo": "python -m pytest tests -q"}, "repo", time.monotonic() + 60,
+                                           run_tests=fake_run_tests, workers=2)
+    assert branches == ["lane/one-swarm", "lane/two-swarm"]
+    assert len(calls) == 6, calls
 
 
 def test_trailer_rewrite_keeps_both_parents_of_a_merge(repo):
@@ -431,3 +480,30 @@ def test_trailer_rewrite_carries_the_lane_and_model_trailer_onto_every_commit(re
 def test_a_test_run_on_a_box_never_takes_the_config_along(tmp_path):
     """It names servers, keys and private repos, and the suite makes its own from the example."""
     assert testrun._box_cmd("python3 -m pytest -q", tmp_path) == f"{testrun._uv_pytest(tmp_path)} -q"
+
+
+def test_settle_skips_the_full_run_when_the_prefix_trees_are_already_green(tmp_path, repo, monkeypatch):
+    import types as _types
+    git(repo, "checkout", "-qb", "lane/x-swarm")
+    commit(repo, "x", xx="x")
+    git(repo, "checkout", "-q", "main")
+    tree = git(repo, "rev-parse", "lane/x-swarm^{tree}")
+    main_sha = git(repo, "rev-parse", "main")
+    merged = git(repo, "rev-parse", "lane/x-swarm")
+    wt = tmp_path / "work" / "train-repo"
+    git(repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+    p = M.Pass(tmp_path, {"auto": [str(repo)], "tests": {"repo": "true"}}, time.time())
+    p.st["branches"] = {}
+    calls = []
+    p._test = lambda cmd, w: (calls.append(cmd), (True, ""))[1]
+    p._move_main = lambda run, new: "no"
+    pend = _types.SimpleNamespace(branch="lane/x-swarm", candidate="lane/x-swarm", source="lane/x-swarm", tid="x",
+                                  merged=merged, sha_main=main_sha, tcmd="true", item=None, repo=str(repo), main="main", train=merged)
+    run = _types.SimpleNamespace(repo=str(repo), wt=wt, base_ref="main", main="main", green={tree: True},
+                                pending=[pend], approved=[pend.item], count=1, passed=[], conflicts=set())
+    p.settle(run)
+    assert not calls, calls
+    run2 = _types.SimpleNamespace(repo=str(repo), wt=wt, base_ref="main", main="main", green={},
+                                  pending=[pend], approved=[pend.item], count=1, passed=[], conflicts=set())
+    p.settle(run2)
+    assert calls == ["true"], calls

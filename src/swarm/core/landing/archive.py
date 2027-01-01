@@ -55,8 +55,7 @@ def _fresh():
 
 def _git(repo, *a):
     """stdout, or None when git failed (rebase.git answers '' for both)."""
-    rc, out = landing_state.git_output(repo, *a, timeout=60, errors="replace")
-    return out if rc == 0 else None
+    return landing_state.git_str(repo, *a, timeout=60, errors="replace", failure=None)
 
 
 # ---- the apply memo: identical read-only git answers repeat inside one repo's archive pass ----

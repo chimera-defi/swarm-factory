@@ -1,8 +1,8 @@
 """List swarm branches with commits ahead of the default branch and their review verdicts (repo, branch, ahead, v1, v2, READY, warning)."""
-import bisect, concurrent.futures, functools, os, pathlib, re, time
+import bisect, concurrent.futures, contextvars, functools, os, pathlib, re, time
 from swarm.core import brief as _brief, config, history, reviews as _rv, telemetry_parse as _tp
 from swarm.core.landing import proof as lp, restack, review as landing_review, state as landing_state, reject as _rej
-from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
+from swarm.core.paths import CODE, ROOT, fit_id, fit_parts_id, id_name, job_of, review_starts, review_stem_matches   # noqa: F401  (callers read CODE here)
 
 _TIDY_REAP = None   # ops_loop.tidy_reap, set by swarm.app
 _CONFLICT_REBASE = None   # (root, repo, br, base, tid, bid, warn, fork, owner) -> queues the one rebase brief; set by swarm.app, ready may not import the train modules
@@ -39,7 +39,7 @@ def wants_fix(text):
     val, line = review_outcome(text)
     return val == "drop" and not re.search(r"(?i)\b(?:drop|reject\w*)\b", line)   # anything else that is not a land asks for work
 def git(d, *a):
-    return landing_state.git_text(d, *a)
+    return landing_state.git_str(d, *a)
 OK_END = ("ok", "reviewed")   # a job that ended cleanly; a log from any other end (oom, fail, stopped, ...) is not a verdict
 _STATES = {}   # status ledger path -> (mtime, size, states): verdict() runs once per branch and the ledger has 40k rows
 def _log_states(root):
@@ -466,7 +466,7 @@ def _rows(repos=(), skip_no_code=True):
             rc, _ = landing_state.merge_tree(repo, base, br, messages=False)
             if rc == 1:
                 ready, warn = "CONFLICT", f"conflicts with {base}"
-                bid = fit_parts_id("rb-", pathlib.Path(repo).name, restack.tid(br))
+                bid = fit_parts_id("rb-", id_name(pathlib.Path(repo).name), restack.tid(br))
                 if not rebase_spent(ROOT, br) and _CONFLICT_REBASE is not None:
                     owner = history.brief_owner(tid, landing_state.brief_text(ROOT, tid))
                     fork = git(repo, "merge-base", base, br)
@@ -529,11 +529,11 @@ def rv_land_candidates(root, repos, out_names, *, kept_only=False):
     rows, dropped = [], dropped_branches(root)
     tstates = train_states(root)
     skip = config.unowned()
-    for repo in repos:
+    def repo_rows(repo):
         rp = str(repo)
-        if os.path.basename(os.path.realpath(rp)) in skip: continue
+        if os.path.basename(os.path.realpath(rp)) in skip: return []
         base = base_of(rp)
-        if not git(rp, "rev-parse", "--verify", "-q", base): continue
+        if not git(rp, "rev-parse", "--verify", "-q", base): return []
         names = [n for n in landing_state.git_output(rp, "for-each-ref", "--format=%(refname:short)", "refs/heads/lane/rv*")[1].split()
                  if n.startswith(("lane/rv-", "lane/rv2-"))]
         def row(br):
@@ -556,6 +556,21 @@ def rv_land_candidates(root, repos, out_names, *, kept_only=False):
             ahead = landing_state.git_output(rp, "rev-list", "--count", f"{base}..{br}")[1] or "?"
             return (pathlib.Path(rp).name, br, ahead, verdict("rv", vtid, root, out_names), verdict("rv2", vtid, root, out_names),
                     "" if warning else "READY", warning, rp, target)
+        if not names: return []
+        if len(names) == 1: return [r for r in [row(names[0])] if r]
+        ctx = contextvars.copy_context()
+        def row_in_pass(br):
+            return ctx.copy().run(row, br)
         with concurrent.futures.ThreadPoolExecutor(RV_ROW_WORKERS) as pool:   # each branch's checks are git subprocesses: they wait on the host, not on each other
-            rows.extend(r for r in pool.map(row, names) if r)
+            return [r for r in pool.map(row_in_pass, names) if r]
+    repos = list(repos)
+    if len(repos) == 1:
+        parts = [repo_rows(repos[0])]
+    else:
+        ctx = contextvars.copy_context()
+        def repo_in_pass(repo):
+            return ctx.copy().run(repo_rows, repo)
+        with concurrent.futures.ThreadPoolExecutor(min(RV_ROW_WORKERS, len(repos))) as pool:
+            parts = list(pool.map(repo_in_pass, repos))
+    for part in parts: rows.extend(part)
     return rows

@@ -14,6 +14,11 @@ A **brief** (a text file with a short header) enters the **queue**. The **alloca
 - **Git worktrees.** Each job gets a separate checkout so workers can edit the same repo concurrently. Our runner finds the prior branch for retries.
 - **Docker or rootless Podman.** Our local box provider starts a disposable container with resource limits. It transfers files without mounting host folders.
 
+## Dependencies
+- The runtime needs Python 3.12+ and the standard library only: `pyproject.toml` lists no runtime dependencies.
+- Git, systemd, Docker or rootless Podman, and the configured agent CLIs are external programs the runner calls, not Python packages.
+- Development and tests use `pytest` and `pytest-xdist` from the `dev` dependency group, pinned in `uv.lock`.
+
 ## Rules
 1. The CLI imports add-ons, core and `adapters/probe.py`. Core imports neither adapters nor add-ons: `app.py` tells `core/tools.py` which folders hold tool adapters, and core asks `tools.of(lane)` for what a tool can do. An adapter imports only core tools, settings, config, quota, secrets and paths, and the client of its own service in `boxes/`.
 2. An import inside a function counts like any other. It is not a way around rule 1.
@@ -111,7 +116,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/tmp_scan.py | inspect temporary entries and open paths for tidy | `open_paths, inspect_entry` | - |
 | core/runner.py | the queue runner (`swarm run`): start, watch and finish jobs; the helpers still at the top of the repository arrive through `wire()` | `wire(), main()` | core/brief, core/flat, core/config, core/settings, core/quota, core/privacy, core/history, core/prompt, core/release, core/pools, core/reviews, core/gates, core/claim, core/worktree, core/execute, core/worker, boxes/pins, boxes/offload, boxes/group, core/jobproc |
 | core/landing/__init__.py | package root of landing | `archive_branch, is_blocked_undo, load_undo_blocklist, sibling_branches` | core/landing/state |
-| core/landing/state.py | git reads, undo blocklist, non-destructive archival, sibling closure, brief-requested files | `load_undo_blocklist, is_blocked_undo, archive_branch, sibling_branches, requested_files, input_file_warnings` | core/brief, core/config |
+| core/landing/state.py | git reads, undo blocklist, non-destructive archival, sibling closure, brief-requested files | `load_undo_blocklist, is_blocked_undo, archive_branch, sibling_branches, requested_files, input_file_warnings, git_str` | core/brief, core/config |
 | core/landing/proof.py | is this work on main | `landed(repo, ref), record()` | core/paths, core/config, core/state, core/history, core/landing/state, core/settings |
 | core/landing/ready.py | which branches may land, and why not | `candidates(repo)` | core/paths, core/config, core/state, core/history, core/queue, core/brief, core/landing/state, core/landing/review, core/landing/proof, core/landing/restack, core/landing/reject, core/telemetry_parse, core/reviews |
 | core/landing/restack.py | move a branch onto a new base, in code | `restack(repo, branch)` | core/paths, core/config, core/state, core/landing/state, core/landing/proof |

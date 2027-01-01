@@ -28,6 +28,13 @@ def _fit_core(core, budget):
     return f"{head}-{digest}"[:budget].rstrip("-") or digest[:budget]
 
 
+def id_name(name, fallback="repo"):
+    """A repo/checkout name as an id core: lowercase, [a-z0-9._-] only, single separators, no edge separators."""
+    s = re.sub(r"[^a-z0-9._-]+", "-", str(name or "").lower())
+    s = re.sub(r"([._-])\1+", r"\1", s).strip("._-")
+    return s or fallback
+
+
 def fit_id(prefix, core, suffix=""):
     """prefix+core+suffix inside cli.py's ID_RE (81 chars, no '--'): an id that already fits is unchanged; a long one keeps the prefix and suffix other code reads, with a stable short hash of the full core in the middle."""
     core = str(core or "x")

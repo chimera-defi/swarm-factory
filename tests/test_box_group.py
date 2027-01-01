@@ -135,6 +135,43 @@ def test_two_same_project_review_briefs_share_one_box_setup(swarm_stack, tmp_pat
     assert (st.root / "out" / "rv-beta.free.log").exists()
 
 
+def test_two_same_project_resolver_briefs_share_one_box_setup(swarm_stack, tmp_path, monkeypatch):
+    """Conflict resolvers (res-/resb-/rb-/rbb- ids) of one repo share one box setup like builds, each closing its own resolve."""
+    st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
+                     sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 3})
+    r = st.load("run")
+    worker = st.load("swarm.core.worker")
+    from swarm.boxes import agent37, job
+
+    repo = mkrepo(tmp_path / "repo")
+    put_brief(st.root / "queue", "res-alpha", repo, "Resolve conflicts MARKALPHA.", extra="review: none\npri: 7\n", age=120)
+    put_brief(st.root / "queue", "resb-beta", repo, "Resolve conflicts MARKBETA.", extra="review: none\npri: 7\n", age=110)
+
+    boots = {"n": 0}
+    real_boot = job._boot
+
+    def counting_boot(*a, **kw):
+        boots["n"] += 1
+        return real_boot(*a, **kw)
+
+    def opencode_cmd(model, prompt, **kw):
+        if "MARKALPHA" in prompt: return "echo alpha > alpha.txt; echo VERDICT: land"
+        if "MARKBETA" in prompt: return "echo beta > beta.txt; echo VERDICT: land"
+        return "echo unrecognised brief >&2; exit 9"
+
+    monkeypatch.setattr(job, "_boot", counting_boot)
+    _fake_group_box(monkeypatch, r, worker, agent37, opencode_cmd)
+
+    state, detail = _drive(st, r, worker, "res-alpha")
+
+    assert state == "ok", (state, detail)
+    assert boots["n"] == 1, "one box setup served both resolver briefs"
+    assert (st.root / "done" / "res-alpha.md").exists() and (st.root / "done" / "resb-beta.md").exists()
+    assert (st.root / "out" / "resb-beta.free.log").exists()
+    assert git(repo, "show", "lane/res-alpha-swarm:alpha.txt") == "alpha\n"
+    assert git(repo, "show", "lane/resb-beta-swarm:beta.txt") == "beta\n"
+
+
 def test_two_same_project_briefs_share_one_box_setup_and_both_finish(swarm_stack, tmp_path, monkeypatch):
     st = swarm_stack({"free": lane()}, agent37={"pool_max": 1},
                      sandbox={"provider": ["agent37"], "run_timeout_s": 60, "group_max": 2})

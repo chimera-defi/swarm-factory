@@ -49,3 +49,5 @@ The pass also turns on git's `rerere` in the repos it handles, and may add merge
 ## Releases
 
 The runner does not run from your working copy. `swarm deploy` builds a release under `releases/`, smoke-tests it, and points `current` at it.
+
+Releases live only under `releases/`; swarm creates no git tags. To mark a version, tag the commit yourself (`git tag vX.Y`) and deploy that commit by sha with `swarm deploy SHA` when you want to pin it.

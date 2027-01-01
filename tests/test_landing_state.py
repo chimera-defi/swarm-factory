@@ -159,3 +159,17 @@ def test_reused_id_drop_keeps_old_done(tmp_path):
     (root / "STATUS.tsv").write_text("2026-12-21T19:50Z\t-\trb-repoB-nr\tdropped\tlanded:8e0c596e7dcdb9b4be9f396a9a8e3c2dd3a13d7b\n")
     assert M._dropped_landed(root, "rb-repoB-nr") and M._dropped_landed(root, "rb-repoB-nr-abc123")
     assert not M._dropped_landed(root, "rb-repoB-other")
+
+
+def test_git_str_is_the_shared_landing_git_read(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "a.txt").write_text("a\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    assert state.git_str(repo, "rev-parse", "--abbrev-ref", "HEAD") == "main"
+    assert state.git_str(repo, "rev-parse", "--verify", "-q", "missing") == ""
+    assert state.git_str(repo, "rev-parse", "--verify", "-q", "missing", failure=None) is None
+    assert state.git_str(repo, "rev-parse", "--verify", "-q", "missing", combine=True) == ""
+    assert state.git_str(repo, "rev-parse", "--abbrev-ref", "HEAD", combine=True) == "main"

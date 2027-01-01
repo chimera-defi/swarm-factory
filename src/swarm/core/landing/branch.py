@@ -20,8 +20,7 @@ def _g(d, *a, timeout=900):
     return landing_state.run_rc(d, *a, timeout=timeout, config=("user.name=swarm-train", "user.email=swarm@localhost"))
 
 def git(d, *a):
-    rc, out = _g(d, *a)
-    return out if rc == 0 else ""
+    return landing_state.git_str(d, *a, timeout=900, config=("user.name=swarm-train", "user.email=swarm@localhost"))
 
 def _state(root):
     d = landing_state.json_read(root / "train.json", {})

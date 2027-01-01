@@ -4,7 +4,7 @@ Run from ops_loop after restack or `swarm groom [--dry-run]`; idempotent and saf
 import hashlib, os, pathlib, re, sqlite3, statistics, time
 from swarm.core import brief as _cbrief
 from swarm.core import config, history, reviews, settings
-from swarm.core.paths import CHAIN, ROOT, fit_id
+from swarm.core.paths import CHAIN, ROOT, fit_id, id_name
 from swarm.core.landing import proof as lp
 from swarm.core.landing import restack
 from swarm.core.landing import state as lstate
@@ -90,7 +90,7 @@ def _successor_branch(cwd, branch):
     """A resolver/successor ref that carries lane/<tid>-swarm's work when the original ref is gone."""
     if not branch.startswith("lane/") or not branch.endswith("-swarm"):
         return ""
-    tid, repo, refs = branch[len("lane/") : -len("-swarm")], pathlib.Path(str(cwd)).name, lp.lane_tips(cwd)
+    tid, repo, refs = branch[len("lane/") : -len("-swarm")], id_name(pathlib.Path(str(cwd)).name), lp.lane_tips(cwd)
     ct = lstate.norm_tid(tid)
     cands = [f"lane/{tid}-rs", f"lane/rb-{repo}-{tid}-swarm", f"lane/rb-{tid}-swarm", f"lane/rb-{repo}-{tid}-rs", f"lane/res-{tid}-swarm"]
     if ct != tid:
@@ -642,7 +642,7 @@ class _Groom:
             items.sort(key=lambda x: (-_prio(x[0], self.rm), _mtime(x[0]), x[0].name))
             for c in _small_chunks(items, self.sw):
                 ids = [p.stem for p, _t, _h, _b in c]
-                bid = fit_id("merged-sw-", f"{pathlib.Path(c[0][2].get('cwd', '')).name}-{hashlib.sha1(','.join(sorted(ids)).encode()).hexdigest()[:6]}")
+                bid = fit_id("merged-sw-", f"{id_name(pathlib.Path(c[0][2].get('cwd', '')).name)}-{hashlib.sha1(','.join(sorted(ids)).encode()).hexdigest()[:6]}")
                 if self.has(bid):
                     continue
                 if self.dry:
@@ -812,7 +812,7 @@ class _Groom:
                         self.row("rvb-batch", bid, f"pending auto: would merge {', '.join(x[0].stem for x in c)} superseded-by:{bid}")
 
     def new_id(self, prefix, cwd, paths):
-        return fit_id(f"{prefix}-", f"{pathlib.Path(cwd).name}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}")
+        return fit_id(f"{prefix}-", f"{id_name(pathlib.Path(cwd).name)}-{hashlib.sha1(','.join(sorted(p.stem for p in paths)).encode()).hexdigest()[:6]}")
 
     def fill(self):
         kind = _HOOKS["fill"]().KIND

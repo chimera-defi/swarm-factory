@@ -27,7 +27,7 @@ def group_key(cwd, body="", opts=None, tid=""):
 
 
 def _risky(tid):
-    return str(tid or "").startswith(("rb-", "rbb-", "res-", "resb-", "split-", "hamster-rv")) or kind_prefix(tid, "land") or kind_prefix(tid, "solo")
+    return str(tid or "").startswith(("split-", "hamster-rv")) or kind_prefix(tid, "land") or kind_prefix(tid, "solo")
 
 
 def _entry(f):
