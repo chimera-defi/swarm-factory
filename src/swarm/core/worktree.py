@@ -43,6 +43,40 @@ def branch_worktree(top, branch):
         lines = block.splitlines()
         wt = next((l.removeprefix("worktree ") for l in lines if l.startswith("worktree ")), "")
         if wt and want in lines: return pathlib.Path(wt)
+def release_finished_worktree(top, path, branch):
+    """Remove a job's worktree after it ends when the tree is clean and its HEAD is on branch; branch and commits stay.
+    Returns True when removed; dirty, detached or unbranched work stays on disk."""
+    if not path or not branch or not owns_worktree(path): return False
+    p = pathlib.Path(path)
+    if not p.is_dir() or p.is_symlink(): return False
+    status = _git(path, "status", "--porcelain")
+    if status is None or status != "": return False
+    head = (_git(path, "rev-parse", "HEAD") or "").strip()
+    ref = f"refs/heads/{branch}"
+    if not head or _git(top, "rev-parse", "--verify", "-q", ref) is None: return False
+    if _git(top, "merge-base", "--is-ancestor", head, ref) is None: return False
+    if not _only_build_ignored(str(p)): return False
+    if _run.git(top, "worktree", "remove", str(p)) is not None: return True
+    # the tree is confirmed clean above: --force only clears ignored build dirs (.venv, caches) or submodule dirs
+    return _run.git(top, "worktree", "remove", "--force", str(p)) is not None
+def _only_build_ignored(path):
+    """True when every ignored path in the clean worktree is a regenerable build dir; an ignored result file (reports/*.md) stays."""
+    from swarm.core import clean
+    st = _git(path, "status", "--porcelain", "--ignored=traditional")
+    if st is None: st = _git(path, "status", "--porcelain", "--ignored")
+    if st is None: return False
+    for line in st.splitlines():
+        if not line.startswith("!! "): continue
+        e = line[3:].strip().rstrip("/"); parts = e.split("/"); regen = False
+        for i, part in enumerate(parts):
+            if part not in clean.REGEN: continue
+            dp = os.path.join(path, *parts[:i + 1])
+            if not os.path.isdir(dp) or os.path.islink(dp) or os.path.realpath(dp) != dp: continue
+            need = clean.MARK.get(part, ())
+            if not need or any(os.path.isfile(os.path.join(dp, m)) and not os.path.islink(os.path.join(dp, m)) for m in need):
+                regen = True; break
+        if not regen: return False
+    return True
 def owns_worktree(path):
     """True when path is a swarm-managed worktree under WORK (not the live checkout or another owner's worktree)."""
     try: rp, rw = pathlib.Path(path).resolve(), _run.WORK.resolve()

@@ -176,6 +176,40 @@ def migrate_status(con: sqlite3.Connection, root) -> int:
     return inserted
 
 
+_STATUS_COUNTS = {}   # ledger path -> (ino, size, line count, ends with newline, tail): appends count only the new bytes
+_STATUS_TAIL = 64
+
+
+def _status_line_count(path):
+    """Line count of the status ledger, extended from the appended bytes instead of re-reading the whole file per append."""
+    try: st = os.stat(path)
+    except OSError: _STATUS_COUNTS.pop(str(path), None); return 0
+    key = str(path); ent = _STATUS_COUNTS.get(key)
+    with open(path, "rb") as fh:
+        if ent and ent[0] == st.st_ino and st.st_size >= ent[1]:
+            ino, size0, count0, ends0, tail0 = ent
+            if not tail0:
+                if st.st_size == size0: return count0
+            else:
+                fh.seek(size0 - len(tail0)); probe = fh.read(len(tail0))
+                if probe == tail0:
+                    if st.st_size == size0: return count0
+                    fh.seek(size0); data = fh.read()
+                    added = data.count(b"\n")
+                    count = count0 + added - (0 if ends0 or not added else 1)
+                    tail = (tail0 + data)[-_STATUS_TAIL:]
+                    _STATUS_COUNTS[key] = (ino, size0 + len(data), count, data.endswith(b"\n") if data else ends0, tail)
+                    return count
+        fh.seek(0)
+        count, tail = 0, b""
+        while chunk := fh.read(1 << 20):
+            count += chunk.count(b"\n"); tail = (tail + chunk)[-_STATUS_TAIL:]
+        ends = tail.endswith(b"\n")
+        if st.st_size and not ends: count += 1
+        if len(_STATUS_COUNTS) >= 64: _STATUS_COUNTS.pop(next(iter(_STATUS_COUNTS)))
+        _STATUS_COUNTS[key] = (st.st_ino, st.st_size, count, ends, tail)
+        return count
+
 def append_status(root, line: str) -> str:
     """Record one STATUS line in the store, then append the same line to status ledger."""
     root = pathlib.Path(root)
@@ -187,7 +221,7 @@ def append_status(root, line: str) -> str:
     with open(path, "a", encoding="utf-8") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
-            index = len(path.read_text(encoding="utf-8", errors="replace").splitlines()) if path.exists() else 0
+            index = _status_line_count(path)
             con = _thread_store(root)
             if not con.execute(
                     "SELECT 1 FROM job_events WHERE kind IN ('status','baseline.status') LIMIT 1"

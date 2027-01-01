@@ -420,8 +420,11 @@ def close_job(lane, task, state, detail="-", log="-", start=None, end=None, *, r
     if receipt and start is not None: _run._emit_receipt(lane, task, receipt_result or result, _run.scrub(str(receipt_detail if receipt_detail is not None else (why or detail))), start, end, log)
     if task_state is not False: _run._task_end(lane, task, task_state if task_state is not None else result, task_detail if task_detail is not None else (why or detail), t0, end)
     if clean_empty and not why and clean_empty.startswith(("no-change", "branches=")) and (tree := task.get("tree")) and _run.owns_worktree(tree[1]) and pathlib.Path(tree[1]).exists() \
-            and not _run.git(tree[1], "status", "--porcelain") and _run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") == "0":
+            and getattr(_run, "_only_build_ignored", lambda p: True)(tree[1]) and not _run.git(tree[1], "status", "--porcelain") and _run.git(tree[1], "rev-list", "--count", f"{tree[3]}..HEAD") == "0":
         _run.git(tree[0], "worktree", "remove", str(tree[1])); _run.git(tree[0], "branch", "-d", tree[2])
+    if (tree := task.get("tree")) and not task.get("kept") and not task.get("_preflight_gate"):
+        release = getattr(_run, "release_finished_worktree", None)
+        if release: release(tree[0], tree[1], tree[2])
     if before_move: before_move()
     if move_to is not None: _run.move(task["file"], move_to)
     _record_states(task)

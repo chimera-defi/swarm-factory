@@ -110,7 +110,7 @@ Code lives in `src/swarm/` (the `swarm` file at the root is a few lines that cal
 | core/gates.py | is an ok job's output good enough, and did a build job really change nothing | `configure, output_gate, accept, requeue_once, build_noop` | core/boxcmd, core/brief, core/config, core/history, core/reviews, core/settings, core/telemetry_parse, core/landing/state, core/paths |
 | core/prompt.py | the text a job is given | `build(brief, lane)` | core/paths, core/config, core/settings, core/state, core/brief |
 | core/claim.py | queue choice: normalize, park, take, and the block reasons show reports | `configure, take, queued_block, blocked_detail, overlapping_taken` | core/brief, core/config, core/derived, core/history, core/landing/state, core/pools, core/settings, core/tools, core/paths |
-| core/worktree.py | one job's checkout: make, save, clean | `configure, worktree, prior_branch, review_rebase, stray_marker` | core/pools, core/landing/state |
+| core/worktree.py | one job's checkout: make, save, clean | `configure, worktree, prior_branch, review_rebase, stray_marker` | core/clean, core/pools, core/landing/state |
 | core/clean.py | removing merged/clean worktrees, scratch files, and old out logs | `tidy, tidy_reap, tidy_repos` | core/paths, core/config, core/settings, core/state, core/history, core/idle, core/tmp_scan, core/landing/proof |
 | core/idle.py | tidy outside the swarm folders: idle temp entries, session scratchpads, the second machine | `targets, inspect, sweep, box` | core/tmp_scan, core/landing/state |
 | core/tmp_scan.py | inspect temporary entries and open paths for tidy | `open_paths, inspect_entry` | - |

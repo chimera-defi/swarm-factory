@@ -622,12 +622,56 @@ def skip_reason(tid, cwd, body, fresh=True, commit=""):
         if len(_SKIP) > 4000: _SKIP.clear()
         _SKIP[key] = why; return why
     with _run.lp.ref_pass(): return _skip_reason(tid, cwd, body, commit)
+_SKIP_REFS = {}   # cwd -> (default ref, ref-file stats, revs): the key's git answer, re-asked only when a ref moved
+
+
+def _git_link(path):
+    """The git dir behind a checkout or linked worktree path, following a .git file; None when unreadable."""
+    g = pathlib.Path(str(path)) / ".git"
+    try:
+        if g.is_file(): return pathlib.Path(os.path.abspath(str(g.parent / g.read_text(errors="replace").split(":", 1)[1].strip())))
+    except (OSError, IndexError): return None
+    return g if g.exists() else None
+
+
+def _ref_stats(cwd, repo, ref):
+    common = _git_link(repo) or (pathlib.Path(str(repo)) / ".git")
+    wd = _git_link(cwd) or common
+    paths = [common / "HEAD", wd / "HEAD", common / "packed-refs", common / "refs/remotes/origin/HEAD",
+             common / "refs/heads/main", common / "refs/heads/master"]
+    if ref:
+        paths += ([common / ref] if ref.startswith("refs/")
+                  else [common / "refs" / "heads" / ref, common / "refs" / "remotes" / ref])
+    for p in (common / "HEAD", wd / "HEAD", common / "refs/remotes/origin/HEAD"):
+        try:
+            line = p.read_text(errors="replace").strip()
+            if line.startswith("ref: "): paths.append(common / line[5:].strip())
+        except OSError: pass
+    out = []
+    for p in dict.fromkeys(paths):
+        try: s = p.stat(); out.append((str(p), s.st_mtime_ns, s.st_size, s.st_ino))
+        except OSError: out.append((str(p), None))
+    return tuple(out)
+
+
+def _skip_refs(cwd):
+    repo = repo_root(cwd)
+    ent = _SKIP_REFS.get(cwd)
+    if ent and ent[1] == _ref_stats(cwd, repo, ent[0]): return ent[2]
+    ref = _run.rebase.default_branch(repo)
+    got = _run.git(cwd, "rev-parse", "HEAD", ref)
+    if len(_SKIP_REFS) > 2000: _SKIP_REFS.clear()
+    _SKIP_REFS[cwd] = (ref, _ref_stats(cwd, repo, ref), got)
+    return got
+
+
 def _skip_key(tid, cwd, body):
     root = pathlib.Path(_run.ROOT); st = []
     for p in (root / "dropped.tsv", _history.status_file(root), root / "preflight.json"):
         try: s = p.stat(); st.append((s.st_mtime_ns, s.st_size))
         except OSError: st.append(None)
-    return (_config.tuning(_run.pools.R, "skip_superseded_reviews"), tid, cwd, hash(body), _run.git(cwd, "rev-parse", "HEAD", _run.rebase.default_branch(repo_root(cwd))), int(time.time() // 60), tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
+    minute = int(time.time() // 60)
+    return (_config.tuning(_run.pools.R, "skip_superseded_reviews"), tid, cwd, hash(body), _skip_refs(cwd), minute, tuple(st))   # the minute bounds what no key shows: logs, reports, running reviews
 def _skip_reason(tid, cwd, body, commit=""):
     if tid.startswith("rv") and repo_unowned(cwd): return "unowned repo"
     if tid.startswith("rv") and _run.rv_no_diff(cwd, body, reviewed_branch(tid, cwd) or "HEAD"):

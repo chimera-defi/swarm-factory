@@ -36,6 +36,20 @@ _LINES: dict[str, Row | None] = {}
 _LOCK = threading.Lock()
 _CACHE: dict[str, dict] = {}; _FOLDS: dict[str, dict] = {}   # per ledger: sig, off (past the last newline), digest of the consumed prefix, val, torn
 
+_DIGEST_CHUNK = 1 << 20
+
+
+def _prefix_digest(fh, length):
+    """Digest of the first `length` bytes, streamed in chunks so an append never holds the whole ledger in memory."""
+    h = hashlib.blake2b(digest_size=16)
+    left, pos = length, 0
+    while left > 0:
+        chunk = fh.read(min(_DIGEST_CHUNK, left))
+        if not chunk: break
+        h.update(chunk); pos += len(chunk); left -= len(chunk)
+    return h, pos
+
+
 def _advance(path, seen_map, fresh, fold):
     try: fh = open(path, "rb")
     except OSError: seen_map.pop(str(path), None); return fresh(), ""
@@ -43,12 +57,21 @@ def _advance(path, seen_map, fresh, fold):
         st = os.fstat(fh.fileno()); sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         s = seen_map.setdefault(str(path), dict(sig=None, off=0, digest=b"", val=None, torn=""))
         if s["sig"] == sig: return s["val"], s["torn"]
-        data = fh.read()
-    old, old_off = s["sig"], s["off"]; view = memoryview(data)
-    grow = old is not None and sig[0] == old[0] and sig[3] > old[3] and sig[1] >= old[1] and old_off <= len(data) and (probe := hashlib.blake2b(view[:old_off], digest_size=16)).digest() == s["digest"]
-    start, val = (old_off, s["val"]) if grow else (0, fresh()); end = data.rfind(b"\n") + 1; digest = probe if grow else hashlib.blake2b(view[:end], digest_size=16)
-    fold(val, data[start:end].decode("utf-8", errors="replace")); grow and digest.update(view[start:end])
-    s.update(sig=sig, off=end, digest=digest.digest(), val=val, torn=data[end:].decode("utf-8", errors="replace")); return val, s["torn"]
+        old, old_off = s["sig"], s["off"]
+        grow = old is not None and sig[0] == old[0] and sig[3] > old[3] and sig[1] >= old[1] and old_off <= sig[3]
+        probe = None
+        if grow:
+            probe, got = _prefix_digest(fh, old_off)
+            grow = got == old_off and probe.digest() == s["digest"]
+        if grow:
+            fh.seek(old_off); data = fh.read(); val = s["val"]; digest = probe; base = old_off
+        else:
+            fh.seek(0); data = fh.read(); val = fresh(); digest = hashlib.blake2b(digest_size=16); base = 0
+        end = data.rfind(b"\n") + 1
+        chunk = memoryview(data)[:end]
+        digest.update(chunk)
+        fold(val, chunk.tobytes().decode("utf-8", errors="replace"))
+        s.update(sig=sig, off=base + end, digest=digest.digest(), val=val, torn=data[end:].decode("utf-8", errors="replace")); return val, s["torn"]
 
 
 def _fold_rows(acc, text): acc.extend(r for r in map(_line, text.splitlines()) if r is not None)

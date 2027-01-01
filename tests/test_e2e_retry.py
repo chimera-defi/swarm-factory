@@ -135,7 +135,8 @@ def test_sigterm_job_is_saved_and_stopped_not_filed_as_killed_sigterm(swarm_stac
     assert not [c for c in rows if c[3].startswith("fail")], rows
     assert any(c[3] == "stopped" and "cont queued" in c[4] for c in rows), rows
     wt = root / "work" / "t-sig"
-    assert git(wt, "log", "-1", "--format=%s").startswith("WIP") and git(wt, "status", "--porcelain") == ""
+    assert not wt.exists(), "a stopped job's clean, committed worktree goes at once"
+    assert git(repo, "log", "-1", "--format=%s", "lane/t-sig-swarm").startswith("WIP")
     assert (root / "queue" / "t-sig-cont.md").exists() and (root / "done" / "t-sig.md").exists()
     assert "t-sig" not in run.tried, "an outside SIGTERM must not charge the lane"
     twice = root / "taken" / "t-sig2.md"; twice.write_text(f"cwd: {repo}\nlane: any\nFix the bug.\n")

@@ -267,11 +267,22 @@ def train_path(root):
     return pathlib.Path(root) / "train.json"
 
 
+_TRAIN_ROWS = {}   # path -> (stat key, branches): train.json is megabytes; freshness is its stat, not a fresh JSON parse per ask
+
+
 def train_rows(root):
-    """The branches map of a state root's train.json, or {}."""
-    raw = json_read(train_path(root), {})
+    """The branches map of a state root's train.json, or {}; re-parsed only when its stat changes."""
+    path = train_path(root)
+    try: st = path.stat(); key = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError: return {}
+    ent = _TRAIN_ROWS.get(str(path))
+    if ent and ent[0] == key: return ent[1]
+    raw = json_read(path, {})
     rows = raw.get("branches") if isinstance(raw, dict) else None
-    return rows if isinstance(rows, dict) else {}
+    rows = rows if isinstance(rows, dict) else {}
+    if len(_TRAIN_ROWS) >= 16: _TRAIN_ROWS.pop(next(iter(_TRAIN_ROWS)))
+    _TRAIN_ROWS[str(path)] = (key, rows)
+    return rows
 
 
 def line_rows(path):

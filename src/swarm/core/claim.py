@@ -879,11 +879,20 @@ def small_edit_brief(tool, cwd, body, opts):
 
 _RV_RANGE = re.compile(r"commits (\w+\.\.(?:HEAD|[0-9a-f]{7,40})\b)")   # a review whose worktree is gone names the commit itself
 
+_RV_COMMITS = {}   # (repo, commit) -> (read at, sha): every lane thread checks every queued review's named branch on every look
+_RV_COMMIT_TTL = 60
+
+
 def _rv_commit(repo, commit):
-    """The commit's full sha when repo has it, else ""."""
+    """The commit's full sha when repo has it, else ""; kept 60 s like reviewed_branch_recent."""
     if not repo or not commit or not os.path.isdir(os.path.expanduser(str(repo))): return ""
-    p = os.path.expanduser(str(repo)).strip()
-    return _git(p, "rev-parse", "-q", "--verify", str(commit).strip() + "^{commit}") or ""
+    p = os.path.expanduser(str(repo)).strip(); c = str(commit).strip(); key = (p, c)
+    now = time.time(); hit = _RV_COMMITS.get(key)
+    if hit and now - hit[0] <= _RV_COMMIT_TTL: return hit[1]
+    got = _git(p, "rev-parse", "-q", "--verify", c + "^{commit}") or ""
+    if len(_RV_COMMITS) > 2000: _RV_COMMITS.clear()
+    _RV_COMMITS[key] = (now, got)
+    return got
 
 def _rv_candidates(cwd, repo):
     """Repos a review's named commit may live in, canonical repo first: the header repo and cwd, the repo behind each worktree, its main checkout."""
@@ -1021,13 +1030,22 @@ def local_refs_named(text, repo):
     refs = [r for r in ("HEAD", "main", "master", *out) if r == "HEAD" or _run.git(repo, "rev-parse", "--verify", "-q", r + "^{commit}")]
     return out + [s for s in shas if not any(_run.git(repo, "merge-base", s, r) == _run.git(repo, "rev-parse", s) for r in refs)]
 
+_RV_DIFF_RECENT = {}   # (cwd, ranges) -> (read at, no diff): every lane thread asks every queued review's diff on every look
+_RV_DIFF_TTL = 60
+
+
 def rv_no_diff(cwd, body, ref="HEAD"):
     ms = [m.replace("..HEAD", f"..{ref}") for m in _RV_RANGE.findall(body)]
     if not (ms and os.path.isdir(cwd)): return False
+    key = (str(cwd), tuple(ms)); now = time.time(); hit = _RV_DIFF_RECENT.get(key)
+    if hit and now - hit[0] <= _RV_DIFF_TTL: return hit[1]
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        return all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", m], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
+        out = all(subprocess.run(["git", "-C", cwd, "diff", "--quiet", m], capture_output=True, timeout=30, env=env).returncode == 0 for m in ms)
     except subprocess.TimeoutExpired: return False
+    if len(_RV_DIFF_RECENT) > 2000: _RV_DIFF_RECENT.clear()
+    _RV_DIFF_RECENT[key] = (now, out)
+    return out
 
 def queue_order_key(f, tier, priority):
     """Queue order: tier, higher priority first, a waiting review before builds of equal priority, then age."""
