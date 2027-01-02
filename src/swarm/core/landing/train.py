@@ -192,7 +192,8 @@ class Pass:
             tid = _base_tid(job_tid, root)
             # the resolver's own output: the branch its job ran on (lane/res-<id>-swarm), or a -rs tip it left.
             # A resolver brief has review: none, so no verdict will ever make it READY: the parent's re-entry is its only consumer.
-            resolv = next((c for c in (f"lane/{rid}-swarm", f"lane/{tid}-rs") if git(repo, "rev-parse", "--verify", "-q", c)), "")
+            raw = restack.tid(branch) if branch.startswith("lane/") else tid
+            resolv = next((c for c in (f"lane/{rid}-swarm", f"lane/{raw}-rs", f"lane/{landing_state.norm_tid(raw)}-rs") if git(repo, "rev-parse", "--verify", "-q", c)), "")
             trainable = bool(resolv) and resolv not in dropped and not self._listed(resolv)
             def train_output():
                 _set(self.st, resolv, parent=branch)
@@ -577,7 +578,8 @@ class Pass:
             b.brst = st["branches"].setdefault(branch, {})
             b.rv_resolve = resolving = False
         if resolving:
-            for rb in [f"lane/{rid}-swarm"] + ([f"lane/{b.tid}-rs"] if rid.startswith("rb-") else []):
+            raw = restack.tid(b.branch) if b.branch.startswith("lane/") else b.tid
+            for rb in [f"lane/{rid}-swarm"] + ([f"lane/{raw}-rs", f"lane/{landing_state.norm_tid(raw)}-rs"] if rid.startswith("rb-") else []):
                 if git(repo, "rev-parse", "--verify", "-q", rb):
                     b.candidate, b.from_resolver = rb, True
                     break

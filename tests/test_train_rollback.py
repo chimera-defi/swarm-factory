@@ -562,3 +562,64 @@ def test_box_timeout_token_follows_the_test_limit(tmp_path, repo, monkeypatch):
     argv = seen[0]
     assert any(a == "BOXRUN_TIMEOUT=70" for a in argv), argv
     assert not any(a.startswith("BOXRUN_TIMEOUT=900") for a in argv)
+
+
+def test_runner_epilogue_only_falls_back_to_host_instead_of_a_test_failure(tmp_path, repo, monkeypatch):
+    """A boxrun result with only the box-resources epilogue (no pytest/bun verdict) is a runner failure, not a cached branch test failure."""
+    from types import SimpleNamespace
+    from swarm.core import settings
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "ROOT", repo)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: False)
+    monkeypatch.setattr(testrun, "_SSH", None)
+    monkeypatch.setitem(settings.SETTINGS, "landing.remote_tests_cmd", (["elsewhere", "--in", "{dir}", "{cmd}"], ""))
+    monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
+    host = []
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "1 passed in 0.1s"))[1])
+    fake_run = lambda *a, **k: SimpleNamespace(returncode=1, stdout="box-resources mem_kb=1423764 cpu_s=0.00 t0=1700000000\n", stderr="")
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    cmd = "python3 -m pytest tests -q"
+    assert testrun._run_tests(cmd, repo) == (True, "1 passed in 0.1s")
+    assert host == [cmd], "the epilogue-only runner result was not accepted and the host gave the verdict"
+
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (False, "342 passed, 1 failed in 5s; FAILED tests/test_real.py::test_real"))[1])
+    fake_run = lambda *a, **k: SimpleNamespace(returncode=1, stdout="box-resources mem_kb=1423764 cpu_s=0.00 t0=1700000000\n", stderr="")
+    monkeypatch.setattr(testrun.subprocess, "run", fake_run)
+    ok, tail = testrun._run_tests(cmd, repo)
+    assert ok is False and tail.startswith("342 passed, 1 failed in 5s") and "FAILED tests/test_real.py::test_real" in tail
+    assert "runner failed: no test verdict" in tail
+
+
+def test_ssh_or_sandbox_epilogue_only_also_falls_back_to_host(tmp_path, repo, monkeypatch):
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "_ssh_test_enabled", lambda w: False)
+    monkeypatch.setattr(testrun, "_sandbox_enabled", lambda: True)
+    host = []
+    monkeypatch.setattr(testrun, "_run_tests_sandbox", lambda cmd, wt, cap=None: (False, "box-resources mem_kb=2048 cpu_s=0.00 t0=1700000000"))
+    monkeypatch.setattr(testrun, "_run_tests_host", lambda cmd, wt, cap=None: (host.append(cmd), (True, "1 passed in 0.1s"))[1])
+    assert testrun._run_tests("pytest -q", repo) == (True, "1 passed in 0.1s") and host == ["pytest -q"]
+
+
+def test_real_pytest_and_bun_failures_keep_their_diagnostic_before_the_epilogue(tmp_path, repo, monkeypatch):
+    from types import SimpleNamespace
+    from swarm.core import settings
+    from swarm.core.landing import testrun
+
+    monkeypatch.setattr(testrun, "ROOT", repo)
+    monkeypatch.setitem(settings.SETTINGS, "landing.remote_tests_cmd", (["elsewhere", "--in", "{dir}", "{cmd}"], ""))
+    monkeypatch.setitem(settings.SETTINGS, "landing.test_timeout_s", (70, ""))
+    monkeypatch.setattr(testrun.shutil, "which", lambda name: "/usr/bin/elsewhere" if name == "elsewhere" else None)
+    cmd = "python3 -m pytest tests -q"
+
+    out = "FAILED tests/test_x.py::test_x - AssertionError: nope\n1 failed, 2 passed in 0.2s\nbox-resources mem_kb=10 cpu_s=0.00 t0=1700000000\n"
+    monkeypatch.setattr(testrun.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=out, stderr=""))
+    assert testrun._run_tests_remote(cmd, repo) == (False, "1 failed, 2 passed in 0.2s; FAILED tests/test_x.py::test_x")
+
+    bun = "(fail) adds numbers [0.1ms]\n 2 pass\n 1 fail\nRan 3 tests across 1 file.\nbox-resources mem_kb=10 cpu_s=0.00 t0=1700000000\n"
+    monkeypatch.setattr(testrun.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout=bun, stderr=""))
+    ok, tail = testrun._run_tests_remote("bun test", repo)
+    assert ok is False and "Ran 3 tests across 1 file." in tail and "adds numbers" in tail and "box-resources" not in tail
+    assert testrun._has_test_verdict("(fail) adds numbers") and not testrun._has_test_verdict("box-resources mem_kb=1 cpu_s=0.00 t0=1")

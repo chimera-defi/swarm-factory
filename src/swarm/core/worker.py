@@ -845,6 +845,88 @@ def _finish(lane, task, state, got, log, start, slot_release=True):
     target = _finish_target(lane, task, state, got, log, start, why, review, rv_retry, ltext, shared_error, noop)
     if target is not None: _run.move(file, target)
 
+DROP_VERDICT_LINE = re.compile(r"(?im)^[\s#>_*`-]*(?:final\s+)?(?:decision|verdict)\b[^\n]{0,120}?\bdrop(?:ped|s)?\b")
+DROP_VERDICT_BARE = re.compile(r"(?im)^\s*verdict\s*:?\s*\**\s*drop\b")
+DROP_PORT_WHERE = re.compile(r"(?i)superseded on main|already landed on main|already on main|already superseded")
+DROP_PORT_NONE = re.compile(r"(?i)nothing (?:to |was |is )?port(?:ed|ing)?\b|not ported\b|no code ported\b|nothing ported\b|nothing (?:to|was|is) (?:do|change|land|port)\b")
+DROP_SUPERSEDED_MAIN = re.compile(r"(?i)already superseded on main")
+
+
+def _drop_verdict_hit(text):
+    probe = re.sub(r"(?i)\b(?:do not|don't|never|not)\s+drop(?:ped|s)?\b", " ", text)
+    verdict = bool(DROP_VERDICT_LINE.search(probe) or DROP_VERDICT_BARE.search(probe))
+    closed = not _config.NEGATED_ALREADY_DONE_TEXT.search(text) and bool(
+        DROP_SUPERSEDED_MAIN.search(text) or (DROP_PORT_WHERE.search(text) and DROP_PORT_NONE.search(text)))
+    return verdict or closed
+
+
+def report_drop_verdict(task, log):
+    """The job's own report ends in a drop verdict: a drop decision/verdict line, superseded or already-on-main with nothing ported, or a bare already-superseded-on-main closeout. Review jobs excluded: their drop verdict is about the reviewed branch."""
+    if base(task["id"]).startswith(("rv", "rv2")): return None
+    try:
+        text = _tp.oc2_plain((OUT / log).read_text(errors="replace"))[-8000:]
+    except OSError:
+        text = ""
+    if not _drop_verdict_hit(text):
+        try:   # the committed closeout report of this job's branch, when the log alone does not say it
+            cwd = task.get("cwd") or ""
+            b = base(task["id"])
+            rc, out = _landing_state.git_output(cwd, "show", f"lane/{b}-swarm:REPORT-{b}.md", timeout=30)
+            if rc == 0 and out: text = (text + "\n" + out)[-8000:]
+        except Exception:
+            pass
+    if _drop_verdict_hit(text):
+        line = next((l.strip().lstrip("#>*-_` ").strip() for l in text.splitlines() if re.search(r"(?i)\bdrop(?:ped)?\b|superseded on main|already (?:landed|on|superseded) main|nothing (?:to |was |is )?port|not ported|no code ported", l)), "")
+        return re.sub(r"\s+", " ", line or "superseded on main, nothing to port")[:200] or "report drop verdict"
+    return None
+
+
+def drop_source_branch(task):
+    """The branch the land-or-close brief names: the unmerged-code target, else the first lane branch it mentions."""
+    brief = task.get("brief") or ""
+    try:
+        brief += (pathlib.Path(task["file"]).read_text(errors="replace") if task.get("file") else "")
+    except OSError:
+        pass
+    m = re.search(r"(?m)^Land or close unmerged code on (\S+)", brief) or re.search(r"lane/[\w./-]+-swarm", brief)
+    if not m: return None
+    got = m.group(1) if m.re.groups else m.group(0)
+    return got.rstrip(".,;")
+
+
+def close_drop_report_job(task, lane, log):
+    """A no-op job whose report already gave the drop verdict is closed as swarm drop does, recording the source branch, never retried."""
+    why = report_drop_verdict(task, log)
+    if not why: return False
+    tid = task["id"]
+    br = drop_source_branch(task)
+    script = _paths.tool("swarm", ROOT)
+    if not pathlib.Path(script).exists(): script = pathlib.Path(__file__).resolve().parents[3] / "swarm"
+    cmd = [sys.executable, str(script), "drop", tid, "--why", why]
+    if br: cmd += ["--branch", br]
+    moved = None
+    try:   # the brief is still in taken/ while _finish_target runs; swarm drop refuses a running job, so step it into done/ for the call and put it back for the caller's move
+        src = pathlib.Path(task["file"])
+        dst = ROOT / "done" / src.name
+        if src.exists() and src.parent.resolve() == (ROOT / "taken").resolve() and not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True); src.rename(dst); moved = (src, dst)
+    except (OSError, KeyError, TypeError):
+        moved = None
+    try:
+        r = subprocess.run(cmd, cwd=str(ROOT), env=dict(os.environ, SWARM_UV_RUN="1", SWARM_ROOT=str(ROOT)), capture_output=True, text=True, timeout=180)
+    except Exception as exc:
+        logging.getLogger(__name__).debug("drop-verdict close failed: %s", type(exc).__name__); return False
+    finally:
+        if moved:
+            try: moved[1].rename(moved[0])
+            except OSError: pass
+    if r.returncode != 0:
+        logging.getLogger(__name__).warning("drop-verdict close rc=%s %s", r.returncode, (r.stdout + r.stderr)[-200:])
+        return False
+    note(lane, tid, "dropped", f"report drop verdict closed the job{'; branch ' + br if br else ''}")
+    return True
+
+
 def _finish_target(lane, task, state, got, log, start, why, review, rv_retry, ltext, shared_error, noop):
     provider = pools.LANES[lane][1]; tid = task["id"]; file = task["file"]; queue, done_dir = QUEUE, DONE; cfg = _lane_conf(lane)
     cont_f = queue / f"{_paths.fit_id('', tid, '-cont')}.md"
@@ -887,6 +969,8 @@ def _finish_target(lane, task, state, got, log, start, why, review, rv_retry, lt
             if target == QUEUE and _execute.OOM_HINT not in (old := file.read_text()): file.write_text(f"{old.rstrip()}\n{_execute.OOM_HINT}")
         else:
             _mark_tried(task, lane); (queue / f"{_paths.fit_id('', tid, '-cont')}.md").unlink(missing_ok=True); stuck(task, lane, state, log); target = done_dir
+    elif noop and close_drop_report_job(task, lane, log):
+        target = done_dir
     elif noop:
         b0 = base(tid)
         fast = state == "no_work" and start is not None and time.time() - start < _config.FAST_NOWORK_S \

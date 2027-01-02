@@ -100,20 +100,42 @@ def _box_setup(cmd, wt, backend):
 _box_cmd = box_cmd
 
 _FAILED_LINE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+)")
+_BUN_FAIL_LINE = re.compile(r"^(?:\(fail\)|✗)\s+(.+)$")
+_TEST_VERDICT = re.compile(
+    r"(?m)(?:^(?:FAILED|ERROR)\s+\S"
+    r"|^\(fail\)\s"
+    r"|^\s*\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|pass|fail|skip|todo)\b"
+    r"|\b\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b"
+    r"|\bRan \d+ tests?\b)"
+)
+_EPILOGUE_LINE = re.compile(r"^(?:box-(?:resources|speed|tokens)\b|sandbox\s+\S+\s+box\s+rc=)")
+
+def _has_test_verdict(text):
+    """True when the output carries a real pytest or bun test verdict (a FAILED/ERROR id, count line or bun failure), not only runner trailer."""
+    return bool(_TEST_VERDICT.search(text or ""))
+
+def _result_tail(text, rc):
+    """The last meaningful result line, skipping the box wrapper's box-resources/box-speed/box-tokens epilogue."""
+    lines = [l.strip() for l in (text or "").strip().splitlines() if l.strip()]
+    meaningful = [l for l in lines if not _EPILOGUE_LINE.match(l)]
+    last = (meaningful or lines or [f"rc={rc}"])[-1]
+    return last[-200:]
 
 def _failed_lines(text, cap=8):
-    """The pytest short-summary FAILED/ERROR test ids, capped, so the note names the tests, not only the count line."""
+    """The pytest short-summary FAILED/ERROR ids and bun (fail) lines, capped, so the note names the tests, not only the count line."""
     seen = []
     for line in text.splitlines():
-        m = _FAILED_LINE.match(line.strip())
-        if m and m.group(1) not in seen:
-            seen.append(m.group(1))
+        s = line.strip()
+        m = _FAILED_LINE.match(s) or _BUN_FAIL_LINE.match(s)
+        name = m.group(1).strip() if m else ""
+        if name and name not in seen:
+            seen.append(name)
             if len(seen) >= cap: break
     return ("; FAILED " + " ".join(seen)) if seen else ""
 
 def _box_verdict(rc, text):
     lines = text.strip().splitlines(); gap = next((x for x in lines if "No module named" in x), None) if rc else None   # pytest ends on a count: the missing module is further up
-    tail = (gap or lines[-1])[-200:] if lines else f"rc={rc}"
+    tail = gap[-200:] if gap else _result_tail(text, rc)
     return rc == 0, (tail if rc == 0 else tail + _failed_lines(text))
 
 def _run_tests_ssh(cmd, wt, cap=None):
@@ -143,7 +165,7 @@ def _run_tests_remote(cmd, wt, cap=None):
     argv = [re.sub(r"(?<=BOXRUN_TIMEOUT=)\d+", str(int(limit)), a) for a in argv]   # the box kill matches the test limit, not a fixed 900 s cut before the verdict
     try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())   # a full machine falls back to the host
     except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
-    lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
+    out = r.stderr + r.stdout; tail = _result_tail(out, r.returncode)
     if not r.returncode: return True, tail
     if r.returncode == 124: return None, f"box test timeout {limit} s"
     if r.returncode == 75:
@@ -151,13 +173,13 @@ def _run_tests_remote(cmd, wt, cap=None):
         # before the host fallback burns the pass serially; a slot freed since the first call is caught here
         try: r = subprocess.run(argv, capture_output=True, text=True, timeout=limit + GRACE_S, env=_tool_env())
         except subprocess.TimeoutExpired: raise RuntimeError("remote test transport timeout")
-        lines = (r.stderr + r.stdout).strip().splitlines(); tail = lines[-1][-200:] if lines else f"rc={r.returncode}"
+        out = r.stderr + r.stdout; tail = _result_tail(out, r.returncode)
         if not r.returncode: return True, tail
         if r.returncode == 124: return None, f"box test timeout {limit} s"
     if r.returncode in (2, 3, 75, 126, 127) or r.returncode >= 128:
         why = (r.stderr.strip().splitlines() or [""])[-1][:160] or f"rc {r.returncode}"
         raise RuntimeError(f"remote tests unavailable (rc {r.returncode}): {why}")
-    return False, tail + _failed_lines(r.stderr + r.stdout)
+    return False, tail + _failed_lines(out)
 
 def _run_tests_sandbox(cmd, wt, cap=None):
     did = prepared = None
@@ -238,6 +260,7 @@ def _run_tests_where(cmd, wt, cap=None):
     box = ""   # a real box failure is kept beside the host's verdict
     confirm = None   # only the failed files are rechecked on the host, never another full suite
     root_repo, remote = proof.repo_key(wt) == proof.repo_key(ROOT), _remote_cmd(wt)
+    test_cmd = re.search(r"(?i)\bpytest\b|\b(?:forge|bun|npm|yarn|pnpm|cargo|go|make)\s+test\b|\bctest\b", cmd)
     for name, enabled, run in (("ssh", _ssh_test_enabled(wt), _run_tests_ssh), ("remote", root_repo and remote and shutil.which(remote[0]), _run_tests_remote), ("sandbox", _sandbox_enabled() and not root_repo, _run_tests_sandbox)):   # ssh first, then the remote command for our own repo, then a rented box
         if not enabled: continue
         try:
@@ -245,10 +268,15 @@ def _run_tests_where(cmd, wt, cap=None):
             if ok is None: return None, tail
             if ok: return ok, tail   # a box failure is confirmed here: boxes fail tests the host passes
             if not _box_gap(tail):
+                if test_cmd and not _has_test_verdict(tail):
+                    failed = f"{name} runner failed: no test verdict: {tail}"
+                    print(f"testrun: {failed}; falling back", flush=True)
+                    box = f"{box}; {failed}"
+                    continue
                 files = _red_files(tail)
                 narrow = _narrow(cmd, files)
                 if not narrow:
-                    if re.search(r"(?i)\bpytest\b|\b(?:forge|bun|npm|yarn|pnpm|cargo|go|make)\s+test\b|\bctest\b", cmd): return False, tail   # already narrow, or no file named: the box failure itself is the verdict
+                    if test_cmd: return False, tail   # already narrow, or no file named: the box failure itself is the verdict
                     box = f"{box}; box: {tail}"   # a syntax or diff check is cheap enough for the host's word and may depend on host tools
                     continue
                 box = f"{box}; box: {tail}"

@@ -494,10 +494,17 @@ def target_landed_or_dropped(task, root=None):
 
 
 def requeue_once(task, why, lane_hint="any", root=None, on_stuck=None):
-    """Write one <round>-retry.md with `why`; at 3+ fail/noop/stopped rows park it with stuck(). A landed/dropped target is skipped, returning True."""
+    """Write one <round>-retry.md with `why`; at 3+ fail/noop/stopped rows park it with stuck(). A landed/dropped target is skipped, returning True.
+    A job whose own report already gave the drop verdict is closed as swarm drop does instead of retried."""
     root = pathlib.Path(root or _run.ROOT); b = _run.round_of(task["id"])
     try: text = task["file"].read_text()
     except (OSError, KeyError): text = ""
+    try:
+        lg = task.get("log") or next(iter(sorted((_run.OUT).glob(f"{task['id']}.*.log"), key=lambda p: p.stat().st_mtime, reverse=True)), None)
+    except OSError:
+        lg = task.get("log")
+    if lg and _run.report_drop_verdict(task, pathlib.Path(lg).name) and _run.close_drop_report_job(task, lane_hint or "any", pathlib.Path(lg).name):
+        _run.note("-", task["id"], "requeue skipped", "report drop verdict closed the job"); return True
     if (done := target_landed_or_dropped(task, root)):
         _run.note("-", task["id"], "requeue skipped", done); return True
     idle = "made no changes"
