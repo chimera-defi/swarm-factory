@@ -30,6 +30,24 @@ def test_a_patch_on_the_flat_module_reaches_the_moved_client(monkeypatch):
     assert seen == ["create", "update"]
 
 
+def test_a_stalled_remote_is_given_up_early(monkeypatch):
+    from swarm.boxes import hamster as flat
+    seen = []
+
+    def call(tool, args, *a):
+        seen.append(tool)
+        if tool == "create":
+            return {"status": "working", "invocationId": "i1", "progress": {"stalled": "instance cold"}}
+        return {"status": "working", "invocationId": "i1", "progress": {"stalled": "instance cold"}}
+
+    monkeypatch.setattr(flat, "call", call)
+    monkeypatch.setattr(flat.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(flat, "COLD_S", 0)
+    rc, text = flat.ask(flat.call, "b", limit=30)
+    assert rc == 124 and seen[-1] == "update" and "ended working" in text
+    assert seen.count("read") == 1   # one stalled read gives up; polling to the limit reads forever
+
+
 def test_no_login_file_is_said_plainly(tmp_path, monkeypatch):
     monkeypatch.setattr(hamster, "SEC", tmp_path)
     with pytest.raises(SystemExit) as e: hamster.balance(hamster.call)

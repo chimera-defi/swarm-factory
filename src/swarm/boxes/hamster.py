@@ -224,7 +224,9 @@ def ask(call, brief, limit=1140, pause=10, edit=False, usage=None):
         elif state == "working":
             time.sleep(min(pause, max(0, end - time.time())))
             d = _read(call, f"discovery/{iid}")
-            if time.time() - t0 > COLD_S and "workspace is starting" in json.dumps((d.get("progress") or {}).get("stalled") or ""): break
+            prog = d.get("progress")
+            stalled = prog.get("stalled") if isinstance(prog, dict) else None
+            if time.time() - t0 > COLD_S and stalled: break
         else: break
     state = d.get("status")
     _record_calls(usage, d)
