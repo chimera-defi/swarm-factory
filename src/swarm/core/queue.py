@@ -222,6 +222,99 @@ def loop_scan(env):
     return {"landed": _landed_set(env), "rows": rows}
 
 
+def _non_report_files(files):
+    """True when any path is beyond the report/notes files a report-only branch leaves behind."""
+    return any(f and not _landing_state.REPORT_FILE.search(f) and not _landing_state.REPORT_DIFF.search(f) for f in files)
+
+
+def _commit_touches_fix(repo, sha, main_sha):
+    """True when the landing commit on main changes a file other than report/notes files."""
+    rc, parents = _landing_state.git_output(repo, "rev-list", "--parents", "-n", "1", sha)
+    if rc: return False
+    ps = parents.split()
+    if len(ps) > 1:
+        rc, files = _landing_state.git_output(repo, "diff", "--no-renames", "--name-only", ps[1], sha)
+    else:
+        rc, files = _landing_state.git_output(repo, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", sha)
+    return rc == 0 and _non_report_files(files.splitlines())
+
+
+def _held_on_main(repo, sha, main_sha):
+    """True when commit sha is on main, or its patch is already there under another sha."""
+    rc, _ = _landing_state.git_output(repo, "merge-base", "--is-ancestor", sha, main_sha)
+    if rc == 0: return True
+    rc, out = _landing_state.git_output(repo, "cherry", main_sha, sha)
+    lines = [l for l in out.splitlines() if l] if rc == 0 else []
+    return bool(lines) and all(l.startswith("-") for l in lines)
+
+
+def _fix_sha_on_main(repo, sha, main_sha):
+    full = _proof._rev(repo, sha)
+    return bool(full) and _proof._on(repo, full, main_sha) and _commit_touches_fix(repo, full, main_sha)
+
+
+def landed_fix_on_main(root, bid):
+    """True when brief bid's own repo main already holds a non-report fix its dropped/report-only branch made."""
+    root = pathlib.Path(root)
+    try: brief = _landing_state.brief_text(root, bid)
+    except Exception: brief = ""
+    m = re.search(r"(?m)^cwd:[ \t]*(.+?)[ \t\r]*$", brief)
+    if not m: return False
+    cwd = os.path.expanduser(m.group(1).strip())
+    repo = _landing_state.repo_of(cwd) if os.path.isdir(cwd) else ""
+    if not repo: return False
+    main = _landing_state.default_branch(repo)
+    main_sha = _proof._rev(repo, main)
+    if not main_sha: return False
+    branches = [f"lane/{bid}-swarm", f"lane/{bid}"]
+    try:
+        for cells in _landing_state.tsv_rows(root / "dropped.tsv"):
+            if cells and cells[0].startswith("lane/") and (bid in cells[0] or any(bid in c for c in cells[1:3])):
+                branches.append(cells[0])
+    except Exception: pass
+    for br in dict.fromkeys(branches):
+        br = br.removeprefix("refs/heads/")
+        ref = _proof.lane_ref(repo, br)
+        if not ref: continue
+        if _proof.landed_proof(repo, br, main_sha)[0]: return True
+        tip = _proof._rev(repo, ref)
+        if not tip: continue
+        try: base = _proof._creation_base(repo, ref)
+        except Exception: base = ""
+        if base and base != tip:
+            rc, out = _landing_state.git_output(repo, "rev-list", "--no-merges", f"{base}..{tip}")
+            for sha in (out.splitlines() if rc == 0 else []):
+                rc2, files = _landing_state.git_output(repo, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", sha)
+                if rc2 == 0 and _non_report_files(files.splitlines()) and _held_on_main(repo, sha, main_sha): return True
+    texts = [brief]
+    for p in (root / "out" / f"{bid}.patch", root / "done" / f"{bid}.md", root / "done" / f"REPORT-{bid}.md"):
+        try: texts.append(p.read_text(errors="replace"))
+        except OSError: pass
+    try:
+        rows = {r[2]: " ".join(r[3:]) for r in env_status_rows(root) if len(r) > 3 and r[2] == bid}
+    except Exception: rows = {}
+    texts += list(rows.values())
+    for text in texts:
+        if not text: continue
+        kind, sha = _proof.claim_landed(repo, main_sha, text)
+        if kind == "landed" and _commit_touches_fix(repo, sha, main_sha): return True
+        for mm in re.finditer(r"(?i)\b(?:landed|merged|pr)\b[^\n]{0,160}?\b([0-9a-f]{7,40})\b", text):
+            if _fix_sha_on_main(repo, mm.group(1), main_sha): return True
+        for sha in re.findall(r"\bsha=([0-9a-f]{7,40})\b", text):
+            if _fix_sha_on_main(repo, sha, main_sha): return True
+    rc, log = _landing_state.git_output(repo, "log", "--format=%H%x00%B%x00", main_sha)
+    if rc == 0:
+        parts = log.split("\0")
+        for sha, msg in zip(parts[::2], parts[1::2]):
+            if bid in msg and _commit_touches_fix(repo, sha.strip(), main_sha): return True
+    return False
+
+
+def env_status_rows(root):
+    """Every status row for a root, parsed on demand."""
+    return _history.raw_cells(_history.status_file(root))
+
+
 def loop_outcome(st, ids, now=None, *, env, scan=None):
     """(find|empty|pending|error, landed id) for one run's brief ids: landed proof is a find, a live or written-unmerged branch is pending, a no-change/dropped/brief failure empty, provider/requeue failure keeps the step."""
     ids = [i for i in dict.fromkeys(ids or []) if i]
@@ -244,7 +337,9 @@ def loop_outcome(st, ids, now=None, *, env, scan=None):
             if "no-change" in detail or "commits=0" in detail: continue
             ep = _history.row_stamp(r)[0]   # written but unmerged holds the loop for a day, not for ever
             if ep is None or (now or time.time()) - ep < 86400: return "pending", None
-        elif state in ("dropped", "skipped"): continue
+        elif state in ("dropped", "skipped"):
+            if landed_fix_on_main(env.ROOT, i): return "find", i
+            continue
         elif state.startswith("fail") or state in ("outage", "quota", "stop", "stopped", "requeue"):
             if re.search(r"provider|rate.?limit|quota|outage|requeue|rc=-(9|15)|stream|timeout", f"{state} {detail}", re.I): err = True
         else: return "pending", None
@@ -753,8 +848,10 @@ def standing_fill(st, *, env):   # no outer loop: it would back every sweep off 
         line = f"queue {q}; sweeps not due; gates refused: due={cand - len(due)}" + _why([p for p in pairs if f"{p[0]}:{p[1]}" not in due], "due")
         return f"queue {q} below floor {floor}; sweeps all pending; gates refused: due={cand}" if floor else line
     before = _stems(env.ROOT, ("queue",))
+    found = [f"{k}:{r}" for k, r in pairs
+             if (st.get("loops", {}).get(sweep_key(k, r), {}) or {}).get("outcome") == "find"]
     rc, out = env.run(str(env.tool("swarm", env.ROOT)), "fill", env.sw.fill_bucket(now),
-                      env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due),
+                      env=dict(os.environ, SWARM_SWEEP_DUE=",".join(due), SWARM_SWEEP_FOUND=",".join(found),
                                **({"SWARM_SWEEP_FLOOR": "1"} if floor else {})))
     added = sorted(_stems(env.ROOT, ("queue",)) - before)
     if rc == 0:

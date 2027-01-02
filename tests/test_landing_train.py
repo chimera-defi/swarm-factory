@@ -456,6 +456,36 @@ def test_a_queued_resolver_does_not_stall_clean_work_and_a_batched_one_waits_for
     assert M._brief_done(root, "rb-repo-bar")
 
 
+def test_the_brief_done_in_flight_cases(swarm_stack, tmp_path, monkeypatch):
+    """sw-train-bugs4-1222 (ported 0102): a done brief is not done while a continuation
+    of the same base is queued/taken; numbered retries (-retry2/-r2) are continuations.
+    A -t<date> suffix is another day's job (branch._base_tid), so it is not asserted here."""
+    from swarm.core.landing import branch, resolve
+    M, root, repo = _train(swarm_stack, tmp_path)
+    monkeypatch.setattr(resolve, "_BASE_TID", lambda tid: branch._base_tid(tid, root))
+    (root / "queue-merged").mkdir(exist_ok=True)
+    (root / "done" / "res-bd.md").write_text("done\n")
+    for d in ("queue", "taken"):
+        (root / d / "res-bd-cont.md").write_text("continued\n")
+        assert not M._brief_done(root, "res-bd"), f"{d}/res-bd-cont is in flight"
+        (root / d / "res-bd-cont.md").unlink()
+    assert M._brief_done(root, "res-bd"), "done with no continuation in flight"
+    (root / "queue" / "res-x-cont.md").write_text("continued\n")
+    (root / "done" / "res-x-retry.md").write_text("done\n")
+    assert not M._brief_done(root, "res-x-retry"), "res-x-retry is not done while res-x-cont is queued"
+    (root / "queue" / "res-x-cont.md").unlink()
+    assert M._brief_done(root, "res-x-retry"), "res-x-retry is done once no continuation is in flight"
+    for s in ("retry2", "r2"):
+        (root / "queue" / f"res-bd-{s}.md").write_text("queued\n")
+        assert not M._brief_done(root, "res-bd"), f"queued res-bd-{s} is in flight"
+        (root / "queue" / f"res-bd-{s}.md").unlink()
+        (root / "done" / f"res-y-{s}.md").write_text("done\n")
+        assert M._brief_done(root, "res-y"), f"done res-y-{s} finishes the base"
+        (root / "done" / f"res-y-{s}.md").unlink()
+    (root / "STATUS.tsv").write_text("x\tl\tres-st-retry2\tok\n")
+    assert M._brief_done(root, "res-st"), "the retry2 STATUS row closes it"
+
+
 def test_a_stale_queued_resolver_drop_marks_only_the_resolver_branch(swarm_stack, tmp_path):
     """A queued resolver names the build branch it was meant to resolve; dropping the stale resolver must not drop that live target branch."""
     from swarm.core import history

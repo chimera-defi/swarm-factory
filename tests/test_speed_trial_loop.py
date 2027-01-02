@@ -183,3 +183,43 @@ def test_speed_trial_id_fits_the_id_pattern_for_a_long_repo_name(tmp_path):
     op._speed_trial({}, env=env)
     bid, = queued
     assert not sw.id_err(bid) and bid.startswith("speed-long-repo-"), bid
+
+
+def test_a_dropped_report_only_branch_whose_fix_landed_on_main_counts_as_a_find(tmp_path):
+    import os, pathlib, subprocess
+    env_git = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    def git(repo, *args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True, env=env_git).stdout.strip()
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "app.py").write_text("slow\n"); git(repo, "add", "app.py"); git(repo, "commit", "-qm", "base")
+    bid = "speed-alpha-01010749"
+    git(repo, "checkout", "-q", "-b", f"lane/{bid}-swarm")
+    (repo / "app.py").write_text("fast\n"); git(repo, "add", "app.py"); git(repo, "commit", "-qm", "speed fix")
+    fix = git(repo, "rev-parse", "HEAD")
+    (repo / f"REPORT-{bid}.md").write_text("SPEED_TRIAL: find pct=72.3\n")
+    git(repo, "add", f"REPORT-{bid}.md"); git(repo, "commit", "-qm", "report")
+    git(repo, "checkout", "-q", "main")
+
+    for d in ("out", "done"):
+        (tmp_path / d).mkdir(exist_ok=True)
+    (tmp_path / "out" / f"{bid}.patch").write_text("diff --git a/REPORT x b/REPORT x\n+SPEED_TRIAL: find pct=72.3\n")
+    (tmp_path / "done" / f"{bid}.md").write_text(f"cwd: {repo}\nlane: any\n")
+    (tmp_path / "landed.txt").write_text("")
+    rows = [["01-02 04:00Z", "omp", bid, "dropped", "report-only (report files are never merged)"]]
+    env = types.SimpleNamespace(
+        ROOT=tmp_path, loop_outcome=lambda st, ids, now=None: Q.loop_outcome(st, ids, now, env=env),
+        sw=types.SimpleNamespace(status_rows=lambda h: rows), read=lambda p: pathlib.Path(p).read_text() if pathlib.Path(p).exists() else "",
+        landed_file=lambda r: pathlib.Path(r) / "landed.txt")
+    assert op._speed_outcome({}, [bid], env=env) == ("empty", None)   # a dropped branch whose fix is not on main is not a find
+    git(repo, "cherry-pick", fix)   # the owner PR landed the non-report fix; the branch keeps only its report commit
+    assert op._speed_outcome({}, [bid], env=env) == ("find", bid)
+
+    key, t0 = "model:speed_trial", 1_700_000_000.0
+    start = Q.LOOP_STEPS_H.index(24)
+    st = {}
+    assert Q.loop_due(st, key, "empty", now=t0, start_step=start) == t0 + 48 * 3600
+    assert Q.loop_due(st, key, "find", now=t0 + 60, detail=bid, start_step=start) == t0 + 60 + 24 * 3600

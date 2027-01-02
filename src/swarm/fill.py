@@ -117,6 +117,7 @@ if _more := settings.get("fill.tail", CONF): TAIL += _more.rstrip("\n") + "\n"
 ONLY = ROUND = None   # set by main()
 DUE = os.environ.get("SWARM_SWEEP_DUE")   # kind:repo keys due on their converging loop; absent = all
 FLOOR = os.environ.get("SWARM_SWEEP_FLOOR") == "1"   # below the queue floor a stale sweep repeats once its repeat window passed
+FOUND = {x.lower() for x in os.environ.get("SWARM_SWEEP_FOUND", "").split(",") if x}   # kind:repo keys whose last sweep landed: a find resets the loop, so the repeat-count cooldown must not hold them
 GEN = re.compile(r"(hunt|gaps|audit|slim|sec|perf|edge|docs2?|lint|cover|supply)-.+-(?:[rt]\d+|\d{8})(-cont)*$|rv\d*-")
 def owned():
     """Repos with a running or queued owner (non-sweep) brief; no generic sweep is queued for them."""
@@ -214,7 +215,7 @@ def add(tid, cwd, lane, text, model=""):
     tid = tid.lower()   # `swarm add` takes lowercase ids only, and repo names may not be
     if kind in skip_kinds(): return _ref("skip", tid)
     if ONLY and kind not in ONLY: return _ref("only", tid)
-    if not fresh(tid, cwd): return _ref("fresh", tid)
+    if not fresh(tid, cwd) and f"{kind}:{tid[len(kind) + 1:]}".lower() not in FOUND: return _ref("fresh", tid)
     if not private_ok(kind, cwd): return _ref("private", tid)
     if kind not in ("hunt", "sec") and kind in KIND and LANDING and os.path.realpath(cwd) not in LANDING: return _ref("landing", tid)
     if not work_exists(kind, cwd): return _ref("work", tid)

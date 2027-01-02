@@ -105,6 +105,7 @@ class Pass:
 
     def _page_hold(self, repo, branch, main=None):
         """A branch of a repo listed in landing.page_hold that changes a visible page waits for its owner, like a branch hold."""
+        if not getattr(self, "page_holds", None): return None
         h = _hold_for(self.page_holds, repo, branch)
         if not h: return None
         upstream = _upstream(repo)
@@ -1181,6 +1182,11 @@ class Pass:
                 self._pr_clear(repo, b)
                 return
             b["step"] = "merge"
+        for held_br in b["branches"]:
+            h = self._page_hold(repo, held_br, upstream)
+            if h:
+                self.results.append(f"{name} trainpr {head}: held branch {held_br} by {h['owner']}: {h['why']}, not merged")
+                return
         rc, out = self._gh(repo, "pr", "merge", sel, "--merge", "--match-head-commit", b["sha"],
                           "--subject", "Merge " + ", ".join(b["branches"]), "--body", "Tested: train pass")
         if rc != 0:

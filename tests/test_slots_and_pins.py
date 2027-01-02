@@ -2310,6 +2310,22 @@ def test_parent_relative_paths_in_a_flag_or_markdown_link_keep_a_no_git_scan_her
         assert run.done_reports_named(body, cwd=str(work)) == [], body
 
 
+def test_parent_relative_paths_with_spaces_or_punctuation_keep_a_no_git_scan_here(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / "scan"; work.mkdir()
+    (home / "up file.txt").write_text("plain\n")
+    (home / "up!.txt").write_text("plain\n")
+    (home / "dir.").mkdir(); (home / "dir." / "up.txt").write_text("plain\n")
+    for body, text in (('Read "../up file.txt" and report.\n', "../up file.txt"),
+                       ("Read `../up file.txt` and report.\n", "../up file.txt"),
+                       ("Read ../up!.txt and report.\n", "../up!.txt"),
+                       ("Read ../dir./up.txt and report.\n", "../dir./up.txt"),
+                       ("Read [up](./sub/../../up file.txt) and report.\n", "./sub/../../up file.txt")):
+        assert run.host_only_reason("rfd-p", {}, str(work), body)["text"] == text, body
+        assert run.done_reports_named(body, cwd=str(work)) == [], body
+
+
 def test_every_reason_carries_the_matched_text_and_its_line(repo):
     repo_dir, run = repo
     work = repo_dir.parent / "scan3"; work.mkdir()

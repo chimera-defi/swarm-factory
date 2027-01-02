@@ -128,6 +128,26 @@ def test_overnight_replay_retakes_then_runs_backed_off_sweeps_to_the_floor(tmp_p
     assert not any("retired" in f.stem for f in (root / "queue").glob("*.md"))
 
 
+def test_standing_fill_marks_find_loops_so_fill_does_not_hold_their_repeat(tmp_path):
+    from swarm.core import queue as Q
+    now = time.time()
+    repo = _mkrepo(tmp_path, {"a.py": "x" * 3000})
+    calls = []
+    def run(*argv, env=None):
+        calls.append(env)
+        return 0, "queued 0; gates refused: fresh=1"
+    env, root, R, fm = _replay_env(tmp_path, repo, now, run=run)
+    st = {"loops": {
+        Q.sweep_key("hunt", "repo"): {"step": 7, "last": now - 10, "outcome": "find"},
+        Q.sweep_key("sec", "repo"): {"step": 7, "last": now - 10, "outcome": "empty"},
+    }}
+    out = Q.standing_fill(st, env=env)
+    assert calls, out
+    found = set((calls[0].get("SWARM_SWEEP_FOUND") or "").split(","))
+    assert "hunt:repo" in found, found
+    assert "sec:repo" not in found, found
+
+
 def test_overnight_replay_logs_why_the_floor_cannot_be_reached(tmp_path):
     from swarm.core import supply as QS, queue as Q
     now = time.time()

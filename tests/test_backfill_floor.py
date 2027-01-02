@@ -129,6 +129,47 @@ def test_stale_sweep_fills_the_empty_queue_below_the_floor(tmp_path):
     fm.add("sec-repo", str(repo), "any", "work")
     assert not queued, "no new commit: no repeat above the floor"
 
+
+def test_a_landed_find_is_not_held_by_the_repeat_count_cooldown(tmp_path, monkeypatch):
+    """Several finished sweeps since the last outside commit push sec's repeat window to 24 h;
+    when the last sweep landed (a find), the loop reset means that cooldown must not hold real work."""
+    repo = _mkrepo(tmp_path)
+    root = _root(tmp_path)
+    now = time.time()
+    for i, age in enumerate((13, 10, 8), 1):
+        f = root / "done" / f"sec-repo-t01010{i}.md"
+        f.write_text("cwd: %s\nlane: any\nwork\n" % repo)
+        t = now - age * 3600
+        os.utime(f, (t, t))
+    monkeypatch.delenv("SWARM_SWEEP_FOUND", raising=False)
+    fm = _fill_module()
+    fm.ROOT = root
+    fm.UNOWNED, fm.PRIVATE, fm.HOLD, fm.LANDING = set(), [], set(), []
+    fm.ONLY, fm.OWNED, fm.ROUND = None, set(), "t1"
+    fm.DUE = "sec:repo"
+    fm.FLOOR = True
+    queued = []
+    class FakeSw:
+        def dup_of(self, *a, **k): return False
+        def cmd_add(self, ns): queued.append(ns.id); return True
+        def header(self, b): return ("", "key")
+    fm._swarm = lambda: FakeSw()
+    fm.FOUND = set()
+    assert fm.add("sec-repo", str(repo), "any", "work") == 0
+    assert fm.REFUSED.get("fresh") == 1, "the fixture itself must sit inside the 24 h repeat-count cooldown"
+    fm.REFUSED.clear(); fm.WHY.clear()
+    monkeypatch.setenv("SWARM_SWEEP_FOUND", "sec:repo")
+    fm = _fill_module()
+    fm.ROOT = root
+    fm.UNOWNED, fm.PRIVATE, fm.HOLD, fm.LANDING = set(), [], set(), []
+    fm.ONLY, fm.OWNED, fm.ROUND = None, set(), "t1"
+    fm.DUE = "sec:repo"
+    fm.FLOOR = True
+    fm._swarm = lambda: FakeSw()
+    assert fm.FOUND == {"sec:repo"}
+    assert fm.add("sec-repo", str(repo), "any", "work") == 1
+    assert queued == ["sec-repo-t1"], queued
+
 # merged from test_bf_920_runnable_check_1230.py
 """rows without a runnable check get the repo's test suite instead of running dry."""
 from types import SimpleNamespace as _bf920runnablecheck12_SimpleNamespace

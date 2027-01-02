@@ -178,7 +178,10 @@ def test_a_review_that_could_not_see_the_commit_is_no_verdict():
     ("VERDICT: land after fixes. Real defects fixed in `a33194161`", "land"), ("VERDICT: land — after the fixes on this branch", "land"),
     ("VERDICT: land after rebase - main has half of it", "land"),   # the train rebases
     ("VERDICT: land | drop", None), ("x = 'verdict: land'", None),
-    ("VERDICT: safe to land", "land"), ("**VERDICT:** land", "land"), ("VERDICT: land - no changes requested", "land")])
+    ("VERDICT: safe to land", "land"), ("**VERDICT:** land", "land"), ("VERDICT: land - no changes requested", "land"),
+    ("VERDICT:\nland", "land"), ("VERDICT: approve to land — fine", "land"), ("VERDICT: **land** — reviewed and tested", "land"),
+    ("VERDICT: **land | drop**", None), ("VERDICT: land — no requested changes", "land"),
+    ("VERDICT: land — no changes requested, but needs work", "drop")])
 def test_only_an_unconditional_land_verdict_merges(text, want):
     assert _ready().parse_verdict(text) == want
 

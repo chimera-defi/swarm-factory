@@ -5,8 +5,8 @@ from swarm.core import config as _config, settings
 from swarm.core.paths import fit_id
 from swarm.core.queue import ID_PLACES, _hdr, _landed_set, base as _base, lanes_with_room, queue_target
 
-SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol)$")
-SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|artifacts|archive|examples|docs)/|(^|/)test_|[._-](test|spec)\.|\.min\.", re.I)   # tests, vendored and built files; the rest is site.supply_words
+SUPPLY_SRC = re.compile(r"\.(py|sh|[cm]?[jt]sx?|rs|go|sol|html?|css)$")
+SUPPLY_SKIP = re.compile(r"(^|/)(tests?|__tests__|spec|vendor|node_modules|third_party|dist|build|generated|fixtures|artifacts|archive|examples)/|(^|/)test_|[._-](test|spec)\.|\.min\.", re.I)   # tests, vendored and built files; the rest is site.supply_words
 # first lines that mark a copied or generated file (a bare SPDX line does not: hand-written files carry it)
 SUPPLY_VENDOR_HEAD = r"copyright \(c\)|@license|sha256 of the original|vendored (from|unchanged)|@generated|do not edit"
 SUPPLY_DAYS, SUPPLY_DRY, SUPPLY_JUDGE_S = 14, 3, 24 * 3600   # age since queued (a rename keeps the mtime), so queue wait counts

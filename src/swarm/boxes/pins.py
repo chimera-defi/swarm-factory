@@ -526,11 +526,20 @@ def _folder_pin(task, cwd, body, home, opts):
     try: cwd_root = pathlib.Path(cwd).resolve() if cwd else None
     except OSError: cwd_root = None
     if cwd_root:
-        for m in re.finditer(r"(?<![\w/.-])(?:(?:(?:[\w.-]*[\w-]|\.\.|\.)/)*\.\.(?:/(?:[\w.-]*[\w-]|\.\.|\.))+(?![\w-])|(?:(?:[\w.-]*[\w-]|\.\.|\.)/)*\.\./(?![\w.-]))", allowed):
-            w = m.group(0)
-            try: p = (pathlib.Path(cwd) / w).resolve()
-            except OSError: continue
-            if p.exists() and not p.is_relative_to(cwd_root): return _why("brief names a live file", body, w)
+        seg = r"[^\s/'\"`\[\]<>|]"
+        rel_rx = re.compile(rf"(?<![\w/.-])(?:(?:{seg})*/)*\.\.(?:/(?:{seg})*)+")
+        spans = [allowed] + [next(g for g in m.groups() if g is not None) for m in re.finditer(r'"([^"\n]+)"|\'([^\'\n]+)\'|`([^`\n]+)`', allowed)]
+        spans += [m.group(1) for m in re.finditer(r"\]\(([^)\n]+)\)", allowed)]
+        for span in spans:
+            cands = [m.group(0) for m in rel_rx.finditer(span)]
+            if span is not allowed and ".." in span: cands.append(span)
+            for w in cands:
+                base = w.rstrip("/") if w.endswith("/") and w.rstrip("/") not in ("..", ".") else w
+                for cand in (base, base.lstrip("([{"), re.sub(r"(?i)['\u2019]s$|[.,;:!?)\]}]+$", "", base.lstrip("([{"))):
+                    if not cand: continue
+                    try: p = (pathlib.Path(cwd) / cand).resolve()
+                    except OSError: continue
+                    if p.exists() and not p.is_relative_to(cwd_root): return _why("brief names a live file", body, cand)
     for orig, p, raw in named_mentions(allowed):
         if _system_path(p, home) or mention_unread(allowed, raw): continue
         if p.exists():

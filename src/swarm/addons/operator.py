@@ -286,10 +286,15 @@ def _speed_pct(root, ids):
 
 
 def _speed_outcome(st, ids, now=None, *, env):
-    """The generic loop outcome, except a measured gain under 5% is empty even when its report-only branch is still pending or landed."""
+    """The generic loop outcome, except a measured gain under 5% is empty even when its report-only branch is still pending or landed,
+    and a dropped report-only branch whose non-report fix landed on the repo main counts as a find."""
     outcome, detail = env.loop_outcome(st, ids, now)
     pct = _speed_pct(env.ROOT, ids)
     if pct is not None and pct < 5 and outcome != "error": return "empty", detail
+    if outcome == "empty" and pct is not None and pct >= 5:
+        from swarm.core.queue import landed_fix_on_main
+        for bid in ids or []:
+            if landed_fix_on_main(env.ROOT, bid): return "find", bid
     return outcome, detail
 
 

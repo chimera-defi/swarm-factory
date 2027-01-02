@@ -826,6 +826,17 @@ def test_provider_errors_requeue_a_brief_at_most_twice(swarm_stack, fake_bin):
     assert retry("q") is False, "the job's own failure is not the provider's"
 
 
+def test_gateway_403_and_timed_out_errors_requeue_the_brief(swarm_stack, fake_bin):
+    stack = swarm_stack(LANES)
+    root, run = boot(stack, fake_bin)
+    def retry(tid, text):
+        (root / "out" / "e.log").write_text(text)
+        return run.provider_retry(tid, "fail rc=1", "opencode", "e.log")
+    assert retry("g1", "Error: HTTP 403 Forbidden\n") is True, "a provider 403 must retry off the lane, not burn the attempt"
+    assert retry("g2", "Provider response headers timed out after 300000ms\n") is True, "a provider timeout must retry off the lane, not burn the attempt"
+    assert retry("g3", "Error: HTTP 504 gateway timeout\n") is True
+
+
 def test_service_stop_saves_the_other_jobs_when_one_save_fails(swarm_stack, tmp_path, fake_bin, monkeypatch):
     stack = swarm_stack(LANES)
     root, run = boot(stack, fake_bin)

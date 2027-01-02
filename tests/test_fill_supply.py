@@ -135,3 +135,46 @@ def test_extensionless_shebang_scripts_are_source_not_refused_by_the_src_gate(tm
     assert "tool" in out, "extensionless shebang script is source work"
     assert "plain.py" in out
     assert "LICENSE" not in out and "data" not in out, "extensionless non-shebang blobs stay refused"
+
+
+def test_web_source_and_docs_route_code_are_supply_candidates(tmp_path):
+    """HTML/CSS are frontend source, and a docs path segment can be application code
+    (walletradar frontend/src/app/docs, dispatchbench docs/page): the skip gate is for
+    tests, vendored copies, examples and build output, not every source file under docs."""
+    import types
+    from swarm.core import supply as Q
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    files = {
+        "app/index.html": "<main>app</main>\n",
+        "assets/site.css": "body { color: black; }\n",
+        "frontend/src/app/docs/page.tsx": "export default function Docs() { return null }\n",
+        "docs/page/sort.js": "export const sort = xs => xs.sort()\n",
+        "docs/notes.md": "# notes\n",
+        "examples/demo.js": "console.log('demo')\n",
+        "tests/test_app.py": "def test_app(): pass\n",
+        "app/data.json": "{}\n",
+    }
+    for name, text in files.items():
+        p = repo / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text + "x" * 3000 + "\n")
+    _git(repo, "add", "-A"); _git(repo, "commit", "-qm", "base")
+
+    def gq(r, *a):
+        x = subprocess.run(["git", "-C", str(r), *a], capture_output=True)
+        return x.stdout.decode("utf-8", "replace") if x.returncode == 0 else None
+    env = types.SimpleNamespace(
+        ROOT=None, tidy_base=lambda r: "main",
+        git=lambda r, *a: _git(r, *a) or "",
+        gq=gq, vendored=lambda r, b, ps: set(), marked=lambda r, b, p: False,
+        sw=types.SimpleNamespace(covers=lambda n, x: False, _files_named=lambda t: set()),
+    )
+    out = list(Q.supply_repo(str(repo), [], {}, [], time.time(), env=env)[0])
+    for path in ("app/index.html", "assets/site.css", "frontend/src/app/docs/page.tsx", "docs/page/sort.js"):
+        assert path in out, f"{path} is real source work"
+    for path in ("docs/notes.md", "examples/demo.js", "tests/test_app.py", "app/data.json"):
+        assert path not in out, f"{path} stays refused"
