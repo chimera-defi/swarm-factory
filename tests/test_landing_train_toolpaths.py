@@ -69,3 +69,17 @@ def test_a_host_test_wait_is_bounded_by_the_budget_cap_and_never_above_the_setti
     assert testrun._run_tests_host("mytool", tmp_path) == (False, "timeout 1500 s"), "no cap: the setting, as before"
     assert testrun._run_tests_host("mytool", tmp_path, 9000) == (False, "timeout 1500 s"), "a cap never lifts the setting"
     assert seen == [120, 1500, 1500]
+
+
+def test_a_box_verdict_test_failure_is_cached_and_not_retested_each_pass(swarm_stack, tmp_path, monkeypatch):
+    """A box failure the train accepts as final (no host recheck, so no '(host)' in the note) stays cached on the same main and branch."""
+    M, root, repo = _train(swarm_stack, tmp_path)
+    _branch(root, repo, "bv", [("b.txt", "b\n")])
+    calls = []
+    monkeypatch.setattr(M, "_run_tests", lambda cmd, wt, cap=None: (calls.append(cmd), (False, "1 failed in box; FAILED tests/test_b.py::test_b"))[1])
+    now = time.time()
+    M.run_tick(root=root, cfg=land_cfg(repo, tests="true"), now=now)
+    assert train_state(root, "lane/bv-swarm")["state"] == "test-failed"
+    out = M.run_tick(root=root, cfg=land_cfg(repo, tests="true"), now=now + 1)
+    assert len(calls) == 1, out
+    assert "test-failed on the same main and branch" in out, out

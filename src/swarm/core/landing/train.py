@@ -609,8 +609,8 @@ class Pass:
         # same branch and same main: do not rewrite lane/<id>-train or re-run its tests (a failed
         # test is retried only once main or the branch moves, or after RED_TTL; a tested owner-PR branch stays stable)
         stable = brst.get("state") in ("test-failed", "rv-conflict", "empty", "test-timeout") or (brst.get("state") == "tested" and (not b.approved or not self.is_auto(repo)))
-        if _box_gap(brst.get("note", "")) or brst.get("state") == "test-failed" and "(host)" not in brst.get("note", ""):
-            stable = False   # a failure the host never confirmed is no test result
+        if _box_gap(brst.get("note", "")):
+            stable = False   # a failure the box could not run (missing tool, module or ref) is no test result
         if brst.get("state") in ("test-failed", "test-timeout") and brst.get("envkey", "") != _tool_env_key():
             stable = False   # cached before the check saw its tool dirs: run it once more under this PATH
         ttl = RED_TTL if brst.get("state") == "test-failed" else TIMEOUT_TTL

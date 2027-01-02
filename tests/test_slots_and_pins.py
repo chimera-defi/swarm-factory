@@ -1511,7 +1511,7 @@ def test_box_block_reason_names_the_cli_or_key_that_blocks_the_box(swarm_stack):
                       "sub": lane(tool="subq", model=None), "keyed": lane(key="/nonexistent", base_url="https://api.example.test", offload_key=False),
                       "gw": lane(via_gateway=True), "ok": lane(model="f/m")})
     r = st.load("run")
-    assert r.box_block_reason("dev") == "lane runs on the host only: devin CLI stays on this host"
+    assert r.box_block_reason("dev") == "lane cannot run on box: devin CLI stays on this host"
     assert r.box_block_reason("cl") == "lane cannot run on box: claude CLI needs sign-in"
     assert r.box_block_reason("sub") == "lane cannot run on box: subq has no box support"
     assert r.box_block_reason("keyed") == "lane cannot run on box: lane key stays on host"
@@ -2346,6 +2346,19 @@ def test_offload_keeps_a_job_here_when_the_prompt_names_more_than_a_box_may_take
     task = {"id": "fix-9", "cwd": tree[0], "brief": "Fix the parser bug.\n", "opts": {}}
     assert r.offload("free", task, tree, "Read u-a.txt and u-b.txt.\n", 60) is None
     assert task["host_reason"] == "box fallback" and offload.BOX_FAILS["fix-9"] == 2
+
+
+def test_offload_host_reason_keeps_a_boxless_lane_reason_and_names_a_land_job(boxed):
+    from swarm.boxes import offload
+    task = {"id": "landhost-x-20270102", "cwd": "/tmp", "brief": "Land it.\n", "opts": {"where": "host"}}
+    offload._offload_host_reason(task, "lane cannot run on box: devin CLI stays on this host")
+    assert task["host_reason"] == "lane cannot run on box: devin CLI stays on this host"   # never masked by the pin
+    task2 = {"id": "landhost-x-20270102", "cwd": "/tmp", "brief": "Land it.\n", "opts": {"where": "host"}}
+    offload._offload_host_reason(task2, "pinned where:host")
+    assert task2["host_reason"] == "lane cannot run on box: land job merges the host checkout"
+    task3 = {"id": "build-x", "cwd": "/tmp", "brief": "Build it.\n", "opts": {"where": "host"}}
+    offload._offload_host_reason(task3, "pinned where:host")
+    assert task3["host_reason"] == "pinned where:host"
 
 
 def test_host_tool_words_pin_a_folder_scan_but_not_a_repo_brief(repo):

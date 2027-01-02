@@ -179,18 +179,36 @@ def live_ids(root):
     except OSError: rows = []
     return live | {r[1] for r in rows if len(r) > 1 and r[0] in live}
 
+def _step_seconds(steps, name, t0):
+    steps[name] = round(time.perf_counter() - t0, 3)
+    return steps[name]
+
+
+def _steps_line(steps):
+    """Per-step seconds recorded by telemetry_tick as name=s pairs; '' when no step ran."""
+    if not steps: return ""
+    return " [" + ", ".join(f"{k}={v:.3f}s" for k, v in steps.items()) + "]"
+
+
 def telemetry_tick(st, *, env):
     """Ingest rows and refresh scorecards; --dry changes nothing."""
     if env.DRY: return "dry: telemetry unchanged"
     tm = env.tele()
+    steps = st["telemetry_steps"] = {}
     try:
-        n = tm.ingest(); tm.observe(); nf = tm.ingest_failures()
+        t0 = time.perf_counter(); n = tm.ingest(); _step_seconds(steps, "ingest", t0)
+        t0 = time.perf_counter(); tm.observe(); _step_seconds(steps, "observe", t0)
+        t0 = time.perf_counter(); nf = tm.ingest_failures(); _step_seconds(steps, "ingest_failures", t0)
         if hasattr(tm, "ingest_host"): tm.ingest_host()
         if hasattr(tm, "a37_busy_billed"): tm.a37_busy_billed()
+        t0 = time.perf_counter()
         if lost := _task.close_gone(tm.db_path(env.ROOT), live_ids(env.ROOT)): env.flag(st, f"{len(lost)} job(s) ended without a result: {', '.join(lost[:8])}")
+        _step_seconds(steps, "close_gone", t0)
         con, day = tm.connect(ro=True), time.strftime("%Y-%m-%d", time.gmtime())
+        t0 = time.perf_counter()
         try: alarms = tm.coverage_alarms(con)
         finally: con.close()
+        _step_seconds(steps, "coverage_alarms", t0)
         for lane, line in alarms.items():
             if st.setdefault("coverage_alarm", {}).get(lane) != day:
                 env.flag(st, line); st["coverage_alarm"][lane] = day
@@ -198,11 +216,12 @@ def telemetry_tick(st, *, env):
         except (Exception, SystemExit) as e: print(f"stats: {type(e).__name__}: {e}", file=sys.stderr)
         if time.time() - st.get("failures_ts", 0) >= 6 * 3600:
             (env.ROOT / "FAILURES.tsv").write_text(tm.failures_report()); st["failures_ts"] = time.time()
-        if time.time() - st.get("scorecard", 0) < 6 * 3600: return f"{n} jobs, {nf} failures in {_DB}"
-        line = env.scorecard.run(ingest=False, tele=tm)
-        line += "; " + env.reports.run(tele=tm)
+        if time.time() - st.get("scorecard", 0) < 6 * 3600:
+            return f"{n} jobs, {nf} failures in {_DB}" + _steps_line(steps)
+        t0 = time.perf_counter(); line = env.scorecard.run(ingest=False, tele=tm); _step_seconds(steps, "scorecard", t0)
+        t0 = time.perf_counter(); line += "; " + env.reports.run(tele=tm); _step_seconds(steps, "reports", t0)
         if not env.DRY: st["scorecard"] = time.time()
-        return line + f", {nf} failures -> FAILURES.tsv"
+        return line + f", {nf} failures -> FAILURES.tsv" + _steps_line(steps)
     except sqlite3.OperationalError as e:   # a locked db is busy, not a broken duty to quarantine
         return f"busy: {_DB} {e}"
 

@@ -310,5 +310,5 @@ def test_devin_lane_is_host_only_and_never_asks_a_box_for_sign_in(swarm_stack, m
     r = swarm_stack({"dev": lane(tool="devin", model="swe-2-1-max", gateway="devin", cap=1)}).load("run")
     ssh = r.sandbox_ssh
     monkeypatch.setattr(ssh, "signed_in", lambda name: pytest.fail("devin must not probe a box sign-in"))
-    assert r.box_block_reason("dev") == "lane runs on the host only: devin CLI stays on this host"
+    assert r.box_block_reason("dev") == "lane cannot run on box: devin CLI stays on this host"
     assert not r.box_guards("dev")

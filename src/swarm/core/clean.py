@@ -885,11 +885,36 @@ def _wt_ct(cache, d, env, head=""):
     return ct
 
 
+def _touched_after(d, cutoff, env):
+    """True when any file under d (REGEN dirs pruned) has mtime over cutoff. Stops at the first hit, so a tree
+    touched recently costs one shallow scan instead of env.newest's walk of every file; the answer to
+    'max(ct, newest) over cutoff' is unchanged, only the spent walk is cut."""
+    regen = getattr(env, "REGEN", REGEN)
+    for r, ds, fs in os.walk(d):
+        ds[:] = [x for x in ds if x not in regen]
+        for f in fs:
+            try:
+                if os.lstat(os.path.join(r, f)).st_mtime > cutoff: return True
+            except OSError: pass
+    return False
+
+
+def _tidy_busy_pass(ctx, d):
+    """tidy_busy against the sweep's own snapshot, answered once per path per pass: ctx.c is frozen for the
+    pass, so the 2-3 checks per worktree (fast path, post-scan, deferred/other sweeps) are one answer.
+    The dirty-tree path still re-reads live processes itself (its snapshot may be minutes old)."""
+    k = ("busy", os.path.realpath(str(d)))
+    if k in ctx.cache: return ctx.cache[k]
+    got = tidy_busy(d, ctx.c, ctx.env)
+    ctx.cache[k] = got
+    return got
+
+
 def _tidy_dirty_worktree(run, ctx, d, info):
     """Keep a dirty tree younger than a day; otherwise archive small ignored paths, pin and force-remove it."""
     env, now = ctx.env, ctx.now
     ct = _wt_ct(ctx.cache, d, env, info["head"])
-    if now - ct < 86400 or now - max(ct, env.newest(d)) < 86400:
+    if now - ct < 86400 or _touched_after(d, now - 86400, env):
         run.keep("dirty <24h", d, None); return
     sha = None
     if not ctx.dry:
@@ -924,10 +949,11 @@ def _tidy_worktree_why(run, ctx, d, info, name, branch, tip_match, train, size):
                 and branch == f"lane/{name}-swarm" and tip_match and info["ahead"] == 0)
     if not finished:
         ct = _wt_ct(ctx.cache, d, env, info["head"])
-        last = ct if (not ctx.work_over and now - ct < ctx.job_age) else max(ct, env.newest(d))
-        if now - last < ctx.job_age:
-            if ctx.work_over:
+        if ctx.work_over:
+            last = max(ct, env.newest(d))   # deferred removal sorts by this value, so it is still measured in full
+            if now - last < ctx.job_age:
                 run.deferred.append((last, d, info["repo"], size, why, info["head"], info["ignored"])); return None
+        elif now - ct < ctx.job_age or _touched_after(d, now - ctx.job_age, env):
             run.keep("recent <2h", d, size); return None
     if info["ignored"] and not ctx.dry and not env.archive_ignored(name, d, info["ignored"]):
         run.keep("archive failed", d, size); return None
@@ -942,13 +968,13 @@ def _tidy_sweep_worktrees(run, ctx, wts):
         seen_paths.add(os.path.realpath(d))
         if run.protected(d): run.keep("systemd unit", d, None); continue
         fast = _git_fast(d)
-        if fast and tidy_busy(d, ctx.c, env):
+        if fast and _tidy_busy_pass(ctx, d):
             busy = any(os.path.exists(os.path.join(fast[1], f)) for f in ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"))
             run.keep("merge/rebase in progress" if busy else "in use", d, None)
             continue
         info = tidy_wt(d, ctx.cache, env, scan=False)
         if not info:
-            if tidy_leftover_dir(d, env) and not tidy_busy(d, ctx.c, env):
+            if tidy_leftover_dir(d, env) and not _tidy_busy_pass(ctx, d):
                 size = env.du(d)
                 if ctx.dry: run.gone(d, "leftover merge dir", size)
                 elif env.rmtree(d) == 0: run.gone(d, "leftover merge dir", size)
@@ -957,7 +983,7 @@ def _tidy_sweep_worktrees(run, ctx, wts):
             continue
         size = None
         if info["busy"]: run.keep("merge/rebase in progress", d, size); continue
-        if tidy_busy(d, ctx.c, env): run.keep("in use", d, size); continue
+        if _tidy_busy_pass(ctx, d): run.keep("in use", d, size); continue
         name, branch = d.name, info["branch"]
         tip_match = bool(branch) and bool(info["ref_sha"]) and info["head"] == info["ref_sha"]
         train = bool(branch) and (name.startswith(("train-", "land-", "merge", "landing")) or d.parent.name == "land" or branch.startswith(("land/", "train/")))
@@ -985,7 +1011,7 @@ def _tidy_sweep_deferred(run, ctx):
     cap = float(ctx.conf["work_max_gb"]) * GIB
     for last, d, repo, size, why, sha, ignored in sorted(run.deferred, key=lambda x: x[0]):
         if ctx.work_gb * GIB - run.freed <= cap: run.keep("recent <2h", d, size); continue
-        if tidy_busy(d, ctx.c, env): run.keep("in use", d, size); continue
+        if _tidy_busy_pass(ctx, d): run.keep("in use", d, size); continue
         if ignored and not ctx.dry and not env.archive_ignored(d.name, d, ignored): run.keep("archive failed", d, size); continue
         run.remove_wt(d, repo, why, size, sha)
 
@@ -1011,9 +1037,9 @@ def _tidy_sweep_other_worktrees(run, ctx, sweep_repos, seen_paths):
             if info["dirty"]:
                 if not tmp: _tidy_dirty_worktree(run, ctx, pathlib.Path(rp), info)
                 continue
-            if not info["merged"] and not (tmp and now - max(_wt_ct(ctx.cache, rp, env, info["head"]), env.newest(rp)) > 86400): continue
+            if not info["merged"] and not (tmp and now - _wt_ct(ctx.cache, rp, env, info["head"]) > 86400 and not _touched_after(rp, now - 86400, env)): continue
             size = env.du(rp)
-            if tidy_busy(pathlib.Path(rp), ctx.c, env): run.keep("in use", rp, size); continue
+            if _tidy_busy_pass(ctx, pathlib.Path(rp)): run.keep("in use", rp, size); continue
             if info["ignored"] and not ctx.dry and not env.archive_ignored(pathlib.Path(rp).name, rp, info["ignored"]):
                 run.keep("archive failed", rp, size); continue
             why = ("merged" if info["merged"] else "idle in /tmp (pinned)") + ("+ignored-only" if info["ignored"] else "")

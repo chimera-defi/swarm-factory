@@ -865,7 +865,7 @@ def box_block_reason(lane):
     if "key" in L and not _run.offload_key(lane): return "lane cannot run on box: lane key stays on host"
     if not model:
         tool = tools.of(L)
-        if tool.sign_in and not tool.box_login: return f"lane runs on the host only: {tool.name or '?'} CLI stays on this host"
+        if tool.sign_in and not tool.box_login: return f"lane cannot run on box: {tool.name or '?'} CLI stays on this host"
         if _run.sandbox_ssh.signed_in(tool.name): return ""
         return f"lane cannot run on box: {tool.name or '?'} " + ("CLI needs sign-in" if tool.sign_in else "has no box support")
     return ""
@@ -916,8 +916,15 @@ def _drop_scratch(task):
 _NOT_EARLY = object()
 
 def _offload_host_reason(task, reason):
-    task["host_reason"] = ("pinned where:host" if task.get("opts", {}).get("where") == "host"
-                           else "box fallback" if BOX_FAILS.get(task["id"]) or task.get("host_reason") == "box fallback" else reason)
+    boxless = str(reason or "").startswith("lane cannot run on box")
+    pinned = task.get("opts", {}).get("where") == "host"
+    if pinned and not boxless:
+        if str(task.get("id") or "").startswith("landhost-"):
+            reason = "lane cannot run on box: land job merges the host checkout"
+        else:
+            reason = "pinned where:host"
+        boxless = True
+    task["host_reason"] = ("box fallback" if (BOX_FAILS.get(task["id"]) or task.get("host_reason") == "box fallback") and not boxless else reason)
 
 def _full_box_note(lane, task, detail):
     """Record a full-server hold once per sandbox.box_wait_s window, with the load numbers, and tell the runner how long to back off."""
