@@ -5,7 +5,6 @@ import fcntl
 import os
 import pathlib
 import re
-import tempfile
 import time
 
 from swarm.core import settings

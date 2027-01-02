@@ -8,11 +8,9 @@ from swarm.core.paths import CODE, ROOT, json_load, json_save, tool
 from swarm.core import brief as brief_reason, campaign
 from swarm.adapters import probe as qp
 from swarm.core.landing import restack as rebase, proof as lp
-from swarm.core import allocator as _alloc
 from swarm.core import clean as _clean
-from swarm.core import queue as _queue, supply as _supply
+from swarm.core import queue as _queue
 from swarm.core import refill as _refill, requeue as _requeue
-from swarm.core import scheduler as _scheduler
 from swarm.core import state as _state
 from swarm.addons import lazy
 from swarm.core import history as sr, settings

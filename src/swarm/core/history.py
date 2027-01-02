@@ -5,7 +5,6 @@ import logging
 import calendar
 import datetime as dt
 import collections
-import fcntl
 import hashlib
 import os
 import pathlib

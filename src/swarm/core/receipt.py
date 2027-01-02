@@ -1,5 +1,5 @@
 """One job attempt's durable structured result, written atomically beside its log."""
-import json, os, tempfile
+import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 TOKEN_FIELDS = ("fresh", "cached", "output", "reasoning")

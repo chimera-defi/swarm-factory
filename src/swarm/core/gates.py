@@ -549,7 +549,8 @@ def report_noop(log_name, pat=NOOP_REPORT):
     except OSError: return False
     lines = [l for l in text[-6000:].splitlines() if l.strip() and not l.startswith("box-")]   # not the box's own closing speed and token lines
     report = [l for l in lines if re.search(r"(?i)\breport\s*:", l)]
-    return bool(re.search(pat, "\n".join(report if report else lines[-10:])))
+    probe = _config.NEGATED_ALREADY_DONE_TEXT.sub("", "\n".join(report if report else lines[-10:]))   # "not already merged" is not an already-done answer
+    return bool(re.search(pat, probe))
 
 
 def empty_ok(tid):

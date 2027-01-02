@@ -1,6 +1,5 @@
 """A `model:` line no eligible lane serves pins a brief no lane can claim: fill never stamps one, and a requeue drops it."""
-import pathlib, re, sys, os
-import pytest
+import re, sys, os
 from conftest import REPO, commit, lane, mkrepo
 
 LANES = {

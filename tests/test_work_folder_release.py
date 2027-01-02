@@ -1,8 +1,5 @@
 """A finished job's work folder goes at once when the tree is clean and its HEAD is on its branch; the branch keeps the commits,
 a retry recreates the folder from the branch, and dirty or unbranched work stays."""
-import pathlib
-import time
-
 from conftest import git, lane, mkrepo, point_root
 from fixtures_retry import boot, fake_opencode, put_brief, status_rows, worker_once
 

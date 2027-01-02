@@ -241,3 +241,40 @@ def test_landpass3_final_message_landing_report_is_not_a_lane_noop(swarm_stack):
     fix_task = {"id": jid, "brief": fix_brief, "cwd": "/w/repo", "opts": {}}
     assert run.build_noop(fix_task, "no-change", f"{jid}.fireworks.log") is True
     assert T.ok_noop_row(jid, fix_brief, log_text=log) is True
+
+
+def test_negated_already_done_answer_stays_a_lane_noop(swarm_stack):
+    """A negated already-done ending ("not already on main", "does not already exist", "no existing PR already
+    matches") says the work is missing, not present: it is a lane noop on both the runner and telemetry, while the
+    plain already-on-main answer stays an answer."""
+    stack = swarm_stack({"free": lane(cap=3)})
+    root = stack.root
+    run = stack.load("run")
+    from swarm.core import telemetry as T
+    point_root(root, run); point_root(root, T)
+
+    brief = "Fix the off-by-one bug in parser.py and commit the fix.\n"
+    negated = {
+        "neg-not-main": "The fix is not already on main.\n",
+        "neg-not-carry": "main does not already carry the fix.\n",
+        "neg-not-exist": "The fix does not already exist on main.\n",
+        "neg-isnt-fixed": "It isn't already fixed.\n",
+        "neg-not-done": "This is not already done; the bug is still there.\n",
+        "neg-no-existing-pr": "No existing PR already matches: none was opened.\n",
+        "neg-no-matching-pr": "There is no existing PR that matches.\n",
+        "neg-not-merged": "Not already merged.\n",
+    }
+    for jid, log in negated.items():
+        (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+        (root / "out" / f"{jid}.free.log").write_text(log)
+        task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+        assert run.build_noop(task, "no-change", f"{jid}.free.log") is True, jid
+        assert T.ok_noop_row(jid, brief, log_text=log) is True, jid
+        assert run.report_noop(f"{jid}.free.log") is False, jid   # the gates fallback must not read "not already merged/carry" as an answered no-change report either
+
+    jid = "pos-already-main"
+    (root / "done" / f"{jid}.md").write_text(f"cwd: /w/repo\nlane: free\n{brief}")
+    (root / "out" / f"{jid}.free.log").write_text("Already on main \u2014 no changes made.\n")
+    task = {"id": jid, "brief": brief, "cwd": "/w/repo", "opts": {}}
+    assert run.build_noop(task, "no-change", f"{jid}.free.log") is False
+    assert T.ok_noop_row(jid, brief, log_text="Already on main \u2014 no changes made.\n") is False

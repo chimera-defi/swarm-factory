@@ -1,8 +1,4 @@
 """A batch PR that already merged, closed or cannot merge is cleared instead of blocking its repo's READY rows forever."""
-import pathlib, types
-
-import pytest
-
 from swarm.core.landing import train as M
 
 

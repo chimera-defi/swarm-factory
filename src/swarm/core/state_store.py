@@ -562,19 +562,6 @@ def _brief_lane(path: pathlib.Path) -> str:
     return ""
 
 
-def _latest_status(path):
-    try:
-        text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}
-    out = {}
-    for line in text.splitlines():
-        row = _status.parse_line(line)
-        if row is not None:
-            out[row.job_id] = row
-    return out
-
-
 def import_baseline(con: sqlite3.Connection, root) -> dict:
     """Idempotently import current job, drop and brief-location state from `root`.
 

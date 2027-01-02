@@ -795,6 +795,11 @@ ALREADY_DONE_TEXT = re.compile(
     r"|\b(?:existing|open) pr\b[^\n]{0,80}\b(?:already|matches?|has|carries|nothing new)\b"
     r"|\bnothing new (?:opened|created|needed|to (?:do|change|add|open|merge))\b"
     r"|\balready (?:integrated|merged|carry|carries)\b)")
+NEGATED_ALREADY_DONE_TEXT = re.compile(
+    r"(?i)(?:\b(?:not|never)\b(?:[^\S\n]+\w+){0,1}[^\S\n]*[-–]?[^\S\n]*already\b"
+    r"|n't(?:[^\S\n]+\w+){0,1}[^\S\n]*[-–]?[^\S\n]*already\b"
+    r"|\bno\s+(?:existing|open)\s+(?:fix|pr)\b(?:[^\S\n]+\w+){0,2}[^\S\n]+(?:already|match(?:es)?|has|carries|nothing new)\b"
+    r"|\b(?:existing|open)\s+(?:pr|fix)\b(?:[^\S\n]+\w+){0,6}[^\S\n]+(?:not|never|n't)\b(?:[^\S\n]+\w+){0,1}[^\S\n]+(?:already|match(?:es)?|has|carries)\b)")
 VERDICT_BRIEF_TEXT = re.compile(
     r"(?i)(read-only outside this worktree|change nothing and end with a verdict"
     r"|verdict (?:under|at most|of at most|in at most) \d+ lines|receipts that hold or fail"
@@ -854,7 +859,7 @@ def no_change_answer(log_text, jid="", brief=""):
     lines = [l for l in (log_text or "")[-6000:].splitlines() if l.strip() and not l.startswith("box-")]
     report = [l for l in lines if re.search(r"(?i)\breport\s*:", l)]
     probe = "\n".join(report if report else lines[-10:])
-    return bool(ALREADY_DONE_TEXT.search(probe)) and not NOT_FOUND_TEXT.search(probe)
+    return bool(ALREADY_DONE_TEXT.search(probe)) and not NOT_FOUND_TEXT.search(probe) and not NEGATED_ALREADY_DONE_TEXT.search(probe)
 
 
 ALLOW_NOCHANGE_BRIEF = re.compile(

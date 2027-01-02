@@ -1,5 +1,5 @@
 """Standing fill spreads sweeps across repos and kinds and pins work to lanes that can take it, instead of a lane:any flood for one repo."""
-import os, pathlib, subprocess, sys, time
+import os, subprocess, sys, time
 
 from conftest import REPO, commit, lane, mkrepo
 

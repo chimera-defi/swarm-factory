@@ -7,11 +7,8 @@ import argparse
 import importlib.machinery
 import subprocess
 import importlib.util
-import os
 import pathlib
 import time
-
-import pytest
 
 from conftest import git, mkrepo, point_root
 from fixtures_land import LANE, add_worktree, land_cfg, make_branch, ready

@@ -2,7 +2,7 @@
 
 The helpers that still live at the top of the repository may not be imported from the package, so the composition
 root (the `swarm` script) hands them to wire(). The core modules read them as attributes of this module."""
-import fcntl, os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
+import os, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 
 from swarm.core import brief as _brief, claim, execute as _execute, gates, pools, reviews, jobproc as _jobproc, worker as _worker, worktree as _worktree
 from swarm.core.contexts import RunnerContext, from_run_module
