@@ -102,3 +102,36 @@ def test_supply_marked_many_matches_marked_and_uses_one_process(tmp_path, monkey
     monkeypatch.setattr(Q.subprocess, "Popen", popen)
     got = list(Q.marked_many(str(repo), "main", paths))
     assert got == list(zip(paths, want)) and len(calls) == 1
+
+
+def test_extensionless_shebang_scripts_are_source_not_refused_by_the_src_gate(tmp_path):
+    """The src gate refused every extensionless path, so owned repos' shebang scripts (scripts/coland,
+    tgvnc-arm, git hooks) never became supply candidates; an extensionless blob whose first line is a
+    shebang is source work, one without it (LICENSE, a data file) stays refused."""
+    import types
+    from swarm.core import supply as Q
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    (repo / "tool").write_text("#!/usr/bin/env python3\n" + "x" * 3000 + "\n")
+    (repo / "LICENSE").write_text("x" * 3000)
+    (repo / "data").write_bytes(b"\x00\x01not a shebang" + b"y" * 3000)
+    (repo / "plain.py").write_text("def f(): return 1\n" + "z" * 3000)
+    _git(repo, "add", "-A"); _git(repo, "commit", "-qm", "base")
+
+    def gq(r, *a):
+        x = subprocess.run(["git", "-C", str(r), *a], capture_output=True)
+        return x.stdout.decode("utf-8", "replace") if x.returncode == 0 else None
+    env = types.SimpleNamespace(
+        ROOT=None, tidy_base=lambda r: "main",
+        git=lambda r, *a: _git(r, *a) or "",
+        gq=gq, vendored=lambda r, b, ps: set(), marked=lambda r, b, p: False,
+        sw=types.SimpleNamespace(covers=lambda n, x: False, _files_named=lambda t: set()),
+    )
+    mods, room = Q.supply_repo(str(repo), [], {}, [], time.time(), env=env)
+    out = list(mods)
+    assert "tool" in out, "extensionless shebang script is source work"
+    assert "plain.py" in out
+    assert "LICENSE" not in out and "data" not in out, "extensionless non-shebang blobs stay refused"

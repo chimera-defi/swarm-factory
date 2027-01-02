@@ -67,6 +67,42 @@ def test_row_report_reference_passes_intake(tmp_path):
     assert "check whether an owner or desk already owns the step" in text
 
 
+def test_a_row_brief_carries_its_row_text_and_is_box_eligible(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    row = cells("7", check="next: check the branch")
+    env.open_rows = lambda: iter([("7", "words of 7", "next: check the branch", row)])
+    refill.run(env=env, now=NOW)
+    bid, text = next((b, t) for b, t in added if b.startswith("refill-7-"))
+    assert row in text and "Read the line starting" not in text
+    assert "\nwhere: host\n" not in text   # row text travels in the brief: a box needs no live ASKS file
+
+
+def test_a_row_whose_next_step_needs_host_files_keeps_where_host(tmp_path, monkeypatch):
+    added = []
+    env = env_for(tmp_path, added)
+    row = cells("7", check="next: update ~/notes.md")
+    env.open_rows = lambda: iter([("7", "words of 7", "next: update ~/notes.md", row)])
+    refill.run(env=env, now=NOW)
+    _bid, text = next((b, t) for b, t in added if b.startswith("refill-7-"))
+    assert "\nwhere: host\n" in text and row in text
+
+
+def test_an_existing_report_is_cleared_for_the_next_check(tmp_path):
+    added = []
+    env = env_for(tmp_path, added)
+    env.LEDGER.mkdir(parents=True)
+    old = env.LEDGER / "refill" / "1.md"
+    old.parent.mkdir()
+    old.write_text("NEXT: owner-a — recheck tomorrow\n")
+    env.sw.status_rows = lambda h: []
+    env.open_rows = lambda: iter([("1", "words of 1", "", cells("1"))])
+    env.state["refill.json"] = json.dumps({"rows": {"1": {"n": refill.MAX_TRIES, "ts": NOW - 7 * 3600, "id": "refill-1-x", "text": "words of 1"}}})
+    refill.run(env=env, now=NOW)
+    assert [b for b, _ in added if b.startswith("refill-1-")]
+    assert not old.exists()   # the box writes a new file it can bring back to this path
+
+
 def test_row_report_output_is_under_cwd(tmp_path, configure):
     from swarm.core import brief
     configure({"site.priv_reports": "/srv/agents/.swarm/priv_reports"})
@@ -85,7 +121,10 @@ def test_run_queues_only_free_rows_once(tmp_path):
     ids = [b for b, _ in added]
     assert sorted(i.split("-")[1] for i in ids) == ["1", "3", "unlanded"], line   # 2 live, 3 passed without receipt requeues, 4 operator
     assert "by: owner-a" in added[0][1] and "privacy: private" in added[0][1]
-    assert all("\nwhere: host\n" in text for _, text in added)   # a box has no live ledger and keeps the report it writes
+    rows_only = [text for bid, text in added if not bid.startswith("refill-unlanded-")]
+    assert all("\nwhere: host\n" not in text for text in rows_only)   # a box reads the row from the brief
+    assert any("\nwhere: host\n" in text for bid, text in added if bid.startswith("refill-unlanded-"))   # host ledgers and git stay pinned
+    assert '1 | 12-26 | words of 1 | owner-a | us | OPEN |  |' in rows_only[0]
     assert env.woke == [] and "lost-job-cont" in line and "asknext-3-cont" not in line
     added.clear()
     line = refill.run(env=env, now=NOW + 1200)

@@ -384,22 +384,30 @@ def reviewed_branch_recent(tid, cwd, ttl=60):
     return br
 
 
+_QTR = {}   # merge-train state stat -> the scan already answered for that version: its tested rows did not change since
+
+
 def queue_tested_reviews():
-    """The backstop to receipt(): one rv for a finished branch the merge train tested that has none (a resolver's output, an older branch)."""
+    """The backstop to receipt(): one rv for a finished branch the merge train tested that has none (a resolver's output, an older branch).
+    The tested rows only change with the merge-train state file, so an unchanged file is not scanned again every 15 s."""
+    path = _landing_state.train_path(_run.ROOT)
+    try: st = path.stat(); key = (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError: key = (str(path), None)
+    if _QTR.get(key[0]) == key: return 0
     n, ok_ids = 0, ok_job_ids()
-    for branch, st in _run.land_ready.train_branches(_run.ROOT).items():
-        if not isinstance(st, dict) or st.get("state") != "tested" or not st.get("repo") or not st.get("tid"): continue
-        repo, tid = str(st["repo"]), str(st["tid"])
+    for branch, row in _run.land_ready.train_branches(_run.ROOT).items():
+        if not isinstance(row, dict) or row.get("state") != "tested" or not row.get("repo") or not row.get("tid"): continue
+        repo, tid = str(row["repo"]), str(row["tid"])
         if repo_unowned(repo): continue
-        ref, rtid = str(st.get("candidate") or branch), str(st.get("review_tid") or tid)
+        ref, rtid = str(row.get("candidate") or branch), str(row.get("review_tid") or tid)
         if brief_review(tid, extra=(rtid,) if _run.base(rtid) == tid else ()) in ("none", "owner"): continue
         wt = _run.WORK / rtid
-        if not job_succeeded(rtid, ok_ids) or not train_tested(branch, repo, st): continue
-        if review_exists(tid, wt, ref): continue
+        if not job_succeeded(rtid, ok_ids) or review_exists(tid, wt, ref) or not train_tested(branch, repo, row): continue
         rtid = tid
         by = next((f"by: run:{_run.sr.brief_owner(tid, (d / f'{tid}.md').read_text(errors='replace'))}\n"
                    for d in (_run.DONE, _run.QUEUE, _run.TAKEN, _run.ROOT / "queue-parked", _run.ROOT / "queue-merged") if (d / f"{tid}.md").exists()), "")
         n += int(queue_branch_review(rtid, wt, ref, repo, by))
+    _QTR[key[0]] = key
     return n
 
 

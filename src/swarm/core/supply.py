@@ -96,6 +96,15 @@ def marked_many(repo, base, paths):
         except (OSError, subprocess.SubprocessError): pass
 
 
+def _shebang(repo, base, path, env):
+    """True when the blob's first line is a shebang: an extensionless script is source work, not data."""
+    try:
+        head = (env.gq(repo, "show", f"{base}:{path}") or "")[:200] if hasattr(env, "gq") else ""
+    except Exception:
+        return False
+    return head.startswith("#!")
+
+
 def _landed_passes(b, landed):
     pattern = re.compile(r"(?:(?:rbb?|resb?)-(?:.*-)?)?" + re.escape(b) + r"(?:-cont|-retry|-rq|-\d+)*-(?:swarm|train|rs)")
     return (x for x in landed if pattern.fullmatch(x))
@@ -151,10 +160,11 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
     for meta, path in tree:
         size = meta.split()[-1]
         if not (size.isdigit() and (512 if (refill or floor) else 2000) <= int(size) <= 400_000): _gate("size", 1); continue
-        if not SUPPLY_SRC.search(path): _gate("src", 1); continue
+        extless = "." not in os.path.basename(path)
+        if not SUPPLY_SRC.search(path) and not extless: _gate("src", 1); continue
         if not re.search(only, path): _gate("only", 1); continue
         if SUPPLY_SKIP.search(path): _gate("skip", 1); continue
-        if re.search(ours, path, re.I): _gate("ours", 1); continue
+        if re.search(ours, path, re.I) or (extless and re.search(ours, path + ".x", re.I)): _gate("ours", 1); continue
         if path in taken: _gate("taken", 1); continue
         if any(env.sw.covers(named, x) for x in (path, os.path.basename(path), f"{repo}/{path}")): _gate("named", 1); continue
         mods.append((int(size), path))
@@ -163,10 +173,12 @@ def supply_repo(repo, queued, passes, landed, now, *, refill=False, floor=False,
         if hasattr(env, "marked_many"):
             for p, bad in env.marked_many(repo, base, ordered):
                 if bad: _gate("marked", 1); continue
+                if not SUPPLY_SRC.search(p) and not _shebang(repo, base, p, env): _gate("src", 1); continue
                 yield p
             return
         for p in ordered:
             if env.marked(repo, base, p): _gate("marked", 1); continue
+            if not SUPPLY_SRC.search(p) and not _shebang(repo, base, p, env): _gate("src", 1); continue
             yield p
     return gen(), room
 

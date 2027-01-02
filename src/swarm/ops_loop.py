@@ -235,6 +235,7 @@ class _Hooks:
     def queue_groom(self): return _groom
     def load_routing(self): return sw.load()
     # hooks of core/refill
+    def host_file_brief(self, task): return swarm_run.host_file_brief(task)
     def load1(self): return os.getloadavg()[0]
     def live_sessions(self): return recipient.crss_live(crss=str(CRSS), run_notice=recipient.run_notice, timeout=20)[0] or set()
     def wake(self, session, msg, no_bus_mirror=False): return recipient.crss_send(str(CRSS), recipient.run_notice, session, msg, timeout=20, no_bus_mirror=no_bus_mirror)

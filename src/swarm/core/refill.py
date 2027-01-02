@@ -117,13 +117,39 @@ def verdict(env, rid):
     return ""
 
 
-def brief(env, rid, words, by, stamp):
+HOST_PATH = re.compile(r"(?<![\w.-])(?:~|/)[^\s'\"`<>|;,()\[\]]*")
+
+
+def _row_needs_host(env, rid, row):
+    """True when the row's next step needs host files: ask the pin checker when wired, else any host path in the row."""
+    check = getattr(env, "host_file_brief", None)
+    if callable(check):
+        try:
+            return bool(check({"id": f"refill-{rid}-x", "cwd": str(env.LEDGER), "brief": row, "opts": {}}))
+        except Exception:
+            pass
+    text = re.sub(r"https?://\S+", "", row or "")
+    for raw in HOST_PATH.findall(text):
+        p = raw.rstrip(".,:;?!)]}")
+        if not p or p in ("/", "~"): continue
+        if p.startswith("/") and p.split("/")[1:2] and p.split("/")[1] in ("usr", "bin", "dev", "etc"): continue
+        return True
+    return False
+
+
+def brief(env, rid, words, by, stamp, row=""):
     out = reports(env) / f"{rid}.md"
-    # Intake scans even quoted text. The worker can read the full row in ASKS.
+    # Intake scans even quoted text. The row text travels in the brief so a box job needs no live ASKS file.
     excerpt = f" ({words[:300]})"
     if PRIV_REPORT_REL.search(excerpt): excerpt = ""
-    return (f"cwd: {env.LEDGER}\nlane: any\nwhere: host\nby: {by}\nframe: scan\nprivacy: private\ncampaign: refill-{stamp}-{by}\noutput: {out}\n"
-            f"Move ask {rid} forward{excerpt}. Read the line starting \"| {rid} |\" in {_queue.asks_file()} and the files, commits or PRs it names. "
+    row = (row or "").strip()
+    if row and PRIV_REPORT_REL.search(row): row = ""
+    where = "where: host\n" if not row or _row_needs_host(env, rid, row) else ""
+    note = f' Row at queue time: "{row}".' if row else ""
+    read = (f" Read the files, commits or PRs the row names. " if row else
+            f' Read the line starting "| {rid} |" in {_queue.asks_file()} and the files, commits or PRs it names. ')
+    return (f"cwd: {env.LEDGER}\nlane: any\n{where}by: {by}\nframe: scan\nprivacy: private\ncampaign: refill-{stamp}-{by}\noutput: {out}\n"
+            f"Move ask {rid} forward{excerpt}.{note}{read}"
             "Check what is really done now (name sha, merge, path:line or live URL seen). Read-only: change no repo, ledger or live file, "
             "send nothing, do not search swarm/work or swarm/out.\n"
             f"Write {out}, at most 20 lines: line 1 is a fixed field \"CLOSE: <receipt token sha:|merge:|bus:>\", \"NEXT: <one concrete step, owner>\" or "
@@ -219,9 +245,12 @@ def rows(env, st, now, busy, stamp):
         owner = (cells[3].split() or [""])[0].strip(",;")
         by = owner if owner in sessions else boss
         bid = fit_id("refill-", f"{re.sub(r'[^0-9A-Za-z]', '', rid)}-{stamp}")
-        ok = env.add_brief(bid, brief(env, rid, words, by or "swarm-refill", stamp))
+        ok = env.add_brief(bid, brief(env, rid, words, by or "swarm-refill", stamp, row=line))
         if not env.DRY: mark(book, rid, now, id=bid, text=words)
         if ok:
+            if not env.DRY:
+                try: (reports(env) / f"{rid}.md").unlink(missing_ok=True)   # the box brings the new report back to this path
+                except OSError: pass
             ids.append(bid)
         else:
             skips["add refused"] = skips.get("add refused", 0) + 1

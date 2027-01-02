@@ -2107,6 +2107,47 @@ def test_a_no_git_scan_runs_on_the_ssh_box_and_brings_its_output_back(boxed, mon
     assert out.read_text() == "alpha\t1\n"
 
 
+def test_a_refill_row_brief_is_box_eligible_and_its_report_comes_back_to_the_same_path(repo, monkeypatch):
+    import io, tarfile
+    from types import SimpleNamespace
+    from swarm.boxes import offload
+    from swarm.core import brief as B, refill
+    repo_dir, run = repo
+    home = repo_dir.parent
+    ledger = home / "state" / "ledger"; ledger.mkdir(parents=True)
+    row = "7 | 12-26 | check the branch | owner-a | us | OPEN |  | next: check branch"
+    text = refill.brief(SimpleNamespace(LEDGER=ledger), "7", "check the branch", "owner-a", "1227", row)
+    out = ledger / "refill" / "7.md"
+    task = {"id": "refill-7-1227", "cwd": str(ledger), "brief": text, "opts": {"output": str(out), "privacy": "private", "frame": "scan"}}
+    assert "\nwhere: host\n" not in text and row in text
+    _headers, body = B.parse_headers(text)
+    assert run.host_only_reason(task["id"], task["opts"], str(ledger), body) is None
+    writes = run.write_targets(task)
+    assert writes == {str(out): str(out.relative_to(home))}
+    shown = run.box_brief(text, [], "", writes, cwd=str(ledger))
+    assert "~/state/ledger/refill/7.md" in shown and str(out) not in shown, shown
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = b"CLOSE: sha:abc1234\n"; info = tarfile.TarInfo(writes[str(out)]); info.size = len(data); tf.addfile(info, io.BytesIO(data))
+    offload.land_writes("any", task, buf.getvalue(), writes)
+    assert out.read_text() == "CLOSE: sha:abc1234\n"
+
+
+def test_a_refill_row_needing_host_files_keeps_its_host_pin(repo):
+    from types import SimpleNamespace
+    from swarm.core import refill
+    repo_dir, run = repo
+    home = repo_dir.parent
+    ledger = home / "state" / "ledger"; ledger.mkdir(parents=True)
+    row = f"7 | 12-26 | edit notes | owner-a | us | OPEN |  | next: update {home}/notes.md"
+    text = refill.brief(SimpleNamespace(LEDGER=ledger), "7", "edit notes", "owner-a", "1227", row)
+    assert "\nwhere: host\n" in text
+    from swarm.core import brief as B
+    _headers, body = B.parse_headers(text)
+    task = {"id": "refill-7-1227", "cwd": str(ledger), "brief": text, "opts": {"output": str(ledger / "refill" / "7.md"), "where": "host", "privacy": "private"}}
+    assert run.host_only_reason(task["id"], task["opts"], str(ledger), body) is not None
+
+
 @pytest.mark.parametrize("kind", ["secret", "denied", "write_in_place", "oversized", "folder", "over_total"])
 def test_a_no_git_path_a_box_must_not_copy_keeps_the_job_on_the_host(repo, monkeypatch, kind):
     repo_dir, run = repo
