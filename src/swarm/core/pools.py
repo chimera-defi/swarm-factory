@@ -707,11 +707,15 @@ def eff_cap(lane, now=None):
     return _eff_cap(lane, now)
 
 def _eff_cap(lane, now=None):
-    """A pool lane's cap now: routing cap x the current window's cap_mult, or a boost's cap; never above the bounds' upper end. A held peer does not raise it: that undid the tuner's cuts."""
+    """A pool lane's cap now: routing cap x the current window's cap_mult, or a boost's cap; never above the bounds' upper end or the provider's concurrent-request limit. A held peer does not raise it: that undid the tuner's cuts."""
     L = R["lanes"].get(lane, {}); base = cap.get(lane, 0)
-    if "pool" not in L: return base
+    if "pool" not in L:
+        lim = provider_limit(lane)
+        return min(base, lim) if lim is not None else base
     now = time.time() if now is None else now
     hi = R.get("bounds", {}).get(lane, [base, base])[1]
+    lim = provider_limit(lane)
+    if lim is not None: hi = min(hi, lim)
     e = max(1, round(base * _run.routing.window_of(L, now)["cap_mult"])) if base else 0
     if base and (b := boost_of(L, now)) and b.get("cap"): e = max(e, b["cap"])
     return min(e, hi)

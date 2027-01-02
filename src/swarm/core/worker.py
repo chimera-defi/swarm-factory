@@ -878,7 +878,8 @@ def _finish_target(lane, task, state, got, log, start, why, review, rv_retry, lt
     elif _run.host_fault(state, log):
         note(lane, tid, "held: disk", "host fault: no space left on device; requeued"); _hold_backoff(task); target = _cont_target(task)
     elif state == "quota":
-        pools.cap[lane], _run.stepped[lane] = max(1, pools.cap[lane] // 2) if pools.LANES[lane][3] else 0, time.time()
+        if not task.get("conc"):
+            pools.cap[lane], _run.stepped[lane] = max(1, pools.cap[lane] // 2) if pools.LANES[lane][3] else 0, time.time()
         _execute.quota_hold(lane, task, task.get("quota_line") or ""); target = _cont_target(task)
     elif state in ("fail rc=-9", "fail rc=137") and tools.of(cfg).checkout:
         if not oom_seen(tid):
@@ -1065,7 +1066,12 @@ def quota_check(task, lane, text, rc, model):
         lines = [ln for ln in lines if OC_STREAM_ERR.search(ln) and _model_match(OC_MODEL.search(ln), pid0, mid0)]
     qline = next((ln for ln in lines if QUOTA.search(ln)), "") or (free_limit_line(text, lane, model, rc) if rc else "")
     conline = next((ln for ln in lines if CONCURRENCY.search(ln)), "")
-    cline = next((ln for ln in tool_errors(text, lane, model).splitlines() if CREDITS.search(ln)), "") if rc else ""
+    errs = tool_errors(text, lane, model)
+    if not conline:
+        conline = next((ln for ln in errs.splitlines() if CONCURRENCY.search(ln)), "")
+    if not qline and not conline:
+        qline = next((ln for ln in errs.splitlines() if QUOTA.search(ln) and not pools.FREE_LIMIT.search(ln)), "")
+    cline = next((ln for ln in errs.splitlines() if CREDITS.search(ln)), "") if rc else ""
     if pools.FREE_LIMIT.search(cline): qline, cline = qline or cline, ""   # a used-up free allowance is not an empty balance, whatever status it carries
     credit = bool(cline); quota = credit or (rc != 0 and (bool(qline) or bool(conline)))
     lane_only = quota and quota_lane_only(task, L, lane)
@@ -1074,6 +1080,11 @@ def quota_check(task, lane, text, rc, model):
     if quota and "pool" in L:
         task["hold"] = pools.pool_hold(L, conline or qline)
         if conline: task["conc"] = True
+    if conline and not quota and rc != 0:
+        # provider concurrency limit (not a quota/account limit): back off and requeue, never burn an attempt
+        quota = True; task["quota_line"] = conline; task["conc"] = True
+        if "pool" in L: task["hold"] = pools.pool_hold(L, conline)
+        if quota_lane_only(task, L, lane): task["lane_hold"] = True
     if quota and tools.of(L).plan_out(qline):
         if marker := tools.of(L).quota_marker(L, model):
             try: (ROOT / marker).write_text(json.dumps({"at": time.time()}))

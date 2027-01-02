@@ -603,3 +603,28 @@ def test_a_box_eligible_brief_is_not_yielded_to_a_load_held_peer(swarm_stack, mo
     t = worker._claim("fw", "fw")
     assert t and t["id"] == "b1" and t["box_only"], "fw boxes the brief itself instead of yielding it to a load-held peer"
     assert "host" not in r.start_due, "the box start does not use up the host's start gap"
+
+
+def test_provider_max_concurrency_clamps_eff_cap(swarm_stack):
+    st = swarm_stack({"prime": {**lane(gateway="prime", model="prime/m", pool="prime", reset="daily"), "cap": 6, "provider_max_concurrency": 4, "bounds": [1, 8]}})
+    r = st.load("run")
+    r.pools.cap["prime"] = 6
+    r.pools.R["bounds"] = {"prime": [1, 8]}
+    r.pools.R["lanes"]["prime"]["provider_max_concurrency"] = 4
+    assert r.pools.eff_cap("prime") == 4
+    assert r.pools.slot_cap("prime") <= 4
+
+
+def test_concurrency_line_without_429_marks_quota_and_conc(swarm_stack, monkeypatch):
+    st = swarm_stack({"prime": {**lane(gateway="prime", model="prime/m", tool="opencode"), "pool": "prime", "reset": "daily"}})
+    r = st.load("run")
+    for d in ("paused", "backoff", "hold_causes", "conc_backoff", "held_at"):
+        monkeypatch.setattr(r.pools, d, {})
+    line = ('timestamp=2026-12-24T00:00:00Z level=ERROR run=prime-job service=opencode session=ses_0123456789abcdefghij '
+            'message="stream error" providerID=prime modelID=prime/m '
+            'error.error="AI_APICallError: Too many concurrent requests for this model (limit: 4). Try again shortly."')
+    task = {"id": "p1"}
+    got = r.quota_check(task, "prime", line, 1, "prime/prime/m")
+    assert got is True
+    assert task.get("conc") is True
+    assert "Too many concurrent" in (task.get("quota_line") or "")
