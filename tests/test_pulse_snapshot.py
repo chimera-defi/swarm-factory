@@ -78,13 +78,17 @@ def test_status_snap_dry_changes_nothing(tmp_path):
 
 
 def test_pulse_prints_the_snapshot_file_without_fresh(tmp_path, monkeypatch, capsys):
-    (tmp_path / "PULSE_SNAPSHOT.md").write_text("queue: 3 queued\nsnapshot 2026-12-29T00:00Z\n")
+    import os, time
+    p = tmp_path / "PULSE_SNAPSHOT.md"
+    p.write_text("queue: 3 queued\nsnapshot 2026-12-29T00:00Z\n")
+    old = time.time() - 600
+    os.utime(p, (old, old))
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     a = types.SimpleNamespace(json=False, lane=None, hours=24, fresh=False)
     cli.cmd_pulse(a)
     out = capsys.readouterr().out
     assert out.startswith("queue: 3 queued\nsnapshot 2026-12-29T00:00Z\n")
-    assert "snapshot age 0 min" in out
+    assert "snapshot age 10 min" in out
 
 
 def test_pulse_fresh_keeps_the_live_path(tmp_path, monkeypatch, capsys):
