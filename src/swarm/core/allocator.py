@@ -672,13 +672,25 @@ def _below_floor(env):
         return False
 
 
+def _below_target(env):
+    """True while the queue holds under about two hours of work (queue_target), so the fill duties ride the tune pass too:
+    at the live drain rate a queue between the 10-brief floor and the target empties in minutes, long before the 30-min tick."""
+    try:
+        R = env.sw.load()
+        q = int(env.queued_count())
+        t = int(env.queue_target(R, env=env))
+        return q < t
+    except Exception:
+        return _below_floor(env)
+
+
 def tune(*, env):
     """`swarm ops --tune`: parks and restores, then the rebalancer; held lanes are asked once an hour.
 
     Refill rides every pass (the 5-min timer), not only the full one: at the live drain rate a full
-    queue empties in minutes, long before the 30-min tick's refill would run again. Below the
-    queue_low_wake floor the fill duties (supply, standing_fill) ride the same pass, so rows that
-    ran out cannot leave the queue low until the next long tick (ASKS 989 never-empty)."""
+    queue empties in minutes, long before the 30-min tick's refill would run again. Below about two
+    hours of work (queue_target) the fill duties (supply, standing_fill) ride the same pass too, so
+    rows that ran out cannot leave the queue low until the next long tick (ASKS 989 never-empty, ASKS 920 rate)."""
     with open(env.ROOT / ".tune.lock", "w") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError: return
@@ -691,7 +703,7 @@ def tune(*, env):
             if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
             st["exceptions"] = list(dict.fromkeys(st.get("exceptions", [])))   # kept over many passes: each once
             env.put(f, json.dumps(st))
-        if _below_floor(env):   # ASKS 989: rows exhausted below the floor -> source further real work on this pass too
+        if _below_target(env) or _below_floor(env):   # ASKS 989/920: below ~two hours of work the fill duties source further real work on this pass too, not only under the 10-brief floor, so a drain that empties the queue in minutes cannot leave it low until the next long tick
             off = set(settings.get("ops.duties_off") or [])
             for duty in [d for d in (getattr(env, "supply", None), getattr(env, "standing_fill", None)) if d is not None and d.__name__ not in off]:
                 if line := env.guard_duty(st, duty): env.log_line(duty.__name__, line)
