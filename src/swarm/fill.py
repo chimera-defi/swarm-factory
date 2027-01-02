@@ -256,7 +256,8 @@ def _lane_takes(kind, cwd, lane):
         if not tools.of(L).builds: return False
     except Exception as exc:
         logging.getLogger(__name__).debug("tool check failed: %s", type(exc).__name__)
-        return True
+        from swarm.core.claim import wrong_type
+        return not wrong_type(L, kind)
     from swarm.core.claim import lane_serves_kind
     return lane_serves_kind(L, kind)
 
