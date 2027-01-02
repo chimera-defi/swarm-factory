@@ -501,6 +501,28 @@ def test_host_run_guard_points_repo_paths_and_fails_on_main_checkout_edit(swarm_
     assert any("fail shared-checkout" in "\t".join(r) for r in _rows(root)), _rows(root)
 
 
+def test_landing_jobs_own_shared_checkout_edits_and_workers_are_told_their_worktree(swarm_stack, tmp_path):
+    stack = swarm_stack(LANES)
+    root, run = stack.root, stack.load("run")
+    repo = mkrepo(tmp_path / "repo")
+    (repo / "index.html").write_text("base\n")
+    git(repo, "add", "index.html"); git(repo, "commit", "-qm", "add index")
+    wt = tmp_path / "work" / "landhost-x"
+    head = git(repo, "rev-parse", "HEAD").strip()
+    task = {"id": "landhost-x", "lane": "any", "cwd": str(repo), "brief": "x\n", "opts": {},
+            "file": root / "taken" / "landhost-x.md", "shared": str(repo), "shared_head": head,
+            "shared_state": run.shared_snapshot(str(repo))}
+    (root / "out").mkdir(exist_ok=True)
+    log = root / "out" / "landhost-x.any.log"
+    log.write_text(f"edit {repo}/index.html\n")
+    (repo / "index.html").write_text("merged in the shared checkout\n")
+    assert run.stray_shared_change(task, log.name) == "", "a landhost job merges into the shared checkout by design"
+    assert run.stray_shared_change({**task, "id": "land-x"}, log.name) == "", "a land job merges into the shared checkout by design"
+    assert run.stray_shared_change({**task, "id": "host1"}, log.name) == "tracked=index.html", "an ordinary job's shared edit still fails"
+    line = run.frame_context(str(wt), (str(repo), str(wt), "lane/x-swarm"))
+    assert str(wt) in line and str(repo) in line and "edit and commit files only there" in line
+
+
 def test_a_job_started_while_another_ends_stays_in_the_live_list(monkeypatch):
     from swarm.core import worker
     ended, kept, late = object(), object(), object()

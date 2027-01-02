@@ -154,9 +154,9 @@ def stray_shared_change(task, log):
     try: said = _run.CHECK_ANSI.sub("", (_run.OUT / log).read_text(errors="replace"))
     except (OSError, TypeError): return ""
     shared = task.get("shared")
-    if not shared: return ""
+    if not shared or task["id"].startswith(("land-", "landhost-")): return ""   # landing jobs merge and update the shared checkout by design
     sc = stray_shared_commit(shared, task.get("shared_head"), said)
-    if sc and not task["id"].startswith(("land-", "landhost-")): return f"commits={sc[0][:12]} n={sc[1]}"
+    if sc: return f"commits={sc[0][:12]} n={sc[1]}"
     before = task.get("shared_state")
     if before is None: return ""
     after = shared_snapshot(shared)
