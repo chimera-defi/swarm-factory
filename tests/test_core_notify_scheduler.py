@@ -912,6 +912,13 @@ def test_an_ok_campaign_without_waiters_posts_bus_row_only_even_with_a_nonquiet_
     assert msgs and "campaign c done" in msgs[-1] and "a1 ok" in msgs[-1], msgs
 
 
+def test_an_automated_failed_member_still_wakes(tmp_path, monkeypatch):
+    finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"rv-a1": "c"})
+    finish("rv-a1", "fail rc=1", "-")
+    assert wakes == ["alice"], wakes
+    assert posts == ["alice"], posts
+
+
 def test_one_failed_member_still_wakes(tmp_path, monkeypatch):
     finish, msgs, wakes, posts = _camp_live_push(tmp_path, monkeypatch, {"a1": "c", "a2": "c"})
     finish("a1", push=False)
