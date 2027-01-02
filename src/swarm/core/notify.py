@@ -1020,7 +1020,7 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
         if not loud_camp and prev_rec and (prev_rec.get("wake") or prev_rec.get("bus") or prev_rec.get("gave_up")) and prev_rec.get("at") and now - float(prev_rec["at"]) < hold_s:
             record_done[who] = dict(prev_rec)   # already told within the hold: the next notice carries the current totals
             continue
-        if _cp_quiet_for(ctx, listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
+        if tgt.get("bus_to") and ((not bad and not waits) or _cp_quiet_for(ctx, listed)): tgt = {**tgt, "live_s": None}
         # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
         key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
         td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
