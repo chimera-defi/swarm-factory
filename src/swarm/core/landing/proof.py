@@ -27,9 +27,89 @@ def _commit(repo, sha):
 
 _ANCESTOR = {}   # (repo, old, tip) -> rc, only definitive answers (0 ancestor, 1 not): an error is retried
 
+_REPLACE_GEN = {}   # git common dir -> the replace-ref generation the sha-keyed caches were read under
+
+def _common_dir(repo):
+    """The repo's git common dir without spawning git for a checkout, worktree or bare/common-dir path."""
+    p = pathlib.Path(str(repo))
+    dot = p / ".git"
+    if dot.is_dir(): return os.path.realpath(dot)
+    if dot.is_file():
+        try:
+            line = dot.read_text(errors="replace").splitlines()[0]
+            if line.startswith("gitdir:"):
+                gd = pathlib.Path(line.split(":", 1)[1].strip())
+                if not gd.is_absolute(): gd = p / gd
+                try:
+                    c = (gd / "commondir").read_text(errors="replace").strip()
+                    if c: gd = gd / c
+                except OSError: pass
+                return os.path.realpath(gd)
+        except (OSError, IndexError):
+            pass
+    if p.is_dir() and ((p / "HEAD").exists() or (p / "refs").is_dir() or (p / "packed-refs").exists()):
+        return os.path.realpath(p)
+    return _git_common(str(repo))
+
+def _replace_gen_at(gd):
+    if not str(gd): return -1
+    best, repl = 0, gd / "refs" / "replace"
+    if repl.is_dir():
+        for p in repl.rglob("*"):
+            try: best = max(best, p.stat().st_mtime_ns)
+            except OSError: pass
+    pr = gd / "packed-refs"
+    try:
+        if pr.stat().st_size < 1 << 20 and b"refs/replace/" in pr.read_bytes(): best = max(best, pr.stat().st_mtime_ns)
+    except OSError: pass
+    return best
+
+def _replace_gen(repo):
+    """A cheap generation for a repo's replace refs: a `git replace` rewrites ancestry of existing shas, and every
+    sha-keyed cache below assumes history is immutable. The loose refs/replace tree and a packed-refs file that
+    carries replace refs both count; anything else is 0."""
+    try:
+        return _replace_gen_at(pathlib.Path(_common_dir(str(repo))))
+    except Exception: return -1
+
+def _gen(repo):
+    try:
+        return _replace_gen_at(pathlib.Path(_common_dir(str(repo))))
+    except Exception:
+        return -1
+
+def _history_fresh(repo):
+    """Drop every sha-keyed cache when this repo's replace refs changed since they were filled."""
+    try:
+        gd = _common_dir(str(repo))
+        g = _replace_gen_at(pathlib.Path(gd)) if gd else -1
+        if not gd: gd = str(repo)
+    except Exception:
+        gd, g = str(repo), -1
+    if _REPLACE_GEN.get(gd) != g:
+        _REPLACE_GEN[gd] = g
+        _ANCESTOR.clear()
+        for c in (_merge_parent_maps, _merge_second_parents, _commits_on_result, _commits_on, first_parents, _tree, _short_on,
+                  _holds, _read_main_numstats, _copied_result):
+            if (clear := getattr(c, "cache_clear", None)): clear()
+        GIT_CACHE.clear()
+
+def _git_cached(maxsize):
+    """An lru_cache whose lookup first checks whether replace refs changed this repo's history."""
+    def deco(fn):
+        inner = functools.lru_cache(maxsize=maxsize)(fn)
+        @functools.wraps(fn)
+        def call(repo, *a, **k):
+            _history_fresh(repo)
+            return inner(str(repo), *a, **k)
+        call.cache_clear = inner.cache_clear
+        return call
+    return deco
+
 def _ancestor(repo, old, tip):
     """merge-base --is-ancestor over two immutable shas: one git call per pair per process instead of per lookup.
     Only full shas are memoized: a ref (or a short sha) may move or grow ambiguous, and git must re-ask it."""
+    _history_fresh(repo)
     key = (str(repo), str(old), str(tip))
     if re.fullmatch(r"[0-9a-f]{40,64}", str(old)) and re.fullmatch(r"[0-9a-f]{40,64}", str(tip)):
         got = _ANCESTOR.get(key)
@@ -56,7 +136,7 @@ def _rev(repo, ref):
     return ""
 
 
-@functools.lru_cache(maxsize=128)
+@_git_cached(maxsize=128)
 def _merge_parent_maps(repo, main_sha):
     """({second parent: newest merge}, {any later parent: newest merge}) for one immutable main; None when git cannot answer."""
     rc, out = _run(repo, "rev-list", "--merges", "--parents", main_sha)
@@ -75,7 +155,7 @@ def _merge_parent_map(repo, main_sha):
     return None if got is None else got[1]
 
 
-@functools.lru_cache(maxsize=128)
+@_git_cached(maxsize=128)
 def _merge_second_parents(repo, main_sha):
     """Second-parent tips of merge commits reachable from one immutable main commit."""
     got = _merge_parent_maps(repo, main_sha)
@@ -93,7 +173,7 @@ def revs(repo, names):
     return {n: l.split()[0] for n, l in zip(names, got) if l.endswith(" commit")} if len(got) == len(names) else {n: s for n in names if (s := _rev(repo, n))}
 
 
-@functools.lru_cache(maxsize=256)
+@_git_cached(maxsize=256)
 def _tree(repo, sha):
     return _run(repo, "rev-parse", "--verify", "-q", sha + "^{tree}")[1]
 
@@ -109,19 +189,19 @@ def same_tree(repo, main, tip):
     return matches_tree(repo, main, tip, _tree(str(repo), _rev(repo, main)))
 
 
-@functools.lru_cache(maxsize=512)
+@_git_cached(maxsize=512)
 def _commits_on_result(repo, main_sha):
     rc, out = _run(repo, "rev-list", main_sha)
     return frozenset(out.split()) if rc == 0 else None
 
 
-@functools.lru_cache(maxsize=512)
+@_git_cached(maxsize=512)
 def _commits_on(repo, main_sha):
     """Every commit in one immutable main commit's history: one git call for all archived lanes of a repo."""
     return _commits_on_result(repo, main_sha) or frozenset()
 
 
-@functools.lru_cache(maxsize=256)
+@_git_cached(maxsize=256)
 def first_parents(repo, main_sha):
     """The commits main itself has been at: a lane archived on one shows its base, or a fast-forward, not a merged tip."""
     return frozenset(_run(repo, "rev-list", "--first-parent", main_sha)[1].split())
@@ -193,13 +273,14 @@ def _digests(rows):
 
 
 def _stats_file(repo):
-    return ROOT / "numstats" / (hashlib.sha256(repo_key(repo).encode()).hexdigest()[:32] + ".json")
+    key = f"{repo_key(repo)}@{_gen(repo)}"
+    return ROOT / "numstats" / (hashlib.sha256(key.encode()).hexdigest()[:32] + ".json")
 
 
 def _snap_file(repo, main_sha):
     """One snapshot per main tip: a pass whose main has not moved reuses it without any git log."""
     h = hashlib.sha256(repo_key(repo).encode()).hexdigest()[:32]
-    return ROOT / "numstats" / f"{h}-{str(main_sha)[:16]}.json"
+    return ROOT / "numstats" / f"{h}-{_gen(repo)}-{str(main_sha)[:16]}.json"
 
 
 def _save_stats(path, main_sha, digests):
@@ -222,7 +303,7 @@ def _save_snap(repo, main_sha, digests):
     except OSError: pass
 
 
-@functools.lru_cache(maxsize=256)
+@_git_cached(maxsize=256)
 def _read_main_numstats(repo, main_sha):
     """Digests, not the tables: one drops run holds some 40 mains. A clash only costs the cherry-mark check below."""
     snap = landing_state.json_read(_snap_file(repo, main_sha), {})
@@ -310,7 +391,7 @@ def _copied_note(root, key, value):
 def _tip_digests(root, repo, tip, main_sha, on_main):
     """Numstat digests of commits main..tip, persisted per (repo, tip) while that tip's old main stays an ancestor of the new one.
     A later main only moves that commit set down, so the stored set stays a sound superset and no per-tip git log runs again."""
-    key = "\t".join((repo_key(repo), str(tip)))
+    key = "\t".join((repo_key(repo), str(tip), str(_gen(repo))))
     _path, cached = _copied_cache(root)
     ent = cached.get(key)
     if (isinstance(ent, list) and len(ent) == 2 and isinstance(ent[0], str) and isinstance(ent[1], list)
@@ -323,13 +404,13 @@ def _tip_digests(root, repo, tip, main_sha, on_main):
     return frozenset(mine)
 
 
-@functools.lru_cache(maxsize=1024)
+@_git_cached(maxsize=1024)
 def _copied_result(repo, tip, main_sha):
     """(copied commit, proof complete): complete is False when git could not answer, so the empty answer is no proof."""
     on_main = _commits_on_result(repo, main_sha)
     if on_main is not None and tip in on_main: return "", True   # main holds the tip itself: nothing was copied
     root = pathlib.Path(ROOT)
-    key = "\t".join((repo_key(repo), str(tip), str(main_sha)))
+    key = "\t".join((repo_key(repo), str(tip), str(main_sha), str(_gen(repo))))
     _path, cached = _copied_cache(root)
     got = cached.get(key)
     if isinstance(got, list) and len(got) == 2 and got[1] is True:
@@ -445,12 +526,12 @@ def _holds_note(root, key, bits):
         _holds_write(path, {key: bits})
 
 
-@functools.lru_cache(maxsize=4096)
+@_git_cached(maxsize=4096)
 def _holds(repo, tip, old, main_sha):
     """True when tip is a later state of old's branch: it holds old, a rebased old (author time and subject survive conflicts), or copies of its commits.
     A newer date alone is no proof: the name may have been used again for other work."""
     root = pathlib.Path(ROOT)
-    key = "\t".join((repo_key(repo), str(tip), str(old)))
+    key = "\t".join((repo_key(repo), str(tip), str(old), str(_gen(repo))))
     _path, cached = _holds_cache(root)
     got = int(cached.get(key, 0) or 0)
     if not got & _HA_K:
@@ -1043,7 +1124,7 @@ def ledger(root):
     return _cached(_ledger_at, pathlib.Path(root) / LEDGER, ())
 
 
-@functools.lru_cache(maxsize=512)
+@_git_cached(maxsize=512)
 def _short_on(repo, main_sha):
     """The first 7 digits of every commit on main: STATUS names commits by short sha, and most are not there."""
     return frozenset(c[:7] for c in _commits_on(repo, main_sha))
@@ -1061,7 +1142,7 @@ _NEG_KEEP = 4096
 
 
 def _neg_key(repo, branch, tip, main_sha):
-    return "\t".join((repo_key(repo), str(branch), str(tip), str(main_sha)))
+    return "\t".join((f"{repo_key(repo)}@{_gen(repo)}", str(branch), str(tip), str(main_sha)))
 
 
 def _neg_branch(key):

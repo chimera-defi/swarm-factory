@@ -8,6 +8,7 @@ import logging
 import os, pathlib, re, shutil, subprocess, tempfile, time
 
 from swarm.core import config as _config, history as _history, settings
+from swarm.core import secrets as _secrets
 from swarm.core.brief import without_retry_note
 from swarm.core import reviews as _reviews
 from swarm.core import telemetry_parse as _tp
@@ -123,14 +124,14 @@ def blocked_report(text, tree, head, box=False):
     report_only = names is not None and untracked is not None and all(f.endswith(".md") for f in commits)
     verdict = _blocked_verdict_line(final) or _report_blocked_verdict(tree, commits)
     if opening or (verdict and report_only):
-        return ("all" if report_only else "part"), " ".join((opening or verdict).split())
+        return ("all" if report_only else "part"), _scrub_check(" ".join((opening or verdict).split()))
     for line in lines[1:]:
         if not (BLOCKED_LINE.match(line) and MISSING.search(line)): continue
         if re.search(r"(?<![\w.~/])/\w[\w./+-]+", line) or re.search(r"(?i)\bNO HOST DATA\b", line):
-            return "part", " ".join(line.split())
+            return "part", _scrub_check(" ".join(line.split()))
     if box:
         why = _host_data_missing(lines, tree)
-        if why: return "part", why
+        if why: return "part", _scrub_check(why)[:200]
     return "", ""
 
 
@@ -154,7 +155,7 @@ def _host_data_missing(lines, tree):
             except OSError: continue
             if not p.exists() or any(p.is_relative_to(pathlib.Path(r)) for r in _SKIP_HOST_ROOTS): continue
             if top and p.is_relative_to(pathlib.Path(top)): continue
-            return " ".join(line.split())[:200]
+            return " ".join(line.split())
     return ""
 
 
@@ -292,8 +293,17 @@ CHECK_ADDR = re.compile(r"0x[0-9a-fA-F]+")
 
 
 def check_env():
-    """Environment for a brief's check: host variables without the swarm-only ones."""
-    return {k: v for k, v in os.environ.items() if not k.startswith(CHECK_ENV_PREFIXES) and k not in CHECK_ENV_EXACT}
+    """Environment for a brief's check: host variables without the swarm-only ones, and without one whose value is a loaded secret."""
+    known = {str(v) for v in _secrets.known_values()}
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(CHECK_ENV_PREFIXES) and k not in CHECK_ENV_EXACT and str(v) not in known}
+
+
+def _scrub_check(text):
+    """A check's or report line's output may echo a host variable: scrub every secret value out before it reaches a row.
+    Path-like variables (PATH, PWD, HOME) are left alone so tails keep naming real paths."""
+    values = [v for v in _secrets.env_secret_values(os.environ) if v and len(str(v)) > 11 and not str(v).startswith(("/", "~"))]
+    return _secrets.scrub(text or "", values=values)
 
 
 def run_check(cmd, where, env):
@@ -304,7 +314,7 @@ def run_check(cmd, where, env):
             r = subprocess.run(cmd, shell=True, cwd=where, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL, env=e)
         except (OSError, subprocess.TimeoutExpired) as e2:
             return None, str(e2)[:160]
-        return r.returncode, r.stdout + r.stderr
+        return r.returncode, _scrub_check(r.stdout + r.stderr)
 
 
 def check_failures(text, where):
@@ -342,7 +352,7 @@ def check_on_box(cmd, wt, env):
     if r.returncode in (2, 3, 75, 124, 126, 127) or r.returncode >= 128: return None, None   # no box slot, transport or box timeout: the host re-runs it, never a block
     out = r.stdout + r.stderr
     if r.returncode and BOX_GAP.search(out): return None, None   # box lacks a module, tool or lockfile the host has: the host re-runs it, never a false check_failed
-    return r.returncode, out
+    return r.returncode, _scrub_check(out)
 
 def run_check_box(cmd, where, env):
     """(exit code, output) for one check: on a box when boxrun can run it, else on the host."""

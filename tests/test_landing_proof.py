@@ -782,3 +782,42 @@ def test_ancestor_memo_asks_git_once_per_pair(tmp_path, monkeypatch):
         assert len(calls) == 2, f"merge-base called {len(calls)} times for two pairs"
     finally:
         P._ANCESTOR.clear()
+
+
+def test_ancestor_memo_reasks_after_a_replace_ref(tmp_path, monkeypatch):
+    """A `git replace` rewrites the ancestry of existing shas: the memo must not answer from before it."""
+    repo = mkrepo(tmp_path)
+    git(repo, "checkout", "-qb", "side")
+    (repo / "s").write_text("s\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "side")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "main")
+    old, tip = git(repo, "rev-parse", "side").strip(), git(repo, "rev-parse", "main").strip()
+    P._ANCESTOR.clear()
+    try:
+        assert P._ancestor(str(repo), old, tip) == 1          # side is not on main's history
+        assert P._ancestor(str(repo), old, tip) == 1          # the memo answers the repeat
+        git(repo, "replace", "--graft", tip, old)
+        assert P._ancestor(str(repo), old, tip) == 0          # the replace ref rewrote it: re-asked, not the stale memo
+        git(repo, "replace", "-d", tip)
+        assert P._ancestor(str(repo), old, tip) == 1          # and back again
+    finally:
+        P._ANCESTOR.clear()
+
+
+def test_replace_ref_invalidates_commit_and_holds_caches_directly(tmp_path, monkeypatch):
+    """Replace-ref freshness is checked on every sha-keyed proof cache, not only after an _ancestor call."""
+    monkeypatch.setattr(P, "ROOT", tmp_path / "state")
+    repo = mkrepo(tmp_path)
+    git(repo, "checkout", "-qb", "side")
+    (repo / "s").write_text("s\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "side")
+    git(repo, "checkout", "-q", "main")
+    (repo / "m").write_text("m\n"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "main")
+    old, tip = git(repo, "rev-parse", "side").strip(), git(repo, "rev-parse", "main").strip()
+    assert old not in P._commits_on(str(repo), tip)
+    assert P.holds(str(repo), tip, old, tip) is False
+    git(repo, "replace", "--graft", tip, old)
+    assert old in P._commits_on(str(repo), tip)
+    assert P.holds(str(repo), tip, old, tip) is True
+    git(repo, "replace", "-d", tip)
+    assert old not in P._commits_on(str(repo), tip)
+    assert P.holds(str(repo), tip, old, tip) is False

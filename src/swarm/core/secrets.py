@@ -83,6 +83,11 @@ def _known():
     return [v for v in _KEYS.values() if v]
 
 
+def known_values():
+    """Every loaded and secrets-dir key value, never printed."""
+    return _known() + dir_values()
+
+
 def env_secret_values(env):
     """CMD_ZDR=1 is a public boolean flag. Preserve even short keys in all other fields."""
     return [str(v) for k, v in (env or {}).items() if v and (k, str(v)) != ("CMD_ZDR", "1")]

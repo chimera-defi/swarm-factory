@@ -225,3 +225,39 @@ def test_missing_word_far_from_a_host_path_is_not_a_host_data_block(tmp_path, mo
         assert gates.blocked_report(near + "\n", (None, tmp_path / "repo"), "HEAD", box=True)[0] == "part"
     finally:
         key.unlink()
+
+
+def test_check_output_and_blocked_verdict_scrub_host_env_secrets(tmp_path, monkeypatch):
+    import swarm.core.gates as gates
+    token = "hostenvsecretvalue123456"
+    monkeypatch.setenv("HOST_TEST_TOKEN", token)
+    rc, out = gates.run_check("echo $HOST_TEST_TOKEN", str(tmp_path), dict(os.environ))
+    assert rc == 0 and token not in out and "[redacted]" in out
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    status, why = gates.blocked_report(f"BLOCKED: missing host data with {token}\nDone.\n", tree, "HEAD")
+    assert status == "part" and token not in why and "[redacted]" in why
+
+
+def test_check_env_drops_variables_holding_a_secrets_dir_key(tmp_path, monkeypatch):
+    import swarm.core.gates as gates
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    key = "dirkeysecretvalue123456"
+    (secrets_dir / "lane.key").write_text(key + "\n")
+    monkeypatch.setenv("SWARM_SECRETS_DIR", str(secrets_dir))
+    monkeypatch.setenv("HOST_TEST_DROPPED", key)
+    monkeypatch.setenv("HOST_TEST_KEPT", "plainvalue")
+    env = gates.check_env()
+    assert "HOST_TEST_DROPPED" not in env and env.get("HOST_TEST_KEPT") == "plainvalue"
+
+
+def test_host_data_missing_line_scrubs_a_secret_straddling_the_tail_limit(tmp_path, monkeypatch):
+    import swarm.core.gates as gates
+    token = "hostenvsecretvalue123456"
+    monkeypatch.setenv("HOST_TEST_TOKEN", token)
+    gates = _wired("code.py\n")
+    tree = (str(tmp_path), str(tmp_path), "lane/x-swarm", "HEAD")
+    line = "missing /etc/hostname " + "x" * 168 + token
+    out = gates.blocked_report(line + "\n", tree, "HEAD", box=True)
+    assert out[0] == "part" and token[:10] not in out[1] and len(out[1]) <= 200
