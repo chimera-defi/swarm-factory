@@ -971,7 +971,7 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
         seen_all[ck] = {"at": now, "verdict": "campaign-done", "members": mem,
                         "finals": sorted(m for m in mem if infos.get(m))}
         st.chain_skipped = True; return
-    member_line, member_tgt, bad = {}, {}, False
+    member_line, member_tgt, bad, any_fail = {}, {}, False, False
     for mid in dict.fromkeys([*new, *retry_mem] if unsent_prev else new):
         mc, mi = rows.get(runs[mid]) or {}, infos.get(mid)
         if mi:
@@ -982,6 +982,7 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
         if failed_m:
             s_m = failscript_note(ROOT, mid, brief_text_of(mid) or brief_text_of(_base(mid)), now)
             if s_m and failscript_quiet(ROOT, s_m, now): auto = True
+        any_fail = any_fail or failed_m
         bad = bad or bool(mi and not auto and failed_m)
         try: member_tgt[mid] = _target(asker_of(mid, mid, failed=failed_m, automated=auto), st.live)
         except FileNotFoundError: member_tgt[mid] = None
@@ -1020,7 +1021,7 @@ def _cp_campaign(st, tid, cells, base, cid, ep, info):
         if not loud_camp and prev_rec and (prev_rec.get("wake") or prev_rec.get("bus") or prev_rec.get("gave_up")) and prev_rec.get("at") and now - float(prev_rec["at"]) < hold_s:
             record_done[who] = dict(prev_rec)   # already told within the hold: the next notice carries the current totals
             continue
-        if _cp_quiet_for(ctx, listed) and tgt.get("bus_to"): tgt = {**tgt, "live_s": None}
+        if tgt.get("bus_to") and ((not any_fail and not waits) or _cp_quiet_for(ctx, listed)): tgt = {**tgt, "live_s": None}
         # one key per recipient: the bus keys a post by (sender, key) alone, so a shared key to a second recipient is refused as a conflict and its wake is never tried
         key = batch.safe_key("campaign", base_key + "-" + (tgt.get("bus_to") or who), stamp)
         td = {who: dict(prev_to[who])} if not new and who in prev_to else {}   # a pure retry of the same list keeps the channels already delivered; new content is sent fresh
