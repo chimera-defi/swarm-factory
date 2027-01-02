@@ -126,3 +126,56 @@ def test_model_served_reads_pool_models_tiers_and_provider_prefix(monkeypatch):
     monkeypatch.setattr(fill, "CONF", {"lanes": lanes})
     assert fill._model_served("rv", "particle-ai/particle-1")
     assert not fill._model_served("sec", "particle-ai/particle-1")
+
+
+def test_the_brief_text_and_tid_decide_a_comma_list_only(monkeypatch):
+    """A comma-list `only` is read from the brief itself, as wrong_type reads it at claim time: a scan-text docs brief and a frame:scan brief are not build, and review text is review whatever the id prefix says; a queued audit brief (its `Audit:` line read as a header) is build."""
+    from swarm.core.claim import model_served
+    from swarm import fill, ops_loop
+    review = {"sweeper": {"model": "cc/model", "only": "review,plan", "cap": 1}}
+    build = {"sweeper": {"model": "cc/model", "only": "build,plan", "cap": 1}}
+    docs = "cwd: /r\nlane: any\nmodel: cc/model\nScan the repo for outdated commands and list every drift.\n"
+    assert not model_served(build, "docs", "cc/model", tid="docs-r-cont", text=docs)
+    assert ops_loop.drop_unserved_model(docs, "docs-r-cont", {"lanes": build}) == "cwd: /r\nlane: any\nScan the repo for outdated commands and list every drift.\n"
+    fx = "cwd: /r\nlane: any\nmodel: cc/model\nReview the diff and check the tests.\n"
+    assert model_served(review, "fx", "cc/model", tid="fx-123-cont", text=fx)
+    assert not model_served(build, "fx", "cc/model", tid="fx-123-cont", text=fx)
+    assert ops_loop.drop_unserved_model(fx, "fx-123-cont", {"lanes": review}) == fx
+    frame = "cwd: /r\nlane: any\nmodel: cc/model\nframe: scan\nFix x.py.\n"
+    assert not model_served(build, "misc", "cc/model", tid="misc-r-cont", text=frame)
+    assert ops_loop.drop_unserved_model(frame, "misc-r-cont", {"lanes": build}) == "cwd: /r\nlane: any\nframe: scan\nFix x.py.\n"
+    audit = "cwd: /r\nlane: any\nmodel: cc/model\nAudit: take one module and reproduce a defect.\n"
+    assert model_served(build, "audit", "cc/model", tid="audit-r-cont", text=audit)
+    assert not model_served(review, "audit", "cc/model", tid="audit-r-cont", text=audit)
+    monkeypatch.setattr(fill, "CONF", {"lanes": review})
+    assert fill._model_served("fx", "cc/model", tid="fx-123-cont", text=fx)
+    assert not fill._model_served("docs", "cc/model", tid="docs-r-cont", text=docs)
+
+
+def test_a_tier_only_lane_without_a_base_model_serves_its_tier_pin():
+    """pool_models needs a `model` key: a lane carrying only fully-qualified tier models still serves its tier pin instead of falling back to a tier-less list and over-dropping it."""
+    from swarm.core.claim import model_served
+    from swarm import ops_loop
+    lanes = {"tiered": {"only": "rv", "cap": 8, "tiers": {"normal": [{"model": "particle-ai/particle-1"}]}}}
+    assert model_served(lanes, "rv", "particle-ai/particle-1")
+    assert not model_served(lanes, "sec", "particle-ai/particle-1")
+    rv = "cwd: /r\nlane: any\nmodel: particle-ai/particle-1\nReview.\n"
+    assert ops_loop.drop_unserved_model(rv, "rv-x-cont", {"lanes": lanes}) == rv
+    sec = "cwd: /r\nlane: any\nmodel: particle-ai/particle-1\nSecurity pass.\n"
+    assert ops_loop.drop_unserved_model(sec, "sec-x-cont", {"lanes": lanes}) == "cwd: /r\nlane: any\nSecurity pass.\n"
+
+
+def test_lane_takes_still_checks_only_when_the_tool_check_fails(monkeypatch):
+    """When tools.of raises, fill must not wave an rv-only (or comma-list) lane through for a sweep it cannot take."""
+    from swarm.core import tools
+    from swarm import fill
+    def boom(L): raise RuntimeError("tool check failed")
+    monkeypatch.setattr(tools, "of", boom)
+    monkeypatch.setattr(fill, "CONF", {"repos": {}, "lanes": {
+        "rvonly": {"model": "m", "cap": 8, "only": "rv"},
+        "cc": {"model": "m", "cap": 1},
+        "revcomma": {"model": "m", "cap": 1, "only": "review,plan"}}})
+    assert not fill._lane_takes("sec", "/tmp/repo", "rvonly")
+    assert fill._lane_takes("sec", "/tmp/repo", "cc")
+    assert fill._lane_takes("sec", "/tmp/repo", "revcomma")
+    assert not fill._lane_takes("build", "/tmp/repo", "revcomma")

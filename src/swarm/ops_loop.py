@@ -278,7 +278,7 @@ def drop_unserved_model(text, tid, conf=None):
         try: conf = sw.load() or {}
         except Exception: conf = {}
     lanes = (conf or {}).get("lanes") or {}
-    if model_served(lanes, tid.split("-")[0], m[1]): return text
+    if model_served(lanes, tid.split("-")[0], m[1], tid=tid, text=text): return text
     return re.sub(r"(?m)^model:.*$\n?", "", text, count=1)
 
 

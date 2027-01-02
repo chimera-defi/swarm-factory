@@ -200,10 +200,10 @@ REFUSED_LINES = 20
 def refusal_lines(): return [f"refused {w}" for w in WHY[:REFUSED_LINES]]
 
 
-def _model_served(kind, model):
-    """True when some lane whose models sit in the pin's family serves this kind, so stamping `model:` pins nothing no lane can claim."""
+def _model_served(kind, model, tid=None, text=""):
+    """True when some lane whose models sit in the pin's family serves this brief, so stamping `model:` pins nothing no lane can claim."""
     from swarm.core.claim import model_served
-    return model_served(CONF.get("lanes"), kind, model)
+    return model_served(CONF.get("lanes"), kind, model, tid=tid, text=text)
 
 
 def add(tid, cwd, lane, text, model=""):
@@ -228,7 +228,7 @@ def add(tid, cwd, lane, text, model=""):
     if kind.lower() in ("sec", "supply"):
         ran = finished(base)
         if ran: note = repeat_note(cwd, max(ran))
-    if model and not _model_served(kind, model): model = ""   # never stamp a model no eligible lane serves: the pin would sit unclaimed
+    if model and not _model_served(kind, model, tid, f"{text}{note}{TAIL}"): model = ""   # never stamp a model no eligible lane serves: the pin would sit unclaimed; the queued body (not bare text) is what brief_type reads at claim time
     extra = f"model: {model}\n" if model else ""
     sw, brief = _swarm(), f"cwd: {cwd}\nlane: {settings.effective_lane(lane, CONF)}\n{extra}{text}{note}{TAIL}"
     if sw.dup_of(cwd, sw.header(brief)[1], ROOT, dirs=("queue", "taken")): return _ref("dup", tid)
@@ -257,8 +257,8 @@ def _lane_takes(kind, cwd, lane):
         if not tools.of(L).builds: return False
     except Exception as exc:
         logging.getLogger(__name__).debug("tool check failed: %s", type(exc).__name__)
-        from swarm.core.claim import wrong_type
-        return not wrong_type(L, kind)
+        from swarm.core.claim import lane_serves_kind
+        return lane_serves_kind(L, kind)
     from swarm.core.claim import lane_serves_kind
     return lane_serves_kind(L, kind)
 

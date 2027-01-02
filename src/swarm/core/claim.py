@@ -221,30 +221,31 @@ def _model_family_ok(lane, model):
     low = m.lower()
     return low == str(lane).lower() or any(low in x.lower() for x in pms)
 
-def lane_serves_kind(L, kind):
-    """True when the lane's `only` accepts this brief kind: rv/build by id prefix, a comma list by its brief type (as wrong_type reads it)."""
+def lane_serves_kind(L, kind, tid=None, text=""):
+    """True when the lane's `only` accepts this brief: rv/build by id prefix (wrong_type), a comma list by the brief type wrong_type reads from the tid and text; without tid/text the kind alone decides, as before."""
     only = settings.lane(L, "only")
     if not only: return True
-    if only in ("rv", "build"): return not wrong_type(L, kind)
+    if only in ("rv", "build"): return not wrong_type(L, tid or kind)
     from swarm.core import telemetry
-    k = str(kind)
-    bt = k if k in ("build", "review", "scan", "plan") else telemetry.brief_type(k + "-x", "")
+    k = str(tid or kind)
+    if not text and k in ("build", "review", "scan", "plan"): bt = k
+    else: bt = telemetry.brief_type(k if "-" in k else f"{k}-", text)
     return bt in settings.only_types(only)
 
-def model_served(lanes, kind, model):
-    """True when some lane whose models sit in the pin's family serves kind, so a `model:` line pins nothing no lane can claim."""
+def model_served(lanes, kind, model, tid=None, text=""):
+    """True when some lane whose models sit in the pin's family serves this brief, so a `model:` line pins nothing no lane can claim."""
     if not model: return True
     m = str(model).strip()
     for n, L in (lanes or {}).items():
         if not isinstance(L, dict): continue
-        try: pms = [str(x) for x in pools.pool_models(L) if x]
+        try: pms = [str(x) for x in pools.pool_models({**L, "model": L.get("model") or ""}) if x]
         except Exception:
             pms = [str(x) for x in [L.get("model"), *((L.get("models") or []) if isinstance(L.get("models"), list) else []),
                                     *(v for k, v in L.items() if k.endswith("_model"))] if x]
             b = L.get("boost")
             if isinstance(b, dict) and b.get("model"): pms.append(str(b["model"]))
         if m not in pms and m.lower() != str(n).lower() and not any(m.lower() in x.lower() for x in pms): continue
-        if not lane_serves_kind(L, kind): continue
+        if not lane_serves_kind(L, kind, tid, text): continue
         return True
     return False
 
