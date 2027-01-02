@@ -1146,7 +1146,7 @@ class Pass:
         if step == "review":
             verdict = _rd.verdict("rv", b["fam"], root)
             if verdict in ("", "none"):
-                if _brief_done(root, "rv-" + b["fam"]):
+                if _brief_done(root, fit_id("rv-", b["fam"])):
                     self.results.append(f"{name} trainpr {head}: review ended without a verdict, batch cleared")
                     self._pr_clear(repo, b)
                     return

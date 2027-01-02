@@ -77,9 +77,13 @@ def _own_command(word, args):
     passthrough = _settings.get("site.passthrough")
     if not isinstance(passthrough, dict): passthrough = {}
     if cmd := passthrough.get(word):
-        cmd = [os.path.expanduser(x) for x in ([cmd] if isinstance(cmd, str) else cmd)]
+        raw = [cmd] if isinstance(cmd, str) else cmd
+        if not isinstance(raw, (list, tuple)) or not raw or not all(isinstance(x, str) for x in raw):
+            sys.exit(f"swarm {word}: site.passthrough must be a command string or a list of strings")
+        cmd = [os.path.expanduser(x) for x in raw]
         try: os.execvp(cmd[0], [*cmd, *args])
         except OSError as e: sys.exit(f"swarm {word}: cannot run {cmd[0]} ({e.strerror}); see site.passthrough")
+        except ValueError: sys.exit(f"swarm {word}: cannot run {cmd[0]!r}; see site.passthrough")
     if need := _unmet(word):
         only_installed(f"swarm {word}")
         sys.exit(f"swarm {word}: needs {need} in {_config.active_path()}")

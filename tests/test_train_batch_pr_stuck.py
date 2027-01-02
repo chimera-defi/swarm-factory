@@ -219,6 +219,21 @@ def test_finished_review_with_no_log_clears_batch_via_reviewed_status(tmp_path):
     assert any("review ended without a verdict" in r for r in p.results)
 
 
+def test_finished_review_with_long_batch_family_clears_batch(tmp_path, monkeypatch):
+    from swarm.core.paths import fit_id
+    b = _batch(step="review")
+    b["fam"] = "trainpr-" + "a" * 70 + "-12345678"
+    rid = fit_id("rv-", b["fam"])
+    assert rid != "rv-" + b["fam"]
+    (tmp_path / "done").mkdir()
+    (tmp_path / "done" / f"{rid}.md").write_text("note only, no verdict\n")
+    monkeypatch.setattr(M._rd, "verdict", lambda *a, **k: "none")
+    p = _pass(tmp_path, lambda *a: (1, ""), b)
+    p._pr_step(tmp_path / "repo", "repo", "main", "origin/main", b)
+    assert p.cleared == [b] and not p.merged
+    assert any("review ended without a verdict" in r for r in p.results)
+
+
 def test_held_repo_existing_batch_is_reconciled_without_new_pr_or_merge(tmp_path):
     import os, time
     from swarm.core.landing import train as M

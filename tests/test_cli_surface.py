@@ -90,3 +90,17 @@ def test_a_bad_passthrough_type_does_not_hide_config_check(tmp_path, monkeypatch
     out = capsys.readouterr()
     assert "site.passthrough: must be an object (got list)" in out.out
     assert "Traceback" not in out.err
+
+
+def test_a_bad_passthrough_entry_does_not_crash_dispatch(tmp_path, monkeypatch, capsys):
+    cfg = json.loads((pathlib.Path(__file__).resolve().parents[1] / "examples/routing.example.json").read_text())
+    cfg["site"]["passthrough"] = {"tickets": 5}
+    path = tmp_path / "routing.json"
+    path.write_text(json.dumps(cfg))
+    monkeypatch.setenv("SWARM_ROUTING", str(path))
+    monkeypatch.setattr("sys.argv", ["swarm", "tickets"])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    assert isinstance(e.value.code, str) and "site.passthrough" in e.value.code
+    out = capsys.readouterr()
+    assert "Traceback" not in out.err

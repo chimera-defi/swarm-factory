@@ -3,7 +3,6 @@ Tables: jobs, meter, tune, job_settings, lane_hist, lands; views lane_day/lane_m
 Schema changes go through MIGRATIONS (PRAGMA user_version, backup telemetry.db.v<N>.bak); `swarm telemetry backfill` fills old rows NULL-only.
 ingest() is idempotent and reads the status ledger, opencode.db (tokens and speed), tool/box logs, POOL_USAGE.tsv, POOL_TUNE.tsv and the runner's out/<job>.<lane>.json records; ingest_host() reads sar history into host_meter.
 `swarm sql` opens read-only; scorecard.py exports to LANES.tsv, SPEED_SETTINGS.tsv and SETTINGS.tsv."""
-import sqlite3
 import collections, datetime as dt, json, pathlib, re, sqlite3, statistics, sys, time, types, urllib.request
 
 from swarm.core import brief as _brief
