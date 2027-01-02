@@ -70,6 +70,26 @@ def pooled(lane):
     return "pool" in R["lanes"].get(lane, {})
 
 _keys = {}   # key file -> (mtime, key): scrub() asks for every lane's key on every status cell
+_PROV = {}   # tune_state.json -> (stat key, learned provider_max_concurrency per lane)
+def _learned_provider_limits():
+    path = pathlib.Path(_run.ROOT) / "tune_state.json"
+    try: st = path.stat()
+    except OSError: return {}
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _PROV.get("key") != key:
+        try: d = json.loads(path.read_text())
+        except (OSError, ValueError): d = {}
+        lim = {}
+        for lane, e in (d.get("cap_mult") or {}).items():
+            n = e.get("provider_max_concurrency") if isinstance(e, dict) else None
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0: lim[lane] = n
+        _PROV["key"], _PROV["lim"] = key, lim
+    return _PROV.get("lim", {})
+def provider_limit(lane):
+    """A lane's hard provider concurrency limit: its config key and the limit learned from its 429s, whichever is lower."""
+    vals = [v for v in ((R["lanes"].get(lane) or {}).get("provider_max_concurrency"), _learned_provider_limits().get(lane))
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    return int(min(vals)) if vals else None
 def api_key(path=None):
     path = path or str(_config.site_path("opencode_key"))
     m = os.stat(path).st_mtime_ns
@@ -719,6 +739,7 @@ def _slot_cap(lane, now=None):
     now = time.time() if now is None else now
     own = eff_cap(lane) if _run.pooled(lane) else cap[lane]
     hi = R.get("bounds", {}).get(lane, [0, 0])[1]
+    if (hard := provider_limit(lane)) is not None: own, hi = min(own, hard), min(hi, hard)
     if not own or active[lane] < own or own >= hi or cap[lane] < LANES[lane][3] or R["lanes"].get(lane, {}).get("billing") == "payg": return own
     L = R["lanes"][lane]
     if L.get("boxes_only") and not (_run.routing.is_free_lane(L, lane) and _run.box_guards(lane)): return own

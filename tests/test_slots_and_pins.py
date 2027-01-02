@@ -1,5 +1,5 @@
 """Slot lending, host pins and what a box is sent: the rules behind the idle-slot and box-share numbers in swarm pulse."""
-import contextlib, datetime as dt, os, pathlib, sqlite3, subprocess, sys, threading, time
+import contextlib, datetime as dt, json, os, pathlib, sqlite3, subprocess, sys, threading, time
 
 import pytest
 
@@ -39,6 +39,18 @@ def test_a_lane_borrows_only_what_others_cannot_use(lanes):
 
     r.pools.look_after.clear(); r.pools.active["work"] = 4; r.pools.gated["idle"] = ("plan meter", time.time() + 45)
     assert r.slot_cap("work") == 7, "a lane at its meter lends its share too"
+
+
+def test_a_provider_concurrency_limit_caps_slot_lending(lanes):
+    r = lanes
+    r.pools.look_after["idle"] = time.time() + 60
+    assert r.slot_cap("work") == 7, "without a limit the idle lane lends its spare"
+    (r.ROOT / "tune_state.json").write_text(json.dumps({"cap_mult": {"work": {"provider_max_concurrency": 5}}}))
+    assert r.slot_cap("work") == 5, "a learned provider limit caps borrowed slots"
+    r.R["lanes"]["work"]["provider_max_concurrency"] = 4
+    assert r.slot_cap("work") == 4, "the lower of config and learned limits binds"
+    r.pools.active["work"] = 4
+    assert r.slot_cap("work") == 4, "a lane at its provider limit gets no more"
 
 
 def test_a_pool_lane_may_borrow(lanes, monkeypatch):
