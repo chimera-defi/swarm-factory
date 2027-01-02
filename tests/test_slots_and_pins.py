@@ -2326,6 +2326,27 @@ def test_parent_relative_paths_with_spaces_or_punctuation_keep_a_no_git_scan_her
         assert run.done_reports_named(body, cwd=str(work)) == [], body
 
 
+def test_parent_relative_paths_with_spaces_inside_sentences_or_link_titles_keep_a_no_git_scan_here(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / "scan"; work.mkdir()
+    (home / "up file.txt").write_text("plain\n")
+    (home / "up.txt").write_text("plain\n")
+    (home / "it's.txt").write_text("plain\n")
+    for body, text in (("Read ../up file.txt and report.\n", "../up file.txt"),
+                       ('Read "see ../up file.txt" and report.\n', "../up file.txt"),
+                       ('Read [up](../up file.txt "title") and report.\n', "../up file.txt"),
+                       ("Read <../up file.txt> and report.\n", "../up file.txt"),
+                       ("Read **../up file.txt** and report.\n", "../up file.txt"),
+                       ("Read ../it's.txt and report.\n", "../it's.txt"),
+                       ("Read ../up.txt#L1 and report.\n", "../up.txt"),
+                       ("Read [up](../up.txt#L1) and report.\n", "../up.txt"),
+                       ("Read ../up.txt:12 and report.\n", "../up.txt"),
+                       ("Read ../up.txt?raw=1 and report.\n", "../up.txt")):
+        assert run.host_only_reason("rfd-p", {}, str(work), body)["text"] == text, body
+        assert run.done_reports_named(body, cwd=str(work)) == [], body
+
+
 def test_every_reason_carries_the_matched_text_and_its_line(repo):
     repo_dir, run = repo
     work = repo_dir.parent / "scan3"; work.mkdir()

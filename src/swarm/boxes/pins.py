@@ -531,12 +531,20 @@ def _folder_pin(task, cwd, body, home, opts):
         spans = [allowed] + [next(g for g in m.groups() if g is not None) for m in re.finditer(r'"([^"\n]+)"|\'([^\'\n]+)\'|`([^`\n]+)`', allowed)]
         spans += [m.group(1) for m in re.finditer(r"\]\(([^)\n]+)\)", allowed)]
         for span in spans:
-            cands = [m.group(0) for m in rel_rx.finditer(span)]
+            cands = []
+            for m in rel_rx.finditer(span):
+                cands.append(m.group(0))
+                tail = span[m.start():].split("\n", 1)[0]
+                cands.extend(tail[:x.end()] for x in re.finditer(r"\S+", tail))
             if span is not allowed and ".." in span: cands.append(span)
             for w in cands:
                 base = w.rstrip("/") if w.endswith("/") and w.rstrip("/") not in ("..", ".") else w
-                for cand in (base, base.lstrip("([{"), re.sub(r"(?i)['\u2019]s$|[.,;:!?)\]}]+$", "", base.lstrip("([{"))):
-                    if not cand: continue
+                variants = []
+                for c in (base, base.lstrip("([{<*")):
+                    c2 = re.sub(r"(?i)['\u2019]s$|[.,;:!?)\]}<>*]+$", "", c)
+                    variants += [c, c2, re.split(r"[#?]", c, 1)[0], re.split(r"[#?]", c2, 1)[0],
+                                 re.sub(r":\d+(?::\d+)?$", "", c), re.sub(r":\d+(?::\d+)?$", "", c2)]
+                for cand in dict.fromkeys(x for x in variants if x):
                     try: p = (pathlib.Path(cwd) / cand).resolve()
                     except OSError: continue
                     if p.exists() and not p.is_relative_to(cwd_root): return _why("brief names a live file", body, cand)
