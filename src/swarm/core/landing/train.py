@@ -1155,7 +1155,8 @@ class Pass:
                 self.results.append(f"{name} trainpr {head}: review {verdict}, batch dropped")
                 self._pr_clear(repo, b)
                 for branch in b["branches"]:
-                    _set(st, branch, state="parked", note=f"batch PR review {verdict}")
+                    _park(st, repo, upstream, branch, branch, True, 1, name)
+                    _set(st, branch, note=f"batch PR review {verdict}")
                     self.say(name, branch, f"parked (batch PR review {verdict})")
                 return
             if reconcile_only: return

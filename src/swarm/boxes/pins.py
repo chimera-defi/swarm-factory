@@ -525,9 +525,9 @@ def _folder_pin(task, cwd, body, home, opts):
         return None if ships_ref(p, orig, body, raw, home, False, cwd) else _why(kind, body, raw)
     try: cwd_root = pathlib.Path(cwd).resolve() if cwd else None
     except OSError: cwd_root = None
-    for x in allowed.split():
-        w = x.strip("`'\"()*,:;?!").rstrip(".")
-        if cwd_root and "/" in w and not os.path.isabs(w) and ".." in pathlib.PurePosixPath(w).parts:
+    if cwd_root:
+        for m in re.finditer(r"(?<![\w/.-])(?:(?:(?:[\w.-]*[\w-]|\.\.|\.)/)*\.\.(?:/(?:[\w.-]*[\w-]|\.\.|\.))+(?![\w-])|(?:(?:[\w.-]*[\w-]|\.\.|\.)/)*\.\./(?![\w.-]))", allowed):
+            w = m.group(0)
             try: p = (pathlib.Path(cwd) / w).resolve()
             except OSError: continue
             if p.exists() and not p.is_relative_to(cwd_root): return _why("brief names a live file", body, w)

@@ -259,3 +259,37 @@ def test_pr_flow_reconciles_before_the_test_phases(tmp_path):
     p.run()
     assert calls[0] == ("pr_flow", True)
     assert calls.index(("pr_flow", True)) < calls.index("fan")
+
+
+def test_batch_pr_review_drop_parks_branches_instead_of_reopening(swarm_stack, tmp_path, monkeypatch):
+    import json, os, time
+    from conftest import git, lane, mkrepo, point_root
+    from fixtures_land import add_worktree, make_branch, ready, train_state
+    st = swarm_stack({"plain": lane()})
+    root, repo = st.root, mkrepo(tmp_path / "repo")
+    from swarm.core.landing import train as M
+    point_root(root, M)
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(tmp_path / "origin.git"))
+    git(repo, "remote", "add", "origin", str(tmp_path / "origin.git"))
+    git(repo, "push", "-q", "origin", "main")
+    make_branch(repo, "aa", [("aa.txt", "aa\n")])
+    add_worktree(root, repo, "aa")
+    ready(root, "aa")
+    head = git(repo, "rev-parse", "lane/aa-swarm")
+    (root / "out" / "rv-trainpr-repo-abc.plain.log").write_text("VERDICT: drop\n")
+    (root / "train.json").write_text(json.dumps({
+        "branches": {"lane/aa-swarm": {"state": "tested", "base": git(repo, "rev-parse", "origin/main")}},
+        "pr_batches": {os.path.realpath(str(repo)): {
+            "head": "trainpr-repo-1", "pr": "12", "sha": head, "step": "review",
+            "fam": "trainpr-repo-abc", "branches": ["lane/aa-swarm"],
+            "wt": str(root / "work" / "trainpr-repo-1")}}}))
+    calls = []
+    def gh(self, r, *args):
+        calls.append(args)
+        if args[:2] == ("pr", "view"): return 0, '{"state":"OPEN","mergeable":"UNKNOWN"}'
+        if args[:2] == ("pr", "create"): return 0, "https://github.com/x/y/pull/13"
+        return 0, ""
+    monkeypatch.setattr(M.Pass, "_gh", gh)
+    out = M.run_tick(root=root, cfg={"auto": [], "pr_only": [str(repo)], "tests": {repo.name: "true"}}, now=time.time())
+    assert not [a for a in calls if a[:2] == ("pr", "create")], out
+    assert train_state(root, "lane/aa-swarm").get("state") == "parked", out

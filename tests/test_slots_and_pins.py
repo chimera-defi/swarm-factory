@@ -2245,6 +2245,18 @@ def test_a_denied_folder_and_a_parent_relative_file_keep_a_no_git_scan_here(repo
     assert run.host_only_reason("rfd-y", {}, str(work), "Read a.txt and report.\n")["kind"] == "repo denied on box"
 
 
+def test_parent_relative_paths_in_a_flag_or_markdown_link_keep_a_no_git_scan_here(repo):
+    repo_dir, run = repo
+    home = repo_dir.parent
+    work = home / "scan"; work.mkdir(); (work / "sub").mkdir(); (work / "a.txt").write_text("plain\n"); (home / "up.txt").write_text("plain\n")
+    for body, text in (("Run tool --file=../up.txt and report.\n", "../up.txt"),
+                       ("Read [up.txt](../up.txt) and report.\n", "../up.txt"),
+                       ("Read ../up.txt's contents and report.\n", "../up.txt"),
+                       ("Read ./sub/../../up.txt/ and report.\n", "./sub/../../up.txt")):
+        assert run.host_only_reason("rfd-z", {}, str(work), body)["text"] == text, body
+        assert run.done_reports_named(body, cwd=str(work)) == [], body
+
+
 def test_every_reason_carries_the_matched_text_and_its_line(repo):
     repo_dir, run = repo
     work = repo_dir.parent / "scan3"; work.mkdir()
