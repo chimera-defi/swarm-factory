@@ -78,14 +78,14 @@ def test_a_row_brief_carries_its_row_text_and_is_box_eligible(tmp_path):
     assert "\nwhere: host\n" not in text   # row text travels in the brief: a box needs no live ASKS file
 
 
-def test_a_row_whose_next_step_needs_host_files_keeps_where_host(tmp_path, monkeypatch):
+def test_a_row_naming_host_files_leaves_the_host_choice_to_the_runner(tmp_path):
     added = []
     env = env_for(tmp_path, added)
     row = cells("7", check="next: update ~/notes.md")
     env.open_rows = lambda: iter([("7", "words of 7", "next: update ~/notes.md", row)])
     refill.run(env=env, now=NOW)
     _bid, text = next((b, t) for b, t in added if b.startswith("refill-7-"))
-    assert "\nwhere: host\n" in text and row in text
+    assert "\nwhere: host\n" not in text and row in text
 
 
 def test_an_existing_report_is_cleared_for_the_next_check(tmp_path):

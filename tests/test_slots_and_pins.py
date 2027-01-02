@@ -2133,19 +2133,28 @@ def test_a_refill_row_brief_is_box_eligible_and_its_report_comes_back_to_the_sam
     assert out.read_text() == "CLOSE: sha:abc1234\n"
 
 
-def test_a_refill_row_needing_host_files_keeps_its_host_pin(repo):
+def test_a_refill_row_naming_read_only_host_files_passes_intake_and_ships_them(repo):
     from types import SimpleNamespace
     from swarm.core import refill
     repo_dir, run = repo
     home = repo_dir.parent
     ledger = home / "state" / "ledger"; ledger.mkdir(parents=True)
-    row = f"7 | 12-26 | edit notes | owner-a | us | OPEN |  | next: update {home}/notes.md"
-    text = refill.brief(SimpleNamespace(LEDGER=ledger), "7", "edit notes", "owner-a", "1227", row)
-    assert "\nwhere: host\n" in text
+    peerbox = home / ".sessions" / "swarm-peerbox"; peerbox.mkdir(parents=True)
+    scan = peerbox / "scan-slices.py"; scan.write_text("print('scan')\n")
+    brief_file = peerbox / "BRIEF.md"; brief_file.write_text("scan the slices\n")
+    folder = "~/" + peerbox.relative_to(home).as_posix()
+    row = f"7 | 12-26 | peerbox scan | owner-a | us | OPEN |  | next: inspect {folder}/scan-slices.py and {folder}/BRIEF.md"
+    text = refill.brief(SimpleNamespace(LEDGER=ledger), "7", "peerbox scan", "owner-a", "1227", row)
+    assert "\nwhere: host\n" not in text
     from swarm.core import brief as B
+    assert B.problems(text) == []
     _headers, body = B.parse_headers(text)
-    task = {"id": "refill-7-1227", "cwd": str(ledger), "brief": text, "opts": {"output": str(ledger / "refill" / "7.md"), "where": "host", "privacy": "private"}}
-    assert run.host_only_reason(task["id"], task["opts"], str(ledger), body) is not None
+    task = {"id": "refill-7-1227", "cwd": str(ledger), "brief": text, "opts": {"output": str(ledger / "refill" / "7.md"), "privacy": "private"}}
+    assert run.host_only_reason(task["id"], task["opts"], str(ledger), body) is None
+    files = run.done_reports_named(body, cwd=str(ledger))
+    assert files == [str(scan.resolve()), str(brief_file.resolve())]
+    shown = run.box_brief(text, files, "", run.write_targets(task), cwd=str(ledger))
+    assert run.box_report(str(scan.resolve())) in shown and run.box_report(str(brief_file.resolve())) in shown
 
 
 @pytest.mark.parametrize("kind", ["secret", "denied", "write_in_place", "oversized", "folder", "over_total"])

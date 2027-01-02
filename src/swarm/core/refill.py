@@ -117,26 +117,6 @@ def verdict(env, rid):
     return ""
 
 
-HOST_PATH = re.compile(r"(?<![\w.-])(?:~|/)[^\s'\"`<>|;,()\[\]]*")
-
-
-def _row_needs_host(env, rid, row):
-    """True when the row's next step needs host files: ask the pin checker when wired, else any host path in the row."""
-    check = getattr(env, "host_file_brief", None)
-    if callable(check):
-        try:
-            return bool(check({"id": f"refill-{rid}-x", "cwd": str(env.LEDGER), "brief": row, "opts": {}}))
-        except Exception:
-            pass
-    text = re.sub(r"https?://\S+", "", row or "")
-    for raw in HOST_PATH.findall(text):
-        p = raw.rstrip(".,:;?!)]}")
-        if not p or p in ("/", "~"): continue
-        if p.startswith("/") and p.split("/")[1:2] and p.split("/")[1] in ("usr", "bin", "dev", "etc"): continue
-        return True
-    return False
-
-
 def brief(env, rid, words, by, stamp, row=""):
     out = reports(env) / f"{rid}.md"
     # Intake scans even quoted text. The row text travels in the brief so a box job needs no live ASKS file.
@@ -144,7 +124,7 @@ def brief(env, rid, words, by, stamp, row=""):
     if PRIV_REPORT_REL.search(excerpt): excerpt = ""
     row = (row or "").strip()
     if row and PRIV_REPORT_REL.search(row): row = ""
-    where = "where: host\n" if not row or _row_needs_host(env, rid, row) else ""
+    where = "where: host\n" if not row else ""
     note = f' Row at queue time: "{row}".' if row else ""
     read = (f" Read the files, commits or PRs the row names. " if row else
             f' Read the line starting "| {rid} |" in {_queue.asks_file()} and the files, commits or PRs it names. ')

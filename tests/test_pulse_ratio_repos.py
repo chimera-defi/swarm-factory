@@ -299,3 +299,23 @@ def test_ratio_day_cache_invalidates_the_previous_day_when_a_late_commit_changes
     fresh_root = tmp_path / "fresh"; fresh_root.mkdir()
     _merged, fresh, _partial = pulse._ratio_git_counts(fresh_root, [(repo, "repo-key")], after, days)
     assert good == fresh
+
+
+def test_ratio_day_cache_counts_a_commit_hidden_behind_an_older_dated_parent(tmp_path):
+    """git log --since stops at an older-dated parent, so rescanning a day must cover the window and not miss a newer-dated commit behind it."""
+    cache_root = tmp_path / "cache"; cache_root.mkdir()
+    repo = mkrepo(tmp_path / "repo")
+    _amend_base(repo, dt.datetime(2026, 12, 20, tzinfo=UTC).timestamp(), "repo-root")
+    days = ["2026-12-20", "2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26"]
+    commit_file(repo, "src/a.py", "keep\n", "day-25 commit", dt.datetime(2026, 12, 25, 8, 50, tzinfo=UTC).timestamp())
+    pulse._ratio_git_counts(cache_root, [(repo, "repo-key")], dt.datetime(2026, 12, 25, 12, tzinfo=UTC), days)
+
+    commit_file(repo, "src/a.py", "older-dated parent\n", "older-dated parent", dt.datetime(2026, 12, 24, 3, 45, tzinfo=UTC).timestamp())
+    pulse._ratio_git_counts(cache_root, [(repo, "repo-key")], dt.datetime(2026, 12, 26, 0, tzinfo=UTC), days)
+    commit_file(repo, "src/a.py", "keep\nfresh\n", "new day-25 commit", dt.datetime(2026, 12, 25, 4, 40, tzinfo=UTC).timestamp())
+
+    after = dt.datetime(2026, 12, 26, 6, tzinfo=UTC)
+    merged, good, _partial = pulse._ratio_git_counts(cache_root, [(repo, "repo-key")], after, days)
+    fresh_root = tmp_path / "fresh"; fresh_root.mkdir()
+    fresh_merged, fresh_good, _fresh_partial = pulse._ratio_git_counts(fresh_root, [(repo, "repo-key")], after, days)
+    assert merged["2026-12-25"] == 2 and merged == fresh_merged and good == fresh_good

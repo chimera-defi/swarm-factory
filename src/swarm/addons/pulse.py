@@ -1094,7 +1094,7 @@ def _ratio_git_counts(root, repos, now, days7):
                     good.pop((dt.date.fromisoformat(d) - dt.timedelta(days=1)).strftime("%Y-%m-%d"), None)
         need_m = [d for d in days7 if not _merged_entry_valid(merged.get(d), d, head, nowts, chain)]
         if need_m:
-            scan_days = _ratio_scan_days(now, need_m)
+            scan_days = _ratio_scan_days(now, days7)   # git --since prunes at an older-dated parent: cover the whole window
             per = _merged_lines(rp, now, scan_days, branch, True)
             if per is not None:
                 since_day = (now - dt.timedelta(days=scan_days)).strftime("%Y-%m-%d")
@@ -1103,7 +1103,7 @@ def _ratio_git_counts(root, repos, now, days7):
                         merged[d] = {"n": (per.get(d) or [0])[0], "at": nowts, "head": head}
         need_g = [d for d in days7 if not _good_entry_valid(good.get(d), d, head, nowts, chain)]
         if need_g:
-            scan_days = _ratio_scan_days(now, need_g)
+            scan_days = _ratio_scan_days(now, days7)   # same full window: a newer-dated commit can sit behind an older-dated parent
             per, part, next_by_day = _good_lines_detail(rp, now, scan_days, branch)
             if per is not None:
                 since_day = (now - dt.timedelta(days=scan_days)).strftime("%Y-%m-%d")
